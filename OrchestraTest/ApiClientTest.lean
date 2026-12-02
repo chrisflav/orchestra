@@ -315,6 +315,36 @@ def aClientReachesItsRoutesAndNothingElse : Test := do
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.post "/sse/v1/queue") none
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/api/v1/queue/../tasks") none
 
+@[test]
+def aResidentsClientReachesItsWatchesAndNothingElse : Test := do
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/pm/watches")
+    (some "pm")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/watches")
+    (some "pm")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/unwatch")
+    (some "pm")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/sse/v1/residents/pm/watches")
+    none (msg := "a client polls; it is not streamed")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/messages")
+    none (msg := "talking to the resident is the operator's")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/reset")
+    none
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/pm") none
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/../watches")
+    none
+
+@[test]
+def aClientFileMayNameItsResident : Test := do
+  match clientOf "{\"token\": \"{{review_token}}\", \"resident\": \"product-manager\"}" with
+  | .error e => TestM.fail s!"a client naming a resident should parse: {e}"
+  | .ok c => TestM.assertEqual c.resident (some "product-manager")
+  match clientOf reviewerFile with
+  | .ok c => TestM.assertEqual c.resident none (msg := "no resident unless the file names one")
+  | .error e => TestM.fail e
+  match clientOf "{\"token\": \"{{review_token}}\", \"resident\": \"../x\"}" with
+  | .ok _ => TestM.fail "a resident name that is not an identity name is refused"
+  | .error e => TestM.assert (mentions e "resident") e
+
 /-! ## The store -/
 
 @[test]

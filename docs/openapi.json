@@ -572,6 +572,71 @@
         }
       }
     },
+    "/api/v1/residents/{name}/watches": {
+      "get": {
+        "tags": ["residents"],
+        "summary": "A resident's watches",
+        "description": "What the resident is watching on its feeds besides its DMs and mentions, with notes and when each lapses. Lapsed watches are removed on the way.\n\nAlso reachable by the resident's own API client: a client file naming it as `resident`.",
+        "operationId": "listResidentWatches",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "The watches.", "content": { "application/json": { "schema": { "type": "object", "properties": {
+            "name": { "type": "string" },
+            "watches": { "type": "array", "items": { "type": "object", "properties": {
+              "id": { "type": "integer" }, "feed": { "type": "string" }, "stream": { "type": "string" },
+              "topic": { "type": ["string", "null"] }, "note": { "type": ["string", "null"] },
+              "createdAt": { "type": "string" }, "until": { "type": ["string", "null"] } } } } } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "post": {
+        "tags": ["residents"],
+        "summary": "Watch a stream or topic",
+        "description": "What the resident's `watch` tool does: from now on, every new message in the topic, or in the whole stream, becomes an item in its inbox. Checked against what the bot can see on its live feed connection, so a private stream it is not subscribed to is refused (`409`), as is a feed that is not connected right now.\n\nAlso reachable by the resident's own API client.",
+        "operationId": "watchResident",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["key"], "properties": {
+          "feed": { "type": "string", "description": "The feed, by name; may be left out when there is only one." },
+          "key": { "type": "object", "required": ["stream"], "description": "For Zulip: the stream, and the topic; without one, every topic in it.", "properties": { "stream": { "type": "string" }, "topic": { "type": "string" } } },
+          "until": { "type": "string", "description": "When the watch lapses on its own: an instant (2026-11-01T00:00:00Z, or a date) or a span from now (90m, 12h, 3d, 2w). Left out, it lasts until it is removed." },
+          "note": { "type": "string", "description": "Why it is being watched." } } } } } },
+        "responses": {
+          "200": { "description": "Watching. `message` is the sentence the `watch` tool would have shown.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "action": { "type": "string" }, "message": { "type": "string" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/residents/{name}/unwatch": {
+      "post": {
+        "tags": ["residents"],
+        "summary": "Stop watching a stream or topic",
+        "description": "What the resident's `unwatch` tool does. A key it is not watching is a `409`.\n\nAlso reachable by the resident's own API client.",
+        "operationId": "unwatchResident",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["key"], "properties": {
+          "feed": { "type": "string", "description": "The feed, by name; may be left out when there is only one." },
+          "key": { "type": "object", "required": ["stream"], "properties": { "stream": { "type": "string" }, "topic": { "type": "string" } } } } } } } },
+        "responses": {
+          "200": { "description": "No longer watching. `message` is the sentence the `unwatch` tool would have shown.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "action": { "type": "string" }, "message": { "type": "string" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": ["session"],
@@ -1431,7 +1496,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`."
+        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`, except that a client whose file names a `resident` also reaches that resident's watches: `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`, for its own resident only."
       },
       "sessionCookie": {
         "type": "apiKey",

@@ -1757,6 +1757,11 @@ something that only queues work should hold. A client is a file, `<config>/clien
   over, and cannot bind a taxis issue.
 - `max_active` — how many of the client's entries may be pending or running at once (default
   `10`); past it a request is a `429`.
+- `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
+  The client also reaches that resident's watches (`GET`/`POST /api/v1/residents/{name}/watches`,
+  `POST …/unwatch`), and the resident is offered neither `queue_task` nor its watch tools: it
+  queues with `orchestra queue submit` and watches with `orchestra resident watch`, through this
+  client — see [a resident on the CLI](docs/interactive.md#a-resident-on-the-cli).
 
 The client file is read on every request, so adding, changing or removing one needs no restart.
 

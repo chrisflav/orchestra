@@ -170,6 +170,18 @@ def refreshKleisTokenIsOfferedToAResidentBehindKleis : Test := do
   | _ => TestM.fail "the call reaches the resident's own tools"
   TestM.assert (Server.residentToolNames.contains "refresh_kleis_token")
 
+@[test]
+def aResidentWithAnApiClientIsNotOfferedItsWatchTools : Test := do
+  let kc : KleisConfig := { url := "http://kleis:8180" }
+  let withTools := offered (residentState (some kc))
+  for t in ["watch", "unwatch", "list_watches"] do
+    TestM.assert (withTools.contains t) (msg := s!"{t} is offered to a resident by default")
+  let viaCli := offered { residentState (some kc) with residentWatchTools := false }
+  for t in ["watch", "unwatch", "list_watches"] do
+    TestM.assert (!viaCli.contains t) (msg := s!"{t} is not offered to a resident with an API client")
+  TestM.assert (viaCli.contains "refresh_kleis_token")
+    (msg := "refresh_kleis_token stays: it has no CLI path")
+
 /-! ## What a restart keeps -/
 
 @[test]

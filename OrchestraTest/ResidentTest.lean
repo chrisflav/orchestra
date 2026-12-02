@@ -403,6 +403,24 @@ def residentCommandsParse : Test := do
   TestM.assertEqual (Resident.Command.route (.pause "s")) ("/api/v1/residents/s/pause", true)
   TestM.assertEqual (Resident.Command.route .list) ("/api/v1/residents", false)
 
+@[test]
+def theWatchCommandsParse : Test := do
+  TestM.assertEqual (Resident.parseCommand ["watches", "pm"]).toOption (some (.watches "pm"))
+  TestM.assertEqual (Resident.parseCommand ["watch", "pm", "#kompass"]).toOption
+    (some (.watch "pm" "kompass" none)) (msg := "a leading # is dropped; no topic is every topic")
+  TestM.assertEqual (Resident.parseCommand ["watch", "pm", "kompass", "release", "plan"]).toOption
+    (some (.watch "pm" "kompass" (some "release plan"))) (msg := "a topic may have spaces")
+  TestM.assertEqual (Resident.parseCommand ["unwatch", "pm", "kompass", "release"]).toOption
+    (some (.unwatch "pm" "kompass" (some "release")))
+  for bad in [["watch", "pm"], ["watch"], ["unwatch", "pm"], ["watches"], ["watch", "pm", "#"],
+              ["watch", "../x", "s"]] do
+    TestM.assert (Resident.parseCommand bad).toOption.isNone (msg := s!"{bad} is refused")
+  TestM.assertEqual (Resident.Command.route (.watches "pm")) ("/api/v1/residents/pm/watches", false)
+  TestM.assertEqual (Resident.Command.route (.watch "pm" "s" none))
+    ("/api/v1/residents/pm/watches", true)
+  TestM.assertEqual (Resident.Command.route (.unwatch "pm" "s" none))
+    ("/api/v1/residents/pm/unwatch", true)
+
 /-! ## The migration -/
 
 @[test]

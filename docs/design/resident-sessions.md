@@ -306,6 +306,12 @@ Who may ask for a watch is the resident's to judge: its `AGENTS.md` says to take
 from trusted senders, and the turn marks which items are trusted. The tool itself cannot know who
 asked.
 
+The same three operations are API routes too — `GET`/`POST /api/v1/residents/{name}/watches` and
+`POST /api/v1/residents/{name}/unwatch`, forwarded to the daemon for the live visibility check —
+and `orchestra resident watches|watch|unwatch` on the CLI. A resident with an API client of its own
+uses those instead of the tools, which it is then not offered ([a resident on the
+CLI](../interactive.md#a-resident-on-the-cli)).
+
 ## 7. kleis tokens in a session that does not end
 
 A kleis token lives at most the spec's `max_ttl` (a day; orchestra's default ttl is 12h). Two things

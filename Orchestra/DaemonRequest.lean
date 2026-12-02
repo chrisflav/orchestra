@@ -48,6 +48,10 @@ inductive DaemonRequest where
   | residentMessage (name : String) (text : String)
   /-- `pause`, `resume` or `reset` a resident. -/
   | residentControl (name : String) (action : String)
+  /-- `watch` or `unwatch` for a resident, with the arguments its tool of that name takes. The
+      daemon's because a watch is checked against the bot's live feed connection, which only the
+      daemon holds. `POST /api/v1/residents/{name}/watches` and `…/unwatch` forward to it. -/
+  | residentWatch (name : String) (action : String) (args : Json)
   /-- Acquire the orchestra-project claim on `issueId` for `taskId`.
       Routed to `ClaimManager.tryClaim` inside the daemon so the in-process
       mutex serialises CLI claims against agent claims. -/
@@ -112,6 +116,12 @@ instance : FromJson DaemonRequest where
       unless ["pause", "resume", "reset"].contains action do
         throw s!"unknown resident action '{action}' (pause, resume or reset)"
       return .residentControl (← j.getObjValAs? String "name") action
+    | "resident_watch" =>
+      let action ← j.getObjValAs? String "action"
+      unless ["watch", "unwatch"].contains action do
+        throw s!"unknown watch action '{action}' (watch or unwatch)"
+      let args := (j.getObjVal? "args").toOption.getD (Json.mkObj [])
+      return .residentWatch (← j.getObjValAs? String "name") action args
     | "claim_issue" =>
       let pid    ← j.getObjValAs? Taxis.IssueId "project_id"
       let iid    ← j.getObjValAs? Taxis.IssueId "issue_id"

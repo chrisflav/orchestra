@@ -90,12 +90,17 @@ structure ApiClient where
   policy    : SpawnPolicy
   /-- How many of the client's entries may be pending or running at once. -/
   maxActive : Nat := 10
+  /-- The resident this client is the API credential of, if any (`resident` in the file). Such a
+      client may also manage that resident's watches, and the resident is offered neither
+      `queue_task` nor the watch tools: it does both with the `orchestra` CLI, through this
+      client. -/
+  resident  : Option String := none
 
 /-- The keys a client file may carry. Anything else is a typo, and a typo in a file that bounds
     what another system may spend is refused rather than read as absent. -/
 private def knownKeys : List String :=
   ["description", "token", "backend", "model", "tools", "read_only", "kleis_spec", "kleis_narrow",
-   "queue_policy", "max_active", "execution_image"]
+   "queue_policy", "max_active", "execution_image", "resident"]
 
 private def unknownKeys (j : Json) (known : List String) : List String :=
   match j.getObj? with
@@ -170,7 +175,11 @@ issue to what it queues"
 client to take its access away instead"
       | .ok n => pure n
       | .error _ => .error s!"{what}: 'max_active' must be a positive whole number"
-  return { name, token, policy, maxActive
+  let resident ← optString j "resident" what
+  if let some r := resident then
+    unless Utils.validConfigName r do
+      .error s!"{what}: 'resident' must be an identity name, not {repr r}"
+  return { name, token, policy, maxActive, resident
          , defaults := { backend, model, tools, readOnly, kleisSpec, kleisNarrow, executionImage } }
 
 /-! ## Filesystem layout -/
@@ -216,6 +225,17 @@ def loadAllClients : IO (Array ApiClient) := do
     catch e =>
       IO.eprintln s!"[clients] {e}"
   return out
+
+/-- The client that is `resident`'s API credential, if one is. More than one is a configuration
+    mistake, reported on stderr, and the first by name wins: either is the resident's, so which
+    one does not change what it may do beyond its own policy. -/
+def forResident (resident : String) : IO (Option ApiClient) := do
+  let cs := (← loadAllClients).filter (·.resident == some resident)
+  let cs := cs.qsort (·.name < ·.name)
+  if cs.size > 1 then
+    IO.eprintln s!"[clients] {String.intercalate ", " (cs.map (·.name)).toList} all name \
+resident '{resident}'; using '{cs[0]!.name}'"
+  return cs[0]?
 
 /-- The client `token` belongs to, if any. Every client is compared, in constant time each, so
     the answer takes as long for the first client as for none.

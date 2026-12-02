@@ -215,6 +215,16 @@ Marked unfinished.")
           match result with
           | .ok ()   => pure (.withId name)
           | .error e => pure (.error e)
+        | .residentWatch name action args =>
+          -- The tool's own implementation, so a watch added over the API is checked exactly as
+          -- one the agent adds with its tool: against what the bot can see on the live feed.
+          -- The answer is the sentence the tool would have shown, carried as the id.
+          if (← Interactive.loadResidentSession name).isNone then
+            pure (.error s!"no resident named '{name}'")
+          else
+            match ← Resident.Zulip.residentTool name action args with
+            | .ok text => pure (.withId text)
+            | .error e => pure (.error e)
         | .interactiveInterrupt id =>
           match ← interactive.interrupt id with
           | .ok ()   => pure (.withId id)
