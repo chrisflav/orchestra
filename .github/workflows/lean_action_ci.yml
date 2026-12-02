@@ -45,3 +45,11 @@ jobs:
       - name: Install libpq
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev pkg-config
       - uses: leanprover/lean-action@v1
+      # TEMPORARY (chrisflav/orchestra#230): a backtrace of the test driver's segfault.
+      - name: Backtrace of a crashing test run
+        if: failure()
+        run: |
+          sudo apt-get install -y --no-install-recommends gdb
+          gdb -batch -ex 'set pagination off' -ex 'handle SIGPIPE nostop noprint pass' \
+              -ex run -ex 'info threads' -ex 'thread apply all bt 25' \
+              .lake/build/bin/orchestraTest 2>&1 | grep -v -e '^  ✓' -e '^  ○' | tail -400
