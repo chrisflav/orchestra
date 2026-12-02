@@ -1309,19 +1309,27 @@ private def entryLine (j : Lean.Json) : String :=
 
 private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
   let str (flag : String) : Option String := p.flag? flag |>.map (·.as! String)
-  let prompt ← match str "prompt", str "prompt-file" with
-    | some t, none => pure t
-    | none, some "-" => (← IO.getStdin).readToEnd
-    | none, some f => IO.FS.readFile f
-    | none, none => IO.eprintln "Give the prompt with --prompt TEXT or --prompt-file FILE (- for \
-standard input)."; return 1
-    | some _, some _ => IO.eprintln "Give --prompt or --prompt-file, not both."; return 1
-  if prompt.trimAscii.isEmpty then IO.eprintln "The prompt is empty."; return 1
+  let inline := str "prompt"
+  let file := str "prompt-file"
+  if inline.isSome && file.isSome then
+    IO.eprintln "Give --prompt or --prompt-file, not both."
+    return 1
+  let prompt ← match inline, file with
+    | some t, _ => pure t
+    | none, some f => if f == "-" then (← IO.getStdin).readToEnd else IO.FS.readFile f
+    | none, none =>
+      IO.eprintln "Give the prompt with --prompt TEXT or --prompt-file FILE (- for standard input)."
+      return 1
+  if prompt.trimAscii.isEmpty then
+    IO.eprintln "The prompt is empty."
+    return 1
   let budget ← match str "budget" with
     | none => pure none
     | some b => match Lean.Json.parse b with
       | .ok (.num n) => pure (some (Lean.Json.num n))
-      | _ => IO.eprintln s!"--budget must be a number of USD, not '{b}'"; return 1
+      | _ =>
+        IO.eprintln s!"--budget must be a number of USD, not '{b}'"
+        return 1
   let tools := (str "tools").map fun t =>
     (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let field (k : String) (v : Option Lean.Json) : List (String × Lean.Json) :=

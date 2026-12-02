@@ -232,9 +232,10 @@ def loadAllClients : IO (Array ApiClient) := do
 def forResident (resident : String) : IO (Option ApiClient) := do
   let cs := (← loadAllClients).filter (·.resident == some resident)
   let cs := cs.qsort (·.name < ·.name)
-  if cs.size > 1 then
-    IO.eprintln s!"[clients] {String.intercalate ", " (cs.map (·.name)).toList} all name \
-resident '{resident}'; using '{cs[0]!.name}'"
+  if let some first := cs[0]? then
+    if cs.size > 1 then
+      IO.eprintln s!"[clients] {String.intercalate ", " (cs.map (·.name)).toList} all name \
+resident '{resident}'; using '{first.name}'"
   return cs[0]?
 
 /-- The client `token` belongs to, if any. Every client is compared, in constant time each, so
