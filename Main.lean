@@ -1296,6 +1296,110 @@ backend's API, so a running daemon picks the change up without a restart."
     configRemoveCmd
 ]
 
+/-! ### Queueing over the API
+
+`orchestra queue submit|entry|withdraw` are the HTTP half of the queue: what an API client
+(`Orchestra.ApiClient`) does — a resident through its client, a system with a token of its own —
+where `queue add` and `queue cancel` are the operator's, over the daemon's socket on this host.
+Every request is held to the client file's `queue_policy`. -/
+
+private def entryLine (j : Lean.Json) : String :=
+  let up := match Client.str j "upstream" with | "" => "(no repository)" | u => u
+  s!"{Client.str j "id"}  {Client.str j "status"}  {up}  {Client.str j "model"}"
+
+private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
+  let str (flag : String) : Option String := p.flag? flag |>.map (·.as! String)
+  let inline := str "prompt"
+  let file := str "prompt-file"
+  if inline.isSome && file.isSome then
+    IO.eprintln "Give --prompt or --prompt-file, not both."
+    return 1
+  let prompt ← match inline, file with
+    | some t, _ => pure t
+    | none, some f => if f == "-" then (← IO.getStdin).readToEnd else IO.FS.readFile f
+    | none, none =>
+      IO.eprintln "Give the prompt with --prompt TEXT or --prompt-file FILE (- for standard input)."
+      return 1
+  if prompt.trimAscii.isEmpty then
+    IO.eprintln "The prompt is empty."
+    return 1
+  let budget ← match str "budget" with
+    | none => pure none
+    | some b => match Lean.Json.parse b with
+      | .ok (.num n) => pure (some (Lean.Json.num n))
+      | _ =>
+        IO.eprintln s!"--budget must be a number of USD, not '{b}'"
+        return 1
+  let tools := (str "tools").map fun t =>
+    (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+  let field (k : String) (v : Option Lean.Json) : List (String × Lean.Json) :=
+    (v.map fun x => [(k, x)]).getD []
+  let body := Lean.Json.mkObj <|
+    [("prompt", Lean.Json.str prompt)]
+    ++ field "upstream" ((str "upstream").map Lean.Json.str)
+    ++ field "backend" ((str "backend").map Lean.Json.str)
+    ++ field "model" ((str "model").map Lean.Json.str)
+    ++ field "goal" ((str "goal").map Lean.Json.str)
+    ++ field "budget" budget
+    ++ field "tools" (tools.map fun ts => Lean.toJson ts)
+  withClient p fun cfg =>
+    apiCall (Client.post cfg "/api/v1/queue" body.compress) fun j => do
+      IO.println s!"Queued {Client.str j "id"} ({Client.str j "status"})."
+
+private def queueEntryHandler (p : Parsed) : IO UInt32 := do
+  let id := p.positionalArg! "id" |>.as! String
+  withClient p fun cfg =>
+    apiCall (Client.get cfg s!"/api/v1/queue/{Client.encodeSegment id}") fun j => do
+      IO.println (entryLine j)
+      if let .ok t := j.getObjValAs? String "taskId" then IO.println s!"  task {t}"
+
+private def queueWithdrawHandler (p : Parsed) : IO UInt32 := do
+  let id := p.positionalArg! "id" |>.as! String
+  withClient p fun cfg =>
+    apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" "{}") fun _ =>
+      IO.println s!"Cancelled {id}."
+
+private def queueSubmitCmd : Cmd := `[Cli|
+  submit VIA queueSubmitHandler; ["0.1.0"]
+  "Queue a task over the API, as an API client, held to its client file's queue_policy."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    p, prompt : String; "What the task is to do"
+    "prompt-file" : String; "Read the prompt from a file (- for standard input)"
+    upstream : String; "The repository to work on, owner/name"
+    backend : String; "The agent backend (default: the client's)"
+    model : String; "The model (default: the client's)"
+    budget : String; "Budget in USD (default: the policy's max_budget)"
+    tools : String; "Comma-separated permissions to grant, e.g. create_pr,comment"
+    goal : String; "A short condition that says when the task is done"
+]
+
+private def queueEntryCmd : Cmd := `[Cli|
+  entry VIA queueEntryHandler; ["0.1.0"]
+  "Show one entry queued over the API, by id: its status and, once it runs, its task."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+
+  ARGS:
+    id : String; "The queue entry id"
+]
+
+private def queueWithdrawCmd : Cmd := `[Cli|
+  withdraw VIA queueWithdrawHandler; ["0.1.0"]
+  "Cancel an entry queued over the API: withdrawn while pending, stopped while running."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+
+  ARGS:
+    id : String; "The queue entry id"
+]
+
 private def queueCmd : Cmd := `[Cli|
   queue VIA queueListHandler; ["0.1.0"]
   "Manage the task queue."
@@ -1309,7 +1413,10 @@ private def queueCmd : Cmd := `[Cli|
     queueStatusCmd;
     queueShutdownCmd;
     queueCancelCmd;
-    queueRetryCmd
+    queueRetryCmd;
+    queueSubmitCmd;
+    queueEntryCmd;
+    queueWithdrawCmd
 ]
 
 /-- `orchestra usage` — what every configured authentication source has left.
@@ -1828,8 +1935,19 @@ private def residentHandler (p : Parsed) : IO UInt32 := do
   withClient p fun cfg => do
     let (path, write) := cmd.route
     if write then
+      let watchArgs (stream : String) (topic : Option String) (full : Bool) : String :=
+        let key := Lean.Json.mkObj ([("stream", Lean.Json.str stream)] ++
+          (topic.map fun t => [("topic", Lean.Json.str t)]).getD [])
+        let opt (flag : String) : List (String × Lean.Json) :=
+          match p.flag? flag |>.map (·.as! String) with
+          | some v => [(flag, Lean.Json.str v)]
+          | none => []
+        Lean.Json.compress (Lean.Json.mkObj ([("key", key)] ++ opt "feed" ++
+          (if full then opt "until" ++ opt "note" else [])))
       let body := match cmd with
         | .send _ text => Lean.Json.compress (Lean.Json.mkObj [("text", Lean.Json.str text)])
+        | .watch _ s t   => watchArgs s t true
+        | .unwatch _ s t => watchArgs s t false
         | _            => "{}"
       return ← apiCall (Client.post cfg path body (maxTime := 900)) fun j => do
         match cmd with
@@ -1843,6 +1961,7 @@ private def residentHandler (p : Parsed) : IO UInt32 := do
         | .resume n => IO.println s!"Resident {n} resumed."
         | .reset n  => IO.println s!"Resident {n}'s conversation was reset; the next turn starts a \
 new one."
+        | .watch _ _ _ | .unwatch _ _ _ => IO.println (Client.str j "message")
         | _ => pure ()
     apiCall (Client.get cfg path) fun j => do
       match cmd with
@@ -1871,18 +1990,30 @@ last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay
 {padRight "RECEIVED" 21} TEXT"
           for i in items do IO.println (inboxLine i)
           if total > items.size then IO.println s!"\n{items.size} of {total}."
+      | .watches _ =>
+        let ws := (j.getObjVal? "watches" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+        if ws.isEmpty then IO.println "Nothing is being watched."
+        else for w in ws do
+          let topic := match Client.str w "topic" with | "" => " (every topic)" | t => s!" > {t}"
+          let lapses := match Client.str w "until" with | "" => "" | t => s!", until {t}"
+          let note := match Client.str w "note" with | "" => "" | n => s!" — {n}"
+          IO.println s!"- {Client.str w "feed"}: #{Client.str w "stream"}{topic}{lapses}{note}"
       | _ => pure ()
 
 private def residentCmd : Cmd := `[Cli|
   resident VIA residentHandler; ["0.1.0"]
   "Residents: identities with one session that never ends. \
-`list`, `show NAME`, `inbox NAME`, `pause NAME`, `resume NAME`, `reset NAME`, `send NAME TEXT…`."
+`list`, `show NAME`, `inbox NAME`, `pause NAME`, `resume NAME`, `reset NAME`, `send NAME TEXT…`, \
+`watches NAME`, `watch NAME STREAM [TOPIC…]`, `unwatch NAME STREAM [TOPIC…]`."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \
 http://127.0.0.1:8080)"
-    "api-token" : String; "Shared secret (default: $ORCHESTRA_DASHBOARD_PASSWORD, or the \
-persisted one)"
+    "api-token" : String; "Shared secret or API client token (default: $ORCHESTRA_API_TOKEN, then \
+$ORCHESTRA_DASHBOARD_PASSWORD, or the persisted one)"
+    feed : String; "watch/unwatch: the feed, when the resident has more than one"
+    «until» : String; "watch: when it lapses — an instant, or a span from now (90m, 12h, 3d)"
+    note : String; "watch: why, for later"
 
   ARGS:
     ...args : String; "The command and the resident's name"

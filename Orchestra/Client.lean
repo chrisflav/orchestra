@@ -39,6 +39,12 @@ namespace Orchestra.Client
 /-- The env var naming the server to talk to. -/
 def urlEnvVar : String := "ORCHESTRA_API_URL"
 
+/-- The env var holding an API client's token (`Orchestra.ApiClient`), as opposed to the
+    operator's password. Read before the password, so that a sandbox given a client's credential
+    — or, behind kleis, a placeholder kleis replaces with it — never falls back to looking for
+    the operator's. -/
+def tokenEnvVar : String := "ORCHESTRA_API_TOKEN"
+
 /-- Where `orchestrad dashboard` listens unless told otherwise. -/
 def defaultBaseUrl : String := "http://127.0.0.1:8080"
 
@@ -71,6 +77,9 @@ def resolve (flagUrl : Option String := none) (flagToken : Option String := none
   -- A trailing slash would produce `//api/v1/...`, which some proxies normalise and others
   -- 404; dropping it once here is cheaper than being careful at every call site.
   let baseUrl := if baseUrl.endsWith "/" then baseUrl.dropEnd 1 |>.toString else baseUrl
+  if flagToken.isNone then
+    if let some t ← IO.getEnv tokenEnvVar then
+      if !t.trimAscii.isEmpty then return .ok { baseUrl, token := t.trimAscii.toString }
   match ← Secret.lookupPassword flagToken with
   | none       => return .error noSecretMessage
   | some token => return .ok { baseUrl, token }

@@ -277,6 +277,49 @@ task that is to work on one names it, and the policy's `repos` says which it may
 counts per budget day (`spawned_by` is `resident-<name>@<day>`): a resident never ends, and an
 allowance over its whole life would run out once and stay out.
 
+#### A resident on the CLI
+
+A resident can do both of the things its own tools are for — queueing work and managing its
+watches — with the `orchestra` CLI against the HTTP API instead, as any other client of orchestra
+does. Give it an [API client](../README.md#queueing-over-http) whose file names it:
+
+```json
+{
+  "token": "{{planner_api_token}}",
+  "resident": "planner",
+  "backend": "claude", "model": "sonnet",
+  "queue_policy": { "repos": ["acme/widgets"], "models": ["opus", "sonnet"],
+                    "tools": ["create_pr", "comment"], "max_budget": 8.0 },
+  "max_active": 10
+}
+```
+
+With that file in place the resident is offered neither `queue_task` nor `watch`, `unwatch` and
+`list_watches` (`refresh_kleis_token` stays), and it runs:
+
+```sh
+orchestra queue submit --upstream acme/widgets --model opus --tools create_pr --budget 6 \
+                       --prompt-file task.md     # held to the client's queue_policy
+orchestra queue entry <id>                       # its own entries only
+orchestra queue withdraw <id>
+orchestra resident watches planner
+orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
+orchestra resident unwatch planner releases "v2 plan"
+```
+
+Which tools a resident is offered is decided when its session starts, while the dashboard reads
+client files on every request: adding, changing or removing the client takes effect for the tools
+at the resident's next start (`orchestra resident reset`). A resident given a client must also be
+able to reach the API from its sandbox, or it can neither queue nor watch.
+
+The CLI reads `$ORCHESTRA_API_URL` and `$ORCHESTRA_API_TOKEN`; the token, when set, is presented
+by every command in place of the operator's password, so do not export it in an operator's shell. Behind kleis the token is a
+placeholder and kleis holds the client's real one: an account for orchestra's API in the
+resident's kleis spec, whose setup sets both variables, keeps the client's token out of the
+sandbox as every other credential is kept out of it. The client's `queue_policy` takes the place
+of the resident's `spawn_policy` (with `max_active` for `max_tasks`), and a watch added over the
+API is checked against the bot's live feed exactly as one added with the tool.
+
 **One session, by name, never ended.** At start-up the daemon creates each resident's session
 asleep (id `resident-<name>`, no process), with no repository: a scratch workspace kept across
 wakes (`<data>/workspaces/sessions/<id>` on landrun, its task volume on Kubernetes), no clone

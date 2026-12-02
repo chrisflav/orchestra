@@ -11,6 +11,7 @@ import Orchestra.Usage
 import Orchestra.Resident.Inbox
 import Orchestra.Resident.Zulip
 import Orchestra.Resident.EnvFile
+import Orchestra.ApiClient
 import Std.Sync
 import Std.Data.HashMap
 
@@ -905,6 +906,20 @@ one in this session (the resident's memory directory is intact)")
 {expiry}. Commands already running keep the old one. After this turn your session is restarted on \
 a fresh token and the old ones are revoked; nothing for you to do." ++
         ((card.map fun c => s!"\n\nWhat it allows:\n\n{c.trimAscii}").getD ""))
+    -- A resident with an API client (`ApiClient.resident`) queues and watches with the `orchestra`
+    -- CLI, through that client, rather than with tools: neither `queue_task` nor the watch tools are
+    -- offered to it. A client file that cannot be read leaves the tools in place.
+    let apiClient ← match resident with
+      | some (name, _) =>
+        try ApiClient.forResident name
+        catch e => do
+          IO.eprintln s!"[resident {name}] could not read the API clients: {e}"
+          pure none
+      | none => pure none
+    if let (some c, some (name, spec)) := (apiClient, resident) then
+      if spec.spawnPolicy.isSome then
+        IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
+spawn_policy is not used: it queues through the client, under the client's queue_policy"
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools
@@ -924,7 +939,8 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
       -- stay its own — and no repository to inherit, so each task names one the policy lists
       -- and gets a task's token for it (`kleis.default_spec`). Counted per budget day: a
       -- resident never ends, and a lifetime allowance would run out once and stay out.
-      spawnPolicy := resident.bind (·.2.spawnPolicy)
+      spawnPolicy := if apiClient.isSome then none else resident.bind (·.2.spawnPolicy)
+      residentWatchTools := apiClient.isNone
       spawnContext := { backend := some backendName, model := record.model }
       enqueueTask := resident.map fun _ => fun resolved _ => do
         let day ← Resident.today mgr.cfg.residents.timezone

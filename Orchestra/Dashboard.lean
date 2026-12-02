@@ -1487,6 +1487,11 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     | none   => return .notFound
   if kind.startsWith "residents/" then
     let rest := (kind.drop "residents/".length).toString
+    if rest.endsWith "/watches" then
+      let some seg := safeSegment (rest.dropEnd "/watches".length).toString | return .notFound
+      if (← Interactive.loadResidentSession seg).isNone then return .notFound
+      let ws ← Resident.listWatches seg
+      return .ok (Json.mkObj [("name", Json.str seg), ("watches", ToJson.toJson ws)])
     if rest.endsWith "/inbox" then
       let some seg := safeSegment (rest.dropEnd "/inbox".length).toString | return .notFound
       match natParam q "limit" defaultLimit maxLimit with
@@ -2002,6 +2007,30 @@ private def controlResident (name action : String) : IO WriteResult := do
   | .error why => return .conflict why
   | .ok _ => return .ok (Json.mkObj [("name", Json.str name), ("action", Json.str action)])
 
+/-- Add or remove one of a resident's watches: the body is what its `watch` or `unwatch` tool
+    takes (`feed`, `key`, `until`, `note`), and the answer carries the sentence the tool would have
+    shown. Forwarded to the daemon, which checks a new watch against what the bot sees on its live
+    feed connection — the API cannot add a watch the tool would refuse. -/
+private def residentWatch (name action body : String) : IO WriteResult := do
+  let args ← match Json.parse body with
+    | .ok j@(.obj _) => pure j
+    | _ => return .badRequest s!"the body must be a JSON object: the arguments of `{action}` \
+(\"key\": \{\"stream\": …, \"topic\": …}, and optionally \"feed\", \"until\", \"note\")"
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  -- The caller's own mistakes — no key, an unknown feed, an `until` that does not read — are a
+  -- `400` here rather than the daemon's `409`: only what needs the live feed is left to it.
+  let feeds := (← Resident.Zulip.feedsOf name).map (·.2.name)
+  if let .error e := Resident.checkWatchArgs action args feeds (← Usage.nowEpoch) then
+    return .badRequest e
+  match ← askDaemon (Json.mkObj [
+      ("type", Json.str "resident_watch"), ("name", Json.str name),
+      ("action", Json.str action), ("args", args)]) with
+  | .error why => return .conflict why
+  | .ok reply =>
+    let message := (reply.getObjValAs? String "id").toOption.getD ""
+    return .ok (Json.mkObj [("name", Json.str name), ("action", Json.str action),
+      ("message", Json.str message)])
+
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
 private def interruptInteractive (id : String) : IO WriteResult := do
   if (← Interactive.loadSession id).isNone then return .notFound
@@ -2083,6 +2112,10 @@ its client file; queue as the operator with `orchestra queue add`")
   | ["residents", name, "pause"], .post     => return some (← controlResident name "pause")
   | ["residents", name, "resume"], .post    => return some (← controlResident name "resume")
   | ["residents", name, "reset"], .post     => return some (← controlResident name "reset")
+  -- A resident's watches, for the resident itself through its API client (`clientResidentRoute?`)
+  -- as much as for the operator: what its `watch` and `unwatch` tools do, over HTTP.
+  | ["residents", name, "watches"], .post   => return some (← residentWatch name "watch" body)
+  | ["residents", name, "unwatch"], .post   => return some (← residentWatch name "unwatch" body)
   | _, _ => return none
 
 /-! ## Server configuration and session state -/
@@ -2582,6 +2615,8 @@ def apiRoutes : Array (String × Array String) :=
     ("residents/{name}/pause",   #["post"]),
     ("residents/{name}/resume",  #["post"]),
     ("residents/{name}/reset",   #["post"]),
+    ("residents/{name}/watches", #["get", "post"]),
+    ("residents/{name}/unwatch", #["post"]),
     ("tasks",                    #["get"]),
     ("tasks/{id}",               #["get"]),
     ("concerts",                 #["get"]),
@@ -2634,6 +2669,44 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
   | _, _ => none
 
+/-- The resident a route is about, for the routes a resident's own API client (one whose file
+    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: listing, adding and
+    removing its watches. `none` for any other route. Not streamed: a client polls. Not `private`,
+    so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
+def clientResidentRoute? (method : Method) (path : String) : Option String := do
+  let kind ← apiKind s!"/api/{apiVersion}/" path
+  let segs ← kindSegments kind
+  match segs, method with
+  | ["residents", name, "watches"], .get  => some name
+  | ["residents", name, "watches"], .post => some name
+  | ["residents", name, "unwatch"], .post => some name
+  | _, _ => none
+
+/-- What the dashboard does with an API client's request, before any arm runs. -/
+inductive ClientGate where
+  /-- Let it through. -/
+  | allow
+  /-- Let it through if the client queued entry `id`; a `404` otherwise. -/
+  | ownEntry (id : String)
+  /-- A `404`, as if the resource did not exist: another resident's watches. -/
+  | notFound
+  /-- A `403`: a route no API client may reach. -/
+  | forbidden
+deriving Repr, BEq, DecidableEq
+
+/-- The gate for client `c`: `clientRoute?`'s queue routes for every client, and a resident's
+    watch routes (`clientResidentRoute?`) for that resident's own client only — a client naming
+    no resident, or another one, is told there is nothing there. Pure, so `OrchestraTest.ApiClient`
+    pins the decision itself and not only the route matchers it is made of. -/
+def clientGate (c : ApiClient.ApiClient) (method : Method) (path : String) : ClientGate :=
+  match clientRoute? method path with
+  | some none => .allow
+  | some (some id) => .ownEntry id
+  | none =>
+    match clientResidentRoute? method path with
+    | some name => if c.resident == some name then .allow else .notFound
+    | none => .forbidden
+
 /-- Everything the dashboard answers, in one place.
 
     The credential is required **first**, before any arm runs, with two exemptions: the four
@@ -2658,12 +2731,15 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
   -- confirming that it does.
   if let some (.client c) := principal then
     unless publicPaths.contains path || isSite do
-      match clientRoute? method path with
-      | none =>
-        return ← errorResp "an API client may only queue tasks and read and cancel its own"
-          .forbidden
-      | some none => pure ()
-      | some (some id) =>
+      -- A resident's client also reaches that resident's watches, and no other resident's: a
+      -- name that is not its own is a `404`, as an entry it did not queue is.
+      match clientGate c method path with
+      | .allow => pure ()
+      | .notFound => return ← notFoundJsonResp
+      | .forbidden =>
+        return ← errorResp "an API client may only queue tasks and read and cancel its own, and \
+a resident's client its resident's watches" .forbidden
+      | .ownEntry id =>
         unless ← clientOwns c id do return ← notFoundJsonResp
   let principal := principal.getD .operator
 

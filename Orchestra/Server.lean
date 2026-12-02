@@ -132,6 +132,10 @@ structure State where
       session and task that is not a resident, which is what keeps the tools out of
       `tools/list` and refused by `evalToolCall`. A hook, so this module need not know feeds. -/
   residentTools : Option (String × (String → Json → IO (Except String String))) := none
+  /-- Whether a resident is offered its watch tools. `false` for a resident with an API client
+      (`ApiClient.resident`): it manages its watches with the `orchestra` CLI instead, through
+      that client, and `refresh_kleis_token` is all that is left of its own tools. -/
+  residentWatchTools : Bool := true
 
 
 /-! ## Across a daemon restart
@@ -608,7 +612,7 @@ def toolsList (state : State) : Json :=
         if acc.any (·.1 == name) then acc else acc ++ [(name, def_)]) []
     |>.map (·.2)
   let io := ioToolDefs state.inputType state.outputType ++
-    (if state.residentTools.isSome then residentToolDefs else #[]) ++
+    (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
   let projectInfo := if state.projectId.isSome then #[Project.Tools.projectInfoToolDef] else #[]
   -- Gated on the policy rather than on a permission label, and on the hook as well: a queue this
@@ -1142,6 +1146,10 @@ created in; there is no other destination this tool will use)"
       return toolContent s!"{tool} is a resident's tool, and this session is not a resident's"
         (isError := true)
     | some (name, serve) =>
+      if !state.residentWatchTools && tool != "refresh_kleis_token" then
+        log s!"tool {tool}: denied (resident {name} uses the orchestra CLI)"
+        return toolContent s!"{tool} is not offered to this resident: use the `orchestra` CLI \
+(`orchestra resident watch|unwatch|watches`)" (isError := true)
       log s!"tool {tool} (resident {name})"
       match ← (try serve tool args catch e => pure (.error (toString e))) with
       | .ok text => return toolContent text

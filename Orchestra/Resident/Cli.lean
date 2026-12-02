@@ -20,10 +20,25 @@ inductive Command where
   | inbox (name : String)
   /-- Say something to it, through its inbox. -/
   | send (name : String) (text : String)
+  /-- What it is watching on its feeds. -/
+  | watches (name : String)
+  /-- Watch a stream, or one topic in it (`watch` in `docs/design/resident-sessions.md` §6). -/
+  | watch (name : String) (stream : String) (topic : Option String)
+  /-- Stop watching a stream or topic. -/
+  | unwatch (name : String) (stream : String) (topic : Option String)
 deriving Repr, BEq, DecidableEq
 
 /-- The verbs, in the order the usage line names them. -/
-def verbs : List String := ["list", "show", "pause", "resume", "reset", "inbox", "send"]
+def verbs : List String :=
+  ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch"]
+
+/-- A stream and, when words follow it, the topic they spell (a topic may have spaces in it). A
+    leading `#` on the stream is dropped, as the tool drops it. -/
+def watchTarget (stream : String) (topic : List String) : Except String (String × Option String) := do
+  let stream := (if stream.startsWith "#" then (stream.drop 1).toString else stream).trimAscii.toString
+  if stream.isEmpty then throw "the stream is empty"
+  let topic := (" ".intercalate topic).trimAscii.toString
+  pure (stream, if topic.isEmpty then none else some topic)
 
 /-- Read `orchestra resident <verb> [<name>] [<text>…]`. -/
 def parseCommand (args : List String) : Except String Command := do
@@ -48,6 +63,17 @@ def parseCommand (args : List String) : Except String Command := do
     if text.trimAscii.isEmpty then throw "the message is empty"
     pure (.send name text)
   | "send" :: _ => throw "usage: orchestra resident send <name> <message…>"
+  | "watches" :: rest => named "watches" rest .watches
+  | "watch" :: name :: stream :: topic => do
+    Utils.checkConfigName "resident" name
+    let (stream, topic) ← watchTarget stream topic
+    pure (.watch name stream topic)
+  | "watch" :: _ => throw "usage: orchestra resident watch <name> <stream> [<topic…>]"
+  | "unwatch" :: name :: stream :: topic => do
+    Utils.checkConfigName "resident" name
+    let (stream, topic) ← watchTarget stream topic
+    pure (.unwatch name stream topic)
+  | "unwatch" :: _ => throw "usage: orchestra resident unwatch <name> <stream> [<topic…>]"
   | verb :: _ => throw s!"unknown resident command '{verb}'; {usage}"
 
 /-- The API path a command reads or writes, and whether it is a write. -/
@@ -59,5 +85,8 @@ def Command.route : Command → String × Bool
   | .resume n   => (s!"/api/v1/residents/{n}/resume", true)
   | .reset n    => (s!"/api/v1/residents/{n}/reset", true)
   | .send n _   => (s!"/api/v1/residents/{n}/messages", true)
+  | .watches n  => (s!"/api/v1/residents/{n}/watches", false)
+  | .watch n _ _   => (s!"/api/v1/residents/{n}/watches", true)
+  | .unwatch n _ _ => (s!"/api/v1/residents/{n}/unwatch", true)
 
 end Orchestra.Resident
