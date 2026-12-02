@@ -182,6 +182,21 @@ def aResidentWithAnApiClientIsNotOfferedItsWatchTools : Test := do
   TestM.assert (viaCli.contains "refresh_kleis_token")
     (msg := "refresh_kleis_token stays: it has no CLI path")
 
+@[test]
+def aWithheldWatchToolIsRefusedWhenCalledAnyway : Test := do
+  let served ← IO.mkRef ([] : List String)
+  let kc : KleisConfig := { url := "http://kleis:8180" }
+  let st : Server.State := { residentState (some kc) with
+    residentWatchTools := false
+    residentTools := some ("secretary", fun tool _ => do
+      served.modify (· ++ [tool]); pure (.ok "served")) }
+  let isError (j : Json) := (j.getObjValAs? Bool "isError").toOption.getD false
+  let r ← Server.evalToolCall st (.resident "watch" (Json.mkObj []))
+  TestM.assert (isError r) "an unlisted tool is still refused when named"
+  let r ← Server.evalToolCall st (.resident "refresh_kleis_token" (Json.mkObj []))
+  TestM.assert (!isError r) "refresh_kleis_token is still served"
+  TestM.assertEqual (← served.get) ["refresh_kleis_token"] (msg := "watch never reached the resident")
+
 /-! ## What a restart keeps -/
 
 @[test]

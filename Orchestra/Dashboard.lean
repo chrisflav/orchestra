@@ -2017,6 +2017,11 @@ private def residentWatch (name action body : String) : IO WriteResult := do
     | _ => return .badRequest s!"the body must be a JSON object: the arguments of `{action}` \
 (\"key\": \{\"stream\": …, \"topic\": …}, and optionally \"feed\", \"until\", \"note\")"
   if (← Interactive.loadResidentSession name).isNone then return .notFound
+  -- The caller's own mistakes — no key, an unknown feed, an `until` that does not read — are a
+  -- `400` here rather than the daemon's `409`: only what needs the live feed is left to it.
+  let feeds := (← Resident.Zulip.feedsOf name).map (·.2.name)
+  if let .error e := Resident.checkWatchArgs action args feeds (← Usage.nowEpoch) then
+    return .badRequest e
   match ← askDaemon (Json.mkObj [
       ("type", Json.str "resident_watch"), ("name", Json.str name),
       ("action", Json.str action), ("args", args)]) with
@@ -2677,6 +2682,31 @@ def clientResidentRoute? (method : Method) (path : String) : Option String := do
   | ["residents", name, "unwatch"], .post => some name
   | _, _ => none
 
+/-- What the dashboard does with an API client's request, before any arm runs. -/
+inductive ClientGate where
+  /-- Let it through. -/
+  | allow
+  /-- Let it through if the client queued entry `id`; a `404` otherwise. -/
+  | ownEntry (id : String)
+  /-- A `404`, as if the resource did not exist: another resident's watches. -/
+  | notFound
+  /-- A `403`: a route no API client may reach. -/
+  | forbidden
+deriving Repr, BEq, DecidableEq
+
+/-- The gate for client `c`: `clientRoute?`'s queue routes for every client, and a resident's
+    watch routes (`clientResidentRoute?`) for that resident's own client only — a client naming
+    no resident, or another one, is told there is nothing there. Pure, so `OrchestraTest.ApiClient`
+    pins the decision itself and not only the route matchers it is made of. -/
+def clientGate (c : ApiClient.ApiClient) (method : Method) (path : String) : ClientGate :=
+  match clientRoute? method path with
+  | some none => .allow
+  | some (some id) => .ownEntry id
+  | none =>
+    match clientResidentRoute? method path with
+    | some name => if c.resident == some name then .allow else .notFound
+    | none => .forbidden
+
 /-- Everything the dashboard answers, in one place.
 
     The credential is required **first**, before any arm runs, with two exemptions: the four
@@ -2701,18 +2731,15 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
   -- confirming that it does.
   if let some (.client c) := principal then
     unless publicPaths.contains path || isSite do
-      match clientRoute? method path with
-      | none =>
-        -- A resident's client also reaches that resident's watches, and no other resident's: a
-        -- name that is not its own is a `404`, as an entry it did not queue is.
-        match clientResidentRoute? method path with
-        | some name =>
-          unless c.resident == some name do return ← notFoundJsonResp
-        | none =>
-          return ← errorResp "an API client may only queue tasks and read and cancel its own, and \
+      -- A resident's client also reaches that resident's watches, and no other resident's: a
+      -- name that is not its own is a `404`, as an entry it did not queue is.
+      match clientGate c method path with
+      | .allow => pure ()
+      | .notFound => return ← notFoundJsonResp
+      | .forbidden =>
+        return ← errorResp "an API client may only queue tasks and read and cancel its own, and \
 a resident's client its resident's watches" .forbidden
-      | some none => pure ()
-      | some (some id) =>
+      | .ownEntry id =>
         unless ← clientOwns c id do return ← notFoundJsonResp
   let principal := principal.getD .operator
 

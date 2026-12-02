@@ -916,6 +916,10 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
           IO.eprintln s!"[resident {name}] could not read the API clients: {e}"
           pure none
       | none => pure none
+    if let (some c, some (name, spec)) := (apiClient, resident) then
+      if spec.spawnPolicy.isSome then
+        IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
+spawn_policy is not used: it queues through the client, under the client's queue_policy"
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools

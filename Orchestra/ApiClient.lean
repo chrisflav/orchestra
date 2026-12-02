@@ -226,9 +226,10 @@ def loadAllClients : IO (Array ApiClient) := do
       IO.eprintln s!"[clients] {e}"
   return out
 
-/-- The client that is `resident`'s API credential, if one is. More than one is a configuration
-    mistake, reported on stderr, and the first by name wins: either is the resident's, so which
-    one does not change what it may do beyond its own policy. -/
+/-- The client that is `resident`'s API credential, if one is: what decides, when the resident's
+    session starts, that it is offered neither `queue_task` nor its watch tools. More than one is
+    a configuration mistake, reported on stderr; the dashboard lets each of them reach the
+    resident's watches, since each names it, and queues for each under its own policy. -/
 def forResident (resident : String) : IO (Option ApiClient) := do
   let cs := (← loadAllClients).filter (·.resident == some resident)
   let cs := cs.qsort (·.name < ·.name)

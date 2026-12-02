@@ -119,6 +119,17 @@ def parseWatchArgs (args : Json) (feeds : List String) : Except String WatchRequ
     (args.getObjValAs? String k).toOption.filter (!·.trimAscii.isEmpty)
   return { feed, key, untilArg := str "until", note := str "note" }
 
+/-- Check a `watch` or `unwatch` call's arguments as far as that can be done without a feed
+    connection: a feed among `feeds`, a well-formed key, and for `watch` an `until` that reads.
+    What `POST /api/v1/residents/{name}/watches` refuses as the caller's mistake (`400`) before
+    it asks the daemon, which alone can say whether the bot sees the stream. -/
+def checkWatchArgs (action : String) (args : Json) (feeds : List String) (now : Int) :
+    Except String Unit := do
+  let req ← parseWatchArgs args feeds
+  if action == "watch" then
+    if let some u := req.untilArg then
+      let _ ← parseUntil u now
+
 /-! ## The store -/
 
 private def ofRow (r : Store.ResidentWatchRow) : Option Watch := do

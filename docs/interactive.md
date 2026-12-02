@@ -307,7 +307,13 @@ orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
 orchestra resident unwatch planner releases "v2 plan"
 ```
 
-The CLI reads `$ORCHESTRA_API_URL` and `$ORCHESTRA_API_TOKEN`. Behind kleis the token is a
+Which tools a resident is offered is decided when its session starts, while the dashboard reads
+client files on every request: adding, changing or removing the client takes effect for the tools
+at the resident's next start (`orchestra resident reset`). A resident given a client must also be
+able to reach the API from its sandbox, or it can neither queue nor watch.
+
+The CLI reads `$ORCHESTRA_API_URL` and `$ORCHESTRA_API_TOKEN`; the token, when set, is presented
+by every command in place of the operator's password, so do not export it in an operator's shell. Behind kleis the token is a
 placeholder and kleis holds the client's real one: an account for orchestra's API in the
 resident's kleis spec, whose setup sets both variables, keeps the client's token out of the
 sandbox as every other credential is kept out of it. The client's `queue_policy` takes the place

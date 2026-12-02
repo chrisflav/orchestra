@@ -1496,7 +1496,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`, except that a client whose file names a `resident` also reaches that resident's watches: `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`, for its own resident only."
+        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`. A client whose file names a `resident` also reaches that resident's watches: `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`. Those routes answer any other client `404`, as if the resident did not exist."
       },
       "sessionCookie": {
         "type": "apiKey",

@@ -392,6 +392,66 @@ def aContinuationIsFoundAndAPendingEntryWithdrawn : Test := do
   TestM.assert (!again) "and only once"
   TestM.assert (status == some .cancelled) "it lands as cancelled"
 
+/-- A client file naming `resident`, or none. -/
+private def residentClient (resident : Option String) : ApiClient :=
+  { name := "c", token := token, defaults := {}, policy := {}, resident }
+
+@[test]
+def theGateLetsAClientReachOnlyItsOwnResidentsWatches : Test := do
+  let mine := residentClient (some "planner")
+  let other := residentClient (some "secretary")
+  let none_ := residentClient none
+  let watches := "/api/v1/residents/planner/watches"
+  for m in [Std.Http.Method.get, .post] do
+    TestM.assertEqual (Dashboard.clientGate mine m watches) .allow
+      (msg := "its own resident's watches")
+    TestM.assertEqual (Dashboard.clientGate other m watches) .notFound
+      (msg := "another resident's watches are not there")
+    TestM.assertEqual (Dashboard.clientGate none_ m watches) .notFound
+      (msg := "a client naming no resident reaches no resident's")
+  TestM.assertEqual (Dashboard.clientGate mine .post "/api/v1/residents/planner/unwatch") .allow
+  TestM.assertEqual (Dashboard.clientGate other .post "/api/v1/residents/planner/unwatch") .notFound
+  TestM.assertEqual (Dashboard.clientGate mine .post "/api/v1/residents/planner/messages") .forbidden
+    (msg := "its own resident's other routes stay the operator's")
+  TestM.assertEqual (Dashboard.clientGate mine .post "/api/v1/residents/planner/reset") .forbidden
+  TestM.assertEqual (Dashboard.clientGate mine .get "/sse/v1/residents/planner/watches") .forbidden
+  TestM.assertEqual (Dashboard.clientGate mine .delete watches) .forbidden
+  TestM.assertEqual (Dashboard.clientGate none_ .post "/api/v1/queue") .allow
+  TestM.assertEqual (Dashboard.clientGate none_ .get "/api/v1/queue/e1") (.ownEntry "e1")
+  TestM.assertEqual (Dashboard.clientGate mine .get "/api/v1/tasks") .forbidden
+
+@[test]
+def theDaemonReadsAResidentWatch : Test := do
+  let j := parseJson "{\"type\": \"resident_watch\", \"name\": \"planner\", \"action\": \"watch\",
+    \"args\": {\"key\": {\"stream\": \"releases\"}}}"
+  match (FromJson.fromJson? j : Except String DaemonRequest.DaemonRequest) with
+  | .ok (.residentWatch name action args) =>
+    TestM.assertEqual name "planner"
+    TestM.assertEqual action "watch"
+    TestM.assert (args.getObjVal? "key").toOption.isSome "the arguments are carried"
+  | .ok _ => TestM.fail "a resident_watch message read as something else"
+  | .error e => TestM.fail s!"a resident_watch message should parse: {e}"
+  let noArgs := parseJson "{\"type\": \"resident_watch\", \"name\": \"planner\", \"action\": \"unwatch\"}"
+  match (FromJson.fromJson? noArgs : Except String DaemonRequest.DaemonRequest) with
+  | .ok (.residentWatch _ _ args) => TestM.assertEqual args.compress "{}"
+  | _ => TestM.fail "missing args read as {}"
+  for bad in ["{\"type\": \"resident_watch\", \"name\": \"planner\", \"action\": \"list_watches\"}",
+              "{\"type\": \"resident_watch\", \"action\": \"watch\"}"] do
+    TestM.assert (FromJson.fromJson? (parseJson bad) : Except String DaemonRequest.DaemonRequest).toOption.isNone
+      (msg := s!"{bad} is refused")
+
+@[test]
+def watchArgumentsAreCheckedBeforeTheDaemon : Test := do
+  let ok (s : String) (action := "watch") := (Resident.checkWatchArgs action (parseJson s) ["zulip"] 0).toOption.isSome
+  TestM.assert (ok "{\"key\": {\"stream\": \"releases\"}}") "a key is enough when there is one feed"
+  TestM.assert (ok "{\"key\": {\"stream\": \"releases\", \"topic\": \"v2\"}, \"until\": \"3d\"}")
+    "a span reads"
+  TestM.assert (!ok "{}") "no key is the caller's mistake"
+  TestM.assert (!ok "{\"key\": {\"stream\": \"x\"}, \"until\": \"tomorrow\"}") "an until that does not read"
+  TestM.assert (!ok "{\"key\": {\"stream\": \"x\"}, \"feed\": \"irc\"}") "an unknown feed"
+  TestM.assert (ok "{\"key\": {\"stream\": \"x\"}, \"until\": \"tomorrow\"}" (action := "unwatch"))
+    "unwatch does not read until"
+
 @[test]
 def theDaemonReadsAWithdraw : Test := do
   let j := parseJson "{\"type\": \"withdraw\", \"id\": \"e1\"}"
