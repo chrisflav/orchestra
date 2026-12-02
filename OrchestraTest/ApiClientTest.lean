@@ -335,9 +335,9 @@ def aResidentsClientReachesItsWatchesAndNothingElse : Test := do
 
 @[test]
 def aClientFileMayNameItsResident : Test := do
-  match clientOf "{\"token\": \"{{review_token}}\", \"resident\": \"product-manager\"}" with
+  match clientOf "{\"token\": \"{{review_token}}\", \"resident\": \"planner\"}" with
   | .error e => TestM.fail s!"a client naming a resident should parse: {e}"
-  | .ok c => TestM.assertEqual c.resident (some "product-manager")
+  | .ok c => TestM.assertEqual c.resident (some "planner")
   match clientOf reviewerFile with
   | .ok c => TestM.assertEqual c.resident none (msg := "no resident unless the file names one")
   | .error e => TestM.fail e

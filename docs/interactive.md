@@ -285,8 +285,8 @@ does. Give it an [API client](../README.md#queueing-over-http) whose file names 
 
 ```json
 {
-  "token": "{{product_manager_api_token}}",
-  "resident": "product-manager",
+  "token": "{{planner_api_token}}",
+  "resident": "planner",
   "backend": "claude", "model": "sonnet",
   "queue_policy": { "repos": ["acme/widgets"], "models": ["opus", "sonnet"],
                     "tools": ["create_pr", "comment"], "max_budget": 8.0 },
@@ -302,9 +302,9 @@ orchestra queue submit --upstream acme/widgets --model opus --tools create_pr --
                        --prompt-file task.md     # held to the client's queue_policy
 orchestra queue entry <id>                       # its own entries only
 orchestra queue withdraw <id>
-orchestra resident watches product-manager
-orchestra resident watch product-manager kompass "release plan" --until 3d --note "…"
-orchestra resident unwatch product-manager kompass "release plan"
+orchestra resident watches planner
+orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
+orchestra resident unwatch planner releases "v2 plan"
 ```
 
 The CLI reads `$ORCHESTRA_API_URL` and `$ORCHESTRA_API_TOKEN`. Behind kleis the token is a
