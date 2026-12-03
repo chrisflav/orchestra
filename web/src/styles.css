@@ -874,6 +874,105 @@ a.row:hover .row-title {
 .log-think {
   color: var(--mute);
 }
+/* A folded thought: its first line, as quiet as the thought itself, and a button all the same. */
+.log-think-toggle {
+  font: inherit;
+  text-align: left;
+  color: var(--mute);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.log-think-toggle:hover {
+  color: var(--text);
+}
+.log-think-toggle:focus-visible {
+  outline: 2px solid var(--strings);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* The agent's prose, rendered from Markdown. Sized to sit in a log line: headings step up by
+   weight rather than by size, and nothing adds space above the first block or below the last. */
+.md {
+  line-height: 1.55;
+}
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md p,
+.md ul,
+.md ol,
+.md blockquote,
+.md .md-table {
+  margin: 0 0 8px;
+}
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 12px 0 6px;
+}
+.md h3 {
+  font-size: 15px;
+}
+.md ul,
+.md ol {
+  padding-left: 22px;
+}
+.md li > ul,
+.md li > ol {
+  margin: 2px 0;
+}
+.md code {
+  font-family: var(--data);
+  font-size: 0.88em;
+  background: var(--sunken);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+.md blockquote {
+  border-left: 3px solid var(--rule);
+  padding-left: 10px;
+  color: var(--mute);
+}
+.md hr {
+  border: none;
+  border-top: 1px solid var(--rule);
+  margin: 10px 0;
+}
+.md a {
+  color: var(--link);
+}
+.md-table {
+  overflow-x: auto;
+}
+.md table {
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.md th,
+.md td {
+  border: 1px solid var(--rule);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.md th {
+  background: var(--sunken);
+  font-weight: 600;
+}
 .log-err {
   color: var(--perc);
 }
