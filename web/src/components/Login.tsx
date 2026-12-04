@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { useAuth } from "../auth";
 import { ThemeToggle } from "../theme";
@@ -13,12 +13,43 @@ import { Mark } from "./Mark";
  *
  * The hint below the button names where the password comes from, because the most common way
  * to arrive here is having just started the server and not read its output.
+ *
+ * When the server has an OpenID Connect provider configured, a second button sits beside the
+ * form. It is a plain link rather than a `fetch`: the flow is a series of top-level navigations
+ * through the provider's own pages, and it ends with the server redirecting back here holding a
+ * session cookie. A login that did not work comes back as `?oidc_error=<reason>`, one of a few
+ * fixed words; it is turned into a sentence here and then taken out of the address bar, so a
+ * reload does not repeat a stale complaint.
  */
+const oidcFailed = "The login could not be completed. The server log says why.";
+
+const oidcErrors: Record<string, string> = {
+  unavailable: "The login provider could not be reached. Try again, or use the password.",
+  denied: "The login provider did not sign you in.",
+  expired: "That login had expired or was started in another browser. Please try again.",
+  failed: oidcFailed,
+  forbidden: "You signed in, but that account is not allowed into this dashboard.",
+};
+
+function takeOidcError(): string | null {
+  const url = new URL(window.location.href);
+  const reason = url.searchParams.get("oidc_error");
+  if (reason === null) return null;
+  url.searchParams.delete("oidc_error");
+  window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  return oidcErrors[reason] ?? oidcFailed;
+}
+
 export function Login() {
-  const { signIn } = useAuth();
+  const { signIn, oidc } = useAuth();
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const message = takeOidcError();
+    if (message !== null) setError(message);
+  }, []);
 
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -74,6 +105,15 @@ export function Login() {
             {busy ? "Signing in…" : "Sign in"}
           </button>
         </form>
+
+        {oidc !== null && (
+          <>
+            <p className="gate-or">or</p>
+            <a className="gate-button gate-button-alt" href={oidc.loginUrl}>
+              Log in with {oidc.name}
+            </a>
+          </>
+        )}
 
         <p className="gate-hint">
           <code>orchestra dashboard</code> prints the password when it generates one, and keeps it

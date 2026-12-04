@@ -1578,6 +1578,41 @@ curl -H "Authorization: Bearer $(cat ~/.local/share/orchestra/dashboard.secret)"
 The same password is what the `orchestra` CLI authenticates with, so on a single host the two
 halves need no configuration to find each other: both resolve `<data>/dashboard.secret`.
 
+Browsers can also log in through an **OpenID Connect provider** (Keycloak, Authentik, Dex,
+GitLab, Google, …), with a *Log in with …* button beside the password form. It is off unless an
+issuer is configured, and nothing about the password, the session or `Authorization: Bearer`
+changes when it is on: a provider login ends in the very same session cookie. Each setting is a
+flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an environment variable:
+
+| Flag | Env var | |
+|------|---------|---|
+| `--oidc-issuer` | `ORCHESTRA_OIDC_ISSUER` | The issuer URL. `https://` (plain HTTP only to `localhost`). Turns the login on. |
+| `--oidc-client-id` | `ORCHESTRA_OIDC_CLIENT_ID` | The client registered with the provider. |
+| `--oidc-client-secret-file` | `ORCHESTRA_OIDC_CLIENT_SECRET_FILE`, or `ORCHESTRA_OIDC_CLIENT_SECRET` | The client secret, from a file or the environment — there is no flag that takes it, so it is never in `argv`. Leave it out for a public client (PKCE alone). |
+| `--public-url` | `ORCHESTRA_PUBLIC_URL` | Where browsers reach the dashboard. The redirect URI to register is `<public-url>/api/oidc/callback`; the server prints it at start-up. |
+| `--oidc-allow` | `ORCHESTRA_OIDC_ALLOW` | **Required.** Who may log in, comma-separated: `sub:<id>`, `email:<address>` (only when `email_verified`), `group:<name>`. |
+| `--oidc-groups-claim` | `ORCHESTRA_OIDC_GROUPS_CLAIM` | The ID-token claim `group:` entries are matched against (default `groups`). |
+| `--oidc-scopes` | `ORCHESTRA_OIDC_SCOPES` | Default `openid email profile`; `openid` is always added. |
+| `--oidc-name` | `ORCHESTRA_OIDC_NAME` | What the button calls the provider. |
+
+```sh
+ORCHESTRA_OIDC_CLIENT_SECRET_FILE=~/.config/orchestra/oidc.secret \
+orchestrad dashboard --site web/dist --secure-cookie \
+  --public-url https://orchestra.example.com \
+  --oidc-issuer https://id.example.com/realms/main --oidc-client-id orchestra \
+  --oidc-name Keycloak --oidc-allow 'email:alice@example.com, group:orchestra-admins'
+```
+
+A half-configured provider — a client id with no issuer, an issuer with no allowlist — stops
+the server at start-up rather than quietly leaving the button out. The flow is the authorization
+code flow with PKCE (S256), `state` and `nonce`. The ID token is received only from the
+provider's token endpoint, over a TLS connection the server makes itself, so per OpenID Connect
+Core §3.1.3.7 that connection authenticates it in place of a signature check; its `iss`,
+`aud`/`azp`, `exp` and `nonce` are all checked. Refused logins are logged with the reason, and
+the login page only says which kind of failure it was. The full reasoning, including how the
+cookies survive the provider's cross-site redirect while the session cookie stays
+`SameSite=Strict`, is in `Orchestra/Oidc.lean` and `Orchestra/Dashboard.lean`.
+
 The server binds loopback unless `--host` says otherwise — it is plain HTTP behind that
 password, so anything wider wants TLS in front, plus `--secure-cookie` so the session cookie is
 only ever sent over HTTPS. The docker image builds the front-end in a Node stage and runs the

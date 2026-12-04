@@ -1186,6 +1186,26 @@ a.row:hover .row-title {
   font-size: 13px;
   color: var(--perc);
 }
+/* The provider login: the same shape as the password button, outlined rather than filled, so
+   the two read as alternatives and neither as the secondary action of the other. */
+.gate-or {
+  margin: 16px 0 8px;
+  font-size: 12.5px;
+  color: var(--faint);
+  text-align: center;
+}
+.gate-button-alt {
+  display: block;
+  margin-top: 0;
+  text-align: center;
+  text-decoration: none;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--rule);
+}
+.gate-button-alt:hover {
+  border-color: var(--strings);
+}
 .gate-hint {
   margin-top: 22px;
   font-size: 12.5px;
