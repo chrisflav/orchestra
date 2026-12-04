@@ -28,6 +28,7 @@ import Orchestra.Sandbox
 import Orchestra.Spawn
 import Orchestra.ApiClient
 import Orchestra.Dashboard
+import Orchestra.Oidc
 import Orchestra.Server
 import Orchestra.StreamFormat
 import Orchestra.Interactive.Wire

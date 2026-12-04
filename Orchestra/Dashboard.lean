@@ -10,6 +10,7 @@ import Orchestra.Project.Basic
 import Orchestra.Project.Claim
 import Orchestra.Usage
 import Orchestra.Secret
+import Orchestra.Oidc
 import Orchestra.Skill
 import Orchestra.Interactive.Store
 import Orchestra.Resident.Inbox
@@ -34,7 +35,8 @@ open Orchestra.Project (Project Issue IssueStatus Claim
 `orchestrad dashboard` answers six things on one port:
 
   * `GET /api/openapi.json` — the API's own description, uncredentialed.
-  * `POST /api/login`, `POST /api/logout`, `GET /api/session` — the authentication surface.
+  * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and — when a provider is
+    configured — `GET /api/oidc/login` and `GET /api/oidc/callback`: the authentication surface.
   * `GET /api/v1/<kind>` — the read API: resources and collections, described by that spec.
   * `POST`/`PUT`/`DELETE /api/v1/<kind>` — the write API: orchestra's configuration, plus the
     actions that are not configuration at all (`POST /api/v1/queue` and
@@ -127,6 +129,13 @@ it `403`. `POST /api/v1/queue` is a client's route alone: the operator queues fr
 the queue's socket already is, and a request that came with the password would have no policy to
 be held to.
 
+Browsers have a second way to the same session when an OpenID Connect provider is configured
+(`Orchestra.Oidc`): `GET /api/oidc/login` sends the browser to the provider, and
+`GET /api/oidc/callback` issues the session cookie — the very cookie `POST /api/login` issues, from
+the same store — once the provider has vouched for someone on the allowlist. Everything below
+about the session holds for it unchanged. What is particular to that flow is how its cookies
+travel, which is *Logging in through a provider* below.
+
 Every comparison is constant-time (`Secret.constantTimeEq`). There is no CORS header anywhere:
 the site and the API are the same origin, and a wildcard `Access-Control-Allow-Origin` is
 incompatible with cookie credentials in the first place. Development against Vite's dev server
@@ -135,7 +144,8 @@ goes through its proxy (`web/vite.config.ts`), which keeps that property.
 Every route that is not a `GET` requires that credential, including the ones that only read —
 there are none. `POST /api/login` is the single exception, by definition: it is how the
 credential is obtained. `GET /api/session` and `GET /api/openapi.json` are also uncredentialed,
-and both are covered above; neither discloses anything a caller could not learn by trying.
+and both are covered above; neither discloses anything a caller could not learn by trying. So are
+the two OIDC routes, for the reason `POST /api/login` is: they are how a credential is obtained.
 
 ### Cross-site request forgery
 
@@ -187,6 +197,40 @@ makes every browser write fail with a header mismatch the operator did not cause
 from the front-end. Non-browser clients send no `Origin` at all, so the check would protect
 exactly the case `SameSite` already covers, at the cost of a deployment failure mode. If it is
 ever added, it must be `Origin`-present-and-mismatched, never `Origin`-absent.
+
+### Logging in through a provider
+
+The provider sends the browser back to `GET /api/oidc/callback` with a top-level navigation that
+*another site* initiated. A `SameSite=Strict` cookie is not sent on such a request, which is the
+whole point of Strict, so nothing the flow needs at the callback can live in the session cookie
+or in any Strict cookie. Two things are needed there, and each lives where it can be reached:
+
+  * **The flow's secrets** — `state`, `nonce` and the PKCE verifier — stay in this process
+    (`Oidc.Pending`), short-lived, bounded in number and single-use. They never reach the
+    browser except `state`, which the protocol sends through it anyway.
+  * **Proof that this browser started the flow** is a second cookie, `orchestra_oidc`, holding
+    the `state` it was sent off with. It is `SameSite=Lax`, which is exactly what lets it ride
+    the provider's redirect back (Lax cookies are sent on cross-site top-level `GET`
+    navigations), and it is scoped as narrowly as a cookie can be: `HttpOnly`, `Path=/api/oidc/`,
+    ten minutes, cleared by the callback whatever the outcome. It authenticates nothing; it only
+    has to equal the `state` in the URL. Without it, a callback URL the attacker obtained for
+    their own account would log the victim in as the attacker (login CSRF), because the
+    server-side store would recognise the attacker's `state` as perfectly valid.
+
+The session cookie itself stays `SameSite=Strict`, so nothing in *Cross-site request forgery*
+changes. The callback sets it and answers `303 See Other` to `/`, and that redirect is the hop
+the Strict cookie needs. The navigation to `/` is still part of the chain the provider started, so
+the browser does not send the brand-new cookie on it — but it does not have to: `/` is the app
+shell, which is served without a credential. The first thing the app does is `fetch`
+`/api/session`, and that request is initiated by a page on this origin, so it is same-site and
+carries the cookie. From there on every request does. The callback never needs to see the
+session cookie, and no page that does is reached by the cross-site navigation itself.
+
+A callback that fails goes back to `/` too, with `?oidc_error=<reason>`, where `<reason>` is one
+of five fixed words the login page knows how to say (`unavailable`, `denied`, `expired`,
+`failed`, `forbidden`). Nothing the request carried is reflected into the page. The details —
+which claim failed, who was not on the allowlist — go to the server's log, which is the one place
+an operator can act on them and the one place an attacker probing the flow cannot read.
 -/
 
 namespace Orchestra.Dashboard
@@ -2141,6 +2185,9 @@ structure ServeConfig where
       plain HTTP on loopback, where `Secure` would stop the cookie being stored at all; turn
       it on whenever a TLS-terminating proxy sits in front. -/
   secureCookie : Bool := false
+  /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
+      the password. `none` — the default — leaves the password the only way in. -/
+  oidc : Option Oidc.Config := none
 
 /-- Live server state: the config plus the set of issued sessions.
 
@@ -2152,6 +2199,9 @@ private structure ServeState where
   /-- Session id paired with its expiry, as an epoch second. A handful of browser tabs at
       most, so a linear scan is cheaper than a hash map and prunes in the same pass. -/
   sessions : IO.Ref (Array (String × Int))
+  /-- The provider's runtime state — its discovery document and the logins in flight — when one
+      is configured. -/
+  oidc : Option Oidc.Runtime := none
 
 def sessionCookieName : String := "orchestra_session"
 
@@ -2229,7 +2279,94 @@ private def sessionHandler (st : ServeState) (req : Request Body.Stream)
   let isOperator := match ← authenticate st req with
     | some .operator => true
     | _              => false
-  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator)])
+  -- Whether there is a provider to offer, and what to call it. Answered here rather than by a
+  -- route of its own because it is the same question the login screen is already asking — what
+  -- do I show — and it is no more secret than the button that would display it.
+  let oidc := match st.oidc with
+    | some rt => Json.mkObj [("name", Json.str rt.cfg.displayName),
+                             ("loginUrl", Json.str "/api/oidc/login")]
+    | none    => Json.null
+  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator), ("oidc", oidc)])
+
+/-! ### OpenID Connect
+
+The flow itself, and why the ID token is trusted without its signature being checked, is
+`Orchestra.Oidc`; how its cookies travel is *Logging in through a provider* in the module docs. -/
+
+def oidcFlowCookieName : String := "orchestra_oidc"
+
+/-- The `SameSite=Lax` cookie that binds a callback to the browser that started the flow. Never
+    the session: it authenticates nothing. -/
+private def flowCookieHeader (st : ServeState) (value : String) (maxAge : Nat) : String :=
+  let attrs := s!"{oidcFlowCookieName}={value}; HttpOnly; SameSite=Lax; Path=/api/oidc/; \
+Max-Age={maxAge}"
+  if st.cfg.secureCookie then attrs ++ "; Secure" else attrs
+
+/-- A `303 See Other`, optionally setting cookies. `no-store`, because each of these carries a
+    one-time value — a `state` going out, a session cookie coming back — that a cache must never
+    hand to anyone else. -/
+private def redirectResp (location : String) (cookies : List String := [])
+    : Async (Response Body.Any) := do
+  let some b := (secured (Response.withStatus .seeOther)).header? "Location" location
+    | errorResp "the redirect target is not a valid header value" .internalServerError
+  let b := b.header! "Cache-Control" "no-store"
+  let b := cookies.foldl (fun b c => b.header! "Set-Cookie" c) b
+  return ← b.fromBytes ByteArray.empty
+
+/-- `GET /api/oidc/login`: start a flow and send the browser to the provider. -/
+private def oidcLoginHandler (st : ServeState) : Async (Response Body.Any) := do
+  let some rt := st.oidc | return ← notFoundJsonResp
+  let now ← Usage.nowEpoch
+  let prov ← (try
+      pure (some (← rt.getProvider now))
+    catch e => do
+      IO.eprintln s!"dashboard: OIDC login: {e}"
+      pure none)
+  let some prov := prov | return ← redirectResp "/?oidc_error=unavailable"
+  let p ← Oidc.newPending now
+  rt.pending.modify (Oidc.addPending · p now)
+  redirectResp (Oidc.authorizationUrl rt.cfg prov p)
+    [flowCookieHeader st p.state Oidc.pendingTtlSeconds]
+
+/-- `GET /api/oidc/callback`: finish a flow and, for someone on the allowlist, issue the session.
+
+    The flow is taken out of the store before anything else is looked at, so whatever happens
+    below — success, a refusal, an error at the provider — its `state` is spent. -/
+private def oidcCallbackHandler (st : ServeState) (req : Request Body.Stream) (q : Query)
+    : Async (Response Body.Any) := do
+  let some rt := st.oidc | return ← notFoundJsonResp
+  let now ← Usage.nowEpoch
+  let clearFlow := flowCookieHeader st "" 0
+  let fail (reason : String) : Async (Response Body.Any) :=
+    redirectResp s!"/?oidc_error={reason}" [clearFlow]
+  let some state := q.get "state" | return ← fail "expired"
+  let pending ← rt.pending.modifyGet (Oidc.takePending · state now)
+  let some p := pending | return ← fail "expired"
+  let cookieState := (reqHeader req "cookie").bind (cookieValue · oidcFlowCookieName)
+  unless cookieState.any (constantTimeEq · state) do
+    IO.eprintln "dashboard: OIDC callback refused: it did not come from the browser that \
+started the login"
+    return ← fail "expired"
+  -- The provider declined: the person cancelled, or it refused them itself.
+  if let some err := q.get "error" then
+    IO.eprintln s!"dashboard: OIDC provider answered '{err}'"
+    return ← fail "denied"
+  let some code := q.get "code" | return ← fail "failed"
+  let outcome ← (try
+      let prov ← rt.getProvider now
+      Except.ok <$> Oidc.redeem rt.cfg prov p code now
+    catch e => pure (Except.error (toString e)))
+  match outcome with
+  | .error e =>
+    IO.eprintln s!"dashboard: OIDC login failed: {e}"
+    fail "failed"
+  | .ok id =>
+    unless rt.cfg.allow.admits id do
+      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: {id.describe}"
+      return ← fail "forbidden"
+    IO.println s!"dashboard: OIDC login: {id.describe}"
+    let sid ← issueSession st
+    redirectResp "/" [cookieHeader st sid st.cfg.sessionTtlSeconds, clearFlow]
 
 /-! ## Static single-page-app serving -/
 
@@ -2638,19 +2775,22 @@ def apiRoutes : Array (String × Array String) :=
 def apiKinds : Array String :=
   apiRoutes.filterMap fun (kind, methods) => if methods.contains "get" then some kind else none
 
-/-- Every path reachable without a credential. There are four, and there is a reason for each:
+/-- Every path reachable without a credential. There are six, and there is a reason for each:
 
       * `/api/login` — how a credential is obtained; gating it would be circular.
+      * `/api/oidc/login`, `/api/oidc/callback` — the same, through a provider. Both are a `404`
+        when none is configured.
       * `/api/logout` — revoking a session one may no longer hold is not a privileged act.
       * `/api/session` — a boolean the caller could learn by trying any other endpoint.
       * `/api/openapi.json` — a client has to be able to discover what it is talking to, and how
         to authenticate, before it can authenticate.
 
-    A value rather than the shape of four `if`s, so that the gate below can be one check and so
-    that `OrchestraTest.Dashboard` can assert this list is still exactly those four. Nothing
+    A value rather than the shape of six `if`s, so that the gate below can be one check and so
+    that `OrchestraTest.Dashboard` can assert this list is still exactly those six. Nothing
     under `/api/v1/` is here, and in particular no write is. -/
 def publicPaths : Array String :=
-  #["/api/login", "/api/logout", "/api/session", "/api/openapi.json"]
+  #["/api/login", "/api/logout", "/api/session", "/api/openapi.json",
+    "/api/oidc/login", "/api/oidc/callback"]
 
 /-- What an API client may reach (`Orchestra.ApiClient`): `none` for anything it may not, and
     otherwise the entry id the route names, if it names one, for the ownership check.
@@ -2709,7 +2849,7 @@ def clientGate (c : ApiClient.ApiClient) (method : Method) (path : String) : Cli
 
 /-- Everything the dashboard answers, in one place.
 
-    The credential is required **first**, before any arm runs, with two exemptions: the four
+    The credential is required **first**, before any arm runs, with two exemptions: the six
     `publicPaths`, and the site. The site is exempt because a browser has to load the app shell
     and its bundle in order to render the login screen that acquires a session at all; it is
     static build output and discloses nothing about this instance.
@@ -2753,6 +2893,12 @@ a resident's client its resident's watches" .forbidden
   if path == "/api/session" then
     unless method == .get do return ← methodNotAllowedResp
     return ← sessionHandler st req
+  if path == "/api/oidc/login" then
+    unless method == .get do return ← methodNotAllowedResp
+    return ← oidcLoginHandler st
+  if path == "/api/oidc/callback" then
+    unless method == .get do return ← methodNotAllowedResp
+    return ← oidcCallbackHandler st req query
 
   -- Served without a credential and outside the version prefix: a client has to be able to
   -- discover what it is talking to, and how to authenticate, before it can authenticate.
@@ -2823,7 +2969,8 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
   let some hostAddr := IPv4Addr.ofString cfg.host
     | throw (.userError s!"dashboard: '{cfg.host}' is not an IPv4 address")
   let sessions ← IO.mkRef (#[] : Array (String × Int))
-  let st : ServeState := { cfg, sessions }
+  let oidc ← cfg.oidc.mapM Oidc.Runtime.new
+  let st : ServeState := { cfg, sessions, oidc }
   let server ← Async.block do
     Std.Http.Server.serve (SocketAddress.v4 { addr := hostAddr, port := cfg.port })
       (Dashboard.mk st) httpConfig

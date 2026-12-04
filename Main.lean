@@ -636,6 +636,8 @@ private def dashboardHandler (p : Parsed) : IO UInt32 := do
     ++ passNatFlag p "port" ++ passFlag p "host" ++ passFlag p "password"
     ++ passFlag p "site" ++ passFlag p "config" ++ passNatFlag p "session-ttl"
     ++ passSwitch p "secure-cookie"
+    ++ #["oidc-issuer", "oidc-client-id", "oidc-client-secret-file", "public-url", "oidc-scopes",
+         "oidc-name", "oidc-allow", "oidc-groups-claim"].flatMap (passFlag p ·)
   execServer args
 
 private def queueListHandler (p : Parsed) : IO UInt32 := do
@@ -1562,6 +1564,20 @@ private def dashboardCmd : Cmd := `[Cli|
     c, config : String; "Path to config file (read for the auth-sources page)"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
     "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
+password (or $ORCHESTRA_OIDC_ISSUER)"
+    "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"
+    "oidc-client-secret-file" : String; "File holding the OIDC client secret (or \
+$ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIENT_SECRET)"
+    "public-url" : String; "Where browsers reach the dashboard; the OIDC redirect URI is \
+<public-url>/api/oidc/callback (or $ORCHESTRA_PUBLIC_URL)"
+    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile'; or \
+$ORCHESTRA_OIDC_SCOPES)"
+    "oidc-name" : String; "What the login button calls the provider (or $ORCHESTRA_OIDC_NAME)"
+    "oidc-allow" : String; "Who may log in through OIDC: comma-separated sub:<id>, email:<address>, \
+group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
+    "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
+$ORCHESTRA_OIDC_GROUPS_CLAIM)"
 ]
 
 -- All optional tool permission tokens recognised by --tools.

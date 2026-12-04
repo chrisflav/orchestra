@@ -714,12 +714,27 @@ export async function endSession(id: string): Promise<void> {
   await sessionCall(path, "DELETE");
 }
 
-/** Whether the browser currently holds a valid session. */
-export async function checkSession(): Promise<boolean> {
+/** An OpenID Connect provider the server offers as a second way to log in. */
+export interface OidcProvider {
+  /** What the button calls it: "Log in with <name>". */
+  name: string;
+  /** Where the browser goes to start the flow — a navigation, not a `fetch`. */
+  loginUrl: string;
+}
+
+/** What the server says about the browser's session, and how else it could get one. */
+export interface SessionInfo {
+  authenticated: boolean;
+  /** `null` when the server has no provider configured, so the password is the only way in. */
+  oidc: OidcProvider | null;
+}
+
+/** Whether the browser currently holds a valid session, and which logins are on offer. */
+export async function checkSession(): Promise<SessionInfo> {
   const response = await fetch("/api/session", { credentials: "same-origin" });
-  if (!response.ok) return false;
-  const body = (await response.json()) as { authenticated?: boolean };
-  return body.authenticated === true;
+  if (!response.ok) return { authenticated: false, oidc: null };
+  const body = (await response.json()) as { authenticated?: boolean; oidc?: OidcProvider | null };
+  return { authenticated: body.authenticated === true, oidc: body.oidc ?? null };
 }
 
 
