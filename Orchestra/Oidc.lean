@@ -79,7 +79,9 @@ whenever OIDC is configured, and a person is admitted only if one of its entries
     `email_verified: true`. An unverified address is a string the user typed into the provider.
   * `group:<name>` — a value of the groups claim (`groups` by default, `--oidc-groups-claim` to
     rename it). The provider has to be configured to put it in the ID token; this module does not
-    call the userinfo endpoint.
+    call the userinfo endpoint. Some providers do so only when the `groups` scope is requested,
+    which is why the default scopes include it whenever there is a `group:` entry
+    (`defaultScopes`).
 -/
 
 namespace Orchestra.Oidc
@@ -332,6 +334,18 @@ def isTrustedUrl (url : String) : Bool :=
   (authorityOf url).isSome && isPlainUrl url &&
     (url.startsWith "https://" || (url.startsWith "http://" && isLoopback url))
 
+/-- The `--proto` argument curl is held to for a request to a provider URL: `=https`, except
+    `=http` for the loopback exception `isTrustedUrl` makes.
+
+    `isTrustedUrl` has already judged the URL as a string; this makes curl enforce the same thing
+    on the connection it actually opens. The two can disagree — curl guesses a scheme for a URL
+    without one, and speaks `file:`, `ftp:` and a dozen more — and when they do, the request should
+    fail rather than go out over something that is not TLS, because TLS is what the module docs'
+    argument for trusting the token endpoint's answer rests on. -/
+def curlProtoArgs (url : String) : Array String :=
+  if url.startsWith "http://" && isLoopback url then #["--proto", "=http"]
+  else #["--proto", "=https"]
+
 /-- The raw settings, as found in flags and the environment. Blank counts as absent, because
     `${VAR:-}` in a compose file sets a variable to the empty string. -/
 structure Settings where
@@ -349,6 +363,17 @@ private def nonBlank (s : Option String) : Option String :=
 
 private def stripTrailingSlashes (s : String) : String :=
   String.ofList (s.toList.reverse.dropWhile (· == '/')).reverse
+
+/-- The scopes requested when `--oidc-scopes` is not given: `openid email profile`, and `groups`
+    as well when the allowlist has a `group:` entry.
+
+    Some providers put the groups claim in the ID token only when the `groups` scope asked for it
+    (pyle does exactly that), so without it every `group:` entry would quietly never match and a
+    person who should be let in would be told they are not on the allowlist. A provider that
+    knows no such scope ignores it, as OAuth allows (RFC 6749 §3.3); one that refuses it instead
+    is the case `--oidc-scopes` is for. -/
+def defaultScopes (allow : Allowlist) : List String :=
+  ["openid", "email", "profile"] ++ (if allow.groups.isEmpty then [] else ["groups"])
 
 /-- Check the settings and build a `Config`, `none` when OIDC is simply not configured.
 
@@ -389,7 +414,9 @@ is built from it"
 account the provider has could log in; list who may, as sub:<id>, email:<address> or group:<name>"
   let allow ← parseAllowlist allowRaw |>.mapError (s!"OIDC: " ++ ·)
   if allow.isEmpty then throw "OIDC: the allowlist is empty"
-  let scopeList := ((scopes.getD "openid email profile").splitOn " ").filter (!·.isEmpty)
+  let scopeList := match scopes with
+    | some given => (given.splitOn " ").filter (!·.isEmpty)
+    | none => defaultScopes allow
   -- `openid` is what makes this an OpenID Connect request at all: without it the provider is
   -- free to answer as plain OAuth, with no ID token to check.
   let scopeList := if scopeList.contains "openid" then scopeList else "openid" :: scopeList
@@ -397,6 +424,23 @@ account the provider has could log in; list who may, as sub:<id>, email:<address
     issuer, clientId, clientSecret := secret, publicUrl, scopes := scopeList.toArray,
     displayName := name.getD "single sign-on", allow,
     groupsClaim := groupsClaim.getD "groups" }
+
+/-- What is configured but probably not what was meant, for the start-up log. Not errors: each
+    can be right for some provider.
+
+    Today that is one thing: `group:` entries with scopes, given explicitly, that leave out
+    `groups`. The defaults add it (`defaultScopes`), but an explicit list is taken as written, and
+    with a provider that releases the claim only on request no `group:` entry would ever match.
+    Keycloak and others put groups in the token through a mapper instead, without any scope, and
+    for them the warning is noise the operator can read past. -/
+def Config.warnings (cfg : Config) : Array String :=
+  if !cfg.allow.groups.isEmpty && !cfg.scopes.contains "groups" then
+    let scopes := " ".intercalate cfg.scopes.toList
+    #[s!"OIDC: the allowlist has group: entries, but the scopes requested ('{scopes}') do not \
+include 'groups'. A provider that releases the '{cfg.groupsClaim}' claim only when that scope is \
+requested (pyle does) will never match a group: entry; add 'groups' to --oidc-scopes / \
+$ORCHESTRA_OIDC_SCOPES."]
+  else #[]
 
 /-- The env vars, beside the flags that take precedence over them. There is no flag for the
     client secret: `argv` is world-readable in `/proc`. -/
@@ -472,7 +516,8 @@ def discoveryUrl (cfg : Config) : String :=
 
 /-- Fetch and check the discovery document. -/
 def fetchProvider (cfg : Config) : IO Provider := do
-  let (status, _, body) ← Utils.Http.curlFull #["-H", "Accept: application/json", discoveryUrl cfg]
+  let (status, _, body) ← Utils.Http.curlFull
+    (curlProtoArgs (discoveryUrl cfg) ++ #["-H", "Accept: application/json", discoveryUrl cfg])
     (maxTime := 15)
   unless status == 200 do
     throw (.userError s!"OIDC discovery at {discoveryUrl cfg} answered {status}")
@@ -583,8 +628,8 @@ def exchangeCode (cfg : Config) (prov : Provider) (code verifier : String) : IO 
       s!"header = \"Authorization: {Utils.Http.configEscape (basicAuthorization cfg.clientId s)}\"\n"
     | _, _ => ""
   let (status, _, body) ← Utils.Http.curlFull
-    #["-H", "Accept: application/json",
-      "-H", "Content-Type: application/x-www-form-urlencoded", prov.tokenEndpoint]
+    (curlProtoArgs prov.tokenEndpoint ++ #["-H", "Accept: application/json",
+      "-H", "Content-Type: application/x-www-form-urlencoded", prov.tokenEndpoint])
     (maxTime := 15) (data := some (tokenRequestBody cfg auth code verifier)) (extraConfig := extra)
   -- The body of a refusal is the provider's sentence about what was wrong (`invalid_grant`, a
   -- redirect URI mismatch), and it carries nothing secret: it is worth the operator's log.
@@ -697,29 +742,136 @@ def Identity.describe (id : Identity) : String :=
   let groups := if id.groups.isEmpty then "" else s!", groups={id.groups.toList}"
   s!"sub={id.sub}{email}{groups}"
 
+/-! ## Starting a login, under load
+
+`GET /api/oidc/login` needs no credential — it is how one is obtained — and each request does two
+things that cost something: it adds a flow to a store bounded at `maxPending`, which drops the
+oldest when full, and it may fetch the discovery document. Unchecked, the first lets anyone who can
+reach the port push other people's logins out of the store faster than they can come back from the
+provider, and the second turns each request into a fifteen-second `curl` while the provider is
+down. A per-address rate limit answers the first, and remembering a failed discovery for a little
+while answers the second. -/
+
+/-- How many logins one client address may start per `loginRateWindowSeconds`.
+
+    A person needs one, or a few after a mistyped password at the provider. At this rate one
+    address can hold at most `loginRateLimit * pendingTtlSeconds / loginRateWindowSeconds` = 100
+    flows at a time, under half of `maxPending`: evicting someone else's login takes several
+    addresses, not one loop. -/
+def loginRateLimit : Nat := 10
+
+def loginRateWindowSeconds : Int := 60
+
+/-- The most addresses tracked at once. The table is filled by uncredentialed requests too, so it
+    is bounded for the reason `maxPending` is; at the bound the oldest window is forgotten, which
+    at worst lets that address start a few more logins early. -/
+def maxRateKeys : Nat := 4096
+
+/-- Logins one address has started in the current window. -/
+structure RateWindow where
+  key   : String
+  /-- Epoch second the window opened; it closes `loginRateWindowSeconds` later. -/
+  start : Int
+  count : Nat
+deriving Repr, BEq, Inhabited
+
+/-- Count a login started by `key` at `now`: `true` with the updated table if it is allowed,
+    `false` (and the table, pruned) if `key` has used up its window.
+
+    A fixed window rather than a sliding one: at a window's edge an address can get in two
+    windows' worth in quick succession, which still leaves the bound in `loginRateLimit` far from
+    `maxPending`, and in exchange there is one counter per address instead of a timestamp per
+    login. -/
+def rateLimitAllow (table : Array RateWindow) (key : String) (now : Int) :
+    Bool × Array RateWindow :=
+  let live := table.filter (·.start + loginRateWindowSeconds > now)
+  match live.findIdx? (·.key == key) with
+  | some i =>
+    let w := live[i]!
+    if w.count ≥ loginRateLimit then (false, live)
+    else (true, live.set! i { w with count := w.count + 1 })
+  | none =>
+    -- Windows are appended as they open, so the front of the table is the oldest.
+    let live := live.push { key, start := now, count := 1 }
+    (true, if live.size > maxRateKeys then live.extract (live.size - maxRateKeys) live.size
+           else live)
+
+/-- Whether a dotted IPv4 address (or `::1`) is loopback or private (RFC 1918): where a reverse
+    proxy in front of the dashboard, or Docker's port forwarding, connects from. -/
+def isProxyAddress (addr : String) : Bool :=
+  addr == "::1" ||
+  match (addr.splitOn ".").mapM String.toNat? with
+  | some [a, b, _, _] => a == 127 || a == 10 || (a == 172 && 16 ≤ b && b ≤ 31) ||
+      (a == 192 && b == 168)
+  | _ => false
+
+/-- The address a login is counted against: the connection's peer — unless the peer is loopback
+    or private, in which case it is almost certainly a reverse proxy (or Docker's forwarding)
+    speaking for everyone, and one shared count would let a single flood lock every person out.
+    Then the address the proxy itself saw is used: the *last* entry of `X-Forwarded-For`, which
+    is the one the proxy appended. Earlier entries are whatever the client chose to send and are
+    ignored.
+
+    What this trusts is that a loopback or private peer is a proxy that sets the header. A client
+    on the private network that connects directly can name any address it likes and so escape its
+    own limit; it could equally just open a few more connections from a few more addresses. -/
+def clientKey (peer : Option String) (forwardedFor : Option String) : String :=
+  let peer := peer.getD "unknown"
+  if !isProxyAddress peer then peer
+  else
+    let last := forwardedFor.bind fun h =>
+      ((h.splitOn ",").map (·.trimAscii.toString)).getLast?.filter (!·.isEmpty)
+    last.getD peer
+
 /-! ## Runtime state -/
 
 /-- How long a fetched discovery document is reused. Providers rotate endpoints rarely; an hour
     means a change is picked up the same day without a fetch per login. -/
 def discoveryTtlSeconds : Int := 3600
 
-/-- The provider as the server holds it: its configuration, the discovery document once fetched,
-    and the logins in flight. -/
+/-- How long a failed discovery is remembered. Each attempt can take `fetchProvider`'s fifteen
+    seconds against a provider that does not answer, and the route that triggers it needs no
+    credential; for this long every login is told "unavailable" at once instead. Short enough
+    that a provider back from a restart is noticed before anyone gives up on it. -/
+def discoveryFailureTtlSeconds : Int := 30
+
+/-- The provider as the server holds it: its configuration, the discovery document once fetched
+    (or the last failure to fetch it), the logins in flight and the per-address counts of logins
+    started. -/
 structure Runtime where
   cfg      : Config
   provider : IO.Ref (Option (Provider × Int))
+  /-- The message of the last failed discovery and when it failed. -/
+  failure  : IO.Ref (Option (String × Int))
   pending  : IO.Ref (Array Pending)
+  starts   : IO.Ref (Array RateWindow)
 
 def Runtime.new (cfg : Config) : IO Runtime := do
-  return { cfg, provider := ← IO.mkRef none, pending := ← IO.mkRef #[] }
+  return { cfg, provider := ← IO.mkRef none, failure := ← IO.mkRef none,
+           pending := ← IO.mkRef #[], starts := ← IO.mkRef #[] }
 
-/-- The provider's endpoints, from the cache or freshly fetched. A failed fetch is not cached, so
-    a provider that was briefly down is retried on the next login. -/
-def Runtime.getProvider (rt : Runtime) (now : Int) : IO Provider := do
+/-- The provider's endpoints, from the cache or freshly fetched. A failed fetch is remembered for
+    `discoveryFailureTtlSeconds` and rethrown without a new attempt until then; after that, the
+    next login tries again. `fetch` is there for the tests. -/
+def Runtime.getProvider (rt : Runtime) (now : Int)
+    (fetch : Config → IO Provider := fetchProvider) : IO Provider := do
   if let some (p, fetched) ← rt.provider.get then
     if now < fetched + discoveryTtlSeconds then return p
-  let p ← fetchProvider rt.cfg
-  rt.provider.set (some (p, now))
-  return p
+  if let some (msg, failed) ← rt.failure.get then
+    if now < failed + discoveryFailureTtlSeconds then
+      throw (.userError s!"{msg} (cached; retried {failed + discoveryFailureTtlSeconds - now}s \
+from now)")
+  try
+    let p ← fetch rt.cfg
+    rt.provider.set (some (p, now))
+    rt.failure.set none
+    return p
+  catch e =>
+    rt.failure.set (some (toString e, now))
+    throw e
+
+/-- Count a login started from `key` against its limit; `false` when it is over. -/
+def Runtime.allowStart (rt : Runtime) (key : String) (now : Int) : IO Bool :=
+  rt.starts.modifyGet (rateLimitAllow · key now)
 
 end Orchestra.Oidc

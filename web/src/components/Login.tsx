@@ -29,6 +29,7 @@ const oidcErrors: Record<string, string> = {
   expired: "That login had expired or was started in another browser. Please try again.",
   failed: oidcFailed,
   forbidden: "You signed in, but that account is not allowed into this dashboard.",
+  busy: "Too many logins were started from your address. Wait a minute and try again.",
 };
 
 function takeOidcError(): string | null {

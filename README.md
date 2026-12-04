@@ -1592,7 +1592,7 @@ flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an envir
 | `--public-url` | `ORCHESTRA_PUBLIC_URL` | Where browsers reach the dashboard. The redirect URI to register is `<public-url>/api/oidc/callback`; the server prints it at start-up. |
 | `--oidc-allow` | `ORCHESTRA_OIDC_ALLOW` | **Required.** Who may log in, comma-separated: `sub:<id>`, `email:<address>` (only when `email_verified`), `group:<name>`. |
 | `--oidc-groups-claim` | `ORCHESTRA_OIDC_GROUPS_CLAIM` | The ID-token claim `group:` entries are matched against (default `groups`). |
-| `--oidc-scopes` | `ORCHESTRA_OIDC_SCOPES` | Default `openid email profile`; `openid` is always added. |
+| `--oidc-scopes` | `ORCHESTRA_OIDC_SCOPES` | Default `openid email profile`, plus `groups` when the allowlist has a `group:` entry; `openid` is always added. An explicit list is taken as written, and one without `groups` beside `group:` entries is warned about at start-up. |
 | `--oidc-name` | `ORCHESTRA_OIDC_NAME` | What the button calls the provider. |
 
 ```sh
@@ -1603,13 +1603,35 @@ orchestrad dashboard --site web/dist --secure-cookie \
   --oidc-name Keycloak --oidc-allow 'email:alice@example.com, group:orchestra-admins'
 ```
 
+With [pyle](https://github.com/chrisflav/pyle) as the provider, register the client with the
+redirect URI and request the scopes pyle releases to it. pyle puts the `groups` claim in the ID
+token only when the `groups` scope is asked for, and `email` is not a default scope for its
+clients, so add `email` only if the client is registered with it:
+
+```sh
+pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
+
+orchestrad dashboard --site web/dist --secure-cookie \
+  --public-url https://orchestra.example.com \
+  --oidc-issuer https://id.example.com --oidc-client-id orchestra --oidc-name pyle \
+  --oidc-scopes 'openid profile groups' --oidc-allow 'group:orchestra-admins'
+```
+
+pyle's PKCE S256, which it requires, is what the dashboard always sends; its ES256 ID tokens need
+nothing either, since the token is authenticated by the TLS connection to the token endpoint
+rather than by its signature (below).
+
 A half-configured provider — a client id with no issuer, an issuer with no allowlist — stops
 the server at start-up rather than quietly leaving the button out. The flow is the authorization
 code flow with PKCE (S256), `state` and `nonce`. The ID token is received only from the
 provider's token endpoint, over a TLS connection the server makes itself, so per OpenID Connect
 Core §3.1.3.7 that connection authenticates it in place of a signature check; its `iss`,
 `aud`/`azp`, `exp` and `nonce` are all checked. Refused logins are logged with the reason, and
-the login page only says which kind of failure it was. The full reasoning, including how the
+the login page only says which kind of failure it was. Starting a login needs no credential, so
+it is rate-limited per client address (ten a minute; behind a reverse proxy on a loopback or
+private address, the address the proxy puts last in `X-Forwarded-For`), and a provider whose
+discovery document cannot be fetched is not asked again for 30 seconds. Every request to the
+provider is made with `curl --proto =https` (`=http` only for a loopback issuer). The full reasoning, including how the
 cookies survive the provider's cross-site redirect while the session cookie stays
 `SameSite=Strict`, is in `Orchestra/Oidc.lean` and `Orchestra/Dashboard.lean`.
 

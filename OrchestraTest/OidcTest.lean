@@ -134,7 +134,8 @@ def config_readsEveryField : Test := do
   TestM.assertEqual c.publicUrl "https://orchestra.example.com"
     (msg := "the trailing slash goes, so the redirect URI has exactly one")
   TestM.assertEqual c.redirectUri "https://orchestra.example.com/api/oidc/callback"
-  TestM.assertEqual c.scopes #["openid", "email", "profile"] (msg := "the default scopes")
+  TestM.assertEqual c.scopes #["openid", "email", "profile", "groups"]
+    (msg := "the default scopes, with groups because the allowlist has a group: entry")
   TestM.assertEqual c.displayName "single sign-on"
   TestM.assertEqual c.groupsClaim "groups"
   TestM.assertEqual c.allow.emails #["alice@example.com"] (msg := "emails are lowercased")
@@ -152,6 +153,31 @@ def config_scopesAlwaysIncludeOpenid : Test := do
   let some c ← expectConfig { fullSettings with scopes := some "profile openid" } "openid given"
     | return
   TestM.assertEqual c.scopes #["profile", "openid"] (msg := "not added twice")
+
+@[test]
+def config_requestsGroupsOnlyWhenNeededAndNotOverridden : Test := do
+  let some c ← expectConfig { fullSettings with allow := some "email:a@b.c, sub:1" }
+    "no group: entries" | return
+  TestM.assertEqual c.scopes #["openid", "email", "profile"]
+    (msg := "no group: entry, so no groups scope to ask for")
+  TestM.assertEqual c.warnings #[] (msg := "and nothing to warn about")
+  let some c ← expectConfig fullSettings "a group: entry, default scopes" | return
+  TestM.assert (c.scopes.contains "groups")
+    (msg := "pyle releases the groups claim only when the groups scope is requested")
+  TestM.assertEqual c.warnings #[] (msg := "the defaults already ask for it")
+  -- An explicit list is taken as written: the operator may know their provider rejects it.
+  let some c ← expectConfig { fullSettings with scopes := some "openid profile" }
+    "explicit scopes without groups" | return
+  TestM.assertEqual c.scopes #["openid", "profile"] (msg := "not added behind the operator's back")
+  TestM.assertEqual c.warnings.size 1 (msg := "but a group: entry with no groups scope is warned of")
+  TestM.assert (c.warnings.any (contains · "groups"))
+  let some c ← expectConfig { fullSettings with scopes := some "openid profile groups" }
+    "the pyle scopes" | return
+  TestM.assertEqual c.warnings #[]
+  let some c ← expectConfig
+    { fullSettings with scopes := some "openid profile", allow := some "sub:1" }
+    "explicit scopes, no group: entries" | return
+  TestM.assertEqual c.warnings #[] (msg := "without group: entries the groups claim is not needed")
 
 @[test]
 def config_refusesWhatCannotBeSafe : Test := do
@@ -187,6 +213,17 @@ def isTrustedUrl_isHttpsOrLoopback : Test := do
     (msg := "a space would break the Location header the URL ends up in")
   TestM.assert (!isTrustedUrl "ftp://id.example.com/")
   TestM.assert (!isTrustedUrl "https://")
+
+@[test]
+def curlProtoArgs_holdsCurlToTls : Test := do
+  TestM.assertEqual (curlProtoArgs "https://id.example.com/token") #["--proto", "=https"]
+  TestM.assertEqual (curlProtoArgs "http://localhost:5556/dex/token") #["--proto", "=http"]
+    (msg := "the loopback exception isTrustedUrl makes still works")
+  TestM.assertEqual (curlProtoArgs "http://[::1]:8080/token") #["--proto", "=http"]
+  TestM.assertEqual (curlProtoArgs "http://id.example.com/token") #["--proto", "=https"]
+    (msg := "plain http anywhere else is refused by curl itself")
+  TestM.assertEqual (curlProtoArgs "id.example.com/token") #["--proto", "=https"]
+    (msg := "a URL without a scheme is not let through as whatever curl guesses")
 
 /-! ## Discovery -/
 
@@ -417,6 +454,71 @@ def allowlist_admitsOnlyWhatItNames : Test := do
     (msg := "group names are matched exactly")
   TestM.assert (!allow.admits { base with sub := "alice@example.com" })
     (msg := "an email entry does not match a subject that happens to look like one")
+
+/-! ## Starting a login, under load -/
+
+@[test]
+def rateLimit_capsEachAddressPerWindow : Test := do
+  let mut t : Array RateWindow := #[]
+  for i in [0:loginRateLimit] do
+    let (ok, t') := rateLimitAllow t "203.0.113.7" 1000
+    TestM.assert ok (msg := s!"login {i + 1} of {loginRateLimit} is allowed")
+    t := t'
+  let (ok, t1) := rateLimitAllow t "203.0.113.7" 1001
+  TestM.assert (!ok) (msg := "one more in the same window is refused")
+  let (ok, t2) := rateLimitAllow t1 "198.51.100.1" 1001
+  TestM.assert ok (msg := "another address has its own count")
+  let (ok, _) := rateLimitAllow t2 "203.0.113.7" (1000 + loginRateWindowSeconds)
+  TestM.assert ok (msg := "a new window starts a new count")
+  TestM.assert (loginRateLimit * pendingTtlSeconds / loginRateWindowSeconds.toNat < maxPending)
+    (msg := "one address alone cannot fill the pending store")
+
+@[test]
+def rateLimit_tableIsBounded : Test := do
+  let mut t : Array RateWindow := #[]
+  for i in [0:maxRateKeys + 10] do
+    t := (rateLimitAllow t (toString i) 0).2
+  TestM.assertEqual t.size maxRateKeys
+  TestM.assertEqual (t[0]?.map (·.key)) (some "10") (msg := "the oldest windows go first")
+  let (_, later) := rateLimitAllow t "x" loginRateWindowSeconds
+  TestM.assertEqual (later.map (·.key)) #["x"] (msg := "closed windows are pruned")
+
+@[test]
+def clientKey_seesThroughAProxyOnly : Test := do
+  TestM.assertEqual (clientKey (some "203.0.113.7") (some "1.2.3.4")) "203.0.113.7"
+    (msg := "a public peer is the client; its X-Forwarded-For is its own invention")
+  TestM.assertEqual (clientKey (some "127.0.0.1") (some "1.2.3.4, 198.51.100.9")) "198.51.100.9"
+    (msg := "behind a proxy, the address the proxy appended — the last one")
+  TestM.assertEqual (clientKey (some "172.17.0.1") (some "198.51.100.9")) "198.51.100.9"
+    (msg := "Docker's forwarding connects from the bridge network")
+  TestM.assertEqual (clientKey (some "10.0.0.2") none) "10.0.0.2"
+    (msg := "a private peer with no header is counted as itself")
+  TestM.assertEqual (clientKey (some "172.32.0.1") (some "1.2.3.4")) "172.32.0.1"
+    (msg := "172.32/16 is not private")
+  TestM.assertEqual (clientKey none none) "unknown"
+
+private def failingFetch (calls : IO.Ref Nat) (_ : Config) : IO Provider := do
+  calls.modify (· + 1)
+  throw (.userError "OIDC discovery at https://id.example.com answered 502")
+
+@[test]
+def getProvider_remembersAFailureBriefly : Test := do
+  let rt ← Runtime.new config!
+  let calls ← IO.mkRef 0
+  let attempt (now : Int) (fetch : Config → IO Provider) : IO Bool := do
+    try discard <| rt.getProvider now fetch; return true catch _ => return false
+  TestM.assert (!(← attempt 1000 (failingFetch calls)))
+  TestM.assert (!(← attempt (1000 + discoveryFailureTtlSeconds - 1) (failingFetch calls)))
+  TestM.assertEqual (← calls.get) 1
+    (msg := "a failure is not retried at once: each attempt can be a fifteen-second curl")
+  TestM.assert (!(← attempt (1000 + discoveryFailureTtlSeconds) (failingFetch calls)))
+  TestM.assertEqual (← calls.get) 2 (msg := "and is retried once it is old enough")
+  let later := 1000 + 2 * discoveryFailureTtlSeconds
+  TestM.assert (← attempt later fun _ => calls.modify (· + 1) *> pure provider)
+    (msg := "a provider back up is found")
+  TestM.assert (← attempt (later + 1) (failingFetch calls))
+    (msg := "and then served from the cache")
+  TestM.assertEqual (← calls.get) 3
 
 /-! ## The routes -/
 

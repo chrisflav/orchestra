@@ -158,7 +158,36 @@ ORCHESTRA_OIDC_ALLOW=email:alice@example.com, group:orchestra-admins
 Entries are `sub:<id>`, `email:<address>` (only when the provider marks it verified) or
 `group:<name>`, matched against the `groups` claim of the ID token (`ORCHESTRA_OIDC_GROUPS_CLAIM`
 renames it; the provider has to be set up to include it). `ORCHESTRA_OIDC_SCOPES` defaults to
-`openid email profile`. A refused login says why in `docker compose logs dashboard`.
+`openid email profile`, and `groups` is added when the allowlist has a `group:` entry; a list you
+set is used as written, and the server warns at start-up if it lacks `groups` while `group:`
+entries need it. A refused login says why in `docker compose logs dashboard`.
+
+With [pyle](https://github.com/chrisflav/pyle) as the provider, register the client with
+
+```sh
+pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
+```
+
+and set the scopes explicitly. pyle releases the `groups` claim only when the `groups` scope is
+requested, and `email` is not a default scope for its clients — add it only if the client is
+registered with it:
+
+```sh
+ORCHESTRA_OIDC_ISSUER=https://id.example.com
+ORCHESTRA_OIDC_CLIENT_ID=orchestra
+ORCHESTRA_OIDC_CLIENT_SECRET=…
+ORCHESTRA_OIDC_NAME=pyle
+ORCHESTRA_OIDC_SCOPES=openid profile groups
+ORCHESTRA_OIDC_ALLOW=group:orchestra-admins
+```
+
+pyle's mandatory PKCE (S256) is always sent, and its ES256-signed ID tokens need no setting: the
+token is authenticated by the TLS connection it arrives on, as below.
+
+Starting a login is limited to ten a minute per client address. Behind a reverse proxy — which
+reaches the container from Docker's private network — that is the address the proxy appends last
+to `X-Forwarded-For`, so have the proxy set it (Caddy, nginx's `proxy_add_x_forwarded_for` and
+Traefik all do).
 
 The issuer has to be `https://`. That is what the server relies on instead of checking the ID
 token's signature: it receives the token directly from the provider's token endpoint over a TLS
