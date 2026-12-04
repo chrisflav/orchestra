@@ -1571,8 +1571,8 @@ password (or $ORCHESTRA_OIDC_ISSUER)"
 $ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIENT_SECRET)"
     "public-url" : String; "Where browsers reach the dashboard; the OIDC redirect URI is \
 <public-url>/api/oidc/callback (or $ORCHESTRA_PUBLIC_URL)"
-    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile'; or \
-$ORCHESTRA_OIDC_SCOPES)"
+    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile', plus \
+'groups' when --oidc-allow has a group: entry; or $ORCHESTRA_OIDC_SCOPES)"
     "oidc-name" : String; "What the login button calls the provider (or $ORCHESTRA_OIDC_NAME)"
     "oidc-allow" : String; "Who may log in through OIDC: comma-separated sub:<id>, email:<address>, \
 group:<name> (or $ORCHESTRA_OIDC_ALLOW)"

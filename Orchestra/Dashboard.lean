@@ -227,8 +227,8 @@ carries the cookie. From there on every request does. The callback never needs t
 session cookie, and no page that does is reached by the cross-site navigation itself.
 
 A callback that fails goes back to `/` too, with `?oidc_error=<reason>`, where `<reason>` is one
-of five fixed words the login page knows how to say (`unavailable`, `denied`, `expired`,
-`failed`, `forbidden`). Nothing the request carried is reflected into the page. The details —
+of six fixed words the login page knows how to say (`unavailable`, `denied`, `expired`,
+`failed`, `forbidden`, and `busy` for an address that has started too many logins at once). Nothing the request carried is reflected into the page. The details —
 which claim failed, who was not on the allowlist — go to the server's log, which is the one place
 an operator can act on them and the one place an attacker probing the flow cannot read.
 -/
@@ -2313,10 +2313,24 @@ private def redirectResp (location : String) (cookies : List String := [])
   let b := cookies.foldl (fun b c => b.header! "Set-Cookie" c) b
   return ← b.fromBytes ByteArray.empty
 
-/-- `GET /api/oidc/login`: start a flow and send the browser to the provider. -/
-private def oidcLoginHandler (st : ServeState) : Async (Response Body.Any) := do
+/-- The connection's peer address, without the port. -/
+private def peerAddress (req : Request Body.Stream) : Option String :=
+  (req.extensions.get Std.Http.Server.RemoteAddr).map fun r => match r.addr with
+    | .v4 a => toString a.addr
+    | .v6 a => toString a.addr
+
+/-- `GET /api/oidc/login`: start a flow and send the browser to the provider.
+
+    The address is counted before anything else is done, so a request over the limit costs
+    neither a discovery fetch nor a place in the pending store (*Starting a login, under load* in
+    `Orchestra.Oidc`). -/
+private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
+    : Async (Response Body.Any) := do
   let some rt := st.oidc | return ← notFoundJsonResp
   let now ← Usage.nowEpoch
+  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
+  -- Not logged: a flood would otherwise write one line per request.
+  unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
   let prov ← (try
       pure (some (← rt.getProvider now))
     catch e => do
@@ -2895,7 +2909,7 @@ a resident's client its resident's watches" .forbidden
     return ← sessionHandler st req
   if path == "/api/oidc/login" then
     unless method == .get do return ← methodNotAllowedResp
-    return ← oidcLoginHandler st
+    return ← oidcLoginHandler st req
   if path == "/api/oidc/callback" then
     unless method == .get do return ← methodNotAllowedResp
     return ← oidcCallbackHandler st req query
