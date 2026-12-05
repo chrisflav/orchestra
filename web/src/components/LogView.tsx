@@ -94,7 +94,7 @@ function Thought({ text, maxBlob }: { text: string; maxBlob: number }) {
           {open && <Markdown className="log-think" text={clamp(text, maxBlob)} />}
         </>
       ) : (
-        <Markdown className="log-think" text={text} />
+        <Markdown className="log-think" text={clamp(text, maxBlob)} />
       )}
     </Entry>
   );
@@ -215,26 +215,37 @@ function isNoise(event: LogEvent): boolean {
   return event.type === "unknown" || event.type === "rate_limit";
 }
 
+/** `s` without its whitespace: what two renderings of the same text agree on. */
+function squashed(s: string): string {
+  return s.replace(/\s+/g, "");
+}
+
 /**
- * The events with the final result's text dropped where it only repeats the message before it.
+ * The events with the final result's text dropped where it only repeats what came before it.
  *
  * Claude's `result` carries the turn's last message again, for a caller that reads only the
- * result. In a trace that already shows the message it is the same answer twice. A failure keeps
- * its text: there it is the error, not an echo. Mirrors `StreamFormat.withoutEchoedResult`.
+ * result. In a trace that already shows the message it is the same answer twice. A message can be
+ * several text blocks, each its own event, so what is compared against is every block the agent
+ * has said since it last did anything else; and an echo is the end of that, so a result holding
+ * only the last block goes too. A failure keeps its text: there it is the error, not an echo.
+ * Mirrors `StreamFormat.spokenAfter` and `StreamFormat.withoutEchoedResult`.
  */
 export function withoutEchoedResults(events: LogEvent[]): LogEvent[] {
-  let last: string | undefined;
+  let said = "";
   return events.map((event) => {
-    if (event.type === "assistant" && event.item?.type === "text") last = event.item.text;
     if (
       event.type === "result" &&
       !(event.subtype ?? "").startsWith("error") &&
       event.result &&
-      last !== undefined &&
-      event.result.trim() === last.trim()
+      said !== "" &&
+      squashed(said).endsWith(squashed(event.result))
     ) {
+      said = "";
       return { ...event, result: "" };
     }
+    if (event.type === "assistant" && event.item?.type === "text") said += event.item.text ?? "";
+    // Thinking and bookkeeping come between the blocks of one message; anything else ends it.
+    else if (!isThought(event) && !isNoise(event)) said = "";
     return event;
   });
 }
