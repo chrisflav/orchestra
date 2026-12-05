@@ -433,6 +433,18 @@ def theGateLetsAClientReachOnlyItsOwnResidentsWatches : Test := do
   TestM.assertEqual (Dashboard.clientGate none_ .get "/sse/v1/queue") .forbidden
 
 @[test]
+def aResidentsClientReadsItsStateWithoutTheInbox : Test := do
+  let j := Json.mkObj [("name", "planner"), ("status", "idle"), ("turnCount", 3),
+    ("inbox", Json.mkObj [("items", Json.arr #[Json.mkObj [("text", "someone's message")]])]),
+    ("feeds", Json.arr #[Json.mkObj [("checkpoint", "42")]]),
+    ("lastEvent", Json.mkObj [("text", "hi")]), ("watches", Json.arr #[])]
+  let c := Dashboard.residentForClient j
+  for k in ["inbox", "feeds", "lastEvent"] do
+    TestM.assert (c.getObjVal? k).toOption.isNone (msg := s!"{k} is the operator's")
+  for k in ["name", "status", "turnCount", "watches"] do
+    TestM.assert (c.getObjVal? k).toOption.isSome (msg := s!"{k} is its own state")
+
+@[test]
 def aResidentsClientOwnsWhatTheResidentQueuedWithItsTool : Test := do
   let e (client spawned : Option String) : Queue.QueueEntry :=
     { id := "e", createdAt := "2026-12-05T00:00:00Z", repo := none, prompt := "x",
@@ -449,6 +461,10 @@ def aResidentsClientOwnsWhatTheResidentQueuedWithItsTool : Test := do
     "a client naming no resident owns no resident's"
   TestM.assert (!Queue.isClientEntry "c" (some "planner") (e none (some "38999993885930690004")))
     "nor what a task queued"
+  TestM.assert (!Queue.isClientEntry "c" (some "pm") (e none (some "resident-pm@ops@2026-12-04")))
+    "nor a resident named pm@ops, whose stamp starts like pm's"
+  TestM.assert (Queue.isClientEntry "c" (some "pm@ops") (e none (some "resident-pm@ops@2026-12-04")))
+    "which is pm@ops's own"
 
 @[test]
 def theDaemonReadsAResidentWatch : Test := do
@@ -481,6 +497,17 @@ def watchArgumentsAreCheckedBeforeTheDaemon : Test := do
   TestM.assert (!ok "{\"key\": {\"stream\": \"x\"}, \"feed\": \"irc\"}") "an unknown feed"
   TestM.assert (ok "{\"key\": {\"stream\": \"x\"}, \"until\": \"tomorrow\"}" (action := "unwatch"))
     "unwatch does not read until"
+
+@[test]
+def theDaemonResolvesAForkForTheDashboard : Test := do
+  -- The dashboard has no GitHub App key; a client's writable task gets its fork from the daemon.
+  match (FromJson.fromJson? (parseJson "{\"type\": \"resolve_fork\", \"upstream\": \"acme/widgets\"}")
+      : Except String DaemonRequest.DaemonRequest) with
+  | .ok (.resolveFork r) => TestM.assertEqual r.toString "acme/widgets"
+  | .ok _ => TestM.fail "a resolve_fork message read as something else"
+  | .error e => TestM.fail s!"a resolve_fork message should parse: {e}"
+  TestM.assert (FromJson.fromJson? (parseJson "{\"type\": \"resolve_fork\", \"upstream\": \"nope\"}")
+      : Except String DaemonRequest.DaemonRequest).toOption.isNone "an upstream that is no owner/repo"
 
 @[test]
 def theDaemonReadsAWithdraw : Test := do

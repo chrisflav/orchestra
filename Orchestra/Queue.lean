@@ -630,7 +630,11 @@ def loadAllEntries : IO (Array QueueEntry) := do
 def isClientEntry (client : String) (resident : Option String) (e : QueueEntry) : Bool :=
   e.apiClient == some client ||
     match resident, e.spawnedBy with
-    | some r, some s => s.startsWith s!"resident-{r}@"
+    | some r, some s =>
+      -- The name exactly: what follows the prefix is the day, which has no `@`. A resident
+      -- `pm@ops` stamps `resident-pm@ops@<day>`, and that is not resident `pm`'s.
+      let pre := s!"resident-{r}@"
+      s.startsWith pre && !((s.drop pre.length).toString.contains '@')
     | _, _ => false
 
 /-- A page of client `client`'s entries (`isClientEntry`), newest first, and how many there are.
