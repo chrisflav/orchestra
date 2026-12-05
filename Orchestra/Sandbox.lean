@@ -394,6 +394,8 @@ goal; running without the goal condition."
   if handle.replayBytes > 0 then
     IO.println s!"  [sandbox] re-reading {handle.replayBytes} bytes of output from before the \
 restart; showing what follows"
+  -- What the agent last said, so a result that merely repeats it is printed without it.
+  let lastTextRef : IO.Ref (Option String) ← IO.mkRef none
   let outTask ← match handle.stdout with
     | none => pure none
     | some stdout => some <$> IO.asTask (prio := .dedicated) do
@@ -435,9 +437,14 @@ restart; showing what follows"
           -- `none` for them achieved before there was anywhere to record them.
           if let .rateLimit reset := event then
             if reset.isSome then rateLimitResetRef.set reset
-          else unless replayed do
-            out.putStrLn (StreamFormat.format event)
+          -- The console is the trace as it happens: the agent's bookkeeping stays in the
+          -- structured log below, and a result that only repeats the last message prints
+          -- without the repeat.
+          else unless replayed || StreamFormat.isSystemNoise event do
+            out.putStrLn (StreamFormat.format
+              (StreamFormat.withoutEchoedResult (← lastTextRef.get) event))
             out.flush
+          if let some t := StreamFormat.spokenText event then lastTextRef.set (some t)
           -- Write the parsed event as a JSON line to the structured log
           if let some h := logHandle then
             h.putStrLn (Lean.Json.compress (Lean.ToJson.toJson event))

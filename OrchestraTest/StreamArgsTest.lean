@@ -92,3 +92,14 @@ def backendsWithoutAStreamingModeSaySoRatherThanSubstitute : Test := do
   TestM.assert (AgentDef.opencode.buildStreamArgs o).isNone (msg := "opencode has none")
   TestM.assert (AgentDef.pi.buildStreamArgs o).isNone (msg := "pi has none")
   TestM.assert (AgentDef.claude.buildStreamArgs o).isSome (msg := "claude does")
+
+@[test]
+def thinkingIsAskedForAsSummaries : Test := do
+  -- Without it the API's default display for current models is `omitted`: every thinking block
+  -- arrives empty and the trace shows that the model thought but never what.
+  let args := streamArgs { mcpContext := "/tmp/mcp.json" }
+  TestM.assert (hasPair args "--thinking-display" "summarized")
+    (msg := "a session asks for thinking summaries")
+  let headless := AgentDef.claude.buildArgs "/tmp/mcp.json" #[] none none none none 1.0 "go"
+  TestM.assert (hasPair headless "--thinking-display" "summarized")
+    (msg := "so does a headless run")

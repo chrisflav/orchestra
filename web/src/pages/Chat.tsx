@@ -82,11 +82,6 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Is this transcript event the agent thinking? */
-function isThinking(e: TranscriptEvent): boolean {
-  return e.kind === "agent" && e.event?.type === "assistant" && e.event.item?.type === "thinking";
-}
-
 /**
  * Has the reader been given something to read?
  *
@@ -102,17 +97,25 @@ function isSomethingToRead(e: TranscriptEvent): boolean {
 /**
  * The events the agent itself produced, for `LogView` — which already knows how to draw them.
  *
- * Thinking is dropped. It is not something the agent said, it is the agent working out what to
- * say, and a transcript that keeps every reasoning block is mostly reasoning blocks — the answer
- * ends up somewhere in the middle of them. What a reader wants from it is only that it is
- * happening, which the indicator below says once and then stops saying.
+ * Thinking is kept, but it is not drawn as part of the conversation: it is not something the
+ * agent said, it is the agent working out what to say, and a transcript that shows every
+ * reasoning block is mostly reasoning blocks — the answer ends up somewhere in the middle of
+ * them. `collapseTools` folds it in with the tool calls it led to, behind the one line that says
+ * the agent worked, so the conversation reads as one and the reasoning is a click away for
+ * whoever is asking why it did what it did.
+ *
+ * A successful `result` is dropped. Its text is the turn's last message again, and everything
+ * else it says — that the turn ended, how long it took, what it cost — is the `turnEnded` line
+ * the daemon writes right after it. A failed one stays, because its text is the error, which
+ * nothing else in the transcript carries.
  */
 function agentEvents(events: TranscriptEvent[]) {
   return events.flatMap((e) =>
-    // `rate_limit` goes with it: `StreamFormat` documents it as never displayed, and displayed
-    // is exactly what it was — as a raw JSON blob, through `LogEntry`'s unknown-type fallback,
-    // in the middle of a conversation. It also split a run of tool calls in two on its way past.
-    e.kind === "agent" && e.event && !isThinking(e) && e.event.type !== "rate_limit"
+    // `rate_limit` goes too: `StreamFormat` documents it as never displayed.
+    e.kind === "agent" &&
+    e.event &&
+    e.event.type !== "rate_limit" &&
+    !(e.event.type === "result" && !(e.event.subtype ?? "").startsWith("error"))
       ? [e.event]
       : [],
   );

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LogEvent } from "../api";
+import { Markdown } from "./Markdown";
 
 /** Cap on how much of a single stdout/stderr blob is rendered inline.
 
@@ -64,6 +65,41 @@ function ToolInput({ input, maxBlob }: { input: Record<string, unknown>; maxBlob
   return <pre>{truncate(JSON.stringify(input), 280)}</pre>;
 }
 
+/**
+ * A thought: one line of it, opening onto the whole.
+ *
+ * Thinking is often the longest thing in a turn and rarely what the reader came for, but it is
+ * the only place the *why* of a tool call is written down — so it is in the trace, folded. The
+ * first line is the preview because the model's summaries lead with their point.
+ */
+function Thought({ text, maxBlob }: { text: string; maxBlob: number }) {
+  const [open, setOpen] = useState(false);
+  const firstLine = text.trim().split("\n", 1)[0] ?? "";
+  const more = text.trim().length > firstLine.length;
+  return (
+    <Entry kind="thinking" tone="k-think">
+      {more ? (
+        <>
+          <button
+            type="button"
+            className="log-think-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            <span className="log-tools-caret" aria-hidden="true">
+              {open ? "▾" : "▸"}
+            </span>
+            {open ? "" : truncate(firstLine.replace(/^[#*\s]+|\*+$/g, ""), 160)}
+          </button>
+          {open && <Markdown className="log-think" text={clamp(text, maxBlob)} />}
+        </>
+      ) : (
+        <Markdown className="log-think" text={text} />
+      )}
+    </Entry>
+  );
+}
+
 function LogEntry({ event, maxBlob }: { event: LogEvent; maxBlob: number }) {
   switch (event.type) {
     case "init":
@@ -79,12 +115,7 @@ function LogEntry({ event, maxBlob }: { event: LogEvent; maxBlob: number }) {
 
     case "assistant": {
       const item = event.item ?? {};
-      if (item.type === "thinking")
-        return (
-          <Entry kind="thinking" tone="k-think">
-            <div className="log-think">{clamp(item.text ?? "", maxBlob)}</div>
-          </Entry>
-        );
+      if (item.type === "thinking") return <Thought text={item.text ?? ""} maxBlob={maxBlob} />;
       if (item.type === "tool_use")
         return (
           <Entry kind="tool" tone="k-tool">
@@ -95,7 +126,7 @@ function LogEntry({ event, maxBlob }: { event: LogEvent; maxBlob: number }) {
       if (item.type === "text")
         return (
           <Entry kind="says" tone="k-text">
-            {clamp(item.text ?? "", maxBlob)}
+            <Markdown text={clamp(item.text ?? "", maxBlob)} />
           </Entry>
         );
       return (
@@ -128,7 +159,12 @@ function LogEntry({ event, maxBlob }: { event: LogEvent; maxBlob: number }) {
       if (event.total_cost_usd != null) parts.push(`$${event.total_cost_usd}`);
       return (
         <Entry kind={subtype || "result"} tone={failed ? "k-err" : "k-text"}>
-          {event.result && <pre>{clamp(event.result, maxBlob)}</pre>}
+          {event.result &&
+            (failed ? (
+              <pre>{clamp(event.result, maxBlob)}</pre>
+            ) : (
+              <Markdown text={clamp(event.result, maxBlob)} />
+            ))}
           {parts.length > 0 && <div className="log-meta">{parts.join(" · ")}</div>}
         </Entry>
       );
@@ -146,22 +182,97 @@ function isToolwork(event: LogEvent): boolean {
   return event.type === "tool_result" || (event.type === "assistant" && event.item?.type === "tool_use");
 }
 
+function isThought(event: LogEvent): boolean {
+  return event.type === "assistant" && event.item?.type === "thinking";
+}
+
 /**
- * A run of tool calls and their output, behind one line saying how many there were.
- *
- * Collapsed by default because in a conversation they are not the conversation: a turn that
- * reads six files to answer one question is six calls and six blobs of output around one
- * sentence, and left open the sentence is what you have to hunt for. The count is the part
- * worth seeing at a glance — that work happened, and how much — with the detail one click away
- * for when it is what you actually came for.
+ * `system` subtypes worth a line of their own. The same allow-list as
+ * `StreamFormat.noteworthySystemSubtypes`, for the same reason: the CLI emits some seventy
+ * subtypes, nearly all bookkeeping, and adds more with most releases.
  */
-function ToolRun({ events, maxBlob }: { events: LogEvent[]; maxBlob: number }) {
-  const [open, setOpen] = useState(false);
-  const calls = events.filter((e) => e.type === "assistant").length;
+const NOTEWORTHY_SYSTEM = new Set([
+  "api_error",
+  "api_retry",
+  "compact_boundary",
+  "model_fallback",
+  "model_refusal_fallback",
+  "model_refusal_no_fallback",
+  "permission_denied",
+  "notification",
+]);
+
+/**
+ * Is this the agent's bookkeeping rather than part of its trace?
+ *
+ * Hook progress, task progress, state changes — and, in logs written before thinking was asked
+ * for, `thinking_tokens`, which was the only trace thinking left. An `unknown` is a line type
+ * nobody taught the parser, which is not something to put in front of a reader either; and a
+ * `rate_limit` is recorded for the usage monitor, never for display.
+ */
+function isNoise(event: LogEvent): boolean {
+  if (event.type === "system") return !NOTEWORTHY_SYSTEM.has(event.subtype ?? "");
+  return event.type === "unknown" || event.type === "rate_limit";
+}
+
+/**
+ * The events with the final result's text dropped where it only repeats the message before it.
+ *
+ * Claude's `result` carries the turn's last message again, for a caller that reads only the
+ * result. In a trace that already shows the message it is the same answer twice. A failure keeps
+ * its text: there it is the error, not an echo. Mirrors `StreamFormat.withoutEchoedResult`.
+ */
+export function withoutEchoedResults(events: LogEvent[]): LogEvent[] {
+  let last: string | undefined;
+  return events.map((event) => {
+    if (event.type === "assistant" && event.item?.type === "text") last = event.item.text;
+    if (
+      event.type === "result" &&
+      !(event.subtype ?? "").startsWith("error") &&
+      event.result &&
+      last !== undefined &&
+      event.result.trim() === last.trim()
+    ) {
+      return { ...event, result: "" };
+    }
+    return event;
+  });
+}
+
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/**
+ * What a folded run had in it, in a few words. The count is the part worth seeing at a glance —
+ * that work happened, and how much — with the detail one click away.
+ */
+function summarise(events: LogEvent[]): string {
+  const thoughts = events.filter(isThought).length;
+  const calls = events.filter((e) => e.type === "assistant" && e.item?.type === "tool_use").length;
+  const results = events.filter((e) => e.type === "tool_result").length;
+  const noise = events.filter(isNoise);
+  const parts: string[] = [];
+  if (thoughts > 0) parts.push(thoughts === 1 ? "thought" : `thought ${thoughts}×`);
   // A run with results but no calls is a torn transcript, not nothing — but it is not evidence
   // of calls either, so it says what it actually has.
-  const n = calls > 0 ? calls : events.length;
-  const noun = calls > 0 ? "tool" : "tool result";
+  if (calls > 0) parts.push(`called ${plural(calls, "tool")}`);
+  else if (results > 0) parts.push(plural(results, "tool result"));
+  if (parts.length > 0) return parts.join(" · ");
+  const kinds = [...new Set(noise.map((e) => e.subtype || e.event_type || e.type || "?"))];
+  return `${plural(noise.length, "system event")}: ${truncate(kinds.join(", "), 120)}`;
+}
+
+/**
+ * A run of events behind one line saying what was in it.
+ *
+ * In a conversation it folds the agent's working — thoughts, tool calls and their output — because
+ * that is not the conversation: a turn that reads six files to answer one question is six calls
+ * and six blobs of output around one sentence, and left open the sentence is what you have to hunt
+ * for. In a task log it folds only the agent's bookkeeping, which is noise in either.
+ */
+function FoldedRun({ events, maxBlob }: { events: LogEvent[]; maxBlob: number }) {
+  const [open, setOpen] = useState(false);
   return (
     <div className="log-tools">
       <button
@@ -173,7 +284,7 @@ function ToolRun({ events, maxBlob }: { events: LogEvent[]; maxBlob: number }) {
         <span className="log-tools-caret" aria-hidden="true">
           {open ? "▾" : "▸"}
         </span>
-        {`called ${n} ${noun}${n === 1 ? "" : "s"}`}
+        {summarise(events)}
       </button>
       {open && events.map((event, i) => <LogEntry key={i} event={event} maxBlob={maxBlob} />)}
     </div>
@@ -208,7 +319,8 @@ export function LogView({
   truncated: boolean;
   /** Draw as part of the caller's page — no panel, no scroll box, no pinning. */
   flow?: boolean;
-  /** Fold each run of tool calls and their output behind a line saying how many. */
+  /** Fold each run of the agent working — thoughts, tool calls, their output — behind a line
+      saying what it did. Bookkeeping is folded either way. */
   collapseTools?: boolean;
   /** How much of one blob to render before cutting it. See `MAX_BLOB`. */
   maxBlob?: number;
@@ -233,15 +345,18 @@ export function LogView({
     if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
   };
 
-  // Consecutive toolwork becomes one run; everything else stays one entry per event. Without
-  // `collapseTools` nothing is toolwork, so this is a single run rendered one entry per event —
-  // exactly what the task log has always drawn.
-  const runs: { tools: boolean; events: LogEvent[] }[] = [];
-  for (const event of events) {
-    const tools = collapseTools && isToolwork(event);
+  // Consecutive folded events become one run; everything else stays one entry per event. What
+  // folds depends on the reader: in a conversation, everything that is the agent working; in a
+  // task log, only its bookkeeping — the tool calls there are what the log is for. Noise never
+  // splits a run of work, so in a conversation it folds into whichever run it falls in.
+  const folds = (event: LogEvent) =>
+    isNoise(event) || (collapseTools && (isToolwork(event) || isThought(event)));
+  const runs: { folded: boolean; events: LogEvent[] }[] = [];
+  for (const event of withoutEchoedResults(events)) {
+    const folded = folds(event);
     const last = runs[runs.length - 1];
-    if (last && last.tools === tools) last.events.push(event);
-    else runs.push({ tools, events: [event] });
+    if (last && last.folded === folded) last.events.push(event);
+    else runs.push({ folded, events: [event] });
   }
 
   return (
@@ -255,8 +370,8 @@ export function LogView({
         {runs.map((run, i) =>
           // Log events are append-only and carry no id, so position is a stable key here:
           // index `i` always names the same run for as long as the tail window holds.
-          run.tools ? (
-            <ToolRun key={i} events={run.events} maxBlob={maxBlob} />
+          run.folded ? (
+            <FoldedRun key={i} events={run.events} maxBlob={maxBlob} />
           ) : (
             run.events.map((event, j) => (
               <LogEntry key={`${i}-${j}`} event={event} maxBlob={maxBlob} />

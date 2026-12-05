@@ -1600,14 +1600,16 @@ task output with. A chat therefore looks like a run that answers back.
 
     Agent events go through the shared formatter; the kinds the agent's own stream cannot carry
     are rendered here, because they are this client's news rather than the agent's. -/
-private def renderTranscriptEvent (j : Lean.Json) : Option String :=
+private def renderTranscriptEvent (j : Lean.Json) (lastText : Option String) : Option String :=
   match Client.str j "kind" with
   | "user"        => some s!"\n> {Client.str j "text"}"
   | "agent"       =>
     match j.getObjVal? "event" |>.toOption with
     | some ev =>
       match (Lean.FromJson.fromJson? ev : Except String StreamFormat.Event) with
-      | .ok e    => some (StreamFormat.format e)
+      | .ok e    =>
+        if StreamFormat.isSystemNoise e then none
+        else some (StreamFormat.format (StreamFormat.withoutEchoedResult lastText e))
       | .error _ => none
     | none => none
   -- Turn boundaries are structure, not content: the prompt below already shows when a turn is
@@ -1637,6 +1639,18 @@ private def withTerminal (lock : Std.BaseMutex) (act : IO.FS.Stream → IO Unit)
   finally
     lock.unlock
 
+/-- What the agent last said in the chat being followed, so the result that ends a turn prints
+    without repeating it. Process-wide because a terminal follows exactly one chat, and the
+    result that echoes a message can arrive in a later SSE payload than the message did. -/
+private initialize chatLastText : IO.Ref (Option String) ← IO.mkRef none
+
+/-- The text of a transcript envelope, if it is the agent saying something. -/
+private def spokenText? (j : Lean.Json) : Option String := do
+  guard (Client.str j "kind" == "agent")
+  let ev ← j.getObjVal? "event" |>.toOption
+  let e ← (Lean.FromJson.fromJson? ev : Except String StreamFormat.Event).toOption
+  StreamFormat.spokenText e
+
 /-- Print every event in one SSE payload, and answer the highest seq it carried.
 
     Rendered first and printed second, so one frame reaches the terminal as one burst rather
@@ -1648,8 +1662,9 @@ private def renderTranscriptPage (lock : Std.BaseMutex) (payload : Lean.Json) (a
   let mut lines : Array String := #[]
   for item in items do
     last := max last (Client.nat item "seq")
-    if let some line := renderTranscriptEvent item then
+    if let some line := renderTranscriptEvent item (← chatLastText.get) then
       lines := lines.push line
+    if let some t := spokenText? item then chatLastText.set (some t)
   unless lines.isEmpty do
     withTerminal lock fun out => for line in lines do out.putStrLn line
   return last
