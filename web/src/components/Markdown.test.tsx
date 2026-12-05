@@ -45,6 +45,37 @@ describe("pathological input", () => {
     expect(out).toContain("<pre>");
   });
 
+  it("a heading with a long run of whitespace inside it", () => {
+    for (const space of [" ", "\t"]) {
+      const text = "# a" + space.repeat(20000) + "x";
+      expect(within(200, () => parseBlocks(text))).toEqual([
+        { kind: "heading", level: 1, text: "a" + space.repeat(20000) + "x" },
+      ]);
+      // As a later line it is checked by every paragraph and list line before it.
+      expect(within(200, () => parseBlocks("p\n- i\n" + text)).map((b) => b.kind)).toEqual([
+        "para",
+        "list",
+        "heading",
+      ]);
+    }
+  });
+
+  it("many link openers whose targets never close", () => {
+    const text = "[a](".repeat(25000);
+    expect(within(200, () => html(text))).toBe(`<p>${text}</p>`);
+  });
+
+  it("long runs of whitespace in list, table and paragraph lines", () => {
+    const space = " ".repeat(20000);
+    const out = within(200, () =>
+      html(["- " + space + "a ", "1. " + space + "a ", "p", "a | b", space + "x"].join("\n")),
+    );
+    expect(out).toContain("<ul>");
+    expect(out).toContain("<ol>");
+    expect(out).not.toContain("<table>");
+    within(200, () => html("a" + space + "x\nb"));
+  });
+
   it("renders through the component without throwing", () => {
     const out = renderToStaticMarkup(<Markdown text={"- ".repeat(10000) + "x"} />);
     expect(out).toContain('class="md"');
@@ -89,6 +120,22 @@ describe("blocks", () => {
   it("parses a list with a nested list", () => {
     const [list] = parseBlocks("- a\n  - b\n- c");
     expect(list).toMatchObject({ kind: "list", items: [["a", "- b"], ["c"]] });
+  });
+
+  it("headings drop a closing run of #s only after whitespace", () => {
+    const text = (s: string) => (parseBlocks(s)[0] as { text?: string }).text;
+    expect(text("## Title ##")).toBe("Title");
+    expect(text("#  Title  #  ")).toBe("Title");
+    expect(text("# C#")).toBe("C#");
+    expect(text("# #")).toBe("");
+    expect(text("#")).toBe("");
+    expect(parseBlocks("#hashtag")[0]?.kind).toBe("para");
+  });
+
+  it("a table needs a rule of dashes under its head", () => {
+    expect(parseBlocks("a | b\n|:--|--:|")[0]).toMatchObject({ kind: "table", head: ["a", "b"] });
+    expect(parseBlocks("a | b\n- | x")[0]?.kind).toBe("para");
+    expect(parseBlocks("a | b\n||--")[0]?.kind).toBe("para");
   });
 
   it("nesting within the limit is still nesting", () => {

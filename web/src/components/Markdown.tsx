@@ -22,13 +22,38 @@ type Block =
   | { kind: "rule" }
   | { kind: "para"; lines: string[] };
 
+/*
+ * These run on every line, and a line is as long as the model made it, so none of them may
+ * backtrack over it: no two quantifiers next to each other that could take the same characters,
+ * and no `(.*)$`, which fails on a line holding a U+2028 and then retries from every split. The
+ * rest of a line is `[\s\S]*`, which cannot fail; what cannot be said that way is done by hand.
+ */
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/;
-const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const HEADING = /^ {0,3}(#{1,6})(?:\s|$)/;
 const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
-const BULLET = /^(\s*)([-*+])\s+(.*)$/;
-const NUMBERED = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
-const QUOTE = /^ {0,3}>\s?(.*)$/;
-const TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
+const BULLET = /^(\s*)([-*+])\s+([\s\S]*)/;
+const NUMBERED = /^(\s*)(\d{1,9})[.)]\s+([\s\S]*)/;
+const QUOTE = /^ {0,3}>\s?([\s\S]*)/;
+
+/**
+ * A heading's text: what follows its `#`s, without the optional closing run of `#`s, which only
+ * closes the heading when whitespace comes before it (`# C#` is about C#).
+ */
+function headingText(rest: string): string {
+  const s = rest.trim();
+  let j = s.length;
+  while (j > 0 && s[j - 1] === "#") j--;
+  if (j === 0) return "";
+  return j < s.length && /\s/.test(s[j - 1] ?? "") ? s.slice(0, j).trimEnd() : s;
+}
+
+/** The line under a table's head: cells of dashes, each optionally colon-aligned. */
+function isTableRule(line: string): boolean {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").every((c) => /^:?-+:?$/.test(c.trim()));
+}
 
 function isBlank(line: string): boolean {
   return line.trim() === "";
@@ -50,7 +75,7 @@ function startsBlock(line: string, next: string | undefined): boolean {
     QUOTE.test(line) ||
     BULLET.test(line) ||
     NUMBERED.test(line) ||
-    (line.includes("|") && next !== undefined && TABLE_RULE.test(next) && next.includes("-"))
+    (line.includes("|") && next !== undefined && isTableRule(next))
   );
 }
 
@@ -86,7 +111,11 @@ export function parseBlocks(source: string): Block[] {
 
     const heading = HEADING.exec(line);
     if (heading) {
-      blocks.push({ kind: "heading", level: (heading[1] ?? "#").length, text: heading[2] ?? "" });
+      blocks.push({
+        kind: "heading",
+        level: (heading[1] ?? "#").length,
+        text: headingText(line.slice(heading[0].length)),
+      });
       i++;
       continue;
     }
@@ -105,7 +134,7 @@ export function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    if (line.includes("|") && next !== undefined && TABLE_RULE.test(next) && next.includes("-")) {
+    if (line.includes("|") && next !== undefined && isTableRule(next)) {
       const head = tableCells(line);
       const rows: string[][] = [];
       i += 2;
@@ -183,12 +212,14 @@ function safeHref(href: string): string | null {
  *
  * Every alternative stops at the first character that ends it — a run of text in a link stops at
  * a bracket, emphasis at its own delimiter — so no attempt reads further than the next place it
- * could end, and a long run of unclosed openers costs a pass rather than a pass per opener.
+ * could end, and a long run of unclosed openers costs a pass rather than a pass per opener. A
+ * link's target stops at a `[` for the same reason: otherwise every `[a](` in `"[a](".repeat(n)`
+ * reads to the end of the text looking for its `)`.
  * Code spans cannot be written that way: closing one takes a run of exactly as many backticks,
  * which a regex can only say with a backreference that, on a long unclosed run, is cubic.
  */
 const INLINE =
-  /(`+)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|\*([^*\s][^*]*?)\*|_([^_\s][^_]*?)_(?!\w)|~~([\s\S]+?)~~|\[([^\][]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+  /(`+)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|\*([^*\s][^*]*?)\*|_([^_\s][^_]*?)_(?!\w)|~~([\s\S]+?)~~|\[([^\][]+)\]\(([^)\s[]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
 
 /**
  * Where each code span in `text` closes: given an opening run of `length` backticks at `at`, the
@@ -282,7 +313,7 @@ function paragraph(lines: string[], key: string): ReactNode[] {
   return lines.flatMap((line, j) => {
     const parts = inline(line.trim(), `${key}-${j}`);
     if (j === lines.length - 1) return parts;
-    return [...parts, /( {2,}|\\)$/.test(line) ? <br key={`${key}-br${j}`} /> : " "];
+    return [...parts, line.endsWith("  ") || line.endsWith("\\") ? <br key={`${key}-br${j}`} /> : " "];
   });
 }
 
