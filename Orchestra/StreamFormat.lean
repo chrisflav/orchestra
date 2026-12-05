@@ -340,29 +340,47 @@ def noteworthySystemSubtypes : List String :=
     event that is not one of `noteworthySystemSubtypes`.
 
     Kept in the structured log — it is a record, and the next question may be about exactly
-    that — but not printed among what the agent thought, said and did. -/
+    that — but not printed among what the agent thought, said and did. (`thinking_tokens` is
+    the exception: it is dropped by the parser and never reaches the log at all.) -/
 def isSystemNoise : Event → Bool
   | .system sub => !noteworthySystemSubtypes.contains sub
   | _           => false
 
-/-- The text of an event, if it is the agent saying something. -/
-def spokenText : Event → Option String
-  | .assistant (.text t) => some t
-  | _                    => none
+/-- What the agent has said since it last did anything else, after `e`: the text blocks of its
+    latest message, joined. Starts from `said`, what it had said before `e`.
 
-/-- A successful result with its text dropped when that text is only `lastText` again.
+    All the blocks rather than the last one, because the `result` that ends a turn repeats the
+    whole final message, and a message can be several text blocks — which `parseEvents` makes
+    several events. Thinking and the agent's bookkeeping leave it as it was: they come between the
+    blocks of one message without being part of what it says. Anything else — a tool call, its
+    result, the end of the turn — starts it over. -/
+def spokenAfter (said : Option String) : Event → Option String
+  | .assistant (.text t)     => some (match said with | some s => s ++ "\n\n" ++ t | none => t)
+  | .assistant (.thinking _) => said
+  | .system _ | .init .. | .rateLimit _ | .unknown _ => said
+  | _                        => none
+
+/-- `s` with every whitespace character removed: what two renderings of the same text agree on. -/
+private def squashed (s : String) : String :=
+  String.ofList (s.toList.filter (!·.isWhitespace))
+
+/-- A successful result with its text dropped when that text is only `said` again — what the
+    agent said last, as `spokenAfter` tracks it.
 
     Claude's `result` event repeats the turn's last assistant message as its `result` — it is
     meant for a caller that reads nothing but the result, which is not a trace. Printed after
     the message itself, the final answer appeared twice, the second copy truncated. Compared
-    after trimming, as the CLI trims one and not always the other.
+    ignoring whitespace, as the CLI trims one and not always the other, and joins the blocks of a
+    message with its own separator. An echo is the end of what was said rather than all of it,
+    so a result that repeats only the last block — as one that does not join them would — is
+    dropped as well: either way, all of it is already on the screen above.
 
     An error keeps its message whatever it says: there, the text is the failure, not an echo. -/
-def withoutEchoedResult (lastText : Option String) : Event → Event
+def withoutEchoedResult (said : Option String) : Event → Event
   | .result sub n d c res =>
-    let echoed := match sub, lastText with
+    let echoed := match sub, said with
       | .error _, _    => false
-      | _, some last   => !res.isEmpty && res.trimAscii.toString == last.trimAscii.toString
+      | _, some last   => !res.isEmpty && (squashed last).endsWith (squashed res)
       | _, none        => false
     .result sub n d c (if echoed then "" else res)
   | e => e

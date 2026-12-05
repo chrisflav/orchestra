@@ -94,12 +94,27 @@ def backendsWithoutAStreamingModeSaySoRatherThanSubstitute : Test := do
   TestM.assert (AgentDef.claude.buildStreamArgs o).isSome (msg := "claude does")
 
 @[test]
-def thinkingIsAskedForAsSummaries : Test := do
-  -- Without it the API's default display for current models is `omitted`: every thinking block
-  -- arrives empty and the trace shows that the model thought but never what.
+def thinkingDisplayIsOnlyAskedForWhenConfigured : Test := do
+  -- The flag is recent and the CLI is not pinned: one older than the flag rejects it and the run
+  -- fails at spawn. So the built args never carry it; it is added only from config.
   let args := streamArgs { mcpContext := "/tmp/mcp.json" }
-  TestM.assert (hasPair args "--thinking-display" "summarized")
-    (msg := "a session asks for thinking summaries")
+  TestM.assert (!args.contains "--thinking-display") (msg := "a session does not ask by default")
   let headless := AgentDef.claude.buildArgs "/tmp/mcp.json" #[] none none none none 1.0 "go"
-  TestM.assert (hasPair headless "--thinking-display" "summarized")
-    (msg := "so does a headless run")
+  TestM.assert (!headless.contains "--thinking-display") (msg := "nor does a headless run")
+  TestM.assertEqual (AgentDef.claude.thinkingDisplayArgs "summarized")
+    (some #["--thinking-display", "summarized"]) (msg := "configured, claude asks for it")
+  TestM.assert (AgentDef.opencode.thinkingDisplayArgs "summarized").isNone
+    (msg := "a backend without the option says so")
+
+@[test]
+def thinkingDisplayConfig : Test := do
+  let parse (s : String) := Lean.Json.parse s >>= Lean.FromJson.fromJson? (α := AgentAuthConfig)
+  match parse r#"{"name": "claude"}"# with
+  | .ok cfg => TestM.assertEqual cfg.thinkingDisplay none (msg := "off unless set")
+  | .error e => TestM.fail s!"parse: {e}"
+  match parse r#"{"name": "claude", "thinking_display": "summarized"}"# with
+  | .ok cfg => TestM.assertEqual cfg.thinkingDisplay (some "summarized") (msg := "set")
+  | .error e => TestM.fail s!"parse: {e}"
+  match parse r#"{"name": "claude", "thinking_display": "loud"}"# with
+  | .ok _ => TestM.fail "a display the CLI would reject is refused at load"
+  | .error _ => pure ()

@@ -91,6 +91,15 @@ structure AgentDef where
       (`Sandbox.launchAgent`) then says so once and runs without a goal, rather than passing a
       flag the backend would reject. -/
   goalArgs : String → Option (Array String) := fun _ => none
+  /-- Extra command-line args that ask for the model's thinking to be shown in the given display
+      (`AgentAuthConfig.thinkingDisplay`) — for Claude Code, `--thinking-display <display>`.
+
+      Only ever added when configured. The flag is recent and hidden, the CLI that runs the agent
+      is not pinned, and an older CLI rejects an option it does not know — so passed
+      unconditionally, it would fail every run at spawn on whichever machine updates last.
+
+      `none` for a backend with no such option; the caller says so and runs without it. -/
+  thinkingDisplayArgs : String → Option (Array String) := fun _ => none
   /-- Parse one line of the agent's stdout stream output into the events it carries.
 
       An array because one line is not one event: an assistant message carries a list of content

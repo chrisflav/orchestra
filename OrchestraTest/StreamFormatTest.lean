@@ -229,7 +229,7 @@ def systemBookkeepingIsNoiseAndTroubleIsNot : Test := do
 
 @[test]
 def theResultDoesNotRepeatTheFinalMessage : Test := do
-  let last := (parseEvent finalTextLine).bind spokenText
+  let last := (parseEvent finalTextLine).bind (spokenAfter none)
   TestM.assertEqual last (some "Opened **#231**: the trace now shows thinking.\n")
     (msg := "the final message is what was last said")
   match parseEvent finalResultLine with
@@ -259,4 +259,29 @@ def anErrorKeepsItsMessageEvenWhenRepeated : Test := do
   let e : Event := .result (.error "API Error: overloaded") none none none "API Error: overloaded"
   match withoutEchoedResult (some "API Error: overloaded") e with
   | .result _ _ _ _ res => TestM.assertEqual res "API Error: overloaded" (msg := "a failure stays")
+  | _ => TestM.fail "still a result"
+
+@[test]
+def aResultRepeatingSeveralBlocksIsAnEcho : Test := do
+  -- One final message of two text blocks, with a thinking block between them: `result` repeats
+  -- all of it, not just the last block.
+  let line := r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"First part."},{"type":"thinking","thinking":"and then"},{"type":"text","text":"Second part."}]},"session_id":"5e1f"}"#
+  let said := (parseEvents line).foldl spokenAfter (some "an earlier message")
+  TestM.assertEqual said (some "an earlier message\n\nFirst part.\n\nSecond part.")
+    (msg := "consecutive text blocks accumulate")
+  let tool : Event := .toolResult "ok" "" none
+  let said := (parseEvents line).foldl spokenAfter (spokenAfter (some "an earlier message") tool)
+  TestM.assertEqual said (some "First part.\n\nSecond part.")
+    (msg := "anything the agent does starts it over")
+  let e : Event := .result .success none none none "First part.\nSecond part."
+  match withoutEchoedResult said e with
+  | .result _ _ _ _ res => TestM.assertEqual res "" (msg := "the joined echo is dropped")
+  | _ => TestM.fail "still a result"
+  let e : Event := .result .success none none none "Second part."
+  match withoutEchoedResult said e with
+  | .result _ _ _ _ res => TestM.assertEqual res "" (msg := "nor is the last block alone")
+  | _ => TestM.fail "still a result"
+  let e : Event := .result .success none none none "First part."
+  match withoutEchoedResult said e with
+  | .result _ _ _ _ res => TestM.assertEqual res "First part." (msg := "but not any other part")
   | _ => TestM.fail "still a result"

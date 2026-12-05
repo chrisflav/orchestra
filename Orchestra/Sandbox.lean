@@ -255,6 +255,18 @@ private def endedCancelled (cancelToken : Option Std.CancellationToken) : IO Boo
   | none    => pure false
   | some ct => pure ((← ct.getCancellationReason) == some .cancel)
 
+/-- The args that ask `agentDef` for `display`, or none: when nothing is configured, and — said
+    once per launch — when the backend has no such option, rather than passing it a flag it would
+    reject. -/
+def thinkingArgsFor (agentDef : AgentDef) (display : Option String) : IO (Array String) := do
+  let some d := display | return #[]
+  match agentDef.thinkingDisplayArgs d with
+  | some args => return args
+  | none =>
+    IO.eprintln s!"  [sandbox] warning: backend '{agentDef.command}' cannot be asked for a \
+thinking display; running with its default."
+    return #[]
+
 /--
 Launch the coding agent in `session` — the environment the configured execution backend opened for
 this task — and supervise the run.
@@ -290,6 +302,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     -- Condition the run is held to: the agent must not stop before it holds. Passed to the
     -- backend on its own, never folded into `prompt` — see `AgentDef.goalArgs`.
     (goal : Option String := none)
+    -- How the model's thinking is shown in the trace, from the backend's config — see
+    -- `AgentDef.thinkingDisplayArgs`. `none` leaves it to the CLI's default.
+    (thinkingDisplay : Option String := none)
     -- The environment the agent runs in, opened for the whole task by whichever execution backend
     -- is configured. Defaults to this machine under landrun, which is what a caller that has not
     -- read `execution.backend` from the config should get.
@@ -346,6 +361,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
         IO.eprintln s!"  [sandbox] warning: backend '{agentDef.command}' cannot be held to a \
 goal; running without the goal condition."
         pure #[]
+  -- Ahead of the built args for the same reason as the goal. Not for an interactive session,
+  -- which is a person at the TUI with their own settings for it.
+  let thinkingArgs ← if interactiveAgent then pure #[] else thinkingArgsFor agentDef thinkingDisplay
   let agentArgs :=
     if interactiveAgent then
       agentDef.buildInteractiveArgs mcpContext allPluginDirs subAgent model systemPrompt resume budget
@@ -354,7 +372,7 @@ goal; running without the goal condition."
   let spec : RunSpec :=
     { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
         extraPorts additionalPaths kleis tmpDir with
-      args  := goalArgs ++ agentArgs
+      args  := goalArgs ++ thinkingArgs ++ agentArgs
       stdio := if interactiveAgent then .inherit else .piped
       runId }
   if debug then
@@ -395,7 +413,7 @@ goal; running without the goal condition."
     IO.println s!"  [sandbox] re-reading {handle.replayBytes} bytes of output from before the \
 restart; showing what follows"
   -- What the agent last said, so a result that merely repeats it is printed without it.
-  let lastTextRef : IO.Ref (Option String) ← IO.mkRef none
+  let saidRef : IO.Ref (Option String) ← IO.mkRef none
   let outTask ← match handle.stdout with
     | none => pure none
     | some stdout => some <$> IO.asTask (prio := .dedicated) do
@@ -442,9 +460,9 @@ restart; showing what follows"
           -- without the repeat.
           else unless replayed || StreamFormat.isSystemNoise event do
             out.putStrLn (StreamFormat.format
-              (StreamFormat.withoutEchoedResult (← lastTextRef.get) event))
+              (StreamFormat.withoutEchoedResult (← saidRef.get) event))
             out.flush
-          if let some t := StreamFormat.spokenText event then lastTextRef.set (some t)
+          saidRef.modify (StreamFormat.spokenAfter · event)
           -- Write the parsed event as a JSON line to the structured log
           if let some h := logHandle then
             h.putStrLn (Lean.Json.compress (Lean.ToJson.toJson event))
@@ -628,7 +646,9 @@ def launchStreaming (agentDef : AgentDef) (repoPath : System.FilePath)
     -- Secret the agent presents to the MCP server, when the server had to listen off loopback.
     (mcpToken : Option String := none)
     -- How the agent reaches GitHub when kleis holds the credentials; see `Orchestra.Kleis`.
-    (kleis : Option Kleis.Launch := none) : IO (Option StreamingSession) := do
+    (kleis : Option Kleis.Launch := none)
+    -- How the model's thinking is shown in the trace; see `launchAgent`.
+    (thinkingDisplay : Option String := none) : IO (Option StreamingSession) := do
   let mcp ← session.mcpEndpoint { host := "127.0.0.1", port := serverPort, token := mcpToken }
   let (mcpContext, agentEnv, mcpFiles) ← agentDef.setupMcp mcp opts.model opts.systemPrompt
   -- Carried to wherever the agent runs, for the same reason as on the queued path: this file
@@ -649,10 +669,11 @@ def launchStreaming (agentDef : AgentDef) (repoPath : System.FilePath)
   let some agentArgs := agentDef.buildStreamArgs opts | do
     agentDef.cleanup mcpContext
     return none
+  let thinkingArgs ← thinkingArgsFor agentDef thinkingDisplay
   let spec : RunSpec :=
     { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
         extraPorts additionalPaths kleis with
-      args  := agentArgs
+      args  := thinkingArgs ++ agentArgs
       -- The mode that keeps stdin open: a turn is a line written to it, and closing it is how the
       -- conversation ends.
       stdio := .stream }

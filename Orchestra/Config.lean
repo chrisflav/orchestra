@@ -940,6 +940,13 @@ structure AgentAuthConfig where
       and rely on observed hits (`markLimited`) instead. `orchestra usage --refresh` still forces a
       one-off poll. Defaults to `true`, preserving prior behaviour. -/
   pollUsage : Bool := true
+  /-- How the model's thinking is shown in the agent's trace (`AgentDef.thinkingDisplayArgs`).
+      For claude, `"summarized"` puts a summary of each thinking block into the trace; left
+      unset, the CLI's own default applies, which headless is to send thinking empty.
+
+      Off unless set because the flag behind it is recent: a CLI older than it refuses to start.
+      Set it once every machine that runs this backend has a CLI that knows the flag. -/
+  thinkingDisplay : Option String := none
 deriving Repr, Inhabited
 
 instance : FromJson AgentAuthConfig where
@@ -966,7 +973,16 @@ instance : FromJson AgentAuthConfig where
       | .ok v    => (FromJson.fromJson? v : Except String AuthMode)
     let extraPorts        := j.getObjValAs? (Array Nat) "extra_ports" |>.toOption |>.getD #[]
     let pollUsage         := j.getObjValAs? Bool "poll_usage" |>.toOption |>.getD true
-    return { name, authSources, defaultAuthSources, defaultAuthMode, extraPorts, pollUsage }
+    -- Strict, like the defaults above: a value the CLI would reject is better refused here, at
+    -- load, than by every run at spawn.
+    let thinkingDisplay ← match j.getObjVal? "thinking_display" with
+      | .error _ | .ok .null => pure none
+      | .ok (.str d) =>
+        if ["summarized", "omitted", "highlights"].contains d then pure (some d)
+        else throw s!"thinking_display must be summarized, omitted or highlights, got {d}"
+      | .ok v => throw s!"thinking_display must be a string, got {v}"
+    return { name, authSources, defaultAuthSources, defaultAuthMode, extraPorts, pollUsage,
+             thinkingDisplay }
 
 structure Task where
   /-- The input type of this task. -/
