@@ -1466,11 +1466,9 @@ private def residentDetailApi (configPath : Option System.FilePath) (name : Stri
     and the feeds' internals, which are the operator's. Not `private`, so `OrchestraTest.ApiClient`
     can pin what is left out. -/
 def residentForClient (j : Json) : Json :=
-  match j.getObj? with
-  | .ok kvs =>
-    Json.mkObj (kvs.fold (init := []) fun acc k v =>
-      if ["inbox", "feeds", "lastEvent"].contains k then acc else acc ++ [(k, v)])
-  | .error _ => j
+  match j with
+  | .obj kvs => .obj ((kvs.erase "inbox").erase "feeds" |>.erase "lastEvent")
+  | j => j
 
 private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) := do
   let some _ ← Interactive.loadResidentSession name | return none
