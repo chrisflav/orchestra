@@ -309,9 +309,10 @@ orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
 orchestra resident unwatch planner releases "v2 plan"
 ```
 
-The client owns what the resident queued through it and, so that the move from the tool loses
-nothing, what it queued earlier with `queue_task`: `queue mine` lists both, and `queue entry` reads
-either.
+The client owns what the resident queued through it and, so that the move from the tool does not
+hide earlier work, what it queued with `queue_task`: `queue mine` lists both, and `queue entry`
+reads either. One gap: a `queue_task` entry the daemon resumes after a restart is no longer stamped
+as the resident's, so the resumed run is not the client's to see.
 
 Which tools a resident is offered is decided when its session starts, while the dashboard reads
 client files on every request: adding, changing or removing the client takes effect for the tools

@@ -2872,7 +2872,7 @@ def clientResidentRoute? (method : Method) (path : String) : Option String := do
   let kind ← apiKind s!"/api/{apiVersion}/" path
   let segs ← kindSegments kind
   match segs, method with
-  -- Its own state: asleep or awake, its turns and spend today, its inbox.
+  -- Its own state: asleep or awake, its turns and spend today -- not its inbox (`residentForClient`).
   | ["residents", name], .get              => some name
   | ["residents", name, "watches"], .get  => some name
   | ["residents", name, "watches"], .post => some name

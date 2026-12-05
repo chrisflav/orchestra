@@ -332,7 +332,7 @@ def aResidentsClientReachesItsWatchesAndNothingElse : Test := do
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/reset")
     none
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/pm")
-    (some "pm") (msg := "its own state: awake or asleep, turns, spend, inbox")
+    (some "pm") (msg := "its own state: awake or asleep, turns, spend (not the inbox)")
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents") none
     (msg := "not the list of every resident")
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/../watches")
