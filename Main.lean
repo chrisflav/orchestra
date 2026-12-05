@@ -1361,6 +1361,28 @@ private def queueWithdrawHandler (p : Parsed) : IO UInt32 := do
     apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" "{}") fun _ =>
       IO.println s!"Cancelled {id}."
 
+private def queueMineHandler (p : Parsed) : IO UInt32 := do
+  let limit := (p.flag? "limit" |>.map (·.as! Nat)).getD 20
+  withClient p fun cfg =>
+    apiCall (Client.get cfg s!"/api/v1/queue?limit={limit}") fun j => do
+      let (rows, total) := Client.items j
+      if rows.isEmpty then IO.println "Nothing queued."
+      else
+        for r in rows do
+          let task := match Client.str r "taskId" with | "" => "" | t => s!"  task {t}"
+          IO.println s!"{entryLine r}{task}"
+        if total > rows.size then IO.println s!"\n{rows.size} of {total}; --limit for more."
+
+private def queueMineCmd : Cmd := `[Cli|
+  mine VIA queueMineHandler; ["0.1.0"]
+  "List the entries this API client queued, newest first -- for a resident's client, also those the resident queued with queue_task -- with their status and task."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    «limit» : Nat; "How many to show (default: 20)"
+]
+
 private def queueSubmitCmd : Cmd := `[Cli|
   submit VIA queueSubmitHandler; ["0.1.0"]
   "Queue a task over the API, as an API client, held to its client file's queue_policy."
@@ -1418,7 +1440,8 @@ private def queueCmd : Cmd := `[Cli|
     queueRetryCmd;
     queueSubmitCmd;
     queueEntryCmd;
-    queueWithdrawCmd
+    queueWithdrawCmd;
+    queueMineCmd
 ]
 
 /-- `orchestra usage` — what every configured authentication source has left.

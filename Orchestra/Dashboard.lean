@@ -873,15 +873,28 @@ private def queueApi (p : Page) : IO Json := do
   let (entries, total) ← Queue.entriesPage p.since p.skip p.size
   return collection p total (entries.map queueEntryJson)
 
+/-- The queue as an API client sees it: its own entries and nobody else's
+    (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
+private def clientQueueApi (c : ApiClient.ApiClient) (p : Page) : IO Json := do
+  let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size
+  return collection p total (entries.map queueEntryJson)
+
 /-- One entry, by its own id or the id of the run it became (as `queue/{id}/cancel` takes it),
     with `continuedBy`: the entry that carries its run on, when a restart resume or a retry of an
     interrupted run has queued one — for a client's entry, one that is the client's too. That is
     how a client that only knows the id it was given follows its work past an interrupted run,
     which ends `unfinished` and is continued under a new id. -/
-private def queueEntryDetailApi (id : String) : IO (Option Json) := do
+private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : String) :
+    IO (Option Json) := do
   let some e ← Queue.findEntry id | return none
   let next ← match e.taskId with
-    | some tid => pure ((← Queue.continuationOf tid e.apiClient).map (·.id))
+    | some tid =>
+      let cont ← Queue.continuationOf tid e.apiClient
+      -- A client is only ever pointed at an entry it may read: a resident's `queue_task` entry has
+      -- no client, and `continuationOf` would then answer any continuation, an operator's too.
+      pure <| match client with
+        | some c => (cont.filter (Queue.isClientEntry c.name c.resident)).map (·.id)
+        | none   => cont.map (·.id)
     | none     => pure none
   return some ((queueEntryJson e).setObjVal! "continuedBy" (optStr next))
 
@@ -1449,6 +1462,14 @@ private def residentDetailApi (configPath : Option System.FilePath) (name : Stri
     |>.setObjVal! "watches" (Json.arr (watches.map ToJson.toJson))
     |>.setObjVal! "feeds" (Json.arr feeds.toArray))
 
+/-- A resident's detail as its own API client reads it: without the inbox, the last event's text
+    and the feeds' internals, which are the operator's. Not `private`, so `OrchestraTest.ApiClient`
+    can pin what is left out. -/
+def residentForClient (j : Json) : Json :=
+  match j with
+  | .obj kvs => .obj ((kvs.erase "inbox").erase "feeds" |>.erase "lastEvent")
+  | j => j
+
 private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) := do
   let some _ ← Interactive.loadResidentSession name | return none
   let (items, total) ← Resident.recent name atMost
@@ -1462,7 +1483,7 @@ private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) :
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
 private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
-    : IO ApiResult := do
+    (client : Option ApiClient.ApiClient) : IO ApiResult := do
   -- Paging is parsed before the read so a malformed parameter costs nothing, and so the same
   -- rejection reaches `/api` and `/sse` alike.
   let paged (f : Page → IO Json) : IO ApiResult := do
@@ -1488,7 +1509,14 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match natParam q "windows" defaultWindowCount maxWindowCount with
     | .error e => return .badRequest e
     | .ok n    => return ← plain (usageApi configPath n)
-  if kind == "queue"     then return ← paged queueApi
+  if kind == "queue"     then
+    match client with
+    | some c =>
+      -- Refused rather than ignored, as everywhere a collection cannot honour a parameter.
+      if let .error e := refuse q "since" "is not supported for an API client's own queue" then
+        return .badRequest e
+      return ← paged (clientQueueApi c)
+    | none   => return ← paged queueApi
   if kind == "interactive" then return ← paged interactiveApi
   if kind == "residents" then return ← unpaged (residentsApi configPath)
   if kind == "concerts"  then return ← paged concertsApi
@@ -1506,7 +1534,7 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
-  if let some r ← detail "queue/"     queueEntryDetailApi then return r
+  if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
   if let some r ← detail "projects/"  projectDetailApi  then return r
   if let some r ← detail "concerts/"  concertDetailApi  then return r
   if let some r ← detail "listeners/" listenerDetailApi then return r
@@ -1546,7 +1574,14 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
         | none   => return .notFound
     let some seg := safeSegment rest | return .notFound
     match ← residentDetailApi configPath seg with
-    | some j => return .ok j
+    | some j =>
+      -- For the resident's own client (the gate lets no other client here), its state without
+      -- what the operator reads it for: the inbox -- other people's messages, still waiting, with
+      -- the trust they were given -- the last event's text, and the feeds' internals. The inbox
+      -- route stays the operator's.
+      match client with
+      | some _ => return .ok (residentForClient j)
+      | none => return .ok j
     | none   => return .notFound
   if kind.startsWith "tasks/" then
     match natParam q "logLimit" defaultLogLimit maxLogLimit with
@@ -1862,12 +1897,15 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     | some upstream =>
       if resolved.readOnly then pure none
       else
-        let appConfig ← loadAppConfig configPath
-        match ← GitHub.resolveFork appConfig upstream with
-        | some f => pure (some f)
-        | none =>
-          return .conflict s!"no task was queued: the GitHub App cannot push to {upstream} and \
-could not fork it"
+        -- Asked of the daemon, which holds the GitHub App's key; this server does not, and
+        -- resolving here failed every time ("could not determine whether the GitHub App can push").
+        match ← askDaemon (Json.mkObj [
+            ("type", Json.str "resolve_fork"), ("upstream", Json.str upstream.toString)]) with
+        | .error why => return .conflict s!"no task was queued: {why}"
+        | .ok reply =>
+          match (reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption) with
+          | some f => pure (some f)
+          | none => return .conflict "no task was queued: the queue daemon named no fork"
   -- One lock for every client rather than one each: what it covers is a local count and a
   -- socket round trip.
   clientQueueLock.lock
@@ -1893,7 +1931,7 @@ private def cancelForClient (id : String) : IO WriteResult := do
 /-- Whether client `c` may act on the entry `id` names: only on one it queued. -/
 private def clientOwns (c : ApiClient.ApiClient) (id : String) : IO Bool := do
   match ← Queue.findEntry id with
-  | some e => return e.apiClient == some c.name
+  | some e => return Queue.isClientEntry c.name c.resident e
   | none   => return false
 
 /-! ### Interactive sessions, the writing half
@@ -2464,9 +2502,9 @@ private def serveStatic (root : System.FilePath) (path : String)
     ordinary runtime condition here, and a 500 carrying the reason beats a dropped
     connection. -/
 private def apiResponse (st : ServeState) (kind : String) (q : Query)
-    : Async (Response Body.Any) := do
+    (client : Option ApiClient.ApiClient) : Async (Response Body.Any) := do
   match ← (try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))) with
   | .ok (.ok j)          => jsonResp j
   | .ok .notFound        => notFoundJsonResp
@@ -2557,13 +2595,13 @@ private def sseKeepAliveTicks : Nat := 4
     A disconnected client surfaces as a throw from `send` once the connection is torn down,
     which ends the generator and closes the stream. -/
 private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String) (q : Query)
-    (lastSent : String) (idleTicks : Nat) : Async Unit := do
+    (client : Option ApiClient.ApiClient) (lastSent : String) (idleTicks : Nat) : Async Unit := do
   -- A builder that throws (taxis unreachable, config momentarily unreadable) skips this tick
   -- rather than closing the stream: the client keeps the last good frame on screen and picks
   -- the next one up when the condition clears. Closing would instead blank the page and set
   -- `EventSource` reconnecting every few seconds for as long as the outage lasts.
   let outcome ← try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))
   match outcome with
   -- The resource is gone or the parameters are wrong; neither improves by waiting, so the
@@ -2571,7 +2609,7 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
   | .ok .notFound | .ok (.badRequest _) => return
   | .error _ =>
     Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q lastSent idleTicks
+    sseLoop st out kind q client lastSent idleTicks
   | .ok (.ok j) =>
     let payload := Json.compress j
     let (frame, idleTicks) :=
@@ -2581,18 +2619,18 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
     if let some f := frame then
       out.send (Chunk.ofByteArray f.toUTF8)
     Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q payload idleTicks
+    sseLoop st out kind q client payload idleTicks
 
 /-- The SSE response for `kind`. `X-Accel-Buffering` tells an nginx in front not to hold
     frames back; the rest is what `EventSource` requires. -/
 private def sseResponse (st : ServeState) (kind : String) (q : Query)
-    : Async (Response Body.Any) := do
+    (client : Option ApiClient.ApiClient) : Async (Response Body.Any) := do
   -- The first payload is produced *before* the status is committed, so a rejected parameter
   -- or a resource that does not exist is a status the client can read. A stream that opens
   -- `200` and closes immediately tells `EventSource` only to reconnect, which turns a typo in
   -- a query string into a silent retry loop.
   match ← (try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))) with
   | .ok .notFound       => notFoundJsonResp
   | .ok (.badRequest e) => errorResp e .badRequest
@@ -2605,7 +2643,7 @@ private def sseResponse (st : ServeState) (kind : String) (q : Query)
       |>.header! "X-Accel-Buffering" "no"
       |>.stream fun out => do
         out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
-        sseLoop st out kind q first 0
+        sseLoop st out kind q client first 0
 
 
 /-! ### The one stream that carries a cursor
@@ -2819,18 +2857,23 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   let segs ← kindSegments kind
   match segs, method with
   | ["queue"], .post => if isSse then none else some none
+  -- Its own entries only (`clientQueueApi`); never streamed, because the stream does not know
+  -- whose queue it is reading and would send the whole of it.
+  | ["queue"], .get => if isSse then none else some none
   | ["queue", id], .get => some (some id)
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
   | _, _ => none
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file
-    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: listing, adding and
-    removing its watches. `none` for any other route. Not streamed: a client polls. Not `private`,
-    so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
+    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: reading its state, and
+    listing, adding and removing its watches. `none` for any other route. Not streamed: a
+    client polls. Not `private`, so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
 def clientResidentRoute? (method : Method) (path : String) : Option String := do
   let kind ← apiKind s!"/api/{apiVersion}/" path
   let segs ← kindSegments kind
   match segs, method with
+  -- Its own state: asleep or awake, its turns and spend today -- not its inbox (`residentForClient`).
+  | ["residents", name], .get              => some name
   | ["residents", name, "watches"], .get  => some name
   | ["residents", name, "watches"], .post => some name
   | ["residents", name, "unwatch"], .post => some name
@@ -2896,6 +2939,11 @@ a resident's client its resident's watches" .forbidden
       | .ownEntry id =>
         unless ← clientOwns c id do return ← notFoundJsonResp
   let principal := principal.getD .operator
+  -- Who a read is for: a client's `queue` is its own entries (`clientQueueApi`), its entries'
+  -- `continuedBy` only ever names its own, and its resident's state leaves out the inbox.
+  let client := match principal with
+    | .client c => some c
+    | .operator => none
 
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
@@ -2929,14 +2977,14 @@ a resident's client its resident's watches" .forbidden
     -- `Last-Event-ID` is a request header, so it is read here where the request is.
     let lastEventId := (reqHeader req "last-event-id").bind (·.trimAscii.toString.toNat?)
     if let some r ← transcriptResponse kind query lastEventId then return r
-    return ← sseResponse st kind query
+    return ← sseResponse st kind query client
 
   if isSite then
     if let some root := st.cfg.siteDir then
       return ← serveStatic root path
 
   let some kind := apiKind s!"/api/{apiVersion}/" path | return ← notFoundJsonResp
-  if method == .get then return ← apiResponse st kind query
+  if method == .get then return ← apiResponse st kind query client
 
   -- Writes. The credential was already required above, so what is left here is the shape of the
   -- request rather than the right to make it.
