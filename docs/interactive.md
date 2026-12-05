@@ -300,12 +300,18 @@ With that file in place the resident is offered neither `queue_task` nor `watch`
 ```sh
 orchestra queue submit --upstream acme/widgets --model opus --tools create_pr --budget 6 \
                        --prompt-file task.md     # held to the client's queue_policy
+orchestra queue mine                             # what it queued, newest first, with status and task
 orchestra queue entry <id>                       # its own entries only
 orchestra queue withdraw <id>
+orchestra resident show planner                  # awake or asleep, turns, spend today, inbox
 orchestra resident watches planner
 orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
 orchestra resident unwatch planner releases "v2 plan"
 ```
+
+The client owns what the resident queued through it and, so that the move from the tool loses
+nothing, what it queued earlier with `queue_task`: `queue mine` lists both, and `queue entry` reads
+either.
 
 Which tools a resident is offered is decided when its session starts, while the dashboard reads
 client files on every request: adding, changing or removing the client takes effect for the tools

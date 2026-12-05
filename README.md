@@ -1815,8 +1815,9 @@ something that only queues work should hold. A client is a file, `<config>/clien
 - `max_active` — how many of the client's entries may be pending or running at once (default
   `10`); past it a request is a `429`.
 - `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
-  The client also reaches that resident's watches (`GET`/`POST /api/v1/residents/{name}/watches`,
-  `POST …/unwatch`), and the resident is offered neither `queue_task` nor its watch tools: it
+  The client also reaches that resident's state (`GET /api/v1/residents/{name}`) and watches
+  (`GET`/`POST /api/v1/residents/{name}/watches`, `POST …/unwatch`), owns the entries the resident
+  queued with `queue_task` as well as its own (`GET /api/v1/queue` lists them), and the resident is offered neither `queue_task` nor its watch tools: it
   queues with `orchestra queue submit` and watches with `orchestra resident watch`, through this
   client — see [a resident on the CLI](docs/interactive.md#a-resident-on-the-cli).
 

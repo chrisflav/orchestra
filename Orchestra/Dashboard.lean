@@ -873,6 +873,12 @@ private def queueApi (p : Page) : IO Json := do
   let (entries, total) ← Queue.entriesPage p.since p.skip p.size
   return collection p total (entries.map queueEntryJson)
 
+/-- The queue as an API client sees it: its own entries and nobody else's
+    (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
+private def clientQueueApi (c : ApiClient.ApiClient) (p : Page) : IO Json := do
+  let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size
+  return collection p total (entries.map queueEntryJson)
+
 /-- One entry, by its own id or the id of the run it became (as `queue/{id}/cancel` takes it),
     with `continuedBy`: the entry that carries its run on, when a restart resume or a retry of an
     interrupted run has queued one — for a client's entry, one that is the client's too. That is
@@ -1462,7 +1468,7 @@ private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) :
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
 private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
-    : IO ApiResult := do
+    (client : Option ApiClient.ApiClient := none) : IO ApiResult := do
   -- Paging is parsed before the read so a malformed parameter costs nothing, and so the same
   -- rejection reaches `/api` and `/sse` alike.
   let paged (f : Page → IO Json) : IO ApiResult := do
@@ -1488,7 +1494,10 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match natParam q "windows" defaultWindowCount maxWindowCount with
     | .error e => return .badRequest e
     | .ok n    => return ← plain (usageApi configPath n)
-  if kind == "queue"     then return ← paged queueApi
+  if kind == "queue"     then
+    match client with
+    | some c => return ← paged (clientQueueApi c)
+    | none   => return ← paged queueApi
   if kind == "interactive" then return ← paged interactiveApi
   if kind == "residents" then return ← unpaged (residentsApi configPath)
   if kind == "concerts"  then return ← paged concertsApi
@@ -1893,7 +1902,7 @@ private def cancelForClient (id : String) : IO WriteResult := do
 /-- Whether client `c` may act on the entry `id` names: only on one it queued. -/
 private def clientOwns (c : ApiClient.ApiClient) (id : String) : IO Bool := do
   match ← Queue.findEntry id with
-  | some e => return e.apiClient == some c.name
+  | some e => return Queue.isClientEntry c.name c.resident e
   | none   => return false
 
 /-! ### Interactive sessions, the writing half
@@ -2464,9 +2473,9 @@ private def serveStatic (root : System.FilePath) (path : String)
     ordinary runtime condition here, and a 500 carrying the reason beats a dropped
     connection. -/
 private def apiResponse (st : ServeState) (kind : String) (q : Query)
-    : Async (Response Body.Any) := do
+    (client : Option ApiClient.ApiClient := none) : Async (Response Body.Any) := do
   match ← (try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))) with
   | .ok (.ok j)          => jsonResp j
   | .ok .notFound        => notFoundJsonResp
@@ -2819,18 +2828,23 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   let segs ← kindSegments kind
   match segs, method with
   | ["queue"], .post => if isSse then none else some none
+  -- Its own entries only (`clientQueueApi`); never streamed, because the stream does not know
+  -- whose queue it is reading and would send the whole of it.
+  | ["queue"], .get => if isSse then none else some none
   | ["queue", id], .get => some (some id)
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
   | _, _ => none
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file
-    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: listing, adding and
-    removing its watches. `none` for any other route. Not streamed: a client polls. Not `private`,
-    so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
+    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: reading its state, and
+    listing, adding and removing its watches. `none` for any other route. Not streamed: a
+    client polls. Not `private`, so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
 def clientResidentRoute? (method : Method) (path : String) : Option String := do
   let kind ← apiKind s!"/api/{apiVersion}/" path
   let segs ← kindSegments kind
   match segs, method with
+  -- Its own state: asleep or awake, its turns and spend today, its inbox.
+  | ["residents", name], .get              => some name
   | ["residents", name, "watches"], .get  => some name
   | ["residents", name, "watches"], .post => some name
   | ["residents", name, "unwatch"], .post => some name
@@ -2936,7 +2950,12 @@ a resident's client its resident's watches" .forbidden
       return ← serveStatic root path
 
   let some kind := apiKind s!"/api/{apiVersion}/" path | return ← notFoundJsonResp
-  if method == .get then return ← apiResponse st kind query
+  if method == .get then
+    -- A client's reads are the gate's few routes; `queue` among them lists only its own entries.
+    let client := match principal with
+      | .client c => some c
+      | .operator => none
+    return ← apiResponse st kind query client
 
   -- Writes. The credential was already required above, so what is left here is the shape of the
   -- request rather than the right to make it.

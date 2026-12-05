@@ -623,6 +623,24 @@ def loadAllEntries : IO (Array QueueEntry) := do
     order_by_desc e.id
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
+/-- Whether entry `e` is API client `client`'s: queued through it, or -- for a client that is a
+    resident's (`ApiClient.resident`) -- queued by that resident with `queue_task`, whose entries
+    are stamped `spawned_by = "resident-<name>@<day>"`. A resident that moves from the tool to its
+    client keeps following the work it queued before. -/
+def isClientEntry (client : String) (resident : Option String) (e : QueueEntry) : Bool :=
+  e.apiClient == some client ||
+    match resident, e.spawnedBy with
+    | some r, some s => s.startsWith s!"resident-{r}@"
+    | _, _ => false
+
+/-- A page of client `client`'s entries (`isClientEntry`), newest first, and how many there are.
+    Filtered here rather than in the query because a resident's entries are matched by a prefix;
+    a client's entries are few next to the whole queue. -/
+def clientEntriesPage (client : String) (resident : Option String) (skip take : Nat) :
+    IO (Array QueueEntry × Nat) := do
+  let mine := (← loadAllEntries).filter (isClientEntry client resident)
+  return ((mine.extract skip (skip + take)), mine.size)
+
 /-- Entries in the order the daemon tries them: priority first (higher wins), then oldest.
 
     Oldest by `created_at`, not by id. Ids are minted from a clock that restarts at boot, so

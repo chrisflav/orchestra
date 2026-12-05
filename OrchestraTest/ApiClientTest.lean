@@ -307,8 +307,10 @@ def aClientReachesItsRoutesAndNothingElse : Test := do
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/api/v1/queue/e1") (some (some "e1"))
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/sse/v1/queue/e1") (some (some "e1"))
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.post "/api/v1/queue/e1/cancel") (some (some "e1"))
-  TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/api/v1/queue") none
-    (msg := "the whole queue holds other clients' prompts")
+  TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/api/v1/queue") (some none)
+    (msg := "its own entries: the listing is filtered to the client (clientQueueApi)")
+  TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/sse/v1/queue") none
+    (msg := "never streamed: the stream would send the whole queue, other clients' prompts too")
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.get "/api/v1/tasks/e1") none
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.put "/api/v1/listeners/x") none
   TestM.assertEqual (Dashboard.clientRoute? Std.Http.Method.post "/api/v1/interactive") none
@@ -329,7 +331,10 @@ def aResidentsClientReachesItsWatchesAndNothingElse : Test := do
     none (msg := "talking to the resident is the operator's")
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.post "/api/v1/residents/pm/reset")
     none
-  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/pm") none
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/pm")
+    (some "pm") (msg := "its own state: awake or asleep, turns, spend, inbox")
+  TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents") none
+    (msg := "not the list of every resident")
   TestM.assertEqual (Dashboard.clientResidentRoute? Std.Http.Method.get "/api/v1/residents/../watches")
     none
 
@@ -419,6 +424,31 @@ def theGateLetsAClientReachOnlyItsOwnResidentsWatches : Test := do
   TestM.assertEqual (Dashboard.clientGate none_ .post "/api/v1/queue") .allow
   TestM.assertEqual (Dashboard.clientGate none_ .get "/api/v1/queue/e1") (.ownEntry "e1")
   TestM.assertEqual (Dashboard.clientGate mine .get "/api/v1/tasks") .forbidden
+  -- Its own resident's state, and nobody else's; and its own queue, never as a stream.
+  TestM.assertEqual (Dashboard.clientGate mine .get "/api/v1/residents/planner") .allow
+  TestM.assertEqual (Dashboard.clientGate other .get "/api/v1/residents/planner") .notFound
+  TestM.assertEqual (Dashboard.clientGate none_ .get "/api/v1/residents/planner") .notFound
+  TestM.assertEqual (Dashboard.clientGate mine .get "/api/v1/residents") .forbidden
+  TestM.assertEqual (Dashboard.clientGate none_ .get "/api/v1/queue") .allow
+  TestM.assertEqual (Dashboard.clientGate none_ .get "/sse/v1/queue") .forbidden
+
+@[test]
+def aResidentsClientOwnsWhatTheResidentQueuedWithItsTool : Test := do
+  let e (client spawned : Option String) : Queue.QueueEntry :=
+    { id := "e", createdAt := "2026-12-05T00:00:00Z", repo := none, prompt := "x",
+      apiClient := client, spawnedBy := spawned }
+  TestM.assert (Queue.isClientEntry "c" none (e (some "c") none)) "queued through the client"
+  TestM.assert (!Queue.isClientEntry "c" none (e (some "d") none)) "another client's"
+  TestM.assert (Queue.isClientEntry "c" (some "planner") (e none (some "resident-planner@2026-12-04")))
+    "the resident's queue_task entries are its client's"
+  TestM.assert (!Queue.isClientEntry "c" (some "planner") (e none (some "resident-plannerx@2026-12-04")))
+    "not a resident whose name merely starts the same"
+  TestM.assert (!Queue.isClientEntry "c" (some "planner") (e none (some "resident-secretary@2026-12-04")))
+    "not another resident's"
+  TestM.assert (!Queue.isClientEntry "c" none (e none (some "resident-planner@2026-12-04")))
+    "a client naming no resident owns no resident's"
+  TestM.assert (!Queue.isClientEntry "c" (some "planner") (e none (some "38999993885930690004")))
+    "nor what a task queued"
 
 @[test]
 def theDaemonReadsAResidentWatch : Test := do
