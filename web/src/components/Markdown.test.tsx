@@ -90,6 +90,16 @@ describe("pathological input", () => {
     expect(capped.match(/<td>/g)?.length).toBe(64);
   });
 
+  it("short rows under a wide head are not padded to it", () => {
+    const text = "|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|\n".repeat(50000);
+    within(200, () => parseBlocks(text));
+    // Fifty thousand rows are a hundred thousand elements, slow for development React even at
+    // one cell each; padded to the head they were 3.2 million and ran the test out of memory.
+    const out = within(2000, () => html(text));
+    expect(out).toContain("<table>");
+    expect(out.match(/<td>/g)?.length ?? 0).toBeLessThanOrEqual(text.length);
+  });
+
   it("renders through the component without throwing", () => {
     const out = renderToStaticMarkup(<Markdown text={"- ".repeat(10000) + "x"} />);
     expect(out).toContain('class="md"');
@@ -164,15 +174,18 @@ describe("blocks", () => {
       expect(out).toContain("<th>a</th><th>b</th>");
       expect(out).toContain("<td>1</td><td>2</td>");
     }
-    // A short row is padded to the head, a long one cut to it.
+    // A short row keeps its cells, a long one is cut to the head.
     expect(html("a | b\n--|--\n1 |\n|1|2|3|")).toContain(
-      "<tr><td>1</td><td></td></tr><tr><td>1</td><td>2</td></tr>",
+      "<tr><td>1</td></tr><tr><td>1</td><td>2</td></tr>",
     );
   });
 
   it("a hard break by backslash hides the backslash", () => {
     expect(html("a\\\nb")).toBe("<p>a<br/>b</p>");
     expect(html("a\\")).toBe("<p>a\\</p>");
+    // An escaped backslash is text, not a break.
+    expect(html("a \\\\\nb")).not.toContain("<br/>");
+    expect(html("a \\\\\\\nb")).toContain("<br/>");
   });
 
   it("a lazy continuation line in a list keeps its two-space break", () => {

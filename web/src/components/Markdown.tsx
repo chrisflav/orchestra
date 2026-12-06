@@ -340,7 +340,10 @@ function paragraph(lines: string[], key: string): ReactNode[] {
     const text = line.trim();
     if (j === lines.length - 1) return inline(text, `${key}-${j}`);
     // A backslash that breaks the line is syntax, not text; on the last line it is only text.
-    const backslash = text.endsWith("\\");
+    // `\\` is an escaped backslash, so only an odd run of them ends in a break.
+    let run = 0;
+    while (text[text.length - 1 - run] === "\\") run++;
+    const backslash = run % 2 === 1;
     const parts = inline(backslash ? text.slice(0, -1) : text, `${key}-${j}`);
     return [...parts, line.endsWith("  ") || backslash ? <br key={`${key}-br${j}`} /> : " "];
   });
@@ -418,8 +421,10 @@ function renderBlocks(blocks: Block[], key: string, depth: number): ReactNode[] 
               <tbody>
                 {b.rows.map((row, r) => (
                   <tr key={r}>
-                    {b.head.map((_, j) => (
-                      <td key={j}>{inline(row[j] ?? "", `${k}-${r}-${j}`)}</td>
+                    {/* Only the cells the row has: padded to the head, `|` rows under a wide
+                        head would be (head width × input) cells. */}
+                    {row.map((c, j) => (
+                      <td key={j}>{inline(c, `${k}-${r}-${j}`)}</td>
                     ))}
                   </tr>
                 ))}
