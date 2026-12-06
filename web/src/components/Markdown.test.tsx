@@ -76,6 +76,20 @@ describe("pathological input", () => {
     within(200, () => html("a" + space + "x\nb"));
   });
 
+  it("a wide head over many short rows is not n² cells", () => {
+    const n = 25000;
+    const text = "|".repeat(n) + "\n-\n" + "|\n".repeat(n);
+    const out = within(200, () => html(text));
+    expect(out).not.toContain("<td>");
+    // A matching rule makes it a table, but one no wider than the column cap.
+    const wide = within(200, () => html("|".repeat(n) + "\n" + "|-".repeat(n - 1) + "|\n" + "|\n".repeat(n)));
+    expect(wide).not.toContain("<td>");
+    const capped = within(500, () =>
+      html("|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|x".repeat(n) + "|\n"),
+    );
+    expect(capped.match(/<td>/g)?.length).toBe(64);
+  });
+
   it("renders through the component without throwing", () => {
     const out = renderToStaticMarkup(<Markdown text={"- ".repeat(10000) + "x"} />);
     expect(out).toContain('class="md"');
@@ -136,6 +150,33 @@ describe("blocks", () => {
     expect(parseBlocks("a | b\n|:--|--:|")[0]).toMatchObject({ kind: "table", head: ["a", "b"] });
     expect(parseBlocks("a | b\n- | x")[0]?.kind).toBe("para");
     expect(parseBlocks("a | b\n||--")[0]?.kind).toBe("para");
+  });
+
+  it("a rule with fewer or more cells than the head is no table", () => {
+    expect(parseBlocks("foo | bar\n---").map((b) => b.kind)).toEqual(["para", "rule"]);
+    expect(parseBlocks("a | b\n|-|-|-|")[0]?.kind).toBe("para");
+    expect(parseBlocks("a | b | c\n--|--")[0]?.kind).toBe("para");
+  });
+
+  it("renders tables with and without outer pipes and alignment colons", () => {
+    for (const text of ["| a | b |\n|:--|--:|\n| 1 | 2 |", "a | b\n:-: | ---\n1 | 2"]) {
+      const out = html(text);
+      expect(out).toContain("<th>a</th><th>b</th>");
+      expect(out).toContain("<td>1</td><td>2</td>");
+    }
+    // A short row is padded to the head, a long one cut to it.
+    expect(html("a | b\n--|--\n1 |\n|1|2|3|")).toContain(
+      "<tr><td>1</td><td></td></tr><tr><td>1</td><td>2</td></tr>",
+    );
+  });
+
+  it("a hard break by backslash hides the backslash", () => {
+    expect(html("a\\\nb")).toBe("<p>a<br/>b</p>");
+    expect(html("a\\")).toBe("<p>a\\</p>");
+  });
+
+  it("a lazy continuation line in a list keeps its two-space break", () => {
+    expect(html("- a\nb  \nc")).toBe("<ul><li>a b<br/>c</li></ul>");
   });
 
   it("nesting within the limit is still nesting", () => {

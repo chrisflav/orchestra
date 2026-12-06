@@ -47,12 +47,23 @@ function headingText(rest: string): string {
   return j < s.length && /\s/.test(s[j - 1] ?? "") ? s.slice(0, j).trimEnd() : s;
 }
 
-/** The line under a table's head: cells of dashes, each optionally colon-aligned. */
-function isTableRule(line: string): boolean {
+/**
+ * The most columns a table may have. Every row is drawn with as many cells as its head, so the
+ * head's width multiplies the row count: unbounded, `"|".repeat(n)` over `n` one-pipe rows is
+ * `n²` cells from `3n` characters. Bounded, a table is at most this many cells per line.
+ */
+const MAX_COLUMNS = 64;
+
+/**
+ * The cells of the line under a table's head — dashes, each optionally colon-aligned — or null
+ * if it is not one.
+ */
+function tableRule(line: string): string[] | null {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
   if (s.endsWith("|")) s = s.slice(0, -1);
-  return s.split("|").every((c) => /^:?-+:?$/.test(c.trim()));
+  const cells = s.split("|");
+  return cells.every((c) => /^:?-+:?$/.test(c.trim())) ? cells : null;
 }
 
 function isBlank(line: string): boolean {
@@ -66,6 +77,18 @@ function tableCells(line: string): string[] {
   return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
 }
 
+/**
+ * The head of the table that `line` starts, with `next` its rule, or null if it starts none. As
+ * in GFM, the rule must have as many cells as the head, so `a | b` over `---` is no table.
+ */
+function tableHead(line: string, next: string | undefined): string[] | null {
+  if (next === undefined || !line.includes("|")) return null;
+  const rule = tableRule(next);
+  if (!rule || rule.length > MAX_COLUMNS) return null;
+  const head = tableCells(line);
+  return head.length === rule.length ? head : null;
+}
+
 /** Does `line` start a block other than a paragraph? Ends a paragraph that runs into it. */
 function startsBlock(line: string, next: string | undefined): boolean {
   return (
@@ -75,7 +98,7 @@ function startsBlock(line: string, next: string | undefined): boolean {
     QUOTE.test(line) ||
     BULLET.test(line) ||
     NUMBERED.test(line) ||
-    (line.includes("|") && next !== undefined && isTableRule(next))
+    tableHead(line, next) !== null
   );
 }
 
@@ -134,11 +157,13 @@ export function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    if (line.includes("|") && next !== undefined && isTableRule(next)) {
-      const head = tableCells(line);
+    const head = tableHead(line, next);
+    if (head) {
       const rows: string[][] = [];
       i += 2;
-      while (i < lines.length && !isBlank(at(i)) && at(i).includes("|")) rows.push(tableCells(at(i++)));
+      // A row is cut to the head's width; the cells it lacks are drawn empty.
+      while (i < lines.length && !isBlank(at(i)) && at(i).includes("|"))
+        rows.push(tableCells(at(i++)).slice(0, head.length));
       blocks.push({ kind: "table", head, rows });
       continue;
     }
@@ -183,7 +208,8 @@ export function parseBlocks(source: string): Block[] {
         // A line at the list's own indent that is not an item: a lazy continuation of the item,
         // unless it starts something else.
         if (startsBlock(cur, i + 1 < lines.length ? at(i + 1) : undefined)) break;
-        item.push(cur.trim());
+        // Only the indent goes: two trailing spaces are still a hard break.
+        item.push(cur.trimStart());
         i++;
       }
       blocks.push({ kind: "list", ordered, start: ordered ? Number(first[2]) : 1, items });
@@ -311,9 +337,12 @@ export function inline(text: string, key = "i"): ReactNode[] {
 /** A paragraph's lines, with a hard break wherever the source ended one with two spaces. */
 function paragraph(lines: string[], key: string): ReactNode[] {
   return lines.flatMap((line, j) => {
-    const parts = inline(line.trim(), `${key}-${j}`);
-    if (j === lines.length - 1) return parts;
-    return [...parts, line.endsWith("  ") || line.endsWith("\\") ? <br key={`${key}-br${j}`} /> : " "];
+    const text = line.trim();
+    if (j === lines.length - 1) return inline(text, `${key}-${j}`);
+    // A backslash that breaks the line is syntax, not text; on the last line it is only text.
+    const backslash = text.endsWith("\\");
+    const parts = inline(backslash ? text.slice(0, -1) : text, `${key}-${j}`);
+    return [...parts, line.endsWith("  ") || backslash ? <br key={`${key}-br${j}`} /> : " "];
   });
 }
 
