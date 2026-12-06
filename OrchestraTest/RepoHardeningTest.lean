@@ -15,7 +15,8 @@ local repositories and with no network or database:
   the payloads and checking that a plain `git` does run them, so the test is not vacuous; and a
   slot's reset (`Repo.resetSlot`) runs none of them either;
 * a clone's own configuration is rewritten from scratch (`Repo.resetLocalConfig`), and a `.git`
-  that is a symlink, a `gitdir:` file or a linked worktree is not a repository orchestra reuses;
+  that is a symlink, a `gitdir:` file or a linked worktree, or that holds a symlink or a FIFO that
+  the daemon's git would write through, is not a repository orchestra reuses;
 * the scripts are taken from the upstream's default branch — not the working tree, not a ref the
   agent moved, not a replacement object, not a tampered object file (`Repo.snapshotScripts`) — and
   validation, the merger's included, runs that copy;
@@ -150,7 +151,7 @@ def aSlotsResetRunsNothingAnAgentPlanted : Test := do
 def theDaemonsGitCarriesThePins : Test := do
   for (k, v) in [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
                  ("protocol.ext.allow", "never"), ("core.askPass", ""),
-                 ("safe.bareRepository", "explicit")] do
+                 ("safe.bareRepository", "explicit"), ("core.logAllRefUpdates", "false")] do
     TestM.assert (Repo.hardeningArgs.contains s!"{k}={v}") s!"-c {k}={v}"
   let env ← Repo.hardeningEnv (some (System.FilePath.mk "/tmp"))
   for name in ["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS",
@@ -204,7 +205,8 @@ def aClonesOwnConfigurationIsRewrittenFromScratch : Test := do
   TestM.assert (cfg.contains "remote.origin.url=https://github.com/acme/widgets.git")
     "origin is the fork"
   TestM.assert (cfg.contains "credential.https://github.com.helper=") "orchestra's helper is back"
-  TestM.assert (cfg.contains "user.name=Agent Smith") "a harmless key is carried over"
+  TestM.assert (cfg.contains "core.repositoryformatversion=") "a harmless key is carried over"
+  TestM.assert (!cfg.contains "Agent Smith") "but not an identity the agent chose"
   TestM.assert gone "config.worktree and info/attributes are removed"
 
 @[test]
@@ -230,6 +232,78 @@ def aGitDirectoryThatPointsElsewhereIsNotReused : Test := do
   TestM.assert (!r.2.2.1) "nor a gitdir: file"
   TestM.assert (!r.2.2.2.1) "nor a linked worktree"
   TestM.assert (!r.2.2.2.2) "nor a .git with a commondir"
+
+/-- What an agent leaves in `.git` for the daemon's git to write through: `FETCH_HEAD`, which a
+    fetch truncates and rewrites, and `logs/HEAD`, which every ref update appends to, both linked
+    to `victim`; with an identity and a branch name that make the appended line shell code. -/
+private def plantWriteThrough (dir victim : System.FilePath) : IO Unit := do
+  discard <| git dir #["config", "user.email", "/dev/null"]
+  discard <| git dir #["checkout", "-q", "-b", "y;echo${IFS}PWNED;#"]
+  Utils.removeTree (dir / ".git" / "FETCH_HEAD")
+  Utils.removeTree (dir / ".git" / "logs" / "HEAD")
+  run dir "ln" #["-s", victim.toString, (dir / ".git" / "FETCH_HEAD").toString]
+  run dir "ln" #["-s", victim.toString, (dir / ".git" / "logs" / "HEAD").toString]
+
+@[test]
+def nothingIsWrittenThroughALinkInGit : Test := do
+  let (plain, isRepo, reset, config, daemon) ← withScratch "git-through" fun root => do
+    let (url, _) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    let original := "# the operator's file\n"
+    -- Control: plain git, in a copy of the same slot, writes through both links.
+    let copy := root / "copy"
+    discard <| git root #["clone", "-q", url, copy.toString]
+    let plainVictim := root / "plain-victim"
+    IO.FS.writeFile plainVictim original
+    plantWriteThrough copy plainVictim
+    discard <| git copy #["fetch", "-q", url, "+refs/heads/*:refs/remotes/upstream/*"]
+    discard <| git copy #["checkout", "-q", "-B", "main", "refs/remotes/upstream/main"]
+    let plain ← IO.FS.readFile plainVictim
+    -- The daemon, against the same planting.
+    let victim := root / "victim"
+    IO.FS.writeFile victim original
+    plantWriteThrough dir victim
+    let isRepo ← Repo.isGitRepo dir
+    let reset ← try Repo.resetSlot dir url; pure true catch _ => pure false
+    let config ← try
+        Repo.resetLocalConfig dir fork { owner := "upstream-org", name := "widgets" }; pure true
+      catch _ => pure false
+    return (plain, isRepo, reset, config, (← IO.FS.readFile victim) == original)
+  TestM.assert (plain != "# the operator's file\n")
+    s!"plain git writes through the planted links (got {plain.quote}), so the check is not vacuous"
+  TestM.assert (!isRepo) "a .git holding a symlink is not a repository orchestra reuses"
+  TestM.assert (!reset) "a slot's reset refuses it"
+  TestM.assert (!config) "and so does the configuration rewrite"
+  TestM.assert daemon "the file the links point at is untouched"
+
+/-- A linked `.git/info` would have the configuration rewrite's removal of `info/attributes`
+    remove the file of that name wherever the link points. -/
+@[test]
+def theConfigRewriteRemovesNothingThroughALink : Test := do
+  let (refused, kept) ← withScratch "git-info-link" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    let elsewhere := root / "elsewhere"
+    IO.FS.createDirAll elsewhere
+    IO.FS.writeFile (elsewhere / "attributes") "keep me\n"
+    Utils.removeTree (dir / ".git" / "info")
+    run dir "ln" #["-s", elsewhere.toString, (dir / ".git" / "info").toString]
+    let refused ← try
+        Repo.resetLocalConfig dir fork { owner := "upstream-org", name := "widgets" }; pure false
+      catch _ => pure true
+    return (refused, ← (elsewhere / "attributes").pathExists)
+  TestM.assert refused "the rewrite refuses a .git holding a link"
+  TestM.assert kept "and the file the link leads to is still there"
+
+@[test]
+def aSpecialFileInGitIsNotReused : Test := do
+  let r ← withScratch "git-fifo" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    Utils.removeTree (dir / ".git" / "FETCH_HEAD")
+    run dir "mkfifo" #[(dir / ".git" / "FETCH_HEAD").toString]
+    Repo.isGitRepo dir
+  TestM.assert (!r) "a FIFO in .git, which would hang the daemon's fetch, is refused"
 
 /-! ## The scripts come from the default branch -/
 
@@ -389,8 +463,15 @@ def whatComesBackFromAPodDropsGitAndRefusesLinksOut : Test := do
         Exec.Kubernetes.unpackFromPod (root / "bad.tar") (root / "incoming2") "test" (dropGit := true)
         pure none
       catch e => pure (some (s!"{e}", ← (root / "incoming2").pathExists))
+    -- The same tree, its members spelt `.git/...` rather than `./.git/...`, as `tar -cf - .git src`
+    -- in the pod makes them.
+    run pod "rm" #["escape"]
+    run pod "tar" #["-cf", (root / "bare-names.tar").toString, ".git", "src"]
+    let dest3 := root / "incoming3"
+    Exec.Kubernetes.unpackFromPod (root / "bare-names.tar") dest3 "test" (dropGit := true)
+    let gitBack := gitBack || (← (dest3 / ".git").pathExists)
     return (gitBack, file, inner, refused)
-  TestM.assert (!gitBack) "the pod's .git does not come back"
+  TestM.assert (!gitBack) "the pod's .git does not come back, however its members are spelt"
   TestM.assertEqual file "def a := 1\n" (msg := "the working tree does")
   TestM.assert (inner == some .symlink) "and so does a link that stays inside it"
   match refused with

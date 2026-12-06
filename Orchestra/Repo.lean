@@ -84,7 +84,11 @@ def hardeningConfig : Array (String × String) := #[
   -- Empty means "do not ask": git skips an askpass program that is set to nothing.
   ("core.askPass", ""),
   ("protocol.ext.allow", "never"),
-  ("safe.bareRepository", "explicit")]
+  ("safe.bareRepository", "explicit"),
+  -- No new reflogs: the daemon's ref updates are not history anyone reads, and a reflog is a file
+  -- in the agent's `.git` the daemon would append to. (It does not stop appends to one that exists;
+  -- `isGitRepo` is what keeps those from going anywhere but the repository.)
+  ("core.logAllRefUpdates", "false")]
 
 /-- `hardeningConfig` as `-c` flags. -/
 def hardeningArgs : Array String :=
@@ -206,22 +210,47 @@ def workDir : IO System.FilePath :=
 private def githubUrl (repo : Repository) : String :=
   s!"https://github.com/{repo}.git"
 
+/-- True when everything under `dir`, at any depth, is a plain file or a directory: no symlink, no
+    FIFO, socket or device. Stops at the first entry that is anything else. -/
+partial def onlyFilesAndDirs (dir : System.FilePath) : IO Bool := do
+  for e in ← dir.readDir do
+    match ← pathKind e.path with
+    | some .file => pure ()
+    | some .dir => unless ← onlyFilesAndDirs e.path do return false
+    | _ => return false
+  return true
+
 /-- Return true if `path` is a git repository orchestra can work in: a real `.git` directory (not
     a symlink, not a `gitdir:` file), with a real `config` file in it, that is not a linked
-    worktree of some other repository (`commondir`). Anything else in a slot was put there by an
-    agent, and the slot is cloned afresh rather than trusted. -/
+    worktree of some other repository (`commondir`), and that holds nothing but plain files and
+    directories (`onlyFilesAndDirs`). Anything else in a slot was put there by an agent, and the
+    slot is cloned afresh rather than trusted.
+
+    The last check is what keeps daemon-side git from writing *through* the repository. Git opens
+    the files it updates by name: `git fetch` truncates and rewrites `FETCH_HEAD`, and every ref
+    update appends a line to `logs/HEAD` and `logs/refs/...` — lines that carry the committer
+    identity and branch names, both the agent's to choose. A link an agent left at one of those
+    names, or at a directory like `objects/pack` or `refs/heads`, would have the daemon's next
+    `resetSlot` overwrite, or append shell code to, whatever file it points at. No pinned option
+    stops that (git appends to a reflog that exists whatever `core.logAllRefUpdates` says), so
+    such a repository is not used at all. A FIFO would hang the daemon's git instead. Git itself
+    never puts a symlink, a FIFO or a device in `.git`. -/
 def isGitRepo (path : System.FilePath) : IO Bool := do
-  return (← pathKind (path / ".git")) == some .dir
-    && (← pathKind (path / ".git" / "config")) == some .file
-    && (← pathKind (path / ".git" / "commondir")).isNone
+  let gitDir := path / ".git"
+  -- One step at a time: a `(← …)` inside `&&` runs whether or not the left side held.
+  unless (← pathKind gitDir) == some .dir do return false
+  unless (← pathKind (gitDir / "config")) == some .file do return false
+  unless (← pathKind (gitDir / "commondir")).isNone do return false
+  onlyFilesAndDirs gitDir
 
 /-- Keys of a repository's own configuration that `resetLocalConfig` carries over. None of them
     names a program, a path git would read or write, or a place to fetch from; everything else in
-    the file can, or could in a future git, and is dropped. -/
+    the file can, or could in a future git, and is dropped. `user.name` and `user.email` go too:
+    they are written into every reflog line, and the daemon's git does not carry an identity an
+    agent chose. -/
 private def keptLocalConfig : Array String := #[
-  "core.repositoryformatversion", "core.filemode", "core.logallrefupdates", "core.ignorecase",
-  "core.precomposeunicode", "core.symlinks", "extensions.objectformat", "extensions.refstorage",
-  "user.name", "user.email"]
+  "core.repositoryformatversion", "core.filemode", "core.ignorecase",
+  "core.precomposeunicode", "core.symlinks", "extensions.objectformat", "extensions.refstorage"]
 
 /-- Rewrite `path`'s own git configuration from scratch: `keptLocalConfig` carried over, `origin`
     the fork and `upstream` the upstream over HTTPS, orchestra's credential helper, and nothing
@@ -243,8 +272,12 @@ private def keptLocalConfig : Array String := #[
     Reading the old file runs nothing: `git config --file` reads one file and follows no includes.
     The new one is written next to it and renamed over it, so a failure half way leaves the old
     one, never a truncated one, and a `config` that is a symlink is replaced, not written through.
-    The caller has checked that `.git` is a real directory (`isGitRepo`). -/
+    A repository that is not one orchestra can work in (`isGitRepo`) — a `.git` that is a link, or
+    that holds one — is refused: the removals below would follow a linked `info` or `objects`. -/
 def resetLocalConfig (path : System.FilePath) (fork upstream : Repository) : IO Unit := do
+  unless ← isGitRepo path do
+    throw (.userError s!"{path} is not a repository orchestra can work in (a `.git` that is not a \
+plain directory, or that holds a symlink or a special file); refusing to touch it")
   let gitDir := path / ".git"
   let cfg := gitDir / "config"
   let fresh := gitDir / "config.orchestra-new"
@@ -271,7 +304,7 @@ def resetLocalConfig (path : System.FilePath) (fork upstream : Repository) : IO 
     `resetLocalConfig` last wrote it. -/
 private def fetchUpstream (path : System.FilePath) (url : String) (token : Option String) :
     IO Unit :=
-  runGit' #["fetch", "--quiet", url, "+refs/heads/*:refs/remotes/upstream/*",
+  runGit' #["fetch", "--quiet", "--no-write-fetch-head", url, "+refs/heads/*:refs/remotes/upstream/*",
             "+refs/tags/*:refs/tags/*"] path token
 
 /--
@@ -393,8 +426,8 @@ structure SlotAssignment where
 
 /-- Serialises first-time creation of the shared cache clone: two tasks starting at once
     on a never-cloned repository would otherwise both run `gh repo clone` into the same
-    directory. Held only around the existence check and the clone itself, so a repository
-    that is already cloned never blocks. -/
+    directory. Held only around the existence check, the configuration rewrite and the clone
+    itself, so a repository that is already cloned blocks for a few local `git config` runs. -/
 private initialize cloneMutex : Std.BaseMutex ← Std.BaseMutex.new
 
 /-- Ensure the shared cache clone for `fork` exists, and return its path.
@@ -407,11 +440,16 @@ private initialize cloneMutex : Std.BaseMutex ← Std.BaseMutex.new
 private def ensureCacheClone (fork upstream : Repository) (token : Option String)
     : IO System.FilePath := do
   let mainPath ← clonePath fork
-  if ← isGitRepo mainPath then return mainPath
   cloneMutex.lock
   try
-    -- Re-check under the lock: another worker may have cloned it while we waited.
-    if ← isGitRepo mainPath then return mainPath
+    -- Re-checked under the lock: another worker may have cloned it while we waited. An existing
+    -- clone is not trusted either: `orchestra interactive` runs an agent in it, and every slot is
+    -- `git clone --local`d from it, so its configuration is rewritten as a slot's is. That is a
+    -- handful of local `git config` runs, and the rename keeps a concurrent clone from it seeing
+    -- half a file.
+    if ← isGitRepo mainPath then
+      resetLocalConfig mainPath fork upstream
+      return mainPath
     ensureCloned fork upstream (interactive := false) (token := token)
   finally
     cloneMutex.unlock
@@ -451,9 +489,14 @@ def upstreamHead (path : System.FilePath) (url : String) (token : Option String 
     files do not.
 
     Every git here is `runGit`'s, so nothing the previous task's agent left in `.git` runs; the
-    caller has already rewritten the configuration (`resetLocalConfig`). -/
+    caller has already rewritten the configuration (`resetLocalConfig`). A `.git` holding a link or
+    a special file is refused here as well (`isGitRepo`): the fetch and the ref updates below would
+    write through it. -/
 def resetSlot (slotPath : System.FilePath) (url : String) (token : Option String := none) :
     IO Unit := do
+  unless ← isGitRepo slotPath do
+    throw (.userError s!"{slotPath} is not a repository orchestra can work in (a `.git` that is \
+not a plain directory, or that holds a symlink or a special file); refusing to reset it")
   -- Discard the previous task's work before switching branches: a leftover untracked file
   -- that also exists on the target branch would otherwise abort the checkout.
   try runGit' #["reset", "--hard"] slotPath catch _ => pure ()
@@ -760,12 +803,12 @@ def snapshotScripts (path : System.FilePath) (url : String) (dest : System.FileP
     (token : Option String := none) : IO (Option String) := do
   let (branch, commit) ← upstreamHead path url token
   unless ← gitOk #["cat-file", "-e", s!"{commit}^\{commit}"] path do
-    try runGit' #["fetch", "--quiet", "--no-tags", url,
+    try runGit' #["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
           s!"+refs/heads/{branch}:refs/remotes/upstream/{branch}"] path token
     catch _ => pure ()
     -- The branch moved on between the two questions: ask for the commit itself.
     unless ← gitOk #["cat-file", "-e", s!"{commit}^\{commit}"] path do
-      runGit' #["fetch", "--quiet", "--no-tags", url, commit] path token
+      runGit' #["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit] path token
   copyScripts path commit dest
 
 /-- Copy the default branch's scripts for task `taskId`, which works in the clone at `repoPath`,
@@ -842,7 +885,7 @@ def isolateCheckout (source dest : System.FilePath) (commit : String) : IO Unit 
   let tmp := "refs/orchestra/isolate"
   runGit' #["--git-dir", source.toString, "update-ref", tmp, commit] source
   try
-    runGit' #["fetch", "--no-tags", "--quiet", source.toString, tmp] dest
+    runGit' #["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", source.toString, tmp] dest
   finally
     try runGit' #["--git-dir", source.toString, "update-ref", "-d", tmp] source catch _ => pure ()
   runGit' #["checkout", "--detach", "--quiet", commit] dest
@@ -875,7 +918,7 @@ def buildCheckoutTree (fork upstream : Repository) (source dest : System.FilePat
   runGit' #["init", "--quiet", s!"--object-format={format}", dest.toString]
   let refspecs := #["+refs/orchestra/fetch/heads/*:refs/remotes/upstream/*"] ++
     (if spec.fetchRef.isSome then #["+refs/orchestra/fetch/ref:refs/orchestra/checkout"] else #[])
-  runGit' (#["fetch", "--no-tags", "--quiet", source.toString] ++ refspecs) dest
+  runGit' (#["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", source.toString] ++ refspecs) dest
   runGit' #["checkout", "--detach", "--quiet", "--force", spec.commit] dest
   try runGit' #["update-ref", "-d", "refs/orchestra/checkout"] dest catch _ => pure ()
   let head ← runGit #["rev-parse", "HEAD"] dest

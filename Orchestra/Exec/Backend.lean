@@ -651,7 +651,12 @@ end Handle
 /-- The variables a repository script run on this machine keeps from the daemon's environment
     (`hostRunScript`): what a build needs to find its tools, its locale and the network. Nothing
     else — the daemon's environment can hold its GitHub token, the agents' tokens and its database
-    URL, and a script runs whatever the tree it builds says. -/
+    URL, and a script runs whatever the tree it builds says.
+
+    This scrubs the environment only. `HOME` is kept, because builds need it, and a script runs
+    unsandboxed as the daemon's user: it can still read `~/.config/gh/hosts.yml` and orchestra's
+    own configuration from disk. What keeps a script from that is that it is the default branch's
+    copy (`RepoConfig`), not the agent's — and, for the tree it builds, #226. -/
 def hostScriptEnvKeep : List String := [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "TMPDIR", "LANG", "LANGUAGE",
   "LC_ALL", "LC_CTYPE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",

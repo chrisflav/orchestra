@@ -1021,13 +1021,21 @@ private def putHomeFileInPod (cfg : Config) (podName home rel mode content : Str
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write ~/{rel} in the pod: {err.trimAscii}")
 
-/-- The `tar` flag that leaves a checkout's own `.git` out of what comes back from a pod: only the
-    top-level one, which is the only one the daemon's git ever reads. -/
+/-- The `tar` flag that leaves a checkout's own `.git` out of what the pod's `tar` sends: only the
+    top-level one, which is the only one the daemon's git ever reads. A request to the pod's `tar`,
+    which is the agent's to replace, so not what keeps `.git` out (`unpackGitExcludeArgs`). -/
 def gitExcludeArgs : Array String := #["--exclude=./.git"]
+
+/-- The `tar` flags that leave a top-level `.git` out when the daemon unpacks an archive from a pod,
+    whichever way its members are spelt: `./.git/...` as `tar -cf - .` makes them, and `.git/...` as
+    `tar -cf - .git` does. Anchored, so a `.git` further down (a nested repository among the build
+    output) still comes back; `--no-anchored` puts the default back for anything after. -/
+def unpackGitExcludeArgs : Array String :=
+  #["--anchored", "--exclude=./.git", "--exclude=.git", "--no-anchored"]
 
 /-- Unpack `archive`, a tree that came out of a pod, into `dest`, which is emptied first, and check
     what came out before anything uses it. With `dropGit`, a top-level `.git` in the archive is left
-    out (`gitExcludeArgs`).
+    out (`unpackGitExcludeArgs`).
 
     Everything in a pod is the agent's, `tar` included, so the archive is not trusted to be what
     `tar -cf` would make. It is unpacked into a fresh directory, never over a tree that is already
@@ -1044,7 +1052,7 @@ def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bo
   try
     let out ← IO.Process.output {
       cmd := "tar"
-      args := #["-C", dest.toString, "--no-same-owner"] ++ (if dropGit then gitExcludeArgs else #[])
+      args := #["-C", dest.toString, "--no-same-owner"] ++ (if dropGit then unpackGitExcludeArgs else #[])
         ++ #["-xf", archive.toString] }
     unless out.exitCode == 0 do
       throw (IO.userError s!"unpacking {what}: {out.stderr.trimAscii}")
@@ -1092,6 +1100,9 @@ still holds what it held before: {e}"
   try IO.FS.removeFile archive catch _ => pure ()
   unless fetched do return ()
   if merge then
+    -- Checked, then extracted over: a link made in between would be followed. Only the daemon
+    -- writes the host's memory directories (no agent runs on this machine with this backend), so
+    -- nothing makes one; were that to change, this would need an unpack that refuses to follow.
     let mut ok := true
     try
       for l in ← Utils.escapingSymlinks (System.FilePath.mk hostPath) do
@@ -1114,6 +1125,9 @@ tar -C {shellEscape hostPath} --no-same-owner -xf -"
   -- still has it, so it is moved across into the new one before the swap. Nothing crosses the
   -- network and nothing is lost. The same for the host's `.git`, which never left.
   --
+  -- Whatever `.git` the archive held is removed before that (`unpackFromPod` already leaves it
+  -- out; this does not depend on it), so the one in the new tree is always the host's or none.
+  --
   -- Unescaped on purpose — these are globs, and `Config.fromJson` has already refused any pattern
   -- with a character that could be anything but one.
   let preserve := String.join ((".git" :: cfg.excludes.toList).map fun pat =>
@@ -1128,6 +1142,7 @@ done\n")
 inc={shellEscape incoming.toString}\n\
 prev={shellEscape previous}\n\
 rm -rf \"$prev\"\n\
+rm -rf \"$inc/.git\"\n\
 if [ -d {shellEscape hostPath} ]; then mv {shellEscape hostPath} \"$prev\"; fi\n\
 {preserve}\
 mv \"$inc\" {shellEscape hostPath}\n\
