@@ -128,7 +128,13 @@ def grantsFor (paths additional : SandboxPaths) (repoPath : System.FilePath) (re
     , from_ := .orchestra }
   -- `/tmp` unless the task has a scratch directory of its own (`tmpDir`): an isolated checkout's,
   -- since `/tmp` is shared with every other task on the machine and with what they leave there.
-  grants := grants.push { path := tmpDir, access := .rw, required := true }
+  -- That scratch directory is orchestra's own, like the checkout: it lives inside the data
+  -- directory (`Repo.checkoutTmpPath`), where `Landrun.usable` refuses every grant the
+  -- environment asks for and lets through only what orchestra grants (`Landrun.reachesGuarded`).
+  -- The shared `/tmp` is the machine's.
+  grants := grants.push
+    { path := tmpDir, access := .rw, required := true
+    , from_ := if tmpDir == "/tmp" then .environment else .orchestra }
   -- The agent backend's declared needs.
   grants := grants ++ ofList .absolute .rox false paths.rox
   grants := grants ++ ofList .absolute .ro  false paths.ro

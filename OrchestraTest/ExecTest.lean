@@ -426,6 +426,65 @@ def canonicalizeResolvesWhatDoesNotExistAgainstWhatDoes : Test := do
   TestM.assertEqual out.1 out.2
     (msg := "the existing prefix is resolved through the symlink and the rest appended")
 
+/-! ## An isolated checkout keeps its scratch directory
+
+An isolated checkout task's agent gets `Repo.checkoutTmpPath` instead of `/tmp`, and that lies
+inside the data directory. The guard must let it through as orchestra's own grant, while still
+refusing everything else that reaches the data or configuration directory: the directories
+themselves, their parents, symlinks to them, and `..` walks into them. -/
+
+@[test]
+def anIsolatedCheckoutKeepsItsTmpDirAndNothingElseReachesOrchestra : Test := do
+  let fork : Repository := { owner := "acme", name := "widgets" }
+  let out ← withScratchData "guard-isolated" fun root => do
+    let data := root / "data"
+    let config := root / "config"
+    let checkout ← Repo.taskCheckoutPath fork "t1"
+    let tmp ← Repo.checkoutTmpPath fork "t1"
+    for d in [checkout, tmp, config / "skills", root / "elsewhere"] do IO.FS.createDirAll d
+    for (target, name) in [(data, "data-link"), (config, "config-link"), (root, "root-link")] do
+      discard <| IO.Process.output { cmd := "ln", args := #["-s", target.toString,
+        (root / name).toString] }
+    let grants := Sandbox.grantsFor AgentDef.claude.sandboxPaths
+      { ro := [root.toString, data.toString, config.toString, (root / "data-link").toString,
+               (root / "config-link").toString, (root / "root-link").toString,
+               (root / "elsewhere" / ".." / "data" / "repos").toString,
+               (root / "elsewhere" / ".." / "config-link" / "skills").toString,
+               (root / "elsewhere").toString] }
+      checkout false #[] #[] (tmpDir := tmp.toString)
+    let spec : RunSpec := { command := "true", workdir := checkout, grants }
+    let spec ← Landrun.usable spec (warn := false)
+    -- The configuration directory cannot be redirected in-process (it follows `$HOME`), so it is
+    -- guarded the way `usable` guards it, by canonical path, next to the data directory.
+    let guarded ← #[data.toString, config.toString].mapM Landrun.canonicalize
+    let canonical ← spec.grants.mapM fun g => return (g, ← Landrun.canonicalize g.path)
+    let (kept, _) := Landrun.withoutGuardedCanonical canonical guarded
+    let leaks ← kept.filterMapM fun g => do
+      let c ← Landrun.canonicalize g.path
+      let reaches := guarded.any fun d =>
+        Landrun.pathWithin d c || (g.from_ != .orchestra && Landrun.pathWithin c d)
+      return if reaches then some g.path else none
+    return (spec.grants, kept.map (·.path), leaks, checkout.toString, tmp.toString,
+            (root / "elsewhere").toString)
+  let (usableGrants, kept, leaks, checkout, tmp, elsewhere) := out
+  TestM.assert (usableGrants.any fun g => g.path == tmp && g.access == .rw && g.from_ == .orchestra)
+    "usable keeps the isolated checkout's tmpDir, as orchestra's own grant"
+  TestM.assert (kept.contains tmp) "and so does the guard on the configuration directory"
+  TestM.assert (kept.contains checkout) "the checkout too"
+  TestM.assert (kept.contains elsewhere) "an unrelated sibling is kept"
+  TestM.assertEqual leaks #[]
+    (msg := "nothing else reaches the data or configuration directory: not a parent, a symlink \
+or a `..` walk")
+  TestM.assertEqual (kept.filter fun p => p != tmp && p != checkout && p != elsewhere &&
+      (p.startsWith "/tmp/orchestra-guard-isolated")) #[]
+    (msg := "every scratch grant other than these three was refused")
+
+@[test]
+def theSharedTmpIsTheEnvironments : Test := do
+  let grants := Sandbox.grantsFor {} {} (System.FilePath.mk "/w") false #[] #[]
+  TestM.assert (grants.any fun g => g.path == "/tmp" && g.from_ == .environment)
+    "plain `/tmp` is the machine's, not something a remote backend carries"
+
 /-! ## No agent listens where orchestra answers -/
 
 @[test]
