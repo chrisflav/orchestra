@@ -666,8 +666,12 @@ private def hexOf (bytes : ByteArray) : String := Id.run do
 
 /-- Object `oid` of type `ty` in `repo`, read whole and checked to hash to `oid`. -/
 private def readVerified (repo : System.FilePath) (oid ty : String) : IO ByteArray := do
-  let bytes ← runGitBytes #["cat-file", ty, oid] repo
-  let h ← runGitBytes #["hash-object", "-t", ty, "--literally", "--stdin"] repo bytes
+  -- Named, not discovered: `repo` may be a bare repository (`prepareCheckoutSource`'s), which
+  -- `safe.bareRepository=explicit` only lets git use when it is told to.
+  let gitDir := if (← Utils.pathKind (repo / ".git")) == some .dir then repo / ".git" else repo
+  let g := #["--git-dir", gitDir.toString]
+  let bytes ← runGitBytes (g ++ #["cat-file", ty, oid]) repo
+  let h ← runGitBytes (g ++ #["hash-object", "-t", ty, "--literally", "--stdin"]) repo bytes
   let h := (String.fromUTF8? h).getD "" |>.trimAscii.toString
   unless h == oid do
     throw (.userError s!"object {oid} in {repo} does not hash to its name (got {h}); refusing to \
@@ -793,7 +797,7 @@ def prepareCheckoutSource (url : String) (spec : CheckoutSpec) (source config : 
   let sha := spec.commit
   freshDir source
   runGit' #["init", "--quiet", "--bare", source.toString]
-  let symref ← try runGit #["ls-remote", "--symref", url, "HEAD"] source token
+  let symref ← try runGit #["--git-dir", source.toString, "ls-remote", "--symref", url, "HEAD"] source token
     catch e => throw (.userError s!"checkout: could not reach the upstream: {e}")
   let some defaultBranch := (symref.splitOn "\n").findSome? fun line =>
       if line.startsWith "ref: refs/heads/" then
@@ -804,20 +808,20 @@ def prepareCheckoutSource (url : String) (spec : CheckoutSpec) (source config : 
   let refspecs := #[s!"+refs/heads/*:{heads}/*"] ++
     (spec.fetchRef.map (fun r => #[s!"+{r}:refs/orchestra/fetch/ref"])).getD #[]
   let source' := spec.fetchRef.getD "the upstream's branches"
-  try runGit' (#["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url] ++ refspecs) source token
+  try runGit' (#["--git-dir", source.toString, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url] ++ refspecs) source token
   catch e => throw (.userError s!"checkout: could not fetch {source'} to find commit {sha}: {e}")
-  let present ← gitOk #["cat-file", "-e", s!"{sha}^\{commit}"] source
+  let present ← gitOk #["--git-dir", source.toString, "cat-file", "-e", s!"{sha}^\{commit}"] source
   let reachable ← if !present then pure false else match spec.fetchRef with
-    | some _ => gitOk #["merge-base", "--is-ancestor", sha, "refs/orchestra/fetch/ref"] source
+    | some _ => gitOk #["--git-dir", source.toString, "merge-base", "--is-ancestor", sha, "refs/orchestra/fetch/ref"] source
     | none => do
-      let refs ← runGit #["for-each-ref", "--format=%(refname)", s!"--contains={sha}",
+      let refs ← runGit #["--git-dir", source.toString, "for-each-ref", "--format=%(refname)", s!"--contains={sha}",
         s!"{heads}/"] source
       pure !refs.isEmpty
   unless reachable do
     throw (.userError s!"checkout: commit {sha} is not reachable from {source'} on the upstream; \
 the task asked to run on it and will not run on anything else")
   -- The upstream's own configuration, never the commit's: the same copy every task gets.
-  let tip ← runGit #["rev-parse", "--verify", s!"{heads}/{defaultBranch}^\{commit}"] source
+  let tip ← runGit #["--git-dir", source.toString, "rev-parse", "--verify", s!"{heads}/{defaultBranch}^\{commit}"] source
   discard <| copyScripts source tip config
   IO.println s!"  Verified {sha} against {source'}; configuration from {defaultBranch}"
 
@@ -833,14 +837,14 @@ the task asked to run on it and will not run on anything else")
     add a parent it does not have. -/
 def isolateCheckout (source dest : System.FilePath) (commit : String) : IO Unit := do
   freshDir dest
-  let format ← try runGit #["rev-parse", "--show-object-format"] source catch _ => pure "sha1"
+  let format ← try runGit #["--git-dir", source.toString, "rev-parse", "--show-object-format"] source catch _ => pure "sha1"
   runGit' #["init", "--quiet", s!"--object-format={format}", dest.toString]
   let tmp := "refs/orchestra/isolate"
-  runGit' #["update-ref", tmp, commit] source
+  runGit' #["--git-dir", source.toString, "update-ref", tmp, commit] source
   try
     runGit' #["fetch", "--no-tags", "--quiet", source.toString, tmp] dest
   finally
-    try runGit' #["update-ref", "-d", tmp] source catch _ => pure ()
+    try runGit' #["--git-dir", source.toString, "update-ref", "-d", tmp] source catch _ => pure ()
   runGit' #["checkout", "--detach", "--quiet", commit] dest
   let refs ← runGit #["for-each-ref", "--format=%(refname)"] dest
   for ref in refs.splitOn "\n" do
@@ -867,7 +871,7 @@ def buildCheckoutTree (fork upstream : Repository) (source dest : System.FilePat
     isolateCheckout source dest spec.commit
     return
   freshDir dest
-  let format ← try runGit #["rev-parse", "--show-object-format"] source catch _ => pure "sha1"
+  let format ← try runGit #["--git-dir", source.toString, "rev-parse", "--show-object-format"] source catch _ => pure "sha1"
   runGit' #["init", "--quiet", s!"--object-format={format}", dest.toString]
   let refspecs := #["+refs/orchestra/fetch/heads/*:refs/remotes/upstream/*"] ++
     (if spec.fetchRef.isSome then #["+refs/orchestra/fetch/ref:refs/orchestra/checkout"] else #[])
