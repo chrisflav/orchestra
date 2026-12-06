@@ -1299,7 +1299,36 @@ The failing script's output is available to the retry prompt as `{{validation_ou
 
 The hooks run wherever the agent runs: on this machine under the default landrun backend, and
 inside the task's pod under the `kubernetes` one — `validation.sh` decides whether the agent is
-finished, so it has to see the tree the agent worked on and the toolchain that builds it.
+finished, so it has to see the tree the agent worked on and the toolchain that builds it. Run on
+this machine, a script gets a scrubbed environment: `PATH`, `HOME`, the locale, the proxy and CA
+variables, and nothing else of the daemon's.
+
+**They come from the default branch.** The checkout is the agent's to write, `.orchestra/`
+included, so the scripts and `config.json` are never read from it. Before any agent runs, orchestra
+asks the upstream for its default branch's tip, copies the script directory out of that commit into
+a directory only the daemon writes (`<data>/repos/<owner>/<name>-tasks/<task>.config`), checking
+that every object it reads hashes to its name, and runs every hook from that copy, with the
+checkout as the working directory. That holds for every task: a slot, a per-task checkout, a task
+checked out at a pull request's head, and the merger, which validates a pull request with the
+default branch's `validation.sh` rather than the pull request's own. To change what a hook does,
+merge the change to the default branch. A task with no repository has no hooks. Whether `init.sh`
+has run for a tree is recorded beside it, not in it. A script finds the checkout as its working
+directory; `$(dirname "$0")` is the copy, so it reaches the script's siblings in `.orchestra/` but
+not the rest of the repository.
+
+**Git in an agent's tree.** The daemon runs `git` again in every clone an agent has had. Each of
+those runs (`Repo.runGit`) pins `core.hooksPath=/dev/null`, `core.fsmonitor=false`, an empty
+`core.askPass`, `protocol.ext.allow=never` and `safe.bareRepository=explicit`, sets
+`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_REPLACE_OBJECTS` and a
+`GIT_CEILING_DIRECTORIES` that stops it walking up out of the clone, and passes the pins on to the
+git `gh` runs (the merger's `gh pr checkout` included) through `GIT_CONFIG_COUNT`. Before reusing a
+clone, orchestra rewrites its `.git/config` from scratch: a few harmless keys are kept, then its own
+remotes and credential helper are written back, so no filter or diff driver, include, `core.worktree`
+or `insteadOf` survives. `config.worktree`, `info/attributes` and `objects/info/alternates` are
+removed, fetches name the upstream's URL rather than a remote, the default branch is the one the
+upstream names rather than the one the clone's refs say, and a `.git` that is a symlink, a
+`gitdir:` file or a linked worktree is not reused at all. Under the `kubernetes` backend the pod's
+`.git` never comes back to this machine (see there).
 
 `execution.image` is how a repository says what it needs installed, for a backend that runs tasks
 in an image; the landrun backend ignores it, since what is installed on the daemon's machine is

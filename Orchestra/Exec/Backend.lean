@@ -195,7 +195,8 @@ deriving Repr, BEq, Inhabited
     whether the agent's work is finished, and a validation run on a different machine from the one
     the work happened on is answering a different question. -/
 structure ScriptSpec where
-  /-- The script, as a path in the checkout. -/
+  /-- The script: the daemon's copy of the default branch's (`RepoConfig`), never the checkout's. A
+      backend running it elsewhere has been granted the copy and maps the path there. -/
   path : String
   /-- Where to run it: the checkout. -/
   workdir : System.FilePath
@@ -647,23 +648,42 @@ def ofInheritChild
 
 end Handle
 
-/-- Run a repository script on this machine, as `bash <script>` in the checkout.
+/-- The variables a repository script run on this machine keeps from the daemon's environment
+    (`hostRunScript`): what a build needs to find its tools, its locale and the network. Nothing
+    else — the daemon's environment can hold its GitHub token, the agents' tokens and its database
+    URL, and a script runs whatever the tree it builds says. -/
+def hostScriptEnvKeep : List String := [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "TMPDIR", "LANG", "LANGUAGE",
+  "LC_ALL", "LC_CTYPE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
+  "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"]
 
-    Shared by the two backends that run the agent here, and unchanged from what the task runner
-    did itself before sessions existed: the hooks inherit the daemon's streams, and
-    `validation.sh` has its output captured for the retry prompt. -/
+/-- `env` arguments starting a program with only `hostScriptEnvKeep` of this process's
+    environment. -/
+def hostScriptEnvArgs : IO (Array String) := do
+  let mut out := #["-i"]
+  for k in hostScriptEnvKeep do
+    if let some v ← IO.getEnv k then out := out.push s!"{k}={v}"
+  return out
+
+/-- Run a repository script on this machine, as `bash <script>` in the checkout, with a scrubbed
+    environment (`hostScriptEnvKeep`).
+
+    Shared by the two backends that run the agent here: the hooks inherit the daemon's streams,
+    and `validation.sh` has its output captured for the retry prompt. The script is the daemon's
+    copy of the default branch's (`RepoConfig`), never the checkout's. -/
 def hostRunScript (spec : ScriptSpec) : IO ScriptResult := do
+  let envArgs ← hostScriptEnvArgs
   match spec.stdio with
   | .inherit =>
     let child ← IO.Process.spawn {
-      cmd := "bash", args := #[spec.path], cwd := spec.workdir
+      cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
       stdout := .inherit, stderr := .inherit }
     return { exitCode := ← child.wait }
   -- `.stream` never reaches here — a repository's script is run, not conversed with — and is
   -- captured like any other output rather than being a case nobody can hit.
   | .piped | .stream =>
     let child ← IO.Process.spawn {
-      cmd := "bash", args := #[spec.path], cwd := spec.workdir
+      cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
       stdout := .piped, stderr := .piped }
     -- Both pipes drained at once: a build writing more than a pipe buffer to stderr would
     -- otherwise block there while stdout is read to the end, and never finish.

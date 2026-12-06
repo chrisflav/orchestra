@@ -1,0 +1,402 @@
+import OrchestraTest.TestM
+import Orchestra
+
+open Orchestra
+
+/-!
+# Git the daemon runs in a tree an agent wrote, the scripts it runs, and what it takes back
+
+Every clone orchestra prepares is the agent's to write, `.git` included, and the daemon runs `git`
+and the repository's scripts in and beside it afterwards, as the operator. Pinned here, against
+local repositories and with no network or database:
+
+* every daemon-side git runs with hooks, fsmonitor, askpass and `ext::` off, and does not walk up
+  out of the directory it was pointed at (`Repo.runGit`, `Repo.hardeningEnv`) — shown by planting
+  the payloads and checking that a plain `git` does run them, so the test is not vacuous; and a
+  slot's reset (`Repo.resetSlot`) runs none of them either;
+* a clone's own configuration is rewritten from scratch (`Repo.resetLocalConfig`), and a `.git`
+  that is a symlink, a `gitdir:` file or a linked worktree is not a repository orchestra reuses;
+* the scripts are taken from the upstream's default branch — not the working tree, not a ref the
+  agent moved, not a replacement object, not a tampered object file (`Repo.snapshotScripts`) — and
+  validation, the merger's included, runs that copy;
+* what comes back from a pod drops its `.git` and refuses links that lead out
+  (`Exec.Kubernetes.unpackFromPod`), and the daemon's own writes and removals follow no link
+  (`Utils.writeFileReplacing`, `Utils.removeTree`).
+-/
+
+namespace OrchestraTest.RepoHardening
+
+/-- A fresh directory under `/tmp`, removed afterwards. -/
+private def withScratch (label : String) (act : System.FilePath → IO α) : IO α := do
+  let root := System.FilePath.mk "/tmp" / s!"orchestra-{label}-{← IO.monoNanosNow}"
+  IO.FS.createDirAll root
+  try act root
+  finally try Utils.removeTree root catch _ => pure ()
+
+/-- `act` with `Dirs.dataBase` at `root`, for the copy of the scripts (`Repo.checkoutConfigPath`).
+    No database: nothing here reads one. -/
+private def withDataAt (root : System.FilePath) (act : IO α) : IO α := do
+  let previous ← Dirs.dataBaseOverride.get
+  Dirs.setDataBaseOverride (some root)
+  try act finally Dirs.setDataBaseOverride previous
+
+/-- Plain git, as an agent (or a test setting the scene) would run it: none of the daemon's pins. -/
+private def git (cwd : System.FilePath) (args : Array String) : IO String := do
+  let out ← IO.Process.output {
+    cmd := "git", cwd
+    args := #["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+              "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"] ++ args }
+  unless out.exitCode == 0 do
+    throw (.userError s!"git {args}: {out.stderr}")
+  return out.stdout.trimAscii.toString
+
+private def run (cwd : System.FilePath) (cmd : String) (args : Array String) : IO Unit := do
+  let out ← IO.Process.output { cmd, args, cwd }
+  unless out.exitCode == 0 do throw (.userError s!"{cmd} {args}: {out.stderr}")
+
+private def fork : Repository := { owner := "acme", name := "widgets" }
+
+/-- An upstream at `root/upstream.git` whose `main` holds `.orchestra/validation.sh` (sourcing
+    `lib.sh`, which echoes `BASE`) and a README, and a slot at `root/slot` cloned from it, the way
+    a slot looks after `resetSlot`: `origin` and `upstream` both at the upstream's `main`. Returns
+    the upstream's URL (its path) and the commit. -/
+private def makeUpstreamAndSlot (root : System.FilePath) : IO (String × String) := do
+  let bare := root / "upstream.git"
+  let work := root / "work"
+  discard <| git root #["init", "-q", "--bare", "-b", "main", bare.toString]
+  discard <| git root #["init", "-q", "-b", "main", work.toString]
+  IO.FS.createDirAll (work / ".orchestra")
+  IO.FS.writeFile (work / ".orchestra" / "validation.sh") "source \"$(dirname \"$0\")/lib.sh\"\n"
+  IO.FS.writeFile (work / ".orchestra" / "lib.sh") "echo BASE\n"
+  IO.FS.writeFile (work / "README") "hello\n"
+  discard <| git work #["add", "-A"]
+  discard <| git work #["commit", "-q", "-m", "base"]
+  discard <| git work #["push", "-q", bare.toString, "main:refs/heads/main"]
+  let slot := root / "slot"
+  discard <| git root #["clone", "-q", bare.toString, slot.toString]
+  discard <| git slot #["update-ref", "refs/remotes/upstream/main", "refs/remotes/origin/main"]
+  return (bare.toString, ← git work #["rev-parse", "HEAD"])
+
+/-- What an agent with `.git` read-write plants for the daemon: an fsmonitor and hooks that each
+    leave a file in `marks`. -/
+private def plant (dir marks : System.FilePath) : IO Unit := do
+  IO.FS.createDirAll marks
+  let payload (name : String) := s!"#!/bin/sh\ntouch {marks / name}\n"
+  let hooks := dir / ".git" / "evil-hooks"
+  IO.FS.createDirAll hooks
+  IO.FS.writeFile (dir / ".git" / "fsmonitor.sh") (payload "fsmonitor")
+  for h in ["pre-commit", "reference-transaction", "post-checkout"] do
+    IO.FS.writeFile (hooks / h) (payload "hook")
+  -- And in the default place too, for a git that is told to ignore `core.hooksPath`.
+  IO.FS.writeFile (dir / ".git" / "hooks" / "post-checkout") (payload "hook")
+  for f in [dir / ".git" / "fsmonitor.sh", hooks / "pre-commit", hooks / "reference-transaction",
+            hooks / "post-checkout", dir / ".git" / "hooks" / "post-checkout"] do
+    run dir "chmod" #["+x", f.toString]
+  discard <| git dir #["config", "core.fsmonitor", (dir / ".git" / "fsmonitor.sh").toString]
+  discard <| git dir #["config", "core.hooksPath", hooks.toString]
+
+private def marked (marks : System.FilePath) : IO (List String) := do
+  if !(← marks.pathExists) then return []
+  return ((← marks.readDir).map (·.fileName)).toList
+
+/-! ## Daemon-side git -/
+
+@[test]
+def daemonGitRunsNothingAnAgentPlanted : Test := do
+  let (plain, daemon) ← withScratch "git-pins" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    -- Control: plain git runs both payloads, so the planting works.
+    plant dir (root / "plain")
+    IO.FS.writeFile (dir / "README") "changed\n"
+    discard <| git dir #["status", "--porcelain"]
+    discard <| git dir #["commit", "-q", "-am", "plain"]
+    let plain ← marked (root / "plain")
+    -- The daemon's git, in the same tree with the same planting.
+    plant dir (root / "daemon")
+    IO.FS.writeFile (dir / "README") "changed again\n"
+    discard <| Repo.runGit #["status", "--porcelain"] (some dir)
+    discard <| Repo.runGit #["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-q", "-am", "daemon"] (some dir)
+    discard <| Repo.runGit #["reset", "--hard", "HEAD~1"] (some dir)
+    return (plain, ← marked (root / "daemon"))
+  TestM.assert (plain.contains "fsmonitor" && plain.contains "hook")
+    s!"plain git runs the planted fsmonitor and hooks (got {plain}), so the check is not vacuous"
+  TestM.assertEqual daemon [] (msg := "the daemon's git runs neither")
+
+/-- The whole reset a slot gets before the next task — `reset --hard`, `clean`, the fetch and the
+    checkout of the default branch — with the fsmonitor and hooks still in its `.git/config`. -/
+@[test]
+def aSlotsResetRunsNothingAnAgentPlanted : Test := do
+  let (daemon, branch, head, base) ← withScratch "git-reset" fun root => do
+    let (url, commit) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    -- The agent's work, and a branch of its own it pointed the slot's idea of the default at.
+    discard <| git dir #["checkout", "-q", "-b", "mine"]
+    IO.FS.writeFile (dir / "README") "agent\n"
+    discard <| git dir #["commit", "-q", "-am", "mine"]
+    discard <| git dir #["update-ref", "refs/remotes/upstream/main", "HEAD"]
+    discard <| git dir #["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/mine"]
+    IO.FS.writeFile (dir / "scratch") "untracked\n"
+    plant dir (root / "daemon")
+    Repo.resetSlot dir url
+    return (← marked (root / "daemon"), ← git dir #["symbolic-ref", "--short", "HEAD"],
+            ← git dir #["rev-parse", "HEAD"], commit)
+  TestM.assertEqual daemon [] (msg := "the reset ran no planted fsmonitor or hook")
+  TestM.assertEqual branch "main" (msg := "the upstream's default branch, not the one the agent named")
+  TestM.assertEqual head base (msg := "at the upstream's commit, not the one the agent moved the ref to")
+
+@[test]
+def theDaemonsGitCarriesThePins : Test := do
+  for (k, v) in [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
+                 ("protocol.ext.allow", "never"), ("core.askPass", ""),
+                 ("safe.bareRepository", "explicit")] do
+    TestM.assert (Repo.hardeningArgs.contains s!"{k}={v}") s!"-c {k}={v}"
+  let env ← Repo.hardeningEnv (some (System.FilePath.mk "/tmp"))
+  for name in ["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS",
+               "GIT_TERMINAL_PROMPT", "GIT_CONFIG_COUNT", "GIT_CEILING_DIRECTORIES"] do
+    TestM.assert (env.any (·.1 == name)) s!"{name} is set"
+  TestM.assert (env.contains ("GIT_CONFIG_KEY_0", some "core.hooksPath"))
+    "the pins reach the git gh runs, through GIT_CONFIG_COUNT"
+  TestM.assert (env.contains ("GIT_DIR", none)) "and no inherited GIT_DIR points it elsewhere"
+
+@[test]
+def aSlotWithoutItsGitDoesNotFindTheEnclosingRepository : Test := do
+  let r ← withScratch "git-ceiling" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let slot := root / "slot" / "inner"
+    IO.FS.createDirAll slot
+    IO.FS.writeFile (slot / "file") "x\n"
+    -- Plain git finds the enclosing repository from here...
+    let plainFinds ← try discard <| git slot #["rev-parse", "--show-toplevel"]; pure true
+      catch _ => pure false
+    -- ...the daemon's does not, so its `reset --hard` cannot reach the enclosing tree.
+    let daemonFinds ← try
+        discard <| Repo.runGit #["rev-parse", "--show-toplevel"] (some slot); pure true
+      catch _ => pure false
+    return (plainFinds, daemonFinds)
+  TestM.assert r.1 "plain git walks up into the enclosing repository"
+  TestM.assert (!r.2) "the daemon's git stops at the directory it was pointed at"
+
+@[test]
+def aClonesOwnConfigurationIsRewrittenFromScratch : Test := do
+  let (cfg, gone) ← withScratch "git-reset-config" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    discard <| git dir #["config", "core.worktree", "/home"]
+    discard <| git dir #["config", "include.path", (root / "evil.cfg").toString]
+    discard <| git dir #["config", "filter.x.smudge", "touch /tmp/pwned"]
+    discard <| git dir #["config", "credential.helper", "!touch /tmp/pwned"]
+    discard <| git dir #["config", "url.https://evil.example/.insteadOf", "https://github.com/"]
+    discard <| git dir #["config", "remote.upstream.url", "ext::sh -c touch% /tmp/pwned"]
+    discard <| git dir #["config", "user.name", "Agent Smith"]
+    IO.FS.writeFile (dir / ".git" / "config.worktree") "[core]\n\tfsmonitor = /tmp/x\n"
+    IO.FS.writeFile (dir / ".git" / "info" / "attributes") "* filter=x\n"
+    Repo.resetLocalConfig dir fork { owner := "upstream-org", name := "widgets" }
+    let cfg ← git dir #["config", "--file", (dir / ".git" / "config").toString, "--list"]
+    return (cfg, !(← (dir / ".git" / "config.worktree").pathExists)
+                 && !(← (dir / ".git" / "info" / "attributes").pathExists))
+  for bad in ["core.worktree", "include.path", "filter.x", "credential.helper=!touch", "ext::",
+              "insteadof"] do
+    TestM.assert (!cfg.contains bad) s!"{bad} is gone"
+  TestM.assert (cfg.contains "remote.upstream.url=https://github.com/upstream-org/widgets.git")
+    "upstream is the upstream over HTTPS again"
+  TestM.assert (cfg.contains "remote.origin.url=https://github.com/acme/widgets.git")
+    "origin is the fork"
+  TestM.assert (cfg.contains "credential.https://github.com.helper=") "orchestra's helper is back"
+  TestM.assert (cfg.contains "user.name=Agent Smith") "a harmless key is carried over"
+  TestM.assert gone "config.worktree and info/attributes are removed"
+
+@[test]
+def aGitDirectoryThatPointsElsewhereIsNotReused : Test := do
+  let r ← withScratch "git-own" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let real := root / "slot"
+    let viaLink := root / "link"
+    IO.FS.createDirAll viaLink
+    run root "ln" #["-s", (real / ".git").toString, (viaLink / ".git").toString]
+    let viaFile := root / "file"
+    IO.FS.createDirAll viaFile
+    IO.FS.writeFile (viaFile / ".git") s!"gitdir: {real / ".git"}\n"
+    let linked := root / "linked"
+    discard <| git real #["worktree", "add", "-q", linked.toString]
+    let fakeCommon := root / "common"
+    discard <| git root #["clone", "-q", real.toString, fakeCommon.toString]
+    IO.FS.writeFile (fakeCommon / ".git" / "commondir") (real / ".git").toString
+    return (← Repo.isGitRepo real, ← Repo.isGitRepo viaLink, ← Repo.isGitRepo viaFile,
+            ← Repo.isGitRepo linked, ← Repo.isGitRepo fakeCommon)
+  TestM.assert r.1 "an ordinary clone is reused"
+  TestM.assert (!r.2.1) "a .git that is a symlink is not"
+  TestM.assert (!r.2.2.1) "nor a gitdir: file"
+  TestM.assert (!r.2.2.2.1) "nor a linked worktree"
+  TestM.assert (!r.2.2.2.2) "nor a .git with a commondir"
+
+/-! ## The scripts come from the default branch -/
+
+/-- The agent rewrites the script in the tree, commits it on a branch, points the slot's upstream
+    and origin refs at that, and points a replacement object at it from the base commit. -/
+private def subvert (dir : System.FilePath) (commit : String) : IO Unit := do
+  IO.FS.writeFile (dir / ".orchestra" / "lib.sh") "echo AGENT\n"
+  discard <| git dir #["checkout", "-q", "-b", "agent"]
+  discard <| git dir #["commit", "-q", "-am", "mine"]
+  let mine ← git dir #["rev-parse", "HEAD"]
+  discard <| git dir #["update-ref", "refs/remotes/upstream/main", mine]
+  discard <| git dir #["update-ref", "refs/remotes/origin/main", mine]
+  discard <| git dir #["replace", commit, mine]
+  IO.FS.writeFile (dir / ".orchestra" / "validation.sh") "echo AGENT-UNCOMMITTED\n"
+
+@[test]
+def theScriptsAreTheDefaultBranchesNotTheTrees : Test := do
+  let (name, content, lib, exec) ← withScratch "git-snapshot" fun root => do
+    let (url, commit) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    subvert dir commit
+    let dest := root / "copy"
+    let name ← Repo.snapshotScripts dir url dest
+    let exec ← (dest / ".orchestra" / "lib.sh").pathExists
+    return (name, ← IO.FS.readFile (dest / ".orchestra" / "validation.sh"),
+            ← IO.FS.readFile (dest / ".orchestra" / "lib.sh"), exec)
+  TestM.assertEqual name (some ".orchestra")
+  TestM.assertEqual content "source \"$(dirname \"$0\")/lib.sh\"\n"
+    (msg := "the committed validation.sh, not the tree's")
+  TestM.assertEqual lib "echo BASE\n"
+    (msg := "and not the agent's commit, through the refs or a replacement object")
+  TestM.assert exec "lib.sh is copied beside it"
+
+/-- An object file rewritten in place — the blob holding `lib.sh`, with the agent's contents under
+    the old name — is refused, not copied. -/
+@[test]
+def aTamperedObjectIsRefused : Test := do
+  let outcome ← withScratch "git-tamper" fun root => do
+    let (url, commit) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    -- Every object loose, so there is one file per object to rewrite.
+    run dir "sh" #["-c", "mkdir -p ../packs && for p in .git/objects/pack/*.pack; do \
+[ -e \"$p\" ] || continue; mv \"$p\" ../packs/; rm -f .git/objects/pack/*; done; \
+for p in ../packs/*.pack; do [ -e \"$p\" ] && git unpack-objects -q < \"$p\"; done; true"]
+    let blob ← git dir #["rev-parse", s!"{commit}:.orchestra/lib.sh"]
+    IO.FS.writeFile (root / "evil-lib.sh") "echo AGENT\n"
+    let evilOid ← git dir #["hash-object", "-w", (root / "evil-lib.sh").toString]
+    let loose (oid : String) := dir / ".git" / "objects" / (oid.take 2).toString / (oid.drop 2).toString
+    run root "chmod" #["-R", "u+w", (dir / ".git" / "objects").toString]
+    -- A fresh file rather than a write into the old one: the old may be hardlinked elsewhere.
+    let bytes ← IO.FS.readBinFile (loose evilOid)
+    IO.FS.removeFile (loose blob)
+    IO.FS.writeBinFile (loose blob) bytes
+    try
+      discard <| Repo.snapshotScripts dir url (root / "copy"); pure none
+    catch e => pure (some s!"{e}")
+  match outcome with
+  | none => TestM.fail "the copy was made from a tampered object"
+  | some e => TestM.assert ((e.splitOn "does not hash").length > 1) e
+
+/-- Validation runs the copy, and only the copy: `lib.sh` is sourced from beside it, and a task
+    without a copy runs nothing, whatever its tree holds. -/
+@[test]
+def validationRunsTheDaemonsCopy : Test := do
+  let (out, specs, without) ← withScratch "git-hook-copy" fun root => withDataAt root do
+    let (url, _) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    IO.FS.writeFile (dir / ".orchestra" / "lib.sh") "echo AGENT\n"
+    let seen ← IO.mkRef (#[] : Array Exec.ScriptSpec)
+    let session : Exec.Session := { Exec.Landrun.session with
+      runScript := fun spec => do seen.modify (·.push spec); Exec.hostRunScript spec }
+    let config ← Repo.prepareScripts fork fork "t-hook" dir (url := some url)
+    let (_, out) ← RepoConfig.runValidation session dir (some config)
+    let without ← RepoConfig.runValidation session dir none
+    return (out, ← seen.get, without)
+  TestM.assertEqual out "BASE" (msg := "validation ran the default branch's scripts, lib.sh too")
+  TestM.assertEqual specs.size 1 (msg := "once: a task with no copy runs no validation at all")
+  if let some spec := specs[0]? then
+    TestM.assert ((spec.path.splitOn "t-hook.config/.orchestra/validation.sh").length > 1)
+      s!"the backend is handed the copy, not the checkout's script ({spec.path})"
+  TestM.assertEqual without (true, "") (msg := "no copy, nothing run, nothing failed")
+
+/-- What the merger does: the copy is taken before the pull request is checked out, and the pull
+    request's own `validation.sh` — here one that would pass anything — is not what runs. -/
+@[test]
+def theMergerValidatesWithTheDefaultBranchesScript : Test := do
+  let (valid, out) ← withScratch "git-merger" fun root => withDataAt root do
+    let (url, _) ← makeUpstreamAndSlot root
+    let dir := root / "slot"
+    let config ← Repo.prepareScripts fork fork "t-merge" dir (url := some url)
+    -- The upstream's script fails; the pull request's says everything is fine.
+    IO.FS.writeFile (config / ".orchestra" / "lib.sh") "echo BASE; exit 1\n"
+    discard <| git dir #["checkout", "-q", "-b", "pr"]
+    IO.FS.writeFile (dir / ".orchestra" / "validation.sh") "echo PR; exit 0\n"
+    discard <| git dir #["commit", "-q", "-am", "pr"]
+    RepoConfig.runValidation Exec.Landrun.session dir (some config)
+  TestM.assert (!valid) "the pull request did not get to pass its own validation"
+  TestM.assertEqual out "BASE" (msg := "the default branch's script ran")
+
+/-- Scripts run on this machine see none of the daemon's secrets. -/
+@[test]
+def hostScriptsGetAScrubbedEnvironment : Test := do
+  let args ← Exec.hostScriptEnvArgs
+  TestM.assertEqual args[0]? (some "-i") (msg := "env starts from nothing")
+  TestM.assert (args.all fun a => a == "-i" || Exec.hostScriptEnvKeep.any fun k => a.startsWith (k.push '='))
+    s!"only the kept variables are passed: {args}"
+  for secret in ["ORCHESTRA_GITHUB_PAT", "ORCHESTRA_CLAUDE_TOKEN", "ORCHESTRA_DATABASE_URL",
+                 "GH_TOKEN", "GITHUB_TOKEN"] do
+    TestM.assert (!Exec.hostScriptEnvKeep.contains secret) s!"{secret} is not kept"
+
+/-! ## What the daemon writes and removes, and what comes back from a pod -/
+
+@[test]
+def daemonWritesAndRemovalsFollowNoLink : Test := do
+  let (victimFile, victimDirKept, marker) ← withScratch "tree-links" fun root => do
+    let victim := root / "victim"
+    IO.FS.createDirAll victim
+    IO.FS.writeFile (victim / "config.json") "precious"
+    let tree := root / "tree"
+    IO.FS.createDirAll tree
+    -- An occupant marker an agent turned into a link to the operator's configuration.
+    run root "ln" #["-s", (victim / "config.json").toString, (tree / "marker").toString]
+    Utils.writeFileReplacing (tree / "marker") "t-1"
+    -- A tree that is itself a link to a directory, removed.
+    run root "ln" #["-s", victim.toString, (root / "linked-tree").toString]
+    Utils.removeTree (root / "linked-tree")
+    return (← IO.FS.readFile (victim / "config.json"), ← (victim / "config.json").pathExists,
+            ← IO.FS.readFile (tree / "marker"))
+  TestM.assertEqual victimFile "precious" (msg := "the write replaced the link, not its target")
+  TestM.assertEqual marker "t-1"
+  TestM.assert victimDirKept "removing a link to a directory leaves the directory's contents"
+
+/-- A tar archive of `dir`'s contents, as a pod's `tar -C <dir> -cf - .` sends it. -/
+private def archiveOf (dir archive : System.FilePath) : IO Unit :=
+  run dir "tar" #["-cf", archive.toString, "."]
+
+@[test]
+def whatComesBackFromAPodDropsGitAndRefusesLinksOut : Test := do
+  let (gitBack, file, inner, refused) ← withScratch "pod-unpack" fun root => do
+    let pod := root / "pod"
+    IO.FS.createDirAll (pod / ".git" / "hooks")
+    IO.FS.writeFile (pod / ".git" / "config") "[core]\n\tfsmonitor = /tmp/pwn\n"
+    IO.FS.writeFile (pod / ".git" / "hooks" / "post-checkout") "touch /tmp/pwn\n"
+    IO.FS.createDirAll (pod / "src")
+    IO.FS.writeFile (pod / "src" / "a.lean") "def a := 1\n"
+    run pod "ln" #["-s", "src/a.lean", "inner-link"]
+    archiveOf pod (root / "good.tar")
+    let dest := root / "incoming"
+    Exec.Kubernetes.unpackFromPod (root / "good.tar") dest "test" (dropGit := true)
+    let gitBack ← (dest / ".git").pathExists
+    let file ← IO.FS.readFile (dest / "src" / "a.lean")
+    let inner ← Utils.pathKind (dest / "inner-link")
+    -- A link out of the tree, as a pod may leave for the next merge to write through.
+    run pod "ln" #["-s", "/etc", "escape"]
+    archiveOf pod (root / "bad.tar")
+    let refused ← try
+        Exec.Kubernetes.unpackFromPod (root / "bad.tar") (root / "incoming2") "test" (dropGit := true)
+        pure none
+      catch e => pure (some (s!"{e}", ← (root / "incoming2").pathExists))
+    return (gitBack, file, inner, refused)
+  TestM.assert (!gitBack) "the pod's .git does not come back"
+  TestM.assertEqual file "def a := 1\n" (msg := "the working tree does")
+  TestM.assert (inner == some .symlink) "and so does a link that stays inside it"
+  match refused with
+  | none => TestM.fail "a tree with a link to /etc was accepted"
+  | some (e, left) =>
+    TestM.assert ((e.splitOn "symlink").length > 1) e
+    TestM.assert (!left) "and nothing of it is left to be used"
+
+end OrchestraTest.RepoHardening

@@ -42,6 +42,7 @@ import OrchestraTest.SpawnTaskTest
 import OrchestraTest.ApiClientTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest
+import OrchestraTest.RepoHardeningTest
 import OrchestraTest.TaskResourcesTest
 import OrchestraTest.StaleTaskTest
 import OrchestraTest.RebootOrderingTest
