@@ -22,11 +22,17 @@ def pathKind (p : System.FilePath) : IO (Option IO.FS.FileType) := do
 
     `IO.FS.removeDirAll` (Lean 4.31) does not follow links *below* the directory it is given, but
     it does read the directory it is given through one: handed a link to `~/.config`, it empties
-    `~/.config` before failing to remove the link. -/
+    `~/.config` before failing to remove the link.
+
+    A directory is made readable and writable before it is emptied, so a tree an agent left with a
+    `chmod 000` directory in it still goes. Best effort: a directory owned by someone else keeps its
+    mode, and the removal fails as it would have. -/
 partial def removeTree (p : System.FilePath) : IO Unit := do
   match ← pathKind p with
   | none => pure ()
   | some .dir =>
+    let rwx : IO.AccessRight := { read := true, write := true, execution := true }
+    try IO.setAccessRights p { user := rwx } catch _ => pure ()
     for ent in ← p.readDir do removeTree ent.path
     IO.FS.removeDir p
   | some _ => IO.FS.removeFile p

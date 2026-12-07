@@ -15,8 +15,9 @@ local repositories and with no network or database:
   the payloads and checking that a plain `git` does run them, so the test is not vacuous; and a
   slot's reset (`Repo.resetSlot`) runs none of them either;
 * a clone's own configuration is rewritten from scratch (`Repo.resetLocalConfig`), and a `.git`
-  that is a symlink, a `gitdir:` file or a linked worktree, or that holds a symlink or a FIFO that
-  the daemon's git would write through, is not a repository orchestra reuses;
+  that is a symlink, a `gitdir:` file or a linked worktree, or that holds a symlink, a hard link or
+  a FIFO that the daemon's git would write through, or a directory it cannot read, is not a
+  repository orchestra reuses — nor one the start-up clearing of leftover refs touches;
 * the scripts are taken from the upstream's default branch — not the working tree, not a ref the
   agent moved, not a replacement object, not a tampered object file (`Repo.snapshotScripts`) — and
   validation, the merger's included, runs that copy;
@@ -160,6 +161,8 @@ def theDaemonsGitCarriesThePins : Test := do
   TestM.assert (env.contains ("GIT_CONFIG_KEY_0", some "core.hooksPath"))
     "the pins reach the git gh runs, through GIT_CONFIG_COUNT"
   TestM.assert (env.contains ("GIT_DIR", none)) "and no inherited GIT_DIR points it elsewhere"
+  TestM.assert (env.contains ("GIT_COMMITTER_NAME", some "orchestra"))
+    "the reflog lines it writes carry the daemon's identity, not one a repository names"
 
 @[test]
 def aSlotWithoutItsGitDoesNotFindTheEnclosingRepository : Test := do
@@ -304,6 +307,112 @@ def aSpecialFileInGitIsNotReused : Test := do
     run dir "mkfifo" #[(dir / ".git" / "FETCH_HEAD").toString]
     Repo.isGitRepo dir
   TestM.assert (!r) "a FIFO in .git, which would hang the daemon's fetch, is refused"
+
+/-- A hard link is a second name for a file elsewhere; git appends to it as it would through a
+    symlink. The object files a local clone hard links are fine. -/
+@[test]
+def aHardLinkInGitIsNotReused : Test := do
+  let (clean, linked, victimKept) ← withScratch "git-hardlink" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    -- `git clone` of a path hard links the objects: still a repository orchestra reuses.
+    let clean ← Repo.isGitRepo dir
+    let victim := root / "victim"
+    IO.FS.writeFile victim "# the operator's file\n"
+    Utils.removeTree (dir / ".git" / "logs" / "HEAD")
+    run dir "ln" #[victim.toString, (dir / ".git" / "logs" / "HEAD").toString]
+    let linked ← Repo.isGitRepo dir
+    let reset ← try Repo.resetSlot dir (root / "upstream.git").toString; pure true
+      catch _ => pure false
+    return (clean, linked || reset, (← IO.FS.readFile victim) == "# the operator's file\n")
+  TestM.assert clean "a clone whose objects are hard links is reused"
+  TestM.assert (!linked) "a .git with a hard-linked logs/HEAD is not, and its reset refuses"
+  TestM.assert victimKept "the file the link names is untouched"
+
+/-- An agent's `chmod 000` on a directory in `.git` makes the slot one to clone afresh, not a
+    throw; and the removal that comes before the clone gets through it. -/
+@[test]
+def anUnreadableGitDirectoryIsNotReusedAndStillRemoved : Test := do
+  let (readable, isRepo, gone) ← withScratch "git-chmod" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let dir := root / "slot"
+    let locked := dir / ".git" / "refs" / "tags"
+    run dir "chmod" #["000", locked.toString]
+    -- Run as root, the mode stops nothing, and there is nothing to check.
+    let readable := (← locked.readDir.toBaseIO) matches .ok _
+    let isRepo ← Repo.isGitRepo dir
+    Utils.removeTree dir
+    return (readable, isRepo, !(← dir.pathExists))
+  unless readable do
+    TestM.assert (!isRepo) "a .git with a directory the daemon cannot read is not reused"
+  TestM.assert gone "and removeTree gets the slot out of the way for a fresh clone"
+
+/-- A slot an agent has had, as `clearCrashLeftovers` meets it at the next start: a
+    `refs/orchestra/x` that `HEAD` points at, an identity that makes a reflog line shell code, and
+    `logs/HEAD` linked at `victim`. Deleting the ref appends to `logs/HEAD` whatever
+    `core.logAllRefUpdates` says. -/
+private def plantRefDeletion (dir victim : System.FilePath) : IO Unit := do
+  discard <| git dir #["update-ref", "refs/orchestra/x", "HEAD"]
+  discard <| git dir #["symbolic-ref", "HEAD", "refs/orchestra/x"]
+  discard <| git dir #["config", "user.name", "x;echo${IFS}PWNED;#"]
+  Utils.removeTree (dir / ".git" / "logs" / "HEAD")
+  run dir "ln" #["-s", victim.toString, (dir / ".git" / "logs" / "HEAD").toString]
+
+/-- `clearCrashLeftovers` runs at daemon start over every clone, slot and task checkout, and so over
+    every `.git` an agent has had. -/
+@[test]
+def clearingLeftoverRefsWritesThroughNothing : Test := do
+  let (plain, victimKept, refKept, viaLinkKept, refsLinkKept, cleanCleared) ←
+      withScratch "git-clear-refs" fun root => do
+    let (url, _) ← makeUpstreamAndSlot root
+    let original := "# the operator's file\n"
+    -- Control: plain git, the agent's identity in force, appends to the victim.
+    let copy := root / "copy"
+    discard <| git root #["clone", "-q", url, copy.toString]
+    let plainVictim := root / "plain-victim"
+    IO.FS.writeFile plainVictim original
+    plantRefDeletion copy plainVictim
+    run copy "git" #["update-ref", "-d", "refs/orchestra/x"]
+    let plain ← IO.FS.readFile plainVictim
+    -- The daemon's start, over a task checkout planted the same way.
+    let tasks := root / "data" / "repos" / "acme" / "widgets-tasks"
+    IO.FS.createDirAll tasks
+    let planted := tasks / "t-1"
+    discard <| git root #["clone", "-q", url, planted.toString]
+    let victim := root / "victim"
+    IO.FS.writeFile victim original
+    plantRefDeletion planted victim
+    -- A checkout whose `.git` is a link to a repository outside the data directory.
+    let outside := root / "outside"
+    discard <| git root #["clone", "-q", url, outside.toString]
+    discard <| git outside #["update-ref", "refs/orchestra/y", "HEAD"]
+    IO.FS.createDirAll (tasks / "t-2")
+    run root "ln" #["-s", (outside / ".git").toString, (tasks / "t-2" / ".git").toString]
+    -- A bare checkout source whose `refs/orchestra` is a link to a directory of ref-shaped files.
+    let src := tasks / "t-3.src"
+    discard <| git root #["clone", "-q", "--bare", url, src.toString]
+    let refsElsewhere := root / "refs-elsewhere"
+    IO.FS.createDirAll refsElsewhere
+    IO.FS.writeFile (refsElsewhere / "z") ((← git outside #["rev-parse", "HEAD"]) ++ "\n")
+    run root "ln" #["-s", refsElsewhere.toString, (src / "refs" / "orchestra").toString]
+    -- And an ordinary one, which is still cleared.
+    let clean := tasks / "t-4"
+    discard <| git root #["clone", "-q", url, clean.toString]
+    discard <| git clean #["update-ref", "refs/orchestra/w", "HEAD"]
+    withDataAt (root / "data") Repo.clearCrashLeftovers
+    for d in [planted, tasks / "t-2", src] do Repo.clearOrchestraRefs d
+    return (plain, (← IO.FS.readFile victim) == original,
+      (← git planted #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) == "refs/orchestra/x",
+      (← git outside #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) == "refs/orchestra/y",
+      ← (refsElsewhere / "z").pathExists,
+      (← git clean #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) == "")
+  TestM.assert ((plain.splitOn "PWNED").length > 1)
+    s!"plain git appends the agent's name through the link (got {plain.quote}), so the check is not vacuous"
+  TestM.assert victimKept "the daemon's start writes nothing through the link"
+  TestM.assert refKept "it leaves a .git holding a link alone"
+  TestM.assert viaLinkKept "and a .git that is itself a link"
+  TestM.assert refsLinkKept "and a bare repository whose refs/orchestra is a link"
+  TestM.assert cleanCleared "while an ordinary checkout's leftover refs are cleared"
 
 /-! ## The scripts come from the default branch -/
 
@@ -469,9 +578,18 @@ def whatComesBackFromAPodDropsGitAndRefusesLinksOut : Test := do
     run pod "tar" #["-cf", (root / "bare-names.tar").toString, ".git", "src"]
     let dest3 := root / "incoming3"
     Exec.Kubernetes.unpackFromPod (root / "bare-names.tar") dest3 "test" (dropGit := true)
-    let gitBack := gitBack || (← (dest3 / ".git").pathExists)
+    let mut gitBack := gitBack || (← (dest3 / ".git").pathExists)
+    -- Spellings no `--exclude` pattern list is sure to catch, `/.git` among them, whose leading
+    -- `/` the unpack strips.
+    for (i, spelt) in [(4, "././.git"), (5, ".//.git"), (6, "/.git")] do
+      let tar := root / s!"spelt-{i}.tar"
+      run pod "tar" #["-P", "-cf", tar.toString, s!"--transform=s,^\\.git,{spelt},", ".git", "src"]
+      let d := root / s!"incoming{i}"
+      Exec.Kubernetes.unpackFromPod tar d "test" (dropGit := true)
+      gitBack := gitBack || (← (d / ".git").pathExists) || !(← (d / "src" / "a.lean").pathExists)
     return (gitBack, file, inner, refused)
-  TestM.assert (!gitBack) "the pod's .git does not come back, however its members are spelt"
+  TestM.assert (!gitBack)
+    "the pod's .git does not come back, however its members are spelt, and the rest of the tree does"
   TestM.assertEqual file "def a := 1\n" (msg := "the working tree does")
   TestM.assert (inner == some .symlink) "and so does a link that stays inside it"
   match refused with

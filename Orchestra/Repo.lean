@@ -101,12 +101,19 @@ def hardeningArgs : Array String :=
     daemon asks for contains), no prompting, none of the variables that would point git at another
     repository or work tree — and, when `cwd` is given, no repository discovery above it: an agent
     that deleted a slot's `.git` would otherwise have the next `git reset --hard` find whatever
-    repository encloses the data directory, the operator's home among them. -/
+    repository encloses the data directory, the operator's home among them.
+
+    And an identity of the daemon's own, which overrides any `user.name` and `user.email` in a
+    repository's configuration. The daemon commits nothing, but every ref update writes the
+    committer into a reflog line, and a name an agent chose (`x;echo${IFS}PWNED;#`) has no business
+    in a line the daemon writes — wherever that line ends up. -/
 def hardeningEnv (cwd : Option System.FilePath := none) : IO (Array (String × Option String)) := do
   let mut env : Array (String × Option String) := #[
     ("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null"),
     ("GIT_ATTR_NOSYSTEM", some "1"), ("GIT_NO_REPLACE_OBJECTS", some "1"),
     ("GIT_TERMINAL_PROMPT", some "0"),
+    ("GIT_COMMITTER_NAME", some "orchestra"), ("GIT_COMMITTER_EMAIL", some "orchestra@localhost"),
+    ("GIT_AUTHOR_NAME", some "orchestra"), ("GIT_AUTHOR_EMAIL", some "orchestra@localhost"),
     ("GIT_DIR", none), ("GIT_WORK_TREE", none), ("GIT_COMMON_DIR", none),
     ("GIT_INDEX_FILE", none), ("GIT_OBJECT_DIRECTORY", none),
     ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none), ("GIT_CONFIG", none),
@@ -211,20 +218,48 @@ private def githubUrl (repo : Repository) : String :=
   s!"https://github.com/{repo}.git"
 
 /-- True when everything under `dir`, at any depth, is a plain file or a directory: no symlink, no
-    FIFO, socket or device. Stops at the first entry that is anything else. -/
+    FIFO, socket or device. Stops at the first entry that is anything else. A directory that cannot
+    be read (an agent's `chmod 000`) is not vouched for either: false, never a throw, so the caller
+    clones afresh rather than failing. -/
 partial def onlyFilesAndDirs (dir : System.FilePath) : IO Bool := do
-  for e in ← dir.readDir do
+  let entries ← match ← dir.readDir.toBaseIO with
+    | .ok es => pure es
+    | .error _ => return false
+  for e in entries do
     match ← pathKind e.path with
     | some .file => pure ()
     | some .dir => unless ← onlyFilesAndDirs e.path do return false
     | _ => return false
   return true
 
+/-- True when a file under `gitDir`, outside `objects/`, has more than one hard link — or when that
+    cannot be found out. A hard link is a second name for a file that may live anywhere on the same
+    filesystem, and git appending a reflog line to `logs/HEAD`, or truncating `FETCH_HEAD`, writes
+    into that file as surely as through a symlink. `objects/` is left out: `git clone --local` hard
+    links every object file with the cache clone's on purpose, and git never writes into an object
+    file it has — a new object is a new file renamed into place.
+
+    Lean's `IO.FS.Metadata` has no link count, so this asks `find`. -/
+def hasHardLinks (gitDir : System.FilePath) : IO Bool := do
+  let out ← try
+      IO.Process.output {
+        cmd := "find"
+        args := #[gitDir.toString, "-path", (gitDir / "objects").toString, "-prune", "-o",
+                  "-type", "f", "-links", "+1", "-print", "-quit"] }
+    catch _ => return true
+  return out.exitCode != 0 || !out.stdout.trimAscii.isEmpty
+
+/-- A git directory the daemon's git may write in: nothing in it but plain files and directories
+    (`onlyFilesAndDirs`), none of them a second name for a file elsewhere (`hasHardLinks`). -/
+def cleanGitDir (gitDir : System.FilePath) : IO Bool := do
+  unless ← onlyFilesAndDirs gitDir do return false
+  return !(← hasHardLinks gitDir)
+
 /-- Return true if `path` is a git repository orchestra can work in: a real `.git` directory (not
     a symlink, not a `gitdir:` file), with a real `config` file in it, that is not a linked
     worktree of some other repository (`commondir`), and that holds nothing but plain files and
-    directories (`onlyFilesAndDirs`). Anything else in a slot was put there by an agent, and the
-    slot is cloned afresh rather than trusted.
+    directories, none of them hard linked outside `objects/` (`cleanGitDir`). Anything else in a
+    slot was put there by an agent, and the slot is cloned afresh rather than trusted.
 
     The last check is what keeps daemon-side git from writing *through* the repository. Git opens
     the files it updates by name: `git fetch` truncates and rewrites `FETCH_HEAD`, and every ref
@@ -233,15 +268,16 @@ partial def onlyFilesAndDirs (dir : System.FilePath) : IO Bool := do
     names, or at a directory like `objects/pack` or `refs/heads`, would have the daemon's next
     `resetSlot` overwrite, or append shell code to, whatever file it points at. No pinned option
     stops that (git appends to a reflog that exists whatever `core.logAllRefUpdates` says), so
-    such a repository is not used at all. A FIFO would hang the daemon's git instead. Git itself
-    never puts a symlink, a FIFO or a device in `.git`. -/
+    such a repository is not used at all. A hard link does the same as a symlink; a FIFO would
+    hang the daemon's git instead; a directory the daemon cannot read is one it cannot vouch for.
+    Git itself never puts a symlink, a FIFO or a device in `.git`, and hard links only objects. -/
 def isGitRepo (path : System.FilePath) : IO Bool := do
   let gitDir := path / ".git"
   -- One step at a time: a `(← …)` inside `&&` runs whether or not the left side held.
   unless (← pathKind gitDir) == some .dir do return false
   unless (← pathKind (gitDir / "config")) == some .file do return false
   unless (← pathKind (gitDir / "commondir")).isNone do return false
-  onlyFilesAndDirs gitDir
+  cleanGitDir gitDir
 
 /-- Keys of a repository's own configuration that `resetLocalConfig` carries over. None of them
     names a program, a path git would read or write, or a place to fetch from; everything else in
@@ -450,6 +486,12 @@ private def ensureCacheClone (fork upstream : Repository) (token : Option String
     if ← isGitRepo mainPath then
       resetLocalConfig mainPath fork upstream
       return mainPath
+    -- Anything else at the path — debris from an interrupted clone, or a clone whose `.git` an
+    -- agent planted a link in (`isGitRepo`) — is removed and cloned afresh, as `ensureSlot` does
+    -- with a slot. Nothing of it is used: what it holds is in the fork.
+    if (← pathKind mainPath).isSome then
+      IO.println s!"  Removing {mainPath}, which is not a repository orchestra can work in; re-cloning..."
+      removeTree mainPath
     ensureCloned fork upstream (interactive := false) (token := token)
   finally
     cloneMutex.unlock
@@ -950,18 +992,35 @@ def prepareCheckout (fork upstream : Repository) (taskId : String) (spec : Check
   return (tree, config)
 
 /-- Remove every `refs/orchestra/*` a crash left in `repo`: the temporary refs a checkout uses
-    while it runs, which nothing should find afterwards. Best effort. -/
+    while it runs, which nothing should find afterwards. Best effort.
+
+    Run at startup over clones and checkouts agents have had, so it holds `repo` to what every other
+    daemon-side git does: a non-bare repository orchestra can work in (`isGitRepo`), or a bare one
+    (a checkout's `.src`) that is a real directory holding nothing but plain files and directories
+    (`cleanGitDir`). Anything else is skipped. A ref deletion appends to `logs/HEAD` when `HEAD`
+    points at the ref, and an agent can make it point there and link `logs/HEAD` anywhere.
+    `--no-deref`, so a `refs/orchestra/*` that is a symbolic ref is what is deleted, not the branch
+    it names. -/
 def clearOrchestraRefs (repo : System.FilePath) : IO Unit := do
   try
     -- The repository at `repo` and no other: named by `--git-dir`, so git's discovery cannot climb
     -- out of a directory that is not one into an enclosing repository — a git-tracked `$HOME`.
-    let gitDir ← if ← (repo / ".git").pathExists then pure (repo / ".git")
-      else if (← (repo / "HEAD").pathExists) && (← (repo / "objects").pathExists) then pure repo
-      else return
+    -- One step at a time: a `(← …)` inside `&&` runs whether or not the left side held, and
+    -- `cleanGitDir` walks the whole tree.
+    unless (← pathKind repo) == some .dir do return
+    let mut gitDir := repo / ".git"
+    if (← pathKind gitDir).isSome then
+      unless ← isGitRepo repo do return
+    else
+      gitDir := repo
+      unless (← pathKind (repo / "HEAD")) == some .file do return
+      unless (← pathKind (repo / "objects")) == some .dir do return
+      unless (← pathKind (repo / "commondir")).isNone do return
+      unless ← cleanGitDir repo do return
     let g := #["--git-dir", gitDir.toString]
     let refs ← runGit (g ++ #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) repo
     for ref in refs.splitOn "\n" do
-      unless ref.isEmpty do runGit' (g ++ #["update-ref", "-d", ref]) repo
+      unless ref.isEmpty do runGit' (g ++ #["update-ref", "--no-deref", "-d", ref]) repo
   catch _ => pure ()
 
 /-- Base directory for the scratch workspaces repository-independent tasks run in.
