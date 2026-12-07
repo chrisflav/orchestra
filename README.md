@@ -226,8 +226,9 @@ variable.
 
 `additional_sandbox_paths` grants every agent launched by this instance extra filesystem access on
 top of what its backend already needs — `rox`/`ro`/`rw` for absolute paths, `home_rox`/`home_rw`/
-`home_rwx` for `$HOME`-relative ones. It is the usual fix when a repository's build needs a shared
-cache directory:
+`home_rwx` for `$HOME`-relative ones. A path that is or contains orchestra's own data or
+configuration directory is refused (see [sandboxing](#sandboxing)). It is the usual fix when a
+repository's build needs a shared cache directory:
 
 ```json
 {
@@ -880,6 +881,34 @@ With `kleis` configured the sandbox gets no `GH_TOKEN`: it reaches GitHub — an
 task's kleis spec names — through a credential proxy on a token made for the task, and may connect
 to the proxy's port as well. See [docs/kleis.md](docs/kleis.md).
 
+**Nothing reaches orchestra's own directories.** The data directory (`$XDG_DATA_HOME/orchestra`,
+by default `~/.local/share/orchestra`) holds every clone of every repository, every task's log,
+the queue's control socket and `dashboard.secret`; the configuration directory
+(`$XDG_CONFIG_HOME/orchestra`, by default `~/.config/orchestra`) holds `secrets.json` and the API
+clients. No grant may be one of them, lie inside one, or contain one: the agent backends' home
+grants name precise subpaths (`~/.local/bin`, `~/.local/share/claude`, …) rather than `~/.local`,
+and landrun drops any grant that would reach either directory — from a backend, from
+`additional_sandbox_paths` or anywhere else — with a warning, since a Landlock rule on a directory
+covers everything below it and cannot carve out an exception. The comparison is made on the
+resolved path, the one landrun will actually open: a symlink to the data directory, or
+`~/.local/bin/../share/orchestra`, is refused like the directory itself. The task's own checkout,
+plugins and memories are the one exception: orchestra grants those itself, deliberately, and they
+may lie inside these directories but never contain one, so a `plugin_dirs` entry of `~/.local` is
+refused too. Keep the GitHub App's private key inside the configuration directory, or anywhere no
+grant reaches.
+
+**No agent listens where orchestra answers.** An `extra_ports` entry is granted for both connecting
+and listening, but never listening on the dashboard's port (8080 by default, or whatever
+`orchestrad dashboard --port` bound, or the port of a loopback `$ORCHESTRA_API_URL`), nor on the
+task's own MCP port. An agent listening on 8080 while the dashboard is down would be handed the
+bearer password by the next `orchestra` command; such a grant is dropped with a warning.
+
+Two more home paths are held back for the same reason. `~/.gitconfig` and `~/.config/git` are
+granted read-only: the daemon runs `git` as the same user outside the sandbox, and an agent that
+could set `core.hooksPath` or a `url.*.insteadOf` there would run code, or redirect a fetch, the
+next time the daemon touched a clone. `~/.config/gh` is not granted at all: its `hosts.yml` is the
+operator's own GitHub login, and an agent's `gh` authenticates with the `GH_TOKEN` it is given.
+
 `orchestra run --debug` prints the exact landrun invocation before executing it, which is the
 quickest way to find out why an agent cannot see a path. A path that does not exist cannot be
 granted — orchestra warns about missing `$HOME`-relative paths rather than letting the agent hang.
@@ -1304,7 +1333,36 @@ The failing script's output is available to the retry prompt as `{{validation_ou
 
 The hooks run wherever the agent runs: on this machine under the default landrun backend, and
 inside the task's pod under the `kubernetes` one — `validation.sh` decides whether the agent is
-finished, so it has to see the tree the agent worked on and the toolchain that builds it.
+finished, so it has to see the tree the agent worked on and the toolchain that builds it. Run on
+this machine, a script gets a scrubbed environment: `PATH`, `HOME`, the locale, the proxy and CA
+variables, and nothing else of the daemon's.
+
+**They come from the default branch.** The checkout is the agent's to write, `.orchestra/`
+included, so the scripts and `config.json` are never read from it. Before any agent runs, orchestra
+asks the upstream for its default branch's tip, copies the script directory out of that commit into
+a directory only the daemon writes (`<data>/repos/<owner>/<name>-tasks/<task>.config`), checking
+that every object it reads hashes to its name, and runs every hook from that copy, with the
+checkout as the working directory. That holds for every task: a slot, a per-task checkout, a task
+checked out at a pull request's head, and the merger, which validates a pull request with the
+default branch's `validation.sh` rather than the pull request's own. To change what a hook does,
+merge the change to the default branch. A task with no repository has no hooks. Whether `init.sh`
+has run for a tree is recorded beside it, not in it. A script finds the checkout as its working
+directory; `$(dirname "$0")` is the copy, so it reaches the script's siblings in `.orchestra/` but
+not the rest of the repository.
+
+**Git in an agent's tree.** The daemon runs `git` again in every clone an agent has had. Each of
+those runs (`Repo.runGit`) pins `core.hooksPath=/dev/null`, `core.fsmonitor=false`, an empty
+`core.askPass`, `protocol.ext.allow=never` and `safe.bareRepository=explicit`, sets
+`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_REPLACE_OBJECTS` and a
+`GIT_CEILING_DIRECTORIES` that stops it walking up out of the clone, and passes the pins on to the
+git `gh` runs (the merger's `gh pr checkout` included) through `GIT_CONFIG_COUNT`. Before reusing a
+clone, orchestra rewrites its `.git/config` from scratch: a few harmless keys are kept, then its own
+remotes and credential helper are written back, so no filter or diff driver, include, `core.worktree`
+or `insteadOf` survives. `config.worktree`, `info/attributes` and `objects/info/alternates` are
+removed, fetches name the upstream's URL rather than a remote, the default branch is the one the
+upstream names rather than the one the clone's refs say, and a `.git` that is a symlink, a
+`gitdir:` file or a linked worktree is not reused at all. Under the `kubernetes` backend the pod's
+`.git` never comes back to this machine (see there).
 
 `execution.image` is how a repository says what it needs installed, for a backend that runs tasks
 in an image; the landrun backend ignores it, since what is installed on the daemon's machine is
@@ -1583,6 +1641,63 @@ curl -H "Authorization: Bearer $(cat ~/.local/share/orchestra/dashboard.secret)"
 The same password is what the `orchestra` CLI authenticates with, so on a single host the two
 halves need no configuration to find each other: both resolve `<data>/dashboard.secret`.
 
+Browsers can also log in through an **OpenID Connect provider** (Keycloak, Authentik, Dex,
+GitLab, Google, …), with a *Log in with …* button beside the password form. It is off unless an
+issuer is configured, and nothing about the password, the session or `Authorization: Bearer`
+changes when it is on: a provider login ends in the very same session cookie. Each setting is a
+flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an environment variable:
+
+| Flag | Env var | |
+|------|---------|---|
+| `--oidc-issuer` | `ORCHESTRA_OIDC_ISSUER` | The issuer URL. `https://` (plain HTTP only to `localhost`). Turns the login on. |
+| `--oidc-client-id` | `ORCHESTRA_OIDC_CLIENT_ID` | The client registered with the provider. |
+| `--oidc-client-secret-file` | `ORCHESTRA_OIDC_CLIENT_SECRET_FILE`, or `ORCHESTRA_OIDC_CLIENT_SECRET` | The client secret, from a file or the environment — there is no flag that takes it, so it is never in `argv`. Leave it out for a public client (PKCE alone). |
+| `--public-url` | `ORCHESTRA_PUBLIC_URL` | Where browsers reach the dashboard. The redirect URI to register is `<public-url>/api/oidc/callback`; the server prints it at start-up. |
+| `--oidc-allow` | `ORCHESTRA_OIDC_ALLOW` | **Required.** Who may log in, comma-separated: `sub:<id>`, `email:<address>` (only when `email_verified`), `group:<name>`. |
+| `--oidc-groups-claim` | `ORCHESTRA_OIDC_GROUPS_CLAIM` | The ID-token claim `group:` entries are matched against (default `groups`). |
+| `--oidc-scopes` | `ORCHESTRA_OIDC_SCOPES` | Default `openid email profile`, plus `groups` when the allowlist has a `group:` entry; `openid` is always added. An explicit list is taken as written, and one without `groups` beside `group:` entries is warned about at start-up. |
+| `--oidc-name` | `ORCHESTRA_OIDC_NAME` | What the button calls the provider. |
+
+```sh
+ORCHESTRA_OIDC_CLIENT_SECRET_FILE=~/.config/orchestra/oidc.secret \
+orchestrad dashboard --site web/dist --secure-cookie \
+  --public-url https://orchestra.example.com \
+  --oidc-issuer https://id.example.com/realms/main --oidc-client-id orchestra \
+  --oidc-name Keycloak --oidc-allow 'email:alice@example.com, group:orchestra-admins'
+```
+
+With [pyle](https://github.com/chrisflav/pyle) as the provider, register the client with the
+redirect URI and request the scopes pyle releases to it. pyle puts the `groups` claim in the ID
+token only when the `groups` scope is asked for, and `email` is not a default scope for its
+clients, so add `email` only if the client is registered with it:
+
+```sh
+pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
+
+orchestrad dashboard --site web/dist --secure-cookie \
+  --public-url https://orchestra.example.com \
+  --oidc-issuer https://id.example.com --oidc-client-id orchestra --oidc-name pyle \
+  --oidc-scopes 'openid profile groups' --oidc-allow 'group:orchestra-admins'
+```
+
+pyle's PKCE S256, which it requires, is what the dashboard always sends; its ES256 ID tokens need
+nothing either, since the token is authenticated by the TLS connection to the token endpoint
+rather than by its signature (below).
+
+A half-configured provider — a client id with no issuer, an issuer with no allowlist — stops
+the server at start-up rather than quietly leaving the button out. The flow is the authorization
+code flow with PKCE (S256), `state` and `nonce`. The ID token is received only from the
+provider's token endpoint, over a TLS connection the server makes itself, so per OpenID Connect
+Core §3.1.3.7 that connection authenticates it in place of a signature check; its `iss`,
+`aud`/`azp`, `exp` and `nonce` are all checked. Refused logins are logged with the reason, and
+the login page only says which kind of failure it was. Starting a login needs no credential, so
+it is rate-limited per client address (ten a minute; behind a reverse proxy on a loopback or
+private address, the address the proxy puts last in `X-Forwarded-For`), and a provider whose
+discovery document cannot be fetched is not asked again for 30 seconds. Every request to the
+provider is made with `curl --proto =https` (`=http` only for a loopback issuer). The full reasoning, including how the
+cookies survive the provider's cross-site redirect while the session cookie stays
+`SameSite=Strict`, is in `Orchestra/Oidc.lean` and `Orchestra/Dashboard.lean`.
+
 The server binds loopback unless `--host` says otherwise — it is plain HTTP behind that
 password, so anything wider wants TLS in front, plus `--secure-cookie` so the session cookie is
 only ever sent over HTTPS. The docker image builds the front-end in a Node stage and runs the
@@ -1763,8 +1878,9 @@ something that only queues work should hold. A client is a file, `<config>/clien
 - `max_active` — how many of the client's entries may be pending or running at once (default
   `10`); past it a request is a `429`.
 - `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
-  The client also reaches that resident's watches (`GET`/`POST /api/v1/residents/{name}/watches`,
-  `POST …/unwatch`), and the resident is offered neither `queue_task` nor its watch tools: it
+  The client also reaches that resident's state (`GET /api/v1/residents/{name}`) and watches
+  (`GET`/`POST /api/v1/residents/{name}/watches`, `POST …/unwatch`), owns the entries the resident
+  queued with `queue_task` as well as its own (`GET /api/v1/queue` lists them), and the resident is offered neither `queue_task` nor its watch tools: it
   queues with `orchestra queue submit` and watches with `orchestra resident watch`, through this
   client — see [a resident on the CLI](docs/interactive.md#a-resident-on-the-cli).
 

@@ -10,6 +10,7 @@ import Orchestra.Project.Basic
 import Orchestra.Project.Claim
 import Orchestra.Usage
 import Orchestra.Secret
+import Orchestra.Oidc
 import Orchestra.Skill
 import Orchestra.Interactive.Store
 import Orchestra.Resident.Inbox
@@ -19,6 +20,7 @@ import Orchestra.Utils.UnixSocket
 import Orchestra.Utils.Files
 import Orchestra.ApiClient
 import Orchestra.GitHub
+import Orchestra.Exec.Backend
 
 open Lean (Json ToJson FromJson)
 open Std.Net
@@ -34,7 +36,8 @@ open Orchestra.Project (Project Issue IssueStatus Claim
 `orchestrad dashboard` answers six things on one port:
 
   * `GET /api/openapi.json` — the API's own description, uncredentialed.
-  * `POST /api/login`, `POST /api/logout`, `GET /api/session` — the authentication surface.
+  * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and — when a provider is
+    configured — `GET /api/oidc/login` and `GET /api/oidc/callback`: the authentication surface.
   * `GET /api/v1/<kind>` — the read API: resources and collections, described by that spec.
   * `POST`/`PUT`/`DELETE /api/v1/<kind>` — the write API: orchestra's configuration, plus the
     actions that are not configuration at all (`POST /api/v1/queue` and
@@ -127,6 +130,13 @@ it `403`. `POST /api/v1/queue` is a client's route alone: the operator queues fr
 the queue's socket already is, and a request that came with the password would have no policy to
 be held to.
 
+Browsers have a second way to the same session when an OpenID Connect provider is configured
+(`Orchestra.Oidc`): `GET /api/oidc/login` sends the browser to the provider, and
+`GET /api/oidc/callback` issues the session cookie — the very cookie `POST /api/login` issues, from
+the same store — once the provider has vouched for someone on the allowlist. Everything below
+about the session holds for it unchanged. What is particular to that flow is how its cookies
+travel, which is *Logging in through a provider* below.
+
 Every comparison is constant-time (`Secret.constantTimeEq`). There is no CORS header anywhere:
 the site and the API are the same origin, and a wildcard `Access-Control-Allow-Origin` is
 incompatible with cookie credentials in the first place. Development against Vite's dev server
@@ -135,7 +145,8 @@ goes through its proxy (`web/vite.config.ts`), which keeps that property.
 Every route that is not a `GET` requires that credential, including the ones that only read —
 there are none. `POST /api/login` is the single exception, by definition: it is how the
 credential is obtained. `GET /api/session` and `GET /api/openapi.json` are also uncredentialed,
-and both are covered above; neither discloses anything a caller could not learn by trying.
+and both are covered above; neither discloses anything a caller could not learn by trying. So are
+the two OIDC routes, for the reason `POST /api/login` is: they are how a credential is obtained.
 
 ### Cross-site request forgery
 
@@ -187,6 +198,40 @@ makes every browser write fail with a header mismatch the operator did not cause
 from the front-end. Non-browser clients send no `Origin` at all, so the check would protect
 exactly the case `SameSite` already covers, at the cost of a deployment failure mode. If it is
 ever added, it must be `Origin`-present-and-mismatched, never `Origin`-absent.
+
+### Logging in through a provider
+
+The provider sends the browser back to `GET /api/oidc/callback` with a top-level navigation that
+*another site* initiated. A `SameSite=Strict` cookie is not sent on such a request, which is the
+whole point of Strict, so nothing the flow needs at the callback can live in the session cookie
+or in any Strict cookie. Two things are needed there, and each lives where it can be reached:
+
+  * **The flow's secrets** — `state`, `nonce` and the PKCE verifier — stay in this process
+    (`Oidc.Pending`), short-lived, bounded in number and single-use. They never reach the
+    browser except `state`, which the protocol sends through it anyway.
+  * **Proof that this browser started the flow** is a second cookie, `orchestra_oidc`, holding
+    the `state` it was sent off with. It is `SameSite=Lax`, which is exactly what lets it ride
+    the provider's redirect back (Lax cookies are sent on cross-site top-level `GET`
+    navigations), and it is scoped as narrowly as a cookie can be: `HttpOnly`, `Path=/api/oidc/`,
+    ten minutes, cleared by the callback whatever the outcome. It authenticates nothing; it only
+    has to equal the `state` in the URL. Without it, a callback URL the attacker obtained for
+    their own account would log the victim in as the attacker (login CSRF), because the
+    server-side store would recognise the attacker's `state` as perfectly valid.
+
+The session cookie itself stays `SameSite=Strict`, so nothing in *Cross-site request forgery*
+changes. The callback sets it and answers `303 See Other` to `/`, and that redirect is the hop
+the Strict cookie needs. The navigation to `/` is still part of the chain the provider started, so
+the browser does not send the brand-new cookie on it — but it does not have to: `/` is the app
+shell, which is served without a credential. The first thing the app does is `fetch`
+`/api/session`, and that request is initiated by a page on this origin, so it is same-site and
+carries the cookie. From there on every request does. The callback never needs to see the
+session cookie, and no page that does is reached by the cross-site navigation itself.
+
+A callback that fails goes back to `/` too, with `?oidc_error=<reason>`, where `<reason>` is one
+of six fixed words the login page knows how to say (`unavailable`, `denied`, `expired`,
+`failed`, `forbidden`, and `busy` for an address that has started too many logins at once). Nothing the request carried is reflected into the page. The details —
+which claim failed, who was not on the allowlist — go to the server's log, which is the one place
+an operator can act on them and the one place an attacker probing the flow cannot read.
 -/
 
 namespace Orchestra.Dashboard
@@ -829,15 +874,28 @@ private def queueApi (p : Page) : IO Json := do
   let (entries, total) ← Queue.entriesPage p.since p.skip p.size
   return collection p total (entries.map queueEntryJson)
 
+/-- The queue as an API client sees it: its own entries and nobody else's
+    (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
+private def clientQueueApi (c : ApiClient.ApiClient) (p : Page) : IO Json := do
+  let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size
+  return collection p total (entries.map queueEntryJson)
+
 /-- One entry, by its own id or the id of the run it became (as `queue/{id}/cancel` takes it),
     with `continuedBy`: the entry that carries its run on, when a restart resume or a retry of an
     interrupted run has queued one — for a client's entry, one that is the client's too. That is
     how a client that only knows the id it was given follows its work past an interrupted run,
     which ends `unfinished` and is continued under a new id. -/
-private def queueEntryDetailApi (id : String) : IO (Option Json) := do
+private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : String) :
+    IO (Option Json) := do
   let some e ← Queue.findEntry id | return none
   let next ← match e.taskId with
-    | some tid => pure ((← Queue.continuationOf tid e.apiClient).map (·.id))
+    | some tid =>
+      let cont ← Queue.continuationOf tid e.apiClient
+      -- A client is only ever pointed at an entry it may read: a resident's `queue_task` entry has
+      -- no client, and `continuationOf` would then answer any continuation, an operator's too.
+      pure <| match client with
+        | some c => (cont.filter (Queue.isClientEntry c.name c.resident)).map (·.id)
+        | none   => cont.map (·.id)
     | none     => pure none
   return some ((queueEntryJson e).setObjVal! "continuedBy" (optStr next))
 
@@ -1405,6 +1463,14 @@ private def residentDetailApi (configPath : Option System.FilePath) (name : Stri
     |>.setObjVal! "watches" (Json.arr (watches.map ToJson.toJson))
     |>.setObjVal! "feeds" (Json.arr feeds.toArray))
 
+/-- A resident's detail as its own API client reads it: without the inbox, the last event's text
+    and the feeds' internals, which are the operator's. Not `private`, so `OrchestraTest.ApiClient`
+    can pin what is left out. -/
+def residentForClient (j : Json) : Json :=
+  match j with
+  | .obj kvs => .obj ((kvs.erase "inbox").erase "feeds" |>.erase "lastEvent")
+  | j => j
+
 private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) := do
   let some _ ← Interactive.loadResidentSession name | return none
   let (items, total) ← Resident.recent name atMost
@@ -1418,7 +1484,7 @@ private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) :
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
 private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
-    : IO ApiResult := do
+    (client : Option ApiClient.ApiClient) : IO ApiResult := do
   -- Paging is parsed before the read so a malformed parameter costs nothing, and so the same
   -- rejection reaches `/api` and `/sse` alike.
   let paged (f : Page → IO Json) : IO ApiResult := do
@@ -1444,7 +1510,14 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match natParam q "windows" defaultWindowCount maxWindowCount with
     | .error e => return .badRequest e
     | .ok n    => return ← plain (usageApi configPath n)
-  if kind == "queue"     then return ← paged queueApi
+  if kind == "queue"     then
+    match client with
+    | some c =>
+      -- Refused rather than ignored, as everywhere a collection cannot honour a parameter.
+      if let .error e := refuse q "since" "is not supported for an API client's own queue" then
+        return .badRequest e
+      return ← paged (clientQueueApi c)
+    | none   => return ← paged queueApi
   if kind == "interactive" then return ← paged interactiveApi
   if kind == "residents" then return ← unpaged (residentsApi configPath)
   if kind == "concerts"  then return ← paged concertsApi
@@ -1462,7 +1535,7 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
-  if let some r ← detail "queue/"     queueEntryDetailApi then return r
+  if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
   if let some r ← detail "projects/"  projectDetailApi  then return r
   if let some r ← detail "concerts/"  concertDetailApi  then return r
   if let some r ← detail "listeners/" listenerDetailApi then return r
@@ -1502,7 +1575,14 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
         | none   => return .notFound
     let some seg := safeSegment rest | return .notFound
     match ← residentDetailApi configPath seg with
-    | some j => return .ok j
+    | some j =>
+      -- For the resident's own client (the gate lets no other client here), its state without
+      -- what the operator reads it for: the inbox -- other people's messages, still waiting, with
+      -- the trust they were given -- the last event's text, and the feeds' internals. The inbox
+      -- route stays the operator's.
+      match client with
+      | some _ => return .ok (residentForClient j)
+      | none => return .ok j
     | none   => return .notFound
   if kind.startsWith "tasks/" then
     match natParam q "logLimit" defaultLogLimit maxLogLimit with
@@ -1818,12 +1898,15 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     | some upstream =>
       if resolved.readOnly then pure none
       else
-        let appConfig ← loadAppConfig configPath
-        match ← GitHub.resolveFork appConfig upstream with
-        | some f => pure (some f)
-        | none =>
-          return .conflict s!"no task was queued: the GitHub App cannot push to {upstream} and \
-could not fork it"
+        -- Asked of the daemon, which holds the GitHub App's key; this server does not, and
+        -- resolving here failed every time ("could not determine whether the GitHub App can push").
+        match ← askDaemon (Json.mkObj [
+            ("type", Json.str "resolve_fork"), ("upstream", Json.str upstream.toString)]) with
+        | .error why => return .conflict s!"no task was queued: {why}"
+        | .ok reply =>
+          match (reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption) with
+          | some f => pure (some f)
+          | none => return .conflict "no task was queued: the queue daemon named no fork"
   -- One lock for every client rather than one each: what it covers is a local count and a
   -- socket round trip.
   clientQueueLock.lock
@@ -1849,7 +1932,7 @@ private def cancelForClient (id : String) : IO WriteResult := do
 /-- Whether client `c` may act on the entry `id` names: only on one it queued. -/
 private def clientOwns (c : ApiClient.ApiClient) (id : String) : IO Bool := do
   match ← Queue.findEntry id with
-  | some e => return e.apiClient == some c.name
+  | some e => return Queue.isClientEntry c.name c.resident e
   | none   => return false
 
 /-! ### Interactive sessions, the writing half
@@ -2141,6 +2224,9 @@ structure ServeConfig where
       plain HTTP on loopback, where `Secure` would stop the cookie being stored at all; turn
       it on whenever a TLS-terminating proxy sits in front. -/
   secureCookie : Bool := false
+  /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
+      the password. `none` — the default — leaves the password the only way in. -/
+  oidc : Option Oidc.Config := none
 
 /-- Live server state: the config plus the set of issued sessions.
 
@@ -2152,6 +2238,9 @@ private structure ServeState where
   /-- Session id paired with its expiry, as an epoch second. A handful of browser tabs at
       most, so a linear scan is cheaper than a hash map and prunes in the same pass. -/
   sessions : IO.Ref (Array (String × Int))
+  /-- The provider's runtime state — its discovery document and the logins in flight — when one
+      is configured. -/
+  oidc : Option Oidc.Runtime := none
 
 def sessionCookieName : String := "orchestra_session"
 
@@ -2229,7 +2318,108 @@ private def sessionHandler (st : ServeState) (req : Request Body.Stream)
   let isOperator := match ← authenticate st req with
     | some .operator => true
     | _              => false
-  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator)])
+  -- Whether there is a provider to offer, and what to call it. Answered here rather than by a
+  -- route of its own because it is the same question the login screen is already asking — what
+  -- do I show — and it is no more secret than the button that would display it.
+  let oidc := match st.oidc with
+    | some rt => Json.mkObj [("name", Json.str rt.cfg.displayName),
+                             ("loginUrl", Json.str "/api/oidc/login")]
+    | none    => Json.null
+  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator), ("oidc", oidc)])
+
+/-! ### OpenID Connect
+
+The flow itself, and why the ID token is trusted without its signature being checked, is
+`Orchestra.Oidc`; how its cookies travel is *Logging in through a provider* in the module docs. -/
+
+def oidcFlowCookieName : String := "orchestra_oidc"
+
+/-- The `SameSite=Lax` cookie that binds a callback to the browser that started the flow. Never
+    the session: it authenticates nothing. -/
+private def flowCookieHeader (st : ServeState) (value : String) (maxAge : Nat) : String :=
+  let attrs := s!"{oidcFlowCookieName}={value}; HttpOnly; SameSite=Lax; Path=/api/oidc/; \
+Max-Age={maxAge}"
+  if st.cfg.secureCookie then attrs ++ "; Secure" else attrs
+
+/-- A `303 See Other`, optionally setting cookies. `no-store`, because each of these carries a
+    one-time value — a `state` going out, a session cookie coming back — that a cache must never
+    hand to anyone else. -/
+private def redirectResp (location : String) (cookies : List String := [])
+    : Async (Response Body.Any) := do
+  let some b := (secured (Response.withStatus .seeOther)).header? "Location" location
+    | errorResp "the redirect target is not a valid header value" .internalServerError
+  let b := b.header! "Cache-Control" "no-store"
+  let b := cookies.foldl (fun b c => b.header! "Set-Cookie" c) b
+  return ← b.fromBytes ByteArray.empty
+
+/-- The connection's peer address, without the port. -/
+private def peerAddress (req : Request Body.Stream) : Option String :=
+  (req.extensions.get Std.Http.Server.RemoteAddr).map fun r => match r.addr with
+    | .v4 a => toString a.addr
+    | .v6 a => toString a.addr
+
+/-- `GET /api/oidc/login`: start a flow and send the browser to the provider.
+
+    The address is counted before anything else is done, so a request over the limit costs
+    neither a discovery fetch nor a place in the pending store (*Starting a login, under load* in
+    `Orchestra.Oidc`). -/
+private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
+    : Async (Response Body.Any) := do
+  let some rt := st.oidc | return ← notFoundJsonResp
+  let now ← Usage.nowEpoch
+  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
+  -- Not logged: a flood would otherwise write one line per request.
+  unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
+  let prov ← (try
+      pure (some (← rt.getProvider now))
+    catch e => do
+      IO.eprintln s!"dashboard: OIDC login: {e}"
+      pure none)
+  let some prov := prov | return ← redirectResp "/?oidc_error=unavailable"
+  let p ← Oidc.newPending now
+  rt.pending.modify (Oidc.addPending · p now)
+  redirectResp (Oidc.authorizationUrl rt.cfg prov p)
+    [flowCookieHeader st p.state Oidc.pendingTtlSeconds]
+
+/-- `GET /api/oidc/callback`: finish a flow and, for someone on the allowlist, issue the session.
+
+    The flow is taken out of the store before anything else is looked at, so whatever happens
+    below — success, a refusal, an error at the provider — its `state` is spent. -/
+private def oidcCallbackHandler (st : ServeState) (req : Request Body.Stream) (q : Query)
+    : Async (Response Body.Any) := do
+  let some rt := st.oidc | return ← notFoundJsonResp
+  let now ← Usage.nowEpoch
+  let clearFlow := flowCookieHeader st "" 0
+  let fail (reason : String) : Async (Response Body.Any) :=
+    redirectResp s!"/?oidc_error={reason}" [clearFlow]
+  let some state := q.get "state" | return ← fail "expired"
+  let pending ← rt.pending.modifyGet (Oidc.takePending · state now)
+  let some p := pending | return ← fail "expired"
+  let cookieState := (reqHeader req "cookie").bind (cookieValue · oidcFlowCookieName)
+  unless cookieState.any (constantTimeEq · state) do
+    IO.eprintln "dashboard: OIDC callback refused: it did not come from the browser that \
+started the login"
+    return ← fail "expired"
+  -- The provider declined: the person cancelled, or it refused them itself.
+  if let some err := q.get "error" then
+    IO.eprintln s!"dashboard: OIDC provider answered '{err}'"
+    return ← fail "denied"
+  let some code := q.get "code" | return ← fail "failed"
+  let outcome ← (try
+      let prov ← rt.getProvider now
+      Except.ok <$> Oidc.redeem rt.cfg prov p code now
+    catch e => pure (Except.error (toString e)))
+  match outcome with
+  | .error e =>
+    IO.eprintln s!"dashboard: OIDC login failed: {e}"
+    fail "failed"
+  | .ok id =>
+    unless rt.cfg.allow.admits id do
+      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: {id.describe}"
+      return ← fail "forbidden"
+    IO.println s!"dashboard: OIDC login: {id.describe}"
+    let sid ← issueSession st
+    redirectResp "/" [cookieHeader st sid st.cfg.sessionTtlSeconds, clearFlow]
 
 /-! ## Static single-page-app serving -/
 
@@ -2313,9 +2503,9 @@ private def serveStatic (root : System.FilePath) (path : String)
     ordinary runtime condition here, and a 500 carrying the reason beats a dropped
     connection. -/
 private def apiResponse (st : ServeState) (kind : String) (q : Query)
-    : Async (Response Body.Any) := do
+    (client : Option ApiClient.ApiClient) : Async (Response Body.Any) := do
   match ← (try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))) with
   | .ok (.ok j)          => jsonResp j
   | .ok .notFound        => notFoundJsonResp
@@ -2406,13 +2596,13 @@ private def sseKeepAliveTicks : Nat := 4
     A disconnected client surfaces as a throw from `send` once the connection is torn down,
     which ends the generator and closes the stream. -/
 private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String) (q : Query)
-    (lastSent : String) (idleTicks : Nat) : Async Unit := do
+    (client : Option ApiClient.ApiClient) (lastSent : String) (idleTicks : Nat) : Async Unit := do
   -- A builder that throws (taxis unreachable, config momentarily unreadable) skips this tick
   -- rather than closing the stream: the client keeps the last good frame on screen and picks
   -- the next one up when the condition clears. Closing would instead blank the page and set
   -- `EventSource` reconnecting every few seconds for as long as the outage lasts.
   let outcome ← try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))
   match outcome with
   -- The resource is gone or the parameters are wrong; neither improves by waiting, so the
@@ -2420,7 +2610,7 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
   | .ok .notFound | .ok (.badRequest _) => return
   | .error _ =>
     Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q lastSent idleTicks
+    sseLoop st out kind q client lastSent idleTicks
   | .ok (.ok j) =>
     let payload := Json.compress j
     let (frame, idleTicks) :=
@@ -2430,18 +2620,18 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
     if let some f := frame then
       out.send (Chunk.ofByteArray f.toUTF8)
     Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q payload idleTicks
+    sseLoop st out kind q client payload idleTicks
 
 /-- The SSE response for `kind`. `X-Accel-Buffering` tells an nginx in front not to hold
     frames back; the rest is what `EventSource` requires. -/
 private def sseResponse (st : ServeState) (kind : String) (q : Query)
-    : Async (Response Body.Any) := do
+    (client : Option ApiClient.ApiClient) : Async (Response Body.Any) := do
   -- The first payload is produced *before* the status is committed, so a rejected parameter
   -- or a resource that does not exist is a status the client can read. A stream that opens
   -- `200` and closes immediately tells `EventSource` only to reconnect, which turns a typo in
   -- a query string into a silent retry loop.
   match ← (try
-      Except.ok <$> renderApi st.cfg.configPath kind q
+      Except.ok <$> renderApi st.cfg.configPath kind q client
     catch e => pure (Except.error (toString e))) with
   | .ok .notFound       => notFoundJsonResp
   | .ok (.badRequest e) => errorResp e .badRequest
@@ -2454,7 +2644,7 @@ private def sseResponse (st : ServeState) (kind : String) (q : Query)
       |>.header! "X-Accel-Buffering" "no"
       |>.stream fun out => do
         out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
-        sseLoop st out kind q first 0
+        sseLoop st out kind q client first 0
 
 
 /-! ### The one stream that carries a cursor
@@ -2638,19 +2828,22 @@ def apiRoutes : Array (String × Array String) :=
 def apiKinds : Array String :=
   apiRoutes.filterMap fun (kind, methods) => if methods.contains "get" then some kind else none
 
-/-- Every path reachable without a credential. There are four, and there is a reason for each:
+/-- Every path reachable without a credential. There are six, and there is a reason for each:
 
       * `/api/login` — how a credential is obtained; gating it would be circular.
+      * `/api/oidc/login`, `/api/oidc/callback` — the same, through a provider. Both are a `404`
+        when none is configured.
       * `/api/logout` — revoking a session one may no longer hold is not a privileged act.
       * `/api/session` — a boolean the caller could learn by trying any other endpoint.
       * `/api/openapi.json` — a client has to be able to discover what it is talking to, and how
         to authenticate, before it can authenticate.
 
-    A value rather than the shape of four `if`s, so that the gate below can be one check and so
-    that `OrchestraTest.Dashboard` can assert this list is still exactly those four. Nothing
+    A value rather than the shape of six `if`s, so that the gate below can be one check and so
+    that `OrchestraTest.Dashboard` can assert this list is still exactly those six. Nothing
     under `/api/v1/` is here, and in particular no write is. -/
 def publicPaths : Array String :=
-  #["/api/login", "/api/logout", "/api/session", "/api/openapi.json"]
+  #["/api/login", "/api/logout", "/api/session", "/api/openapi.json",
+    "/api/oidc/login", "/api/oidc/callback"]
 
 /-- What an API client may reach (`Orchestra.ApiClient`): `none` for anything it may not, and
     otherwise the entry id the route names, if it names one, for the ownership check.
@@ -2665,18 +2858,23 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   let segs ← kindSegments kind
   match segs, method with
   | ["queue"], .post => if isSse then none else some none
+  -- Its own entries only (`clientQueueApi`); never streamed, because the stream does not know
+  -- whose queue it is reading and would send the whole of it.
+  | ["queue"], .get => if isSse then none else some none
   | ["queue", id], .get => some (some id)
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
   | _, _ => none
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file
-    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: listing, adding and
-    removing its watches. `none` for any other route. Not streamed: a client polls. Not `private`,
-    so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
+    names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: reading its state, and
+    listing, adding and removing its watches. `none` for any other route. Not streamed: a
+    client polls. Not `private`, so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
 def clientResidentRoute? (method : Method) (path : String) : Option String := do
   let kind ← apiKind s!"/api/{apiVersion}/" path
   let segs ← kindSegments kind
   match segs, method with
+  -- Its own state: asleep or awake, its turns and spend today -- not its inbox (`residentForClient`).
+  | ["residents", name], .get              => some name
   | ["residents", name, "watches"], .get  => some name
   | ["residents", name, "watches"], .post => some name
   | ["residents", name, "unwatch"], .post => some name
@@ -2709,7 +2907,7 @@ def clientGate (c : ApiClient.ApiClient) (method : Method) (path : String) : Cli
 
 /-- Everything the dashboard answers, in one place.
 
-    The credential is required **first**, before any arm runs, with two exemptions: the four
+    The credential is required **first**, before any arm runs, with two exemptions: the six
     `publicPaths`, and the site. The site is exempt because a browser has to load the app shell
     and its bundle in order to render the login screen that acquires a session at all; it is
     static build output and discloses nothing about this instance.
@@ -2742,6 +2940,11 @@ a resident's client its resident's watches" .forbidden
       | .ownEntry id =>
         unless ← clientOwns c id do return ← notFoundJsonResp
   let principal := principal.getD .operator
+  -- Who a read is for: a client's `queue` is its own entries (`clientQueueApi`), its entries'
+  -- `continuedBy` only ever names its own, and its resident's state leaves out the inbox.
+  let client := match principal with
+    | .client c => some c
+    | .operator => none
 
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
@@ -2753,6 +2956,12 @@ a resident's client its resident's watches" .forbidden
   if path == "/api/session" then
     unless method == .get do return ← methodNotAllowedResp
     return ← sessionHandler st req
+  if path == "/api/oidc/login" then
+    unless method == .get do return ← methodNotAllowedResp
+    return ← oidcLoginHandler st req
+  if path == "/api/oidc/callback" then
+    unless method == .get do return ← methodNotAllowedResp
+    return ← oidcCallbackHandler st req query
 
   -- Served without a credential and outside the version prefix: a client has to be able to
   -- discover what it is talking to, and how to authenticate, before it can authenticate.
@@ -2769,14 +2978,14 @@ a resident's client its resident's watches" .forbidden
     -- `Last-Event-ID` is a request header, so it is read here where the request is.
     let lastEventId := (reqHeader req "last-event-id").bind (·.trimAscii.toString.toNat?)
     if let some r ← transcriptResponse kind query lastEventId then return r
-    return ← sseResponse st kind query
+    return ← sseResponse st kind query client
 
   if isSite then
     if let some root := st.cfg.siteDir then
       return ← serveStatic root path
 
   let some kind := apiKind s!"/api/{apiVersion}/" path | return ← notFoundJsonResp
-  if method == .get then return ← apiResponse st kind query
+  if method == .get then return ← apiResponse st kind query client
 
   -- Writes. The credential was already required above, so what is left here is the shape of the
   -- request rather than the right to make it.
@@ -2823,7 +3032,8 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
   let some hostAddr := IPv4Addr.ofString cfg.host
     | throw (.userError s!"dashboard: '{cfg.host}' is not an IPv4 address")
   let sessions ← IO.mkRef (#[] : Array (String × Int))
-  let st : ServeState := { cfg, sessions }
+  let oidc ← cfg.oidc.mapM Oidc.Runtime.new
+  let st : ServeState := { cfg, sessions, oidc }
   let server ← Async.block do
     Std.Http.Server.serve (SocketAddress.v4 { addr := hostAddr, port := cfg.port })
       (Dashboard.mk st) httpConfig
@@ -2831,6 +3041,8 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
     | some (.v4 a) => a.port
     | some (.v6 a) => a.port
     | none         => cfg.port
+  -- No agent may listen where this answers: see `Exec.orchestraPorts`.
+  Exec.reserveOrchestraPort boundPort
   return (boundPort, Async.block server.shutdownAndWait)
 
 end Orchestra.Dashboard

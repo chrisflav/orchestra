@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { checkSession, login as apiLogin, logout as apiLogout } from "./api";
+import type { OidcProvider } from "./api";
 
 /**
  * Session state for the whole app.
@@ -9,11 +10,14 @@ import { checkSession, login as apiLogin, logout as apiLogout } from "./api";
  * state, not in `localStorage`. That is the point of the cookie: script running on this page
  * cannot read the credential, and every `fetch`/`EventSource` still carries it because the
  * browser attaches it. The only thing this context tracks is the *answer* to "am I logged
- * in", which the server is the authority on.
+ * in", which the server is the authority on — and, from the same answer, whether it offers a
+ * provider to log in through instead of the password.
  */
 interface AuthState {
   /** `null` while the initial session probe is in flight. */
   authenticated: boolean | null;
+  /** The OpenID Connect provider the login screen offers beside the password, if any. */
+  oidc: OidcProvider | null;
   signIn: (password: string) => Promise<boolean>;
   signOut: () => Promise<void>;
   /** Called when any request comes back 401, so the app falls back to the login screen. */
@@ -24,11 +28,14 @@ const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [oidc, setOidc] = useState<OidcProvider | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void checkSession().then((ok) => {
-      if (!cancelled) setAuthenticated(ok);
+    void checkSession().then((info) => {
+      if (cancelled) return;
+      setOidc(info.oidc);
+      setAuthenticated(info.authenticated);
     });
     return () => {
       cancelled = true;
@@ -49,8 +56,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const onUnauthorized = useCallback(() => setAuthenticated(false), []);
 
   const value = useMemo<AuthState>(
-    () => ({ authenticated, signIn, signOut, onUnauthorized }),
-    [authenticated, signIn, signOut, onUnauthorized],
+    () => ({ authenticated, oidc, signIn, signOut, onUnauthorized }),
+    [authenticated, oidc, signIn, signOut, onUnauthorized],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

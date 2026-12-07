@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Orchestra.Exec.Backend
+import Orchestra.Repo
 
 open Lean (Json FromJson)
 
@@ -41,27 +42,29 @@ instance : FromJson RepoConfig where
       e.getObjValAs? String "image" |>.toOption
     return { validation, image }
 
-/-- Return the per-repo config directory, preferring `.orchestra/` and falling back to `.agent/`.
+/-- The script directory of a copy made by `Repo.prepareScripts` (or `Repo.prepareCheckout`):
+    `.orchestra/`, falling back to the legacy `.agent/`; `none` without a copy.
 
-    Read from `configRoot` when one is given rather than from the checkout: for a task checked out
-    at a commit somebody named (`Config.CheckoutSpec`), the `.orchestra/` that commit carries is
-    exactly as trustworthy as whoever wrote the commit, and its scripts run outside the agent's
-    sandbox. Such a task's configuration and hooks come from the upstream's default branch instead,
-    copied by the daemon into a directory of its own (`Repo.prepareCheckout`). -/
-private def orchestraDir (repoPath : System.FilePath) (configRoot : Option System.FilePath := none) :
-    IO System.FilePath := do
-  let root := configRoot.getD repoPath
+    There is no way to read it from the checkout, on purpose. The checkout is the agent's to write,
+    `.orchestra/` included, and a task checked out at some commit carries whatever `.orchestra/`
+    that commit's author wrote; `init.sh`, `before.sh`, `validation.sh` and `after.sh` decide what
+    runs and whether the agent's work passes, and `execution.image` decides where. So every task's
+    configuration and hooks come from the upstream's default branch, copied by the daemon into a
+    directory of its own before any agent runs, and a task with no copy — one with no repository —
+    has none. -/
+private def orchestraDir (configRoot : Option System.FilePath) : IO (Option System.FilePath) := do
+  let some root := configRoot | return none
   let newDir := root / ".orchestra"
-  if ← newDir.pathExists then return newDir
+  if ← newDir.pathExists then return some newDir
   let oldDir := root / ".agent"
-  if ← oldDir.pathExists then return oldDir
-  return newDir
+  if ← oldDir.pathExists then return some oldDir
+  return none
 
-/-- Load `.orchestra/config.json` (or `.agent/config.json`) from the repository, or from
-    `configRoot` (see `orchestraDir`). Returns defaults if absent or unparseable. -/
-def loadRepoConfig (repoPath : System.FilePath) (configRoot : Option System.FilePath := none) :
-    IO RepoConfig := do
-  let configPath := (← orchestraDir repoPath configRoot) / "config.json"
+/-- Load `config.json` from the copy at `configRoot` (see `orchestraDir`). Returns defaults if there
+    is no copy, or the file is absent or unparseable. -/
+def loadRepoConfig (configRoot : Option System.FilePath) : IO RepoConfig := do
+  let some dir ← orchestraDir configRoot | return {}
+  let configPath := dir / "config.json"
   if !(← configPath.pathExists) then return {}
   let contents ← IO.FS.readFile configPath
   match Json.parse contents with
@@ -71,27 +74,43 @@ def loadRepoConfig (repoPath : System.FilePath) (configRoot : Option System.File
     | .error _ => return {}
     | .ok cfg => return cfg
 
+/-- `config.json` as the default branch of `upstream` has it, for a caller that needs only the
+    configuration and runs no script — an interactive session: a copy is made from the clone at
+    `repoPath` under `label`, read, and removed. Defaults when there is none, or when it cannot be
+    had. -/
+def loadDefaultBranchConfig (fork upstream : Repository) (label : String)
+    (repoPath : System.FilePath) (token : Option String := none) : IO RepoConfig := do
+  try
+    let root ← Repo.prepareScripts fork upstream label repoPath token
+    try loadRepoConfig (some root) finally Repo.removeTaskDir root
+  catch e =>
+    IO.eprintln s!"  Warning: reading the repository's configuration from its default branch: {e}"
+    return {}
+
 /-!
 ## Running the repository's scripts
 
 The scripts belong to the repository and run where the agent works — which is the daemon's own
 machine for the landrun and local backends, and inside the task's pod for a backend that runs the
-agent elsewhere. They go through `Exec.Session.runScript` for that reason, and nothing else about
-them changed: `bash`, the checkout as the working directory, hooks inheriting the daemon's streams
-and `validation.sh` having its output captured.
+agent elsewhere. They go through `Exec.Session.runScript` for that reason: `bash`, the checkout as
+the working directory, hooks inheriting the daemon's streams and `validation.sh` having its output
+captured.
 
-Whether a script *exists* is still read here, from the checkout on this machine. It is the same
-checkout the session was opened on, so there is nothing a remote lookup would tell us that this
-does not.
+What runs is the daemon's copy of the default branch's script (`orchestraDir`), never the checkout's.
+A backend that runs it elsewhere is granted the copy read-only and carries it there
+(`TaskRunner`); one that runs it here runs it in place.
 -/
 
 /--
-Run `.orchestra/<name>` (or `.agent/<name>`) as a bash script with the repository as the working
-directory. Does nothing if the script does not exist. Throws if the script exits non-zero.
+Run `<name>` from the copy at `configRoot` as a bash script with the repository as the working
+directory. Does nothing if there is no copy or the script does not exist. Throws if the script
+exits non-zero.
 -/
-def runHook (session : Exec.Session) (repoPath : System.FilePath) (name : String)
-    (runId : Option String := none) (configRoot : Option System.FilePath := none) : IO Unit := do
-  let hookPath := (← orchestraDir repoPath configRoot) / name
+def runHook (session : Exec.Session) (repoPath : System.FilePath)
+    (configRoot : Option System.FilePath) (name : String) (runId : Option String := none) :
+    IO Unit := do
+  let some dir ← orchestraDir configRoot | return
+  let hookPath := dir / name
   if !(← hookPath.pathExists) then return
   let result ← session.runScript {
     path := hookPath.toString, workdir := repoPath, stdio := .inherit, runId }
@@ -99,41 +118,41 @@ def runHook (session : Exec.Session) (repoPath : System.FilePath) (name : String
     throw (.userError s!"hook {name} failed with exit code {result.exitCode}")
 
 /--
-Run `.orchestra/init.sh` (or `.agent/init.sh`) once after the repository is first cloned.
-Completion is recorded in the same directory as `.initialized`; subsequent calls are no-ops.
-Does nothing if neither `.orchestra/` nor `.agent/` exists in the repo.
+Run `init.sh` once after the repository is first cloned. Completion is recorded beside the tree
+(`Repo.initMarkerPath`), where the agent cannot reach it; subsequent calls are no-ops. Does nothing
+if there is no copy of the repository's scripts.
 
-"Once" means once per *environment*, which is why the marker is not the whole answer. It lives in
-the checkout, and the checkout is exactly the thing an execution backend carries into a container
-that has nothing installed — so a session that starts fresh every task (`freshEnvironment`) runs the
-hook every task, marker or no marker. A repository's `init.sh` should be idempotent, and the ones
-that install a toolchain or warm a cache already are: they check before they fetch.
+"Once" means once per *environment*, which is why the marker is not the whole answer. The checkout
+is exactly the thing an execution backend carries into a container that has nothing installed — so
+a session that starts fresh every task (`freshEnvironment`) runs the hook every task, marker or no
+marker. A repository's `init.sh` should be idempotent, and the ones that install a toolchain or
+warm a cache already are: they check before they fetch.
 -/
 def runInitIfNeeded (session : Exec.Session) (repoPath : System.FilePath)
-    (runId : Option String := none) (configRoot : Option System.FilePath := none) : IO Unit := do
-  let dir ← orchestraDir repoPath configRoot
-  if !(← dir.pathExists) then return
-  let markerPath := dir / ".initialized"
+    (configRoot : Option System.FilePath) (runId : Option String := none) : IO Unit := do
+  let some _ ← orchestraDir configRoot | return
+  let markerPath := Repo.initMarkerPath repoPath
   if (← markerPath.pathExists) && !session.freshEnvironment then return
-  runHook session repoPath "init.sh" runId configRoot
-  IO.FS.writeFile markerPath ""
+  runHook session repoPath configRoot "init.sh" runId
+  Utils.writeFileReplacing markerPath ""
 
-/-- Returns `true` if `validation.sh` exists in the repo's `.orchestra/` or `.agent/` directory. -/
-def hasValidationScript (repoPath : System.FilePath) (configRoot : Option System.FilePath := none) :
-    IO Bool := do
-  return (← (← orchestraDir repoPath configRoot) / "validation.sh" |>.pathExists)
+/-- Returns `true` if the copy at `configRoot` has a `validation.sh`. -/
+def hasValidationScript (configRoot : Option System.FilePath) : IO Bool := do
+  let some dir ← orchestraDir configRoot | return false
+  return (← (dir / "validation.sh").pathExists)
 
 /--
-Run `.orchestra/validation.sh` (or `.agent/validation.sh`).
+Run `validation.sh` from the copy at `configRoot`.
 Returns `(true, "")` if the script passes (exit 0) or does not exist.
 Returns `(false, output)` if the script exits non-zero, where `output` is the
 combined stdout and stderr of the script. Does not throw.
 -/
 def runValidation (session : Exec.Session) (repoPath : System.FilePath)
-    (runId : Option String := none) (configRoot : Option System.FilePath := none) :
+    (configRoot : Option System.FilePath) (runId : Option String := none) :
     IO (Bool × String) := do
-  if !(← hasValidationScript repoPath configRoot) then return (true, "")
-  let hookPath := (← orchestraDir repoPath configRoot) / "validation.sh"
+  let some dir ← orchestraDir configRoot | return (true, "")
+  let hookPath := dir / "validation.sh"
+  if !(← hookPath.pathExists) then return (true, "")
   let result ← session.runScript {
     path := hookPath.toString, workdir := repoPath, stdio := .piped, runId }
   return (result.exitCode == 0, result.output)

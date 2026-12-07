@@ -33,6 +33,7 @@ import OrchestraTest.GitHubErrorTest
 import OrchestraTest.ForkResolveTest
 import OrchestraTest.UsageLimitTest
 import OrchestraTest.DashboardTest
+import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest
 import OrchestraTest.ConfigApiTest
 import OrchestraTest.ClaudeAuthEnvTest
@@ -41,6 +42,7 @@ import OrchestraTest.SpawnTaskTest
 import OrchestraTest.ApiClientTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest
+import OrchestraTest.RepoHardeningTest
 import OrchestraTest.TaskResourcesTest
 import OrchestraTest.StaleTaskTest
 import OrchestraTest.RebootOrderingTest

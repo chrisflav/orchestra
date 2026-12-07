@@ -52,6 +52,11 @@ inductive DaemonRequest where
       daemon's because a watch is checked against the bot's live feed connection, which only the
       daemon holds. `POST /api/v1/residents/{name}/watches` and `…/unwatch` forward to it. -/
   | residentWatch (name : String) (action : String) (args : Json)
+  /-- The fork a writable task for `upstream` pushes to (`GitHub.resolveFork`): the upstream itself
+      when the GitHub App can push to it, a fork in the default organisation otherwise. The
+      daemon's because it holds the App's key; the dashboard, which queues for API clients, does
+      not, and should not. Answered as the fork's `owner/name`. -/
+  | resolveFork (upstream : Repository)
   /-- Acquire the orchestra-project claim on `issueId` for `taskId`.
       Routed to `ClaimManager.tryClaim` inside the daemon so the in-process
       mutex serialises CLI claims against agent claims. -/
@@ -122,6 +127,10 @@ instance : FromJson DaemonRequest where
         throw s!"unknown watch action '{action}' (watch or unwatch)"
       let args := (j.getObjVal? "args").toOption.getD (Json.mkObj [])
       return .residentWatch (← j.getObjValAs? String "name") action args
+    | "resolve_fork" =>
+      let s ← j.getObjValAs? String "upstream"
+      let r ← Repository.parse s |>.mapError (fun _ => s!"invalid upstream '{s}', expected 'owner/repo'")
+      return .resolveFork r
     | "claim_issue" =>
       let pid    ← j.getObjValAs? Taxis.IssueId "project_id"
       let iid    ← j.getObjValAs? Taxis.IssueId "issue_id"

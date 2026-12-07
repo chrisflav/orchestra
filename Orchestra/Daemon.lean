@@ -225,6 +225,10 @@ Marked unfinished.")
             match ← Resident.Zulip.residentTool name action args with
             | .ok text => pure (.withId text)
             | .error e => pure (.error e)
+        | .resolveFork upstream =>
+          match ← GitHub.resolveFork appConfig upstream with
+          | some fork => pure (.withId fork.toString)
+          | none => pure (.error s!"the GitHub App cannot push to {upstream} and could not fork it")
         | .interactiveInterrupt id =>
           match ← interactive.interrupt id with
           | .ok ()   => pure (.withId id)
