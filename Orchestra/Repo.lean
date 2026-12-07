@@ -130,9 +130,11 @@ def hardeningEnv (cwd : Option System.FilePath := none) : IO (Array (String × O
 
 /-- Run `git args` in `cwd` as the daemon, with `hardeningArgs` and `hardeningEnv` and, given a
     token, the credential helper (`credentialArgs`); its trimmed standard output, or a throw
-    carrying its standard error. Every git the daemon runs goes through here. -/
+    carrying its standard error. Every git the daemon runs goes through here.
+
+    Given `timeoutMs`, a git still running after that long is killed, and the call throws. -/
 def runGit (args : Array String) (cwd : Option System.FilePath := none)
-    (token : Option String := none) : IO String := do
+    (token : Option String := none) (timeoutMs : Option Nat := none) : IO String := do
   let child ← IO.Process.spawn {
     cmd := "git"
     args := hardeningArgs ++ credentialArgs token ++ args
@@ -141,6 +143,21 @@ def runGit (args : Array String) (cwd : Option System.FilePath := none)
     stdout := .piped
     stderr := .piped
   }
+  -- `exited` is set, under its lock, before the child is reaped, and the kill happens under the
+  -- same lock only while it is unset: so the pid killed is still this git's, never a recycled one.
+  let exited ← Std.Mutex.new false
+  let timedOut ← IO.mkRef false
+  if let some ms := timeoutMs then
+    discard <| IO.asTask (prio := .dedicated) do
+      let mut waited := 0
+      while waited < ms do
+        if ← exited.atomically get then return
+        IO.sleep 50
+        waited := waited + 50
+      exited.atomically do
+        unless ← get do
+          timedOut.set true
+          try child.kill catch _ => pure ()
   -- stderr is drained on its own task while stdout is read here. Reading one to the end before
   -- the other deadlocks as soon as git writes more than a pipe buffer to the second: a fetch that
   -- reports every branch of a busy repository blocks on stderr while this waits on stdout.
@@ -149,7 +166,10 @@ def runGit (args : Array String) (cwd : Option System.FilePath := none)
   let stderr ← match ← IO.wait stderrTask with
     | .ok s => pure s
     | .error e => throw e
+  exited.atomically (set true)
   let code ← child.wait
+  if ← timedOut.get then
+    throw (.userError s!"git {args[0]!} did not finish within {timeoutMs.getD 0} ms; killed")
   if code != 0 then
     throw (.userError s!"git {args[0]!} failed (exit {code}):\n{stderr}")
   return stdout.trimAscii.toString
@@ -992,7 +1012,8 @@ def prepareCheckout (fork upstream : Repository) (taskId : String) (spec : Check
   return (tree, config)
 
 /-- Rewrite the configuration file of the git directory `gitDir` without its `include.*` and
-    `includeIf.*` entries, keeping everything else as it was.
+    `includeIf.*` entries and without `extensions.worktreeConfig`, keeping everything else as it
+    was, and remove `config.worktree`.
 
     For a git that has to run in a repository *before* `resetLocalConfig` can (`clearOrchestraRefs`,
     at startup, which does not know whose clone a slot is): any git reads the repository's own
@@ -1000,8 +1021,13 @@ def prepareCheckout (fork upstream : Repository) (taskId : String) (spec : Check
     `/tmp` that nobody ever writes to, so that the git, and daemon startup with it, hangs on the
     open. Reading the file here follows no include (`git config --file`), and `cleanGitDir` /
     `isGitRepo` have made sure it is a plain file. The new file is written beside it and renamed
-    over it, as in `resetLocalConfig`. -/
+    over it, as in `resetLocalConfig`.
+
+    `config.worktree` is a second file git reads, with its own includes, once
+    `extensions.worktreeConfig` is set (in a repository with `core.repositoryformatversion = 1`).
+    It goes, as `resetLocalConfig` removes it, and so does the extension. -/
 def dropConfigIncludes (gitDir : System.FilePath) : IO Unit := do
+  removeTree (gitDir / "config.worktree")
   let cfg := gitDir / "config"
   unless (← pathKind cfg) == some .file do return
   let fresh := gitDir / "config.orchestra-new"
@@ -1014,7 +1040,7 @@ def dropConfigIncludes (gitDir : System.FilePath) : IO Unit := do
     | [] => (e, none)
   let included (k : String) : Bool :=
     let k := k.toLower
-    k.startsWith "include." || k.startsWith "includeif."
+    k.startsWith "include." || k.startsWith "includeif." || k == "extensions.worktreeconfig"
   unless entries.any (included ·.1) do return
   IO.FS.writeFile fresh ""
   for (k, v) in entries do
@@ -1023,14 +1049,17 @@ def dropConfigIncludes (gitDir : System.FilePath) : IO Unit := do
       runGit' #["config", "--file", fresh.toString, "--add", k, v.getD "true"]
   IO.FS.rename fresh cfg
 
+/-- How long `clearOrchestraRefs` lets each of its gits run. -/
+def clearRefsTimeoutMs : Nat := 30000
+
 /-- Remove every `refs/orchestra/*` a crash left in `repo`: the temporary refs a checkout uses
     while it runs, which nothing should find afterwards. Best effort.
 
     Run at startup over clones and checkouts agents have had, so it holds `repo` to what every other
     daemon-side git does: a non-bare repository orchestra can work in (`isGitRepo`), or a bare one
     (a checkout's `.src`) that is a real directory holding nothing but plain files and directories
-    (`cleanGitDir`). Anything else is skipped. Its configuration loses its includes first
-    (`dropConfigIncludes`). A ref deletion appends to `logs/HEAD` when `HEAD`
+    (`cleanGitDir`). Anything else is skipped. Its configuration loses its includes, and its
+    `config.worktree`, first (`dropConfigIncludes`), and each git runs under a time limit. A ref deletion appends to `logs/HEAD` when `HEAD`
     points at the ref, and an agent can make it point there and link `logs/HEAD` anywhere.
     `--no-deref`, so a `refs/orchestra/*` that is a symbolic ref is what is deleted, not the branch
     it names. -/
@@ -1053,9 +1082,14 @@ def clearOrchestraRefs (repo : System.FilePath) : IO Unit := do
     -- The agent's configuration is what the git below would read first, includes and all.
     dropConfigIncludes gitDir
     let g := #["--git-dir", gitDir.toString]
+    -- And a time limit on every git, should git ever read some other file an agent can name:
+    -- daemon start does not wait on one repository.
+    let limit := some clearRefsTimeoutMs
     let refs ← runGit (g ++ #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) repo
+      (timeoutMs := limit)
     for ref in refs.splitOn "\n" do
-      unless ref.isEmpty do runGit' (g ++ #["update-ref", "--no-deref", "-d", ref]) repo
+      unless ref.isEmpty do
+        discard <| runGit (g ++ #["update-ref", "--no-deref", "-d", ref]) repo (timeoutMs := limit)
   catch _ => pure ()
 
 /-- Base directory for the scratch workspaces repository-independent tasks run in.

@@ -915,6 +915,10 @@ process group of its own, and when the task ends every one of those groups is ki
 server or a `nohup`ed loop the agent left behind cannot go on writing to the clone the next task
 is handed. A process that leaves its group by calling `setsid` itself does escape this; only a
 cgroup could catch it. An interactive run in orchestra's own terminal keeps the terminal's group.
+Being in sessions of their own, the daemon's agent runs are also out of reach of the terminal the
+daemon was started from: Ctrl-C there signals the daemon alone, not the agents. An agent run
+ends with its task; one left behind by a daemon that was killed outright has to be stopped by
+hand (`ps -o pid,pgid,args`, then `kill -- -<pgid>`).
 
 `orchestra run --debug` prints the exact landrun invocation before executing it, which is the
 quickest way to find out why an agent cannot see a path. A path that does not exist cannot be

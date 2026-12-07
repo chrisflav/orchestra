@@ -619,6 +619,15 @@ def killGroup (pgid : UInt32) : IO Unit := do
     let _ ← killer.wait
   catch _ => pure ()
 
+/-- Whether process group `pgid` still has a process in it. -/
+def groupAlive (pgid : UInt32) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let out ← IO.Process.output {
+      cmd := "kill", args := #["-0", "--", s!"-{pgid}"], stdin := .null }
+    return out.exitCode == 0
+  catch _ => return false
+
 /-- `killPid`, and with `group` (a child started with `setsid`) its whole process group too. -/
 private def killChild (pid : UInt32) (group : Bool) : IO Unit := do
   if group then killGroup pid
@@ -677,7 +686,14 @@ end Handle
     in the slot is then handed, with a stranger still editing it. Each run is started in a session
     and process group of its own (`setsid`), and `killAll` kills every one of those groups. What a
     descendant moved out of its group by calling `setsid` itself is beyond this; a cgroup would be
-    needed for that. -/
+    needed for that.
+
+    A group id is a process id, and once the group is empty the kernel may hand that id to a new
+    process, which can make itself a group leader under it. So a group is forgotten once it is
+    found empty, which `add` checks for every group it holds: a long-lived session (a resident)
+    does not carry a stale id from its first run to its close. A group that empties after the
+    last `add` and whose id is reused before the close is still killed; a cgroup or a pidfd would
+    be needed to rule that out. -/
 structure ProcessGroups where
   private groups : IO.Ref (Array UInt32)
 
@@ -685,8 +701,15 @@ namespace ProcessGroups
 
 def new : IO ProcessGroups := return ⟨← IO.mkRef #[]⟩
 
-/-- Record a run's process group. -/
-def add (g : ProcessGroups) (pgid : UInt32) : IO Unit := g.groups.modify (·.push pgid)
+/-- Record a run's process group, and forget the recorded ones that are empty by now. -/
+def add (g : ProcessGroups) (pgid : UInt32) : IO Unit := do
+  let mut live := #[]
+  for old in ← g.groups.modifyGet fun gs => (gs, #[]) do
+    if ← Handle.groupAlive old then live := live.push old
+  g.groups.modify (· ++ live.push pgid)
+
+/-- The groups recorded and not yet forgotten. -/
+def recorded (g : ProcessGroups) : IO (Array UInt32) := g.groups.get
 
 /-- Kill every recorded group, and forget them. -/
 def killAll (g : ProcessGroups) : IO Unit := do

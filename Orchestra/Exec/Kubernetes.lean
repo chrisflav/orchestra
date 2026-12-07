@@ -1075,10 +1075,16 @@ def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bo
 
     Either way the pod's archive is unpacked into a fresh directory and checked first
     (`unpackFromPod`); a merge then removes any link in the directory on this side that leads
-    outside it before copying over, so nothing is written through one. -/
+    outside it before copying over, so nothing is written through one.
+
+    `alsoStaged` are the pod paths of the other staged directories. One nested under `podPath`
+    (a project's memory directory inside the global one) is left out of the archive, as `stageIn`
+    leaves it out on the way in (`nestedUnder`): it comes back on its own, under its own lock, and
+    copying it twice would merge it into the same directory through two doors at once. -/
 def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
-    : IO Unit := do
-  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg
+    (alsoStaged : Array String := #[]) : IO Unit := do
+  let nested := (nestedUnder podPath alsoStaged).flatMap fun n => #["--exclude", n]
+  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg ++ nested
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
 -- tar -C {shellEscape podPath} {String.intercalate " " (excludes.map shellEscape).toList} -cf - ."
   -- Named per call: a memory directory is merged into by every task that has it, and two of them
@@ -2050,6 +2056,7 @@ from the start ({n} bytes read before)"
       for st in staged do
         if st.writable && !st.isFile && !st.isWorkspace then
           try syncOut cfg podName st.hostPath st.podPath (merge := true)
+                (alsoStaged := staged.map (·.podPath))
           catch e => IO.eprintln s!"  [k8s] could not bring {st.hostPath} back from {podName}: {e}"
     runScript := fun script => do
       -- The repository's own scripts, run where the agent works. `bash` because that is what the
@@ -2126,11 +2133,13 @@ directory is lost."
                 -- off because the agent pushes its work and nothing local reads the tree afterwards.
                 if cfg.syncBack then
                   syncOut cfg podName st.hostPath st.podPath (merge := false)
+                    (alsoStaged := staged.map (·.podPath))
             else
               -- Memory directories come back either way. "The agent pushes its code" is not a
               -- reason to throw away what it learned, and a memory that does not outlive the pod
               -- is not a memory.
               syncOut cfg podName st.hostPath st.podPath (merge := true)
+                (alsoStaged := staged.map (·.podPath))
         -- Last, and only in a pod that is still running: everything the task owes the daemon is
         -- back by now, so the most a slow or hung command can cost is its own result.
         if let some (command, mount) := finish then

@@ -638,6 +638,17 @@ def linksThatLeaveAndReenterByNameAreRefused : Test := do
     (msg := "links out and back in by name, and absolute ones, are refused; links within are not")
   TestM.assert refused "a tree from a pod holding one is refused"
 
+/-- Run `Repo.clearOrchestraRefs repo` and say whether it finished within ten seconds. If it did not,
+    its git is left to its time limit (`Repo.clearRefsTimeoutMs`): opening the FIFO to let it go
+    is not enough, since git opens an include more than once. -/
+private def clearRefsWithin (repo : System.FilePath) : IO Bool := do
+  let t ← IO.asTask (prio := .dedicated) (Repo.clearOrchestraRefs repo)
+  for _ in [0:200] do
+    if ← IO.hasFinished t then return true
+    IO.sleep 50
+  discard <| IO.wait t
+  return false
+
 /-- The start-up clearing of leftover refs runs git in a repository the agent configured, and git
     reads every file an `include.path` names. One naming a FIFO nobody writes to would hang the
     daemon's start; the includes are dropped before git runs, and nothing else is. -/
@@ -654,29 +665,81 @@ def startupRefClearingReadsNoInclude : Test := do
     let cfgFile := (repo / ".git" / "config").toString
     discard <| git root #["config", "--file", cfgFile, "include.path", fifo.toString]
     discard <| git root #["config", "--file", cfgFile, "includeIf.gitdir:/.path", fifo.toString]
-    let t ← IO.asTask (prio := .dedicated) (Repo.clearOrchestraRefs repo)
-    let mut finished := false
-    for _ in [0:200] do
-      if ← IO.hasFinished t then
-        finished := true
-        break
-      IO.sleep 50
-    unless finished do
-      -- Let the hung git go: a writer that opens and closes the FIFO gives its reader EOF.
-      IO.FS.withFile fifo .write fun _ => pure ()
-      discard <| IO.wait t
-      return (false, "", "", "", "")
+    unless ← clearRefsWithin repo do return (false, "", "", "", "")
     let get (k : String) : IO String := do
       let out ← IO.Process.output {
         cmd := "git", args := #["config", "--file", (repo / ".git" / "config").toString, "--get", k] }
       return out.stdout.trimAscii.toString
-    return (finished,
+    return (true,
       ← git repo #["for-each-ref", "--format=%(refname)", "refs/orchestra/"],
       ← get "include.path", ← get "includeIf.gitdir:/.path", ← get "remote.origin.url")
   TestM.assert finished "clearing the refs does not wait on a FIFO the configuration includes"
   TestM.assertEqual refs "" (msg := "the leftover ref is cleared")
   TestM.assertEqual (incl, includeIf) ("", "") (msg := "the includes are gone")
   TestM.assert (!url.isEmpty) "and the rest of the configuration stays"
+
+/-- The same through `config.worktree`, which git reads, includes and all, once the repository
+    turns on `extensions.worktreeConfig`. The file goes, and the extension with it. -/
+@[test]
+def startupRefClearingReadsNoWorktreeConfig : Test := do
+  let (finished, refs, ext, wtGone, url) ← withScratch "git-clear-wt-include" fun root => do
+    let (src, _) ← makeUpstreamAndSlot root
+    let repo := root / "checkout"
+    discard <| git root #["clone", "-q", src, repo.toString]
+    discard <| git repo #["update-ref", "refs/orchestra/x", "HEAD"]
+    let fifo := root / "fifo"
+    run root "mkfifo" #[fifo.toString]
+    let cfgFile := (repo / ".git" / "config").toString
+    discard <| git root #["config", "--file", cfgFile, "core.repositoryformatversion", "1"]
+    discard <| git root #["config", "--file", cfgFile, "extensions.worktreeConfig", "true"]
+    let wt := repo / ".git" / "config.worktree"
+    discard <| git root #["config", "--file", wt.toString, "include.path", fifo.toString]
+    -- Not vacuous: the git the daemon would run does read the include, and hangs on it until its
+    -- time limit kills it.
+    let hangs ← try
+        discard <| Repo.runGit #["--git-dir", (repo / ".git").toString, "for-each-ref"] repo
+          (timeoutMs := some 1000)
+        pure false
+      catch _ => pure true
+    unless hangs do throw (.userError "the probe git did not read config.worktree")
+    unless ← clearRefsWithin repo do return (false, "", "", false, "")
+    let get (k : String) : IO String := do
+      let out ← IO.Process.output {
+        cmd := "git", args := #["config", "--file", cfgFile, "--get", k] }
+      return out.stdout.trimAscii.toString
+    return (true,
+      ← git repo #["for-each-ref", "--format=%(refname)", "refs/orchestra/"],
+      ← get "extensions.worktreeConfig", !(← wt.pathExists), ← get "remote.origin.url")
+  TestM.assert finished "clearing the refs does not wait on a FIFO config.worktree includes"
+  TestM.assertEqual refs "" (msg := "the leftover ref is cleared")
+  TestM.assertEqual ext "" (msg := "the extension is gone")
+  TestM.assert wtGone "config.worktree is gone"
+  TestM.assert (!url.isEmpty) "and the rest of the configuration stays"
+
+/-- A git that does not finish in time is killed, and the call throws. -/
+@[test]
+def gitTimeoutKillsAHungGit : Test := do
+  let (threw, finished) ← withScratch "git-timeout" fun root => do
+    let (src, _) ← makeUpstreamAndSlot root
+    let repo := root / "checkout"
+    discard <| git root #["clone", "-q", src, repo.toString]
+    let fifo := root / "fifo"
+    run root "mkfifo" #[fifo.toString]
+    discard <| git root #["config", "--file", (repo / ".git" / "config").toString, "include.path",
+      fifo.toString]
+    let t ← IO.asTask (prio := .dedicated) (Repo.runGit #["for-each-ref"] repo (timeoutMs := some 500))
+    let mut finished := false
+    for _ in [0:100] do
+      if ← IO.hasFinished t then
+        finished := true
+        break
+      IO.sleep 50
+    let threw := match ← IO.wait t with
+      | .ok _ => false
+      | .error _ => true
+    return (threw, finished)
+  TestM.assert finished "the hung git is killed after its time limit"
+  TestM.assert threw "and the call throws"
 
 /-- Two tasks closing at once both merge back into the same memory directory. Each fetches,
     checks and merges its own tree under its own names, so both land and nothing is left beside
@@ -711,5 +774,73 @@ exec \"$@\"\n"
     return (missing, leftovers)
   TestM.assertEqual missing [] (msg := "every task's notes, and what was there, are in the directory")
   TestM.assertEqual leftovers [] (msg := "and no archive or unpacked tree is left beside it")
+
+/-- A project's memory directory sits inside the global one, in the pod as on the host, and each
+    comes back on its own. The global one's archive leaves the project's out, so it is not merged
+    into the same directory twice, through two locks. -/
+@[test]
+def nestedMemoryDirComesBackOnlyOnItsOwn : Test := do
+  let (globalHasNested, projectFile, globalFile) ← withScratch "k8s-nested-sync" fun root => do
+    let kubectl := root / "kubectl"
+    -- Logs every `tar` it is asked to run, then runs it.
+    IO.FS.writeFile kubectl s!"#!/bin/sh\n\
+while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+shift\n\
+echo \"$*\" >> {root / "log"}\n\
+exec \"$@\"\n"
+    run root "chmod" #["+x", kubectl.toString]
+    let host := root / "memory"
+    IO.FS.createDirAll (host / "proj")
+    let pod := root / "pod" / "memory"
+    IO.FS.createDirAll (pod / "proj")
+    IO.FS.writeFile (pod / "global.md") "g\n"
+    IO.FS.writeFile (pod / "proj" / "project.md") "p\n"
+    let cfg : Exec.Kubernetes.Config := { kubectl := kubectl.toString, mcpHost := "localhost" }
+    let staged := #[pod.toString, (pod / "proj").toString]
+    Exec.Kubernetes.syncOut cfg "pod" host.toString pod.toString (merge := true)
+      (alsoStaged := staged)
+    let globalHasNested := (← (host / "proj" / "project.md").pathExists)
+    Exec.Kubernetes.syncOut cfg "pod" (host / "proj").toString (pod / "proj").toString
+      (merge := true) (alsoStaged := staged)
+    return (globalHasNested, ← (host / "proj" / "project.md").pathExists,
+      ← (host / "global.md").pathExists)
+  TestM.assert (!globalHasNested) "the global directory's archive leaves the project's out"
+  TestM.assert globalFile "the global directory's own files come back"
+  TestM.assert projectFile "the project's come back with it"
+
+/-- `Utils.symlinkTargets` reads paths and targets exactly — spaces, newlines and all — without
+    GNU's `find -printf`. -/
+@[test]
+def symlinkTargetsReadsOddNamesExactly : Test := do
+  let links ← withScratch "symlink-targets" fun root => do
+    IO.FS.createDirAll (root / "sub dir")
+    run root "ln" #["-s", "tgt\n\n", "nl"]
+    run (root / "sub dir") "ln" #["-s", "../a b", "sp ace"]
+    run root "ln" #["-s", "/abs", "abs"]
+    return (← Utils.symlinkTargets root).toList.mergeSort (fun a b => a.1 ≤ b.1)
+  TestM.assertEqual links [("abs", "/abs"), ("nl", "tgt\n\n"), ("sub dir/sp ace", "../a b")]
+    (msg := "every link, as its path below the root and its target")
+
+/-- A session forgets a process group once nothing is left in it, so that the id cannot name a
+    stranger's group by the time the session closes; one still running is killed at the close. -/
+@[test]
+def processGroupsForgetEmptyGroups : Test := do
+  let gone ← IO.Process.spawn { cmd := "true", setsid := true }
+  discard <| gone.wait
+  let live ← IO.Process.spawn { cmd := "sleep", args := #["30"], setsid := true }
+  let groups ← Exec.ProcessGroups.new
+  groups.add gone.pid
+  groups.add live.pid
+  let recorded ← groups.recorded
+  groups.killAll
+  let t ← IO.asTask (prio := .dedicated) live.wait
+  let mut ended := false
+  for _ in [0:100] do
+    if ← IO.hasFinished t then
+      ended := true
+      break
+    IO.sleep 50
+  TestM.assertEqual recorded.toList [live.pid] (msg := "the empty group is forgotten, the live one kept")
+  TestM.assert ended "the live group is killed at the close"
 
 end OrchestraTest.RepoHardening

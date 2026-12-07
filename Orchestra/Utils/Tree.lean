@@ -62,17 +62,25 @@ partial def walk (root : System.FilePath) : IO (Array System.FilePath) := do
 /-- Every symlink under `root`, as its path relative to `root` and its target, read without
     following anything. Not below a link to a directory, as `walk`. -/
 def symlinkTargets (root : System.FilePath) : IO (Array (String × String)) := do
-  -- `find` because Lean has no `readlink`; `-P` follows no link, `%P` is the path below `root`, `%l`
-  -- the target, each ended by a NUL, which neither can hold.
+  -- `find` and `readlink` because Lean has no `readlink`; `-P` follows no link. Run from `root`,
+  -- so each path is `./` and the path below it. Each path and target is ended by a NUL, which
+  -- neither can hold. Portable rather than GNU's `-printf "%P\0%l\0"`: this runs on every
+  -- backend's host. `readlink` ends its output with one newline, which `$(…)` would strip along
+  -- with any the target itself ends in, so a `.` holds them in place and exactly one is dropped.
+  let script := "for l do
+  t=$(readlink \"$l\" && echo .) || exit 1
+  t=${t%.}
+  printf '%s\\000%s\\000' \"$l\" \"${t%?}\"
+done"
   let out ← IO.Process.output {
-    cmd := "find", args := #["-P", root.toString, "-mindepth", "1", "-type", "l",
-                             "-printf", "%P\\0%l\\0"] }
+    cmd := "find", cwd := root,
+    args := #["-P", ".", "-mindepth", "1", "-type", "l", "-exec", "sh", "-c", script, "sh", "{}", "+"] }
   unless out.exitCode == 0 do
     throw (.userError s!"could not list the symlinks under {root}: {out.stderr.trimAscii}")
   let parts := (out.stdout.splitOn "\x00").toArray
   let mut links := #[]
   for i in [0:parts.size / 2] do
-    links := links.push (parts[2 * i]!, parts[2 * i + 1]!)
+    links := links.push ((parts[2 * i]!.drop 2).toString, parts[2 * i + 1]!)
   return links
 
 /-- Where `rel`, a path below the root of a tree whose symlinks are `links` (relative path ↦
