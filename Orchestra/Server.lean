@@ -1345,7 +1345,7 @@ server; its agent's tools are configured for that port and no other")
   -- again — which is what an agent's relay does (`McpEndpoint.relayScript`).
   let clients ← IO.mkRef (#[] : Array (Nat × Socket))
   let nextClient ← IO.mkRef (0 : Nat)
-  let _acceptTask ← IO.asTask (prio := .dedicated) do
+  let acceptTask ← IO.asTask (prio := .dedicated) do
     while ← running.get do
       -- `result?`, not `result!`: `cancelAccept` drops the pending promise rather than resolving
       -- it, and `result!` panics on a dropped one — which in a dedicated task takes the process
@@ -1379,28 +1379,25 @@ server; its agent's tools are configured for that port and no other")
       -- In the background: a client that is not reading must not hold the shutdown up.
       discard <| IO.asTask (prio := .dedicated) do
         try awaitTcp (← c.shutdown) catch _ => pure ()
-    -- Cancel the `accept` the loop is sitting in. This is the half that actually frees the
-    -- listening socket: the pending promise resolves as an error, the loop takes its `break`,
-    -- and the reference it held goes with its frame. Nothing here closes the socket by hand
-    -- because the libuv binding offers no `close` — the handle goes when the last reference
-    -- does, so what a shutdown has to do is make sure no reference outlives it.
-    try sock.cancelAccept catch _ => pure ()
-    try
-      -- And a connection to wake it, for the case `cancelAccept` has nothing to cancel because
-      -- the loop is between iterations: it then re-checks `running`, which is already false, and
-      -- leaves without blocking again. Loopback reaches a socket bound to `0.0.0.0` as readily
-      -- as one bound to loopback; a socket bound to one specific interface is reached at that
-      -- address instead.
-      let dummy ← Socket.new
-      let wake := if bindAddr == IPv4Addr.ofParts 0 0 0 0 then IPv4Addr.ofParts 127 0 0 1
-                  else bindAddr
-      let addr := SocketAddress.v4 { addr := wake, port }
-      -- Awaited, not merely started. Dropping the promise leaves the accept loop free to be
-      -- still blocked in `accept` when the socket is collected, and a task blocked there is
-      -- never collected — one per completed task, for the life of the daemon.
-      awaitTcp (← dummy.connect addr)
-      awaitTcp (← dummy.shutdown)
-    catch _ => pure ()
+    -- Cancel the `accept` the loop is sitting in. This is what actually frees the listening
+    -- socket: the pending promise is dropped, the loop takes its `break`, and the reference it
+    -- held goes with its frame. Nothing here closes the socket by hand because the libuv binding
+    -- offers no `close` — the handle goes when the last reference does, so what a shutdown has to
+    -- do is make sure no reference outlives it.
+    --
+    -- Repeated until the loop is gone, for the case the first cancel has nothing to cancel
+    -- because the loop is between iterations: it may still have read `running` before it went
+    -- false and be about to block in `accept` again. Not woken with a connection of our own, as
+    -- this once was: the binding's connection callback can then run on the event loop while the
+    -- loop's frame is finalizing the socket on another thread, and dereferences it as it goes
+    -- (a segfault in `lean_uv_tcp_listen`, about one shutdown in twenty). And waited for, not
+    -- merely started: until the loop has left, the port is still bound, and a task asking for it
+    -- straight after a shutdown finds it taken. Bounded, so a loop that never wakes cannot hold a
+    -- shutdown up.
+    for _ in [0:200] do
+      try sock.cancelAccept catch _ => pure ()
+      if ← IO.hasFinished acceptTask then break
+      IO.sleep 10
   return (port, shutdown)
 
 end Orchestra.Server
