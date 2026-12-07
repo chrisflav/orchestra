@@ -1329,8 +1329,8 @@ handed to the next daemon"
       let agentDef := agentDefOfBackend ioTask.backend
       let backendName := ioTask.backend.getD "claude"
       let apiKeyEnv ← resolveAuthEnv appConfig agentDef backendName authLabel
-      let extraPorts := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
-        |>.map (·.extraPorts) |>.getD #[]
+      let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+      let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
       let debugLogFile : Option System.FilePath ←
         if debug then
           let suffix := if attempt == 0 then "" else s!".retry{attempt}"
@@ -1350,6 +1350,7 @@ handed to the next daemon"
         (additionalPaths := appConfig.additionalSandboxPaths)
         (interactiveAgent := interactiveAgent) (goal := ioTask.goal) (session := session)
         (mcpToken := mcpToken) (kleis := kleisLaunch)
+        (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         (runId := some (stepRunId "agent" (some attempt)))
         -- Written while the run is still `running`, as soon as the agent names its conversation.
         -- The save after the loop is the one that normally lands it, but a task whose daemon is

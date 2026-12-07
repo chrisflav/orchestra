@@ -122,6 +122,20 @@ def claude : AgentDef where
     let matcher := Json.mkObj [("matcher", .str ""), ("hooks", Json.arr #[stopHook])]
     let settings := Json.mkObj [("hooks", Json.mkObj [("Stop", Json.arr #[matcher])])]
     some #["--settings", settings.compress]
+  -- `--thinking-display summarized` is what puts the reasoning into the trace at all. Left to
+  -- itself, a headless CLI does not set a display, and for the models it runs today the API's
+  -- default is `omitted`: every thinking block arrives as an empty string and a signature, and
+  -- the only sign the model thought is a stream of `thinking_tokens` estimates. The interactive
+  -- CLI is no different — it asks for summaries only when `showThinkingSummaries` is set.
+  -- For Claude 4 and later models a summary is the most the API returns in place of the raw
+  -- reasoning, so `summarized` is as much of it as a trace can have. The flag is hidden from
+  -- `--help`, but accepted, and validated against `summarized | omitted | highlights`.
+  --
+  -- Passed only when the backend's config asks for it (`thinking_display`): the CLI is not
+  -- pinned anywhere it is installed, and one older than the flag rejects it as an unknown option,
+  -- which fails the run before it starts. The `showThinkingSummaries` setting is no substitute:
+  -- the CLI reads it only for an interactive session, never under `--print`.
+  thinkingDisplayArgs display := some #["--thinking-display", display]
   parseOutputLine := StreamFormat.parseEvents
   extractSessionId _ := pure none
   cleanup path := try IO.FS.removeFile (System.FilePath.mk path) catch _ => pure ()

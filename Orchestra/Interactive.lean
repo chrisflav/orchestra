@@ -958,8 +958,8 @@ spawn_policy is not used: it queues through the client, under the client's queue
       try shutdownMcp catch _ => pure ()
       revokeHeld none
     shutdownRef.set (some shutdownMcp)
-    let extraPorts := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
-      |>.map (·.extraPorts) |>.getD #[]
+    let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+    let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
     let recordRef ← IO.mkRef record
     let lock ← Std.BaseMutex.new
     -- The pump needs the session to deliver events to, and the session needs the pump. Broken
@@ -1056,6 +1056,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
           (memoryDirs := identityMemory.toArray)
           (extraPorts := extraPorts) (additionalPaths := appConfig.additionalSandboxPaths)
           (session := execSession) (mcpToken := mcpToken) (kleis := kleisLaunch)
+          (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         | return .error s!"backend '{backendName}' cannot host an interactive session"
       -- Up: this process's token is the one to keep, and every token it replaces — the last
       -- process's, any a refresh handed its commands — is revoked now (§7.2).

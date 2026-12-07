@@ -241,6 +241,11 @@ repository's build needs a shared cache directory:
 TCP ports beyond HTTPS and the MCP server are opened per backend, via `extra_ports` on that
 backend's entry in the `agents` array — for a local model server, for instance.
 
+Thinking appears in a claude trace only if the CLI is asked for it: set `"thinking_display":
+"summarized"` on the `claude` entry in `agents`, which passes `--thinking-display summarized`.
+It is off by default because the flag is recent and a Claude Code CLI older than it refuses to
+start, so turn it on once every image and machine that runs the agent has a current CLI.
+
 The `execution` block chooses what runs the agent — `landrun` (the default), `local`, which does
 not confine it at all, or `kubernetes`, which runs it in a pod. See
 [other execution backends](#other-execution-backends).

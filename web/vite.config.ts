@@ -1,11 +1,35 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import type { Plugin } from "vite";
 
 // The backend to proxy `/api` and `/sse` to during `npm run dev`.
 const backend = process.env.ORCHESTRA_DASHBOARD_URL ?? "http://127.0.0.1:8080";
 
+/**
+ * Fail the build on a regex lookbehind, `(?<=` or `(?<!`, anywhere in the emitted JavaScript.
+ * Safari before 16.4 cannot parse one, and a syntax error anywhere fails the whole bundle there;
+ * esbuild does not lower it, so it would pass the build and leave those browsers a blank page.
+ */
+function noLookbehind(): Plugin {
+  return {
+    name: "no-lookbehind",
+    generateBundle(_, bundle) {
+      for (const [file, chunk] of Object.entries(bundle)) {
+        if (chunk.type !== "chunk") continue;
+        const at = chunk.code.search(/\(\?<[=!]/);
+        if (at >= 0) {
+          this.error(
+            `${file}: regex lookbehind, unparseable before Safari 16.4: ` +
+              chunk.code.slice(Math.max(0, at - 40), at + 40),
+          );
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), noLookbehind()],
   build: {
     // Served by `orchestra dashboard --site web/dist`.
     outDir: "dist",

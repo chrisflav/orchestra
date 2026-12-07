@@ -172,6 +172,12 @@ private def jStr? (j : Json) (key : String) : Option String :=
 private def parseContentItem (item : Json) : Option ContentItem :=
   match jStr item "type" with
   | "thinking" =>
+    -- Empty is not malformed: it is what the API sends when the thinking display is `omitted`
+    -- — the block is there, carrying only its `signature`, so the reasoning can be handed back
+    -- on the next request without anyone being shown it. It is the default for the models
+    -- current Claude Code runs headless, which is why `AgentDef.claude` asks for `summarized`.
+    -- A block with nothing in it has nothing to show, and neither has `redacted_thinking`,
+    -- which falls through to the `none` below.
     let t := jStr item "thinking"
     if t.isEmpty then none else some (.thinking t)
   | "tool_use" =>
@@ -229,6 +235,12 @@ private def parseSingle (line : String) (json : Json) : Option Event :=
     let sub := jStr json "subtype"
     if sub == "init" then
       some (.init (jStr json "session_id") (jStr json "model"))
+    -- A running estimate of how many tokens the model has thought so far, sent while it is
+    -- thinking — several per turn, each superseding the last. It is a progress bar, not an event,
+    -- and in a log it was the only trace thinking left: a column of `[system] thinking_tokens`
+    -- where the reasoning should have been.
+    else if sub == "thinking_tokens" then
+      none
     else
       some (.system sub)
   | "user" =>
@@ -308,10 +320,75 @@ def one : Option Event → Array Event
 def parseEvent (line : String) : Option Event :=
   (parseEvents line)[0]?
 
+/-! ### Reading a trace
+
+Two judgements every renderer of a trace has to make, made once here so the console, the
+terminal chat and the tests agree on them. The dashboard makes the same two in `LogView.tsx`. -/
+
+/-- The `system` subtypes worth a line of their own: something happened to the run that a reader
+    of its trace would want to know — a failed or retried request, a model swapped for another,
+    a compacted context, a permission refused.
+
+    An allow-list rather than a deny-list because the CLI emits some seventy subtypes and adds
+    more with most releases. Nearly all are bookkeeping — hook progress, task progress, state
+    changes, UI hints — and a new one is far more likely to be another of those than news. -/
+def noteworthySystemSubtypes : List String :=
+  ["api_error", "api_retry", "compact_boundary", "model_fallback", "model_refusal_fallback",
+   "model_refusal_no_fallback", "permission_denied", "notification"]
+
+/-- Whether this event is the agent's own bookkeeping rather than part of the trace: a `system`
+    event that is not one of `noteworthySystemSubtypes`.
+
+    Kept in the structured log — it is a record, and the next question may be about exactly
+    that — but not printed among what the agent thought, said and did. (`thinking_tokens` is
+    the exception: it is dropped by the parser and never reaches the log at all.) -/
+def isSystemNoise : Event → Bool
+  | .system sub => !noteworthySystemSubtypes.contains sub
+  | _           => false
+
+/-- What the agent has said since it last did anything else, after `e`: the text blocks of its
+    latest message, joined. Starts from `said`, what it had said before `e`.
+
+    All the blocks rather than the last one, because the `result` that ends a turn repeats the
+    whole final message, and a message can be several text blocks — which `parseEvents` makes
+    several events. Thinking and the agent's bookkeeping leave it as it was: they come between the
+    blocks of one message without being part of what it says. Anything else — a tool call, its
+    result, the end of the turn — starts it over. -/
+def spokenAfter (said : Option String) : Event → Option String
+  | .assistant (.text t)     => some (match said with | some s => s ++ "\n\n" ++ t | none => t)
+  | .assistant (.thinking _) => said
+  | .system _ | .init .. | .rateLimit _ | .unknown _ => said
+  | _                        => none
+
+/-- `s` with every whitespace character removed: what two renderings of the same text agree on. -/
+private def squashed (s : String) : String :=
+  String.ofList (s.toList.filter (!·.isWhitespace))
+
+/-- A successful result with its text dropped when that text is only `said` again — what the
+    agent said last, as `spokenAfter` tracks it.
+
+    Claude's `result` event repeats the turn's last assistant message as its `result` — it is
+    meant for a caller that reads nothing but the result, which is not a trace. Printed after
+    the message itself, the final answer appeared twice, the second copy truncated. Compared
+    ignoring whitespace, as the CLI trims one and not always the other, and joins the blocks of a
+    message with its own separator. An echo is the end of what was said rather than all of it,
+    so a result that repeats only the last block — as one that does not join them would — is
+    dropped as well: either way, all of it is already on the screen above.
+
+    An error keeps its message whatever it says: there, the text is the failure, not an echo. -/
+def withoutEchoedResult (said : Option String) : Event → Event
+  | .result sub n d c res =>
+    let echoed := match sub, said with
+      | .error _, _    => false
+      | _, some last   => !res.isEmpty && (squashed last).endsWith (squashed res)
+      | _, none        => false
+    .result sub n d c (if echoed then "" else res)
+  | e => e
+
 -- Formatting
 
 private def formatContentItem : ContentItem → String
-  | .thinking t => s!"[thinking] {truncate t}"
+  | .thinking t => s!"[thinking] {truncate t 300}"
   | .toolUse name input _ =>
     let desc := jStr input "description"
     let cmd := jStr input "command"
