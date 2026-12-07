@@ -66,6 +66,19 @@ function ToolInput({ input, maxBlob }: { input: Record<string, unknown>; maxBlob
 }
 
 /**
+ * What a folded thought shows: its first line without the heading and emphasis marks around it,
+ * cut to fit. Stripped by hand: `/^[#*\s]+|\*+$/` rescans a run of `*`s from each of its
+ * positions, quadratic in a line that the model wrote and nothing bounds.
+ */
+export function thoughtPreview(firstLine: string): string {
+  let i = 0;
+  while (i < firstLine.length && /[#*\s]/.test(firstLine[i] ?? "")) i++;
+  let j = firstLine.length;
+  while (j > i && firstLine[j - 1] === "*") j--;
+  return truncate(firstLine.slice(i, j), 160);
+}
+
+/**
  * A thought: one line of it, opening onto the whole.
  *
  * Thinking is often the longest thing in a turn and rarely what the reader came for, but it is
@@ -89,7 +102,7 @@ function Thought({ text, maxBlob }: { text: string; maxBlob: number }) {
             <span className="log-tools-caret" aria-hidden="true">
               {open ? "▾" : "▸"}
             </span>
-            {open ? "" : truncate(firstLine.replace(/^[#*\s]+|\*+$/g, ""), 160)}
+            {open ? "" : thoughtPreview(firstLine)}
           </button>
           {open && <Markdown className="log-think" text={clamp(text, maxBlob)} />}
         </>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LogEvent } from "../api";
-import { withoutEchoedResults } from "./LogView";
+import { expectLinear } from "../testing/growth";
+import { thoughtPreview, withoutEchoedResults } from "./LogView";
 
 const text = (t: string): LogEvent => ({ type: "assistant", item: { type: "text", text: t } });
 const thought: LogEvent = { type: "assistant", item: { type: "thinking", text: "hmm" } };
@@ -36,5 +37,21 @@ describe("withoutEchoedResults", () => {
 
   it("keeps an error whatever it says", () => {
     expect(resultOf([text("boom"), result("boom", "error_during_execution")])).toBe("boom");
+  });
+});
+
+describe("thoughtPreview", () => {
+  it("drops the heading and emphasis marks around the first line", () => {
+    expect(thoughtPreview("## **Planning the fix**")).toBe("Planning the fix");
+    expect(thoughtPreview("***")).toBe("");
+    expect(thoughtPreview("a*b")).toBe("a*b");
+  });
+
+  it("is linear in a line of stars that ends in something else", () => {
+    // `/\*+$/` rescanned the run from each of its stars: 40k took 8.6 s.
+    const line = (n: number) => "a" + "*".repeat(n) + "x";
+    expect(thoughtPreview(line(40000))).toHaveLength(161);
+    expectLinear(25000, (n) => thoughtPreview(line(n)), 100);
+    expectLinear(25000, (n) => thoughtPreview("*".repeat(n) + "a" + "*".repeat(n)), 100);
   });
 });

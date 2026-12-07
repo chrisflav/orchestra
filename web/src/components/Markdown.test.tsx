@@ -1,103 +1,100 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { expectLinear } from "../testing/growth";
 import { Markdown, inline, parseBlocks, renderMarkdown } from "./Markdown";
 
 const html = (text: string) => renderToStaticMarkup(<>{renderMarkdown(text)}</>);
 const inlineHtml = (text: string) => renderToStaticMarkup(<>{inline(text)}</>);
 
-/**
- * Run `f`, failing if it takes longer than `ms`: what a hung tab looks like from a test. The
- * bounds are loose — React builds its elements slowly in development — but anything worse than
- * linear on these inputs takes seconds to minutes.
- */
-function within<T>(ms: number, f: () => T): T {
-  const start = performance.now();
-  const out = f();
-  expect(performance.now() - start).toBeLessThan(ms);
-  return out;
-}
-
 describe("pathological input", () => {
   it("a long unclosed run of backticks is linear, and literal", () => {
     const text = "x" + "`".repeat(4000);
-    expect(within(500, () => inlineHtml(text))).toBe(text);
+    expect(inlineHtml(text)).toBe(text);
+    expectLinear(4000, (n) => inlineHtml("x" + "`".repeat(n)));
   });
 
   it("many unclosed backtick runs of different lengths", () => {
-    const text = Array.from({ length: 300 }, (_, i) => "`".repeat(i + 1) + "a").join(" ");
-    expect(within(500, () => inlineHtml(text))).toBe(text);
+    const runs = (n: number) => Array.from({ length: n }, (_, i) => "`".repeat(i + 1) + "a").join(" ");
+    expect(inlineHtml(runs(300))).toBe(runs(300));
+    // The text is n² long already; a cubic parse grows 64-fold from n to 4n, a linear one 16.
+    expectLinear(150, (n) => inlineHtml(runs(n)), 1000);
   });
 
   it("many unclosed link and emphasis openers", () => {
-    within(2000, () => inlineHtml("[a ".repeat(20000)));
-    within(2000, () => inlineHtml("** *a* ".repeat(10000)));
-    within(2000, () => inlineHtml("~~ _a_ ".repeat(10000)));
+    expectLinear(5000, (n) => inlineHtml("[a ".repeat(n)));
+    expectLinear(2500, (n) => inlineHtml("** *a* ".repeat(n)));
+    expectLinear(2500, (n) => inlineHtml("~~ _a_ ".repeat(n)));
   });
 
   it("ten thousand nested lists do not overflow the stack", () => {
-    const out = within(2000, () => html("- ".repeat(10000) + "x"));
+    const out = html("- ".repeat(10000) + "x");
     expect(out).toContain("<pre>");
     expect(out).toContain("x");
+    expectLinear(2500, (n) => html("- ".repeat(n) + "x"));
   });
 
   it("forty thousand nested quotes do not overflow the stack", () => {
-    const out = within(2000, () => html(">".repeat(40000)));
-    expect(out).toContain("<pre>");
+    expect(html(">".repeat(40000))).toContain("<pre>");
+    expectLinear(10000, (n) => html(">".repeat(n)));
   });
 
   it("a heading with a long run of whitespace inside it", () => {
     for (const space of [" ", "\t"]) {
       const text = "# a" + space.repeat(20000) + "x";
-      expect(within(200, () => parseBlocks(text))).toEqual([
+      expect(parseBlocks(text)).toEqual([
         { kind: "heading", level: 1, text: "a" + space.repeat(20000) + "x" },
       ]);
       // As a later line it is checked by every paragraph and list line before it.
-      expect(within(200, () => parseBlocks("p\n- i\n" + text)).map((b) => b.kind)).toEqual([
+      expect(parseBlocks("p\n- i\n" + text).map((b) => b.kind)).toEqual([
         "para",
         "list",
         "heading",
       ]);
+      expectLinear(5000, (n) => parseBlocks("p\n- i\n# a" + space.repeat(n) + "x"));
     }
   });
 
   it("many link openers whose targets never close", () => {
     const text = "[a](".repeat(25000);
-    expect(within(200, () => html(text))).toBe(`<p>${text}</p>`);
+    expect(html(text)).toBe(`<p>${text}</p>`);
+    expectLinear(6000, (n) => html("[a](".repeat(n)));
   });
 
   it("long runs of whitespace in list, table and paragraph lines", () => {
-    const space = " ".repeat(20000);
-    const out = within(200, () =>
-      html(["- " + space + "a ", "1. " + space + "a ", "p", "a | b", space + "x"].join("\n")),
-    );
+    const lines = (space: string) =>
+      ["- " + space + "a ", "1. " + space + "a ", "p", "a | b", space + "x"].join("\n");
+    const out = html(lines(" ".repeat(20000)));
     expect(out).toContain("<ul>");
     expect(out).toContain("<ol>");
     expect(out).not.toContain("<table>");
-    within(200, () => html("a" + space + "x\nb"));
+    expectLinear(5000, (n) => html(lines(" ".repeat(n))));
+    expectLinear(5000, (n) => html("a" + " ".repeat(n) + "x\nb"));
   });
 
   it("a wide head over many short rows is not n² cells", () => {
     const n = 25000;
     const text = "|".repeat(n) + "\n-\n" + "|\n".repeat(n);
-    const out = within(200, () => html(text));
-    expect(out).not.toContain("<td>");
+    expect(html(text)).not.toContain("<td>");
+    expectLinear(6000, (n) => html("|".repeat(n) + "\n-\n" + "|\n".repeat(n)));
     // A matching rule makes it a table, but one no wider than the column cap.
-    const wide = within(200, () => html("|".repeat(n) + "\n" + "|-".repeat(n - 1) + "|\n" + "|\n".repeat(n)));
-    expect(wide).not.toContain("<td>");
-    const capped = within(500, () =>
-      html("|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|x".repeat(n) + "|\n"),
-    );
-    expect(capped.match(/<td>/g)?.length).toBe(64);
+    const wideOf = (n: number) => "|".repeat(n) + "\n" + "|-".repeat(n - 1) + "|\n" + "|\n".repeat(n);
+    expect(html(wideOf(n))).not.toContain("<td>");
+    expectLinear(6000, (n) => html(wideOf(n)));
+    const cappedOf = (n: number) => "|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|x".repeat(n) + "|\n";
+    expect(html(cappedOf(n)).match(/<td>/g)?.length).toBe(64);
+    expectLinear(6000, (n) => html(cappedOf(n)));
   });
 
   it("short rows under a wide head are not padded to it", () => {
-    const text = "|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|\n".repeat(50000);
-    within(200, () => parseBlocks(text));
+    const rows = (n: number) => "|a".repeat(64) + "|\n" + "|-".repeat(64) + "|\n" + "|\n".repeat(n);
+    const text = rows(50000);
     // Fifty thousand rows are a hundred thousand elements, slow for development React even at
     // one cell each; padded to the head they were 3.2 million and ran the test out of memory.
-    const out = within(2000, () => html(text));
+    const out = html(text);
     expect(out).toContain("<table>");
     expect(out.match(/<td>/g)?.length ?? 0).toBeLessThanOrEqual(text.length);
+    expectLinear(12500, (n) => parseBlocks(rows(n)));
+    expectLinear(3000, (n) => html(rows(n)));
   });
 
   it("renders through the component without throwing", () => {
@@ -178,6 +175,10 @@ describe("blocks", () => {
     expect(html("a | b\n--|--\n1 |\n|1|2|3|")).toContain(
       "<tr><td>1</td></tr><tr><td>1</td><td>2</td></tr>",
     );
+  });
+
+  it("an escaped pipe is part of its cell", () => {
+    expect(html("a | b\n--|--\nx \\| y | z \\|")).toContain("<td>x | y</td><td>z |</td>");
   });
 
   it("a hard break by backslash hides the backslash", () => {

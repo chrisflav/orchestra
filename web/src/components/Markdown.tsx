@@ -74,7 +74,18 @@ function tableCells(line: string): string[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
   if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-  return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  // Split by hand on the pipes no backslash escapes: a lookbehind, `(?<!\\)\|`, is a syntax
+  // error to Safari before 16.4, and would fail the whole bundle there.
+  const cells: string[] = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "|" && s[i - 1] !== "\\") {
+      cells.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  cells.push(s.slice(start));
+  return cells.map((c) => c.trim().replace(/\\\|/g, "|"));
 }
 
 /**
