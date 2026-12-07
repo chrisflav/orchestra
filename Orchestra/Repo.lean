@@ -991,13 +991,46 @@ def prepareCheckout (fork upstream : Repository) (taskId : String) (spec : Check
   try removeTree source catch _ => pure ()
   return (tree, config)
 
+/-- Rewrite the configuration file of the git directory `gitDir` without its `include.*` and
+    `includeIf.*` entries, keeping everything else as it was.
+
+    For a git that has to run in a repository *before* `resetLocalConfig` can (`clearOrchestraRefs`,
+    at startup, which does not know whose clone a slot is): any git reads the repository's own
+    configuration, and with it every file an `include.path` names — which can be a FIFO in a shared
+    `/tmp` that nobody ever writes to, so that the git, and daemon startup with it, hangs on the
+    open. Reading the file here follows no include (`git config --file`), and `cleanGitDir` /
+    `isGitRepo` have made sure it is a plain file. The new file is written beside it and renamed
+    over it, as in `resetLocalConfig`. -/
+def dropConfigIncludes (gitDir : System.FilePath) : IO Unit := do
+  let cfg := gitDir / "config"
+  unless (← pathKind cfg) == some .file do return
+  let fresh := gitDir / "config.orchestra-new"
+  removeTree fresh
+  -- `-z`: each entry is `key\nvalue` and ends in a NUL, so a value with a newline in it stays one.
+  let listed ← runGit #["config", "--file", cfg.toString, "--list", "-z"]
+  let entries := (listed.splitOn "\x00").filter (!·.isEmpty) |>.map fun e =>
+    match e.splitOn "\n" with
+    | k :: rest => (k, if rest.isEmpty then none else some (String.intercalate "\n" rest))
+    | [] => (e, none)
+  let included (k : String) : Bool :=
+    let k := k.toLower
+    k.startsWith "include." || k.startsWith "includeif."
+  unless entries.any (included ·.1) do return
+  IO.FS.writeFile fresh ""
+  for (k, v) in entries do
+    unless included k do
+      -- A key with no `=` is git's spelling of `true`.
+      runGit' #["config", "--file", fresh.toString, "--add", k, v.getD "true"]
+  IO.FS.rename fresh cfg
+
 /-- Remove every `refs/orchestra/*` a crash left in `repo`: the temporary refs a checkout uses
     while it runs, which nothing should find afterwards. Best effort.
 
     Run at startup over clones and checkouts agents have had, so it holds `repo` to what every other
     daemon-side git does: a non-bare repository orchestra can work in (`isGitRepo`), or a bare one
     (a checkout's `.src`) that is a real directory holding nothing but plain files and directories
-    (`cleanGitDir`). Anything else is skipped. A ref deletion appends to `logs/HEAD` when `HEAD`
+    (`cleanGitDir`). Anything else is skipped. Its configuration loses its includes first
+    (`dropConfigIncludes`). A ref deletion appends to `logs/HEAD` when `HEAD`
     points at the ref, and an agent can make it point there and link `logs/HEAD` anywhere.
     `--no-deref`, so a `refs/orchestra/*` that is a symbolic ref is what is deleted, not the branch
     it names. -/
@@ -1017,6 +1050,8 @@ def clearOrchestraRefs (repo : System.FilePath) : IO Unit := do
       unless (← pathKind (repo / "objects")) == some .dir do return
       unless (← pathKind (repo / "commondir")).isNone do return
       unless ← cleanGitDir repo do return
+    -- The agent's configuration is what the git below would read first, includes and all.
+    dropConfigIncludes gitDir
     let g := #["--git-dir", gitDir.toString]
     let refs ← runGit (g ++ #["for-each-ref", "--format=%(refname)", "refs/orchestra/"]) repo
     for ref in refs.splitOn "\n" do

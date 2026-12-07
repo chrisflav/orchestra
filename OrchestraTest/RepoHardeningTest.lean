@@ -598,4 +598,118 @@ def whatComesBackFromAPodDropsGitAndRefusesLinksOut : Test := do
     TestM.assert ((e.splitOn "symlink").length > 1) e
     TestM.assert (!left) "and nothing of it is left to be used"
 
+/-- A link that climbs out of its tree and back in by the tree's own name, directly or through
+    another link, leads into the tree where it is checked and out of it once the tree has been
+    moved into the slot. Refused, as is an absolute link, while links that stay below the root
+    are fine. -/
+@[test]
+def linksThatLeaveAndReenterByNameAreRefused : Test := do
+  let (bad, beforeMove, refused) ← withScratch "tree-reenter" fun root => do
+    let name := "slot.orchestra-incoming-0123abcd"
+    let tree := root / name
+    IO.FS.createDirAll (tree / "sub")
+    IO.FS.writeFile (tree / "f") "x"
+    IO.FS.writeFile (tree / "sub" / "g") "y"
+    run tree "ln" #["-s", s!"../{name}/f", "direct"]
+    run tree "ln" #["-s", ".", "here"]
+    run tree "ln" #["-s", s!"here/../{name}/f", "chained"]
+    run tree "ln" #["-s", (tree / "f").toString, "absolute"]
+    run tree "ln" #["-s", "sub/g", "fine"]
+    run tree "ln" #["-s", "sub/../f", "fine-up"]
+    run (tree / "sub") "ln" #["-s", "../f", "fine-parent"]
+    run (tree / "sub") "ln" #["-s", "../here/sub/g", "fine-chain"]
+    -- Not vacuous: where it was unpacked, the re-entering link does lead into the tree.
+    let target ← IO.FS.realPath (tree / "direct")
+    let beforeMove := target == (← IO.FS.realPath (tree / "f"))
+    let bad ← Utils.escapingSymlinks tree
+    -- And `unpackFromPod` refuses a tree holding one.
+    let pod := root / "pod"
+    IO.FS.createDirAll pod
+    IO.FS.writeFile (pod / "f") "x"
+    run pod "ln" #["-s", s!"../{name}/f", "direct"]
+    archiveOf pod (root / "reenter.tar")
+    let refused ← try
+        Exec.Kubernetes.unpackFromPod (root / "reenter.tar") tree "test"
+        pure false
+      catch _ => pure true
+    return ((bad.map fun p => p.fileName.getD "").toList.mergeSort, beforeMove, refused)
+  TestM.assert beforeMove "the re-entering link resolves into the tree before it is moved"
+  TestM.assertEqual bad ["absolute", "chained", "direct"]
+    (msg := "links out and back in by name, and absolute ones, are refused; links within are not")
+  TestM.assert refused "a tree from a pod holding one is refused"
+
+/-- The start-up clearing of leftover refs runs git in a repository the agent configured, and git
+    reads every file an `include.path` names. One naming a FIFO nobody writes to would hang the
+    daemon's start; the includes are dropped before git runs, and nothing else is. -/
+@[test]
+def startupRefClearingReadsNoInclude : Test := do
+  let (finished, refs, incl, includeIf, url) ← withScratch "git-clear-include" fun root => do
+    let (src, _) ← makeUpstreamAndSlot root
+    let repo := root / "checkout"
+    discard <| git root #["clone", "-q", src, repo.toString]
+    discard <| git repo #["update-ref", "refs/orchestra/x", "HEAD"]
+    let fifo := root / "fifo"
+    run root "mkfifo" #[fifo.toString]
+    -- From outside the repository: a git run in it would itself read the include just written.
+    let cfgFile := (repo / ".git" / "config").toString
+    discard <| git root #["config", "--file", cfgFile, "include.path", fifo.toString]
+    discard <| git root #["config", "--file", cfgFile, "includeIf.gitdir:/.path", fifo.toString]
+    let t ← IO.asTask (prio := .dedicated) (Repo.clearOrchestraRefs repo)
+    let mut finished := false
+    for _ in [0:200] do
+      if ← IO.hasFinished t then
+        finished := true
+        break
+      IO.sleep 50
+    unless finished do
+      -- Let the hung git go: a writer that opens and closes the FIFO gives its reader EOF.
+      IO.FS.withFile fifo .write fun _ => pure ()
+      discard <| IO.wait t
+      return (false, "", "", "", "")
+    let get (k : String) : IO String := do
+      let out ← IO.Process.output {
+        cmd := "git", args := #["config", "--file", (repo / ".git" / "config").toString, "--get", k] }
+      return out.stdout.trimAscii.toString
+    return (finished,
+      ← git repo #["for-each-ref", "--format=%(refname)", "refs/orchestra/"],
+      ← get "include.path", ← get "includeIf.gitdir:/.path", ← get "remote.origin.url")
+  TestM.assert finished "clearing the refs does not wait on a FIFO the configuration includes"
+  TestM.assertEqual refs "" (msg := "the leftover ref is cleared")
+  TestM.assertEqual (incl, includeIf) ("", "") (msg := "the includes are gone")
+  TestM.assert (!url.isEmpty) "and the rest of the configuration stays"
+
+/-- Two tasks closing at once both merge back into the same memory directory. Each fetches,
+    checks and merges its own tree under its own names, so both land and nothing is left beside
+    the directory. A stand-in `kubectl` runs the `tar` in a local directory, slowly enough that
+    the transfers overlap. -/
+@[test]
+def concurrentMemoryMergesKeepEveryTasksFiles : Test := do
+  let (missing, leftovers) ← withScratch "k8s-merge-race" fun root => do
+    let kubectl := root / "kubectl"
+    IO.FS.writeFile kubectl "#!/bin/sh\n\
+while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+shift\n\
+sleep 0.3\n\
+exec \"$@\"\n"
+    run root "chmod" #["+x", kubectl.toString]
+    let host := root / "memory"
+    IO.FS.createDirAll host
+    IO.FS.writeFile (host / "kept.md") "from before\n"
+    let names := (List.range 4).map (s!"task-{·}")
+    for n in names do
+      IO.FS.createDirAll (root / "pods" / n / "notes")
+      IO.FS.writeFile (root / "pods" / n / "notes" / s!"{n}.md") s!"{n}\n"
+    let cfg : Exec.Kubernetes.Config := { kubectl := kubectl.toString, mcpHost := "localhost" }
+    let tasks ← names.mapM fun n => IO.asTask (prio := .dedicated) <|
+      Exec.Kubernetes.syncOut cfg n host.toString (root / "pods" / n).toString (merge := true)
+    for t in tasks do discard <| IO.wait t
+    let mut missing := []
+    for f in "kept.md" :: names.map (s!"notes/{·}.md") do
+      unless ← (host / f).pathExists do missing := f :: missing
+    let leftovers := ((← root.readDir).map (·.fileName)).toList.filter
+      (·.startsWith "memory.orchestra")
+    return (missing, leftovers)
+  TestM.assertEqual missing [] (msg := "every task's notes, and what was there, are in the directory")
+  TestM.assertEqual leftovers [] (msg := "and no archive or unpacked tree is left beside it")
+
 end OrchestraTest.RepoHardening

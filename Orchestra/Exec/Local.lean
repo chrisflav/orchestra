@@ -42,8 +42,12 @@ included. Use it only where Landlock is unavailable."
 /-- Start `spec` as a plain child process.
 
     Passthrough variables need no work: a child inherits the environment, and `env` here only adds
-    to it. -/
-def start (spec : RunSpec) : IO Handle := do
+    to it.
+
+    A run orchestra reads (`.piped`, `.stream`) starts in a session and process group of its own,
+    which `onGroup` is told of (`ProcessGroups`). One given orchestra's terminal does not: a new
+    session has no controlling terminal, and a person at that terminal is there to stop it. -/
+def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : IO Handle := do
   let env := spec.env.map fun (k, v) => (k, some v)
   match spec.stdio with
   | .inherit =>
@@ -56,23 +60,35 @@ def start (spec : RunSpec) : IO Handle := do
     let child ← IO.Process.spawn {
       cmd := spec.command, args := spec.args, cwd := spec.workdir, env
       stdin := .null, stdout := .piped, stderr := .piped
+      setsid := true
     }
-    return Handle.ofPipedChild child
+    onGroup child.pid
+    return Handle.ofPipedChild child (group := true)
   | .stream =>
     let child ← IO.Process.spawn {
       cmd := spec.command, args := spec.args, cwd := spec.workdir, env
       stdin := .piped, stdout := .piped, stderr := .piped
+      setsid := true
     }
-    Handle.ofStreamChild child
+    onGroup child.pid
+    Handle.ofStreamChild child (group := true)
 
 /-- The environment a task gets here: this machine, with nothing between the agent and it. -/
 def session : Session where
   id := "this machine (unconfined)"
   mcpEndpoint := pure
   describe := describe
-  start := start
+  start := fun spec => start spec
   runScript := hostRunScript
   close := pure ()
+
+/-- `session`, for one task: closing it kills every process group its runs were started in, so
+    nothing an agent left running outlives the task (`ProcessGroups`). -/
+def newSession : IO Session := do
+  let groups ← ProcessGroups.new
+  return { session with
+    start := fun spec => start spec groups.add
+    close := groups.killAll }
 
 /-- Unconfined local execution as an execution backend.
 
@@ -83,7 +99,7 @@ def backend : Backend where
   openSession spec := do
     spec.noteImageIgnored "local"
     spec.noteResourcesIgnored "local"
-    pure session
+    newSession
 
 def factory : BackendFactory where
   name := "local"

@@ -1,3 +1,5 @@
+import Std.Data.HashMap
+
 /-!
 # Files the daemon writes into, removes from, and unpacks beside a tree an agent wrote
 
@@ -57,17 +59,75 @@ partial def walk (root : System.FilePath) : IO (Array System.FilePath) := do
     if (← pathKind e.path) == some .dir then out := out ++ (← walk e.path)
   return out
 
-/-- The symlinks under `root` that lead outside it, or nowhere — resolved on the real filesystem,
-    so a chain of links is followed to where it really ends — and the links that are fine. -/
+/-- Every symlink under `root`, as its path relative to `root` and its target, read without
+    following anything. Not below a link to a directory, as `walk`. -/
+def symlinkTargets (root : System.FilePath) : IO (Array (String × String)) := do
+  -- `find` because Lean has no `readlink`; `-P` follows no link, `%P` is the path below `root`, `%l`
+  -- the target, each ended by a NUL, which neither can hold.
+  let out ← IO.Process.output {
+    cmd := "find", args := #["-P", root.toString, "-mindepth", "1", "-type", "l",
+                             "-printf", "%P\\0%l\\0"] }
+  unless out.exitCode == 0 do
+    throw (.userError s!"could not list the symlinks under {root}: {out.stderr.trimAscii}")
+  let parts := (out.stdout.splitOn "\x00").toArray
+  let mut links := #[]
+  for i in [0:parts.size / 2] do
+    links := links.push (parts[2 * i]!, parts[2 * i + 1]!)
+  return links
+
+/-- Where `rel`, a path below the root of a tree whose symlinks are `links` (relative path ↦
+    target), leads, resolved one component at a time the way the kernel would — but without ever
+    leaving the tree: `none` as soon as a `..` would climb above its root, a link is absolute, or
+    links nest deeper than the kernel would follow (40). The result is relative to the root, and
+    `[]` is the root itself.
+
+    Lexical in the root's own name: nothing here ever looks at what is above it. That is the
+    point. A tree is checked where it was unpacked and then *moved* — into a slot, over a seed —
+    and a link that climbs out and back in by name (`../<dir>.orchestra-incoming-…/x`), directly
+    or through another link (`d -> .`, `l -> d/../…`), leads into the tree where it is checked and
+    outside it once it has been moved. -/
+partial def resolveWithin (links : Std.HashMap String String) (rel : String) :
+    Option (List String) :=
+  go (rel.splitOn "/") [] 0
+where
+  /-- `todo`: components still to resolve; `cur`: the link-free directory reached so far,
+      innermost first. -/
+  go (todo : List String) (cur : List String) (hops : Nat) : Option (List String) :=
+    match todo with
+    | [] => some cur.reverse
+    | c :: rest =>
+      if c == "" || c == "." then go rest cur hops
+      else if c == ".." then
+        match cur with
+        | [] => none
+        | _ :: up => go rest up hops
+      else
+        let next := c :: cur
+        match links[String.intercalate "/" next.reverse]? with
+        | none => go rest next hops
+        | some target =>
+          if hops ≥ 40 || target.startsWith "/" then none
+          -- The link's target is read in the directory the link is in: `cur`.
+          else go (target.splitOn "/" ++ rest) cur (hops + 1)
+
+/-- The symlinks under `root` that lead outside it, or nowhere — and the links that are fine.
+
+    A link is fine when it is relative, resolves without ever climbing above `root`
+    (`resolveWithin` — so it still leads into the tree after the tree is moved, which is what
+    every caller does with one it unpacked), and leads to something that exists. -/
 def escapingSymlinks (root : System.FilePath) : IO (Array System.FilePath) := do
-  let base ← IO.FS.realPath root
+  let links ← symlinkTargets root
+  let byPath : Std.HashMap String String := links.foldl (init := {}) fun m (p, t) => m.insert p t
   let mut bad := #[]
-  for p in ← walk root do
-    if (← pathKind p) == some .symlink then
+  for (rel, _) in links do
+    let p := root / rel
+    match resolveWithin byPath rel with
+    | none => bad := bad.push p
+    | some _ =>
+      -- What it resolved to is inside `root` by construction; whether it is there is the
+      -- filesystem's to say.
       match ← (IO.FS.realPath p).toBaseIO with
-      | .ok target =>
-        unless target == base || target.toString.startsWith (base.toString ++ "/") do
-          bad := bad.push p
+      | .ok _ => pure ()
       | .error _ => bad := bad.push p
   return bad
 

@@ -199,6 +199,38 @@ def theLocalBackendRunsWhatTheSpecSays : Test := do
     (msg := "the command ran, in its environment, and its output came back")
   TestM.assertEqual exitCode 0 (msg := "exit code")
 
+/-- Whether process `pid` is still running: there, and not a zombie waiting to be reaped. -/
+private def running (pid : String) : IO Bool := do
+  match ← (IO.FS.readFile s!"/proc/{pid}/stat").toBaseIO with
+  | .error _ => return false
+  | .ok stat => return !(((stat.splitOn ") ").getLastD "").startsWith "Z")
+
+/-- What a run started in the background and left behind when it exited — a build server, a
+    `nohup`ed loop — is killed with its session, so it cannot go on writing into the checkout the
+    next task is handed. -/
+@[test]
+def closingALocalSessionEndsWhatItsRunsLeftBehind : Test := do
+  let session ← Orchestra.Exec.Local.newSession
+  let handle ← session.start {
+    command := "/bin/sh"
+    args    := #["-c", "sleep 300 </dev/null >/dev/null 2>&1 & echo $!"]
+    workdir := System.FilePath.mk "/tmp" }
+  let line ← match handle.stdout with
+    | some out => out.getLine
+    | none     => pure ""
+  discard <| handle.wait
+  let pid := line.trimAscii.toString
+  let before ← running pid
+  session.close
+  let mut after := true
+  for _ in [0:50] do
+    after ← running pid
+    if !after then break
+    IO.sleep 100
+  if after then Orchestra.Exec.Handle.killPid pid.toNat!.toUInt32
+  TestM.assert (!pid.isEmpty && before) s!"the background process was running after its run exited ({pid})"
+  TestM.assert (!after) "and closing the session killed it"
+
 /-! ## The MCP address reaches the agent -/
 
 @[test]
