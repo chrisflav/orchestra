@@ -199,18 +199,28 @@ private def prepareHandler (p : Parsed) : IO UInt32 := do
     -- Through the configured execution backend, because that is where the hook has to run to be
     -- worth anything: on a daemon that dispatches into a cluster, this machine may have no
     -- toolchain to install and nothing that reads what it installed.
-    let repoConfig ← RepoConfig.loadRepoConfig slotPath
-    let session ← execBackend.openSession {
-      workdir := slotPath
-      grants  := #[{ path := slotPath.toString, access := .rwx, required := true
-                   , from_ := .orchestra }]
-      label   := s!"prepare-{slot}"
-      repo    := some upstream.toString
-      image   := repoConfig.image }
+    --
+    -- From the default branch, like a task's (`Repo.prepareScripts`): a slot is a tree agents have
+    -- written.
+    let label := s!"prepare-{slot}-{← Orchestra.Exec.randomHex 6}"
+    let configRoot ← Repo.prepareScripts fork upstream label slotPath
+    let repoConfig ← RepoConfig.loadRepoConfig (some configRoot)
+    let session ← try
+        execBackend.openSession {
+          workdir := slotPath
+          grants  := #[{ path := slotPath.toString, access := .rwx, required := true
+                       , from_ := .orchestra }] ++
+            (if execConfig.scriptsRunOnHost then #[] else
+              #[{ path := configRoot.toString, access := .rox, from_ := .orchestra }])
+          label   := s!"prepare-{slot}"
+          repo    := some upstream.toString
+          image   := repoConfig.image }
+      catch e => do Repo.removeTaskDir configRoot; throw e
     try
-      RepoConfig.runInitIfNeeded session slotPath
+      RepoConfig.runInitIfNeeded session slotPath (some configRoot)
     finally
       session.close
+      Repo.removeTaskDir configRoot
     IO.println slotPath.toString
   return (0 : UInt32)
 
@@ -2183,7 +2193,13 @@ execution.options.task_volumes); this one starts every session afresh."
     Usage.markUsed backendName label
   -- The same session a queued task gets, for the same reasons: it is what carries the checkout
   -- to wherever the agent runs, and what brings it back when the person is done with it.
-  let repoConfig ← RepoConfig.loadRepoConfig repoPath
+  -- The default branch's, not the checkout's: a session that came back to a tree its agent wrote
+  -- must not have that agent choose what it runs in (`Repo.prepareScripts`).
+  let repoConfig ← match repo with
+    | some r =>
+      RepoConfig.loadDefaultBranchConfig r.fork r.upstream sessionId repoPath
+        (if token.isEmpty then none else some token)
+    | none => pure {}
   -- The conversation to reopen, when picking up a queued task: the session id its run recorded. An
   -- earlier interactive session recorded none; its conversation is in the restored home all the
   -- same, and the agent's own `/resume` lists it.

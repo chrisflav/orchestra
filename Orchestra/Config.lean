@@ -1104,7 +1104,7 @@ instance : FromJson ExecutionConfig where
     return { backend, options, allowCheckoutHooksOnHost }
 
 /-- Whether this backend runs a repository's scripts — `init.sh`, `before.sh`, `validation.sh`,
-    `after.sh` — on this machine, outside any sandbox, with the daemon's own environment: `landrun`
+    `after.sh` — on this machine, outside any sandbox (with a scrubbed environment, `Exec.hostRunScript`): `landrun`
     and `local` do; `kubernetes` runs them in the task's pod. -/
 def ExecutionConfig.scriptsRunOnHost (c : ExecutionConfig) : Bool :=
   c.backend == "landrun" || c.backend == "local"

@@ -128,9 +128,10 @@ def aPullRequestsHeadIsCheckedOutDetached : Test := do
 def aCommitsOwnOrchestraDirectoryIsIgnored : Test := do
   let r ← withFixture fun f => do
     let (tree, config) ← prepare f { commit := f.c3, fetchRef := some "refs/pull/7/head" }
-    let used ← RepoConfig.loadRepoConfig tree (configRoot := some config)
-    let theCommits ← RepoConfig.loadRepoConfig tree
-    return (← IO.FS.readFile (config / ".orchestra" / "init.sh"), used.image, theCommits.image)
+    let used ← RepoConfig.loadRepoConfig (some config)
+    let theCommits := (Json.parse (← IO.FS.readFile (tree / ".orchestra" / "config.json"))).toOption.bind
+      fun j => (FromJson.fromJson? j : Except String RepoConfig.RepoConfig).toOption.bind (·.image)
+    return (← IO.FS.readFile (config / ".orchestra" / "init.sh"), used.image, theCommits)
   let (initSh, used, theCommits) := r
   TestM.assertEqual initSh "echo good\n" (msg := "init.sh is the default branch's")
   TestM.assertEqual used (some "ghcr.io/acme/good:1") (msg := "and so is execution.image")

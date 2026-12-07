@@ -224,7 +224,8 @@ by task {e.taskId}"
 private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : String)
     (ioTask : IOTask i o)
     (repoPath : System.FilePath) (initialRecord : TaskStore.TaskRecord)
-    (identity : Option Identity.Identity) : IO Unit := do
+    (identity : Option Identity.Identity) (configRoot : Option System.FilePath)
+    (scriptGrants : Array Exec.PathGrant) : IO Unit := do
   IO.println "  [merger] merge backend"
   -- Bound only to be validated: the merger reaches the issue through `findIssue` below, but a
   -- task arriving here without a project is malformed and should say so rather than fail later
@@ -244,8 +245,10 @@ private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : S
     { cmd := "gh"
       args := #["pr", "checkout", toString pr.number, "--repo", pr.repo.toString]
       cwd  := repoPath
-      -- This task's own token, not whatever `gh` last had logged in globally.
-      env  := #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
+      -- This task's own token, not whatever `gh` last had logged in globally; and the git it
+      -- runs in a clone an agent has had is pinned like the daemon's own (`Repo.hardeningEnv`).
+      env  := (← Repo.hardeningEnv (some repoPath)) ++
+        #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
       stdout := .piped
       stderr := .piped }
   let _ ← coChild.stdout.readToEnd
@@ -259,18 +262,20 @@ private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : S
   -- The environment is opened *after* the checkout, not before it: a backend that runs things
   -- elsewhere copies the tree at that moment, and a copy taken before `gh pr checkout` would be
   -- of the branch the merger is not merging.
-  let repoConfig ← RepoConfig.loadRepoConfig repoPath
+  -- The default branch's `validation.sh` and configuration (`Repo.prepareScripts`), copied before
+  -- the checkout: the pull request being merged does not get to decide how it is validated.
+  let repoConfig ← RepoConfig.loadRepoConfig configRoot
   let session ← execBackend.openSession {
     workdir := repoPath
     grants  := #[{ path := repoPath.toString, access := .rwx, required := true
-                 , from_ := .orchestra }]
+                 , from_ := .orchestra }] ++ scriptGrants
     label   := initialRecord.id
     repo    := some pr.repo.toString
     image   := repoConfig.image
     taskImage := ioTask.executionImage
     resources := ioTask.resources }
   let (valid, validOutput) ← try
-      RepoConfig.runValidation session repoPath
+      RepoConfig.runValidation session repoPath configRoot
     finally
       session.close
   if !validOutput.isEmpty then
@@ -298,7 +303,7 @@ private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : S
   let mergeChild ← IO.Process.spawn
     { cmd := "gh"
       args := #["pr", "merge", toString pr.number, "--repo", pr.repo.toString, "--squash", "--delete-branch"]
-      env  := #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
+      env  := (← Repo.hardeningEnv) ++ #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
       stdout := .piped
       stderr := .piped }
   let mergeOut ← mergeChild.stdout.readToEnd
@@ -838,11 +843,11 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
 run in that commit's tree on this machine, outside any sandbox \
 (execution.allow_checkout_hooks_on_host). Whatever the commit's lakefile, package scripts or \
 toolchain file say runs as the daemon's user."
-  -- Where a checkout task's configuration and hooks are read from: the upstream default branch's
-  -- `.orchestra/`, copied by the daemon (`Repo.prepareCheckout`), never the named commit's.
-  let configRoot : Option System.FilePath ← match checkout, ioTask.repo with
-    | some _, some repo => some <$> Repo.checkoutConfigPath repo.fork taskId
-    | _, _ => pure none
+  -- Where every task's configuration and hooks are read from: the upstream default branch's
+  -- `.orchestra/`, copied by the daemon before any agent runs (`Repo.prepareScripts`, or
+  -- `Repo.prepareCheckout` for a checkout task), never the tree's — which is the agent's to write,
+  -- or for a checkout task the named commit's. A task with no repository has none.
+  let configRoot : Option System.FilePath ← ioTask.repo.mapM (Repo.checkoutConfigPath ·.fork taskId)
   let repoPath ← if let some r := reattach then do
       -- The checkout the task was opened on is still on this machine (a task keeps its per-task
       -- checkout until it ends, and the startup sweep leaves a day's worth alone); it is what the
@@ -851,8 +856,8 @@ toolchain file say runs as the daemon's user."
       let p := System.FilePath.mk r.state.repoPath
       unless ← p.pathExists do
         throw (Exec.reattachFailed s!"its checkout {p} is gone")
-      -- Its hooks are read from the configuration copy; without it they would be read from the
-      -- commit's own tree, which is the one thing that copy exists to prevent.
+      -- Its hooks are read from the configuration copy, and there is nothing else to read them
+      -- from: the tree is the agent's.
       if let some c := configRoot then
         unless ← c.pathExists do
           throw (Exec.reattachFailed s!"its configuration copy {c} is gone")
@@ -871,19 +876,26 @@ toolchain file say runs as the daemon's user."
         let (tree, _) ← Repo.prepareCheckout repo.fork repo.upstream taskId c (token := some token)
           (buildTree := !reused)
         pure tree
-      else if taskCheckout then
-        Repo.ensureTaskCheckout repo.fork repo.upstream taskId (token := some token)
-      else match slotOverride with
-        | some assign => do
-          IO.println s!"Preparing slot {assign.slot} for {repo.fork}..."
-          let p ← Repo.ensureSlot repo.fork repo.upstream assign (token := some token)
-          IO.println s!"  Slot at {p}"
-          pure p
-        | none => do
-          IO.println s!"Cloning/updating {repo.fork}..."
-          let p ← Repo.ensureCloned repo.fork repo.upstream interactive (token := some token)
-          IO.println s!"  Repo at {p}"
-          pure p
+      else do
+        let p ← if taskCheckout then
+            Repo.ensureTaskCheckout repo.fork repo.upstream taskId (token := some token)
+          else match slotOverride with
+            | some assign => do
+              IO.println s!"Preparing slot {assign.slot} for {repo.fork}..."
+              let p ← Repo.ensureSlot repo.fork repo.upstream assign (token := some token)
+              IO.println s!"  Slot at {p}"
+              pure p
+            | none => do
+              IO.println s!"Cloning/updating {repo.fork}..."
+              let p ← Repo.ensureCloned repo.fork repo.upstream interactive (token := some token)
+              IO.println s!"  Repo at {p}"
+              pure p
+        -- Now, while no agent is running in the tree: from here on it is the agent's.
+        try discard <| Repo.prepareScripts repo.fork repo.upstream taskId p (token := some token)
+        catch e => do
+          if taskCheckout then Repo.removeTaskDir p
+          throw e
+        pure p
     | none =>
       if taskCheckout then Repo.ensureTaskWorkspace taskId
       else match slotOverride with
@@ -923,7 +935,9 @@ toolchain file say runs as the daemon's user."
   let removeTaskCheckout : IO Unit := do
     match checkout, ioTask.repo with
     | some _, some repo => Repo.removeCheckoutDirs repo.fork taskId
-    | _, _ => if taskCheckout then Repo.removeTaskDir repoPath
+    | _, _ =>
+      if let some c := configRoot then Repo.removeTaskDir c
+      if taskCheckout then Repo.removeTaskDir repoPath
   -- Every step between here and the session that can throw goes through this, so a task that fails
   -- in setup takes its checkout with it rather than leaving it for the startup sweep.
   let guardCheckout : ∀ {α : Type}, IO α → IO α := fun act => do
@@ -951,8 +965,15 @@ toolchain file say runs as the daemon's user."
   -- Merger: checkout the PR branch, run validation, then merge. Shares auth + workspace setup
   -- with all other backends but skips the MCP server and the agent — and opens its own
   -- environment for the validation script, once the branch it is merging is checked out.
+  -- The repository's scripts are read from the daemon's copy, which a backend that runs them
+  -- elsewhere has to carry there. Only where the hooks run somewhere else: on this machine they
+  -- read it in place, and the agent has no business seeing it.
+  let scriptGrants : Array Exec.PathGrant :=
+    if appConfig.execution.scriptsRunOnHost then #[] else
+      (configRoot.map fun p =>
+        ({ path := p.toString, access := .rox, from_ := .orchestra } : Exec.PathGrant)).toArray
   if ioTask.backend == some "merger" then
-    try runMerger execBackend token ioTask repoPath initialRecord identity
+    try runMerger execBackend token ioTask repoPath initialRecord identity configRoot scriptGrants
     finally removeTaskCheckout
     return ((taskId, ← finalStatusOf taskId), none, none)
   -- What the session is opened with. The grants are the same ones the agent's own launch will be
@@ -978,7 +999,7 @@ toolchain file say runs as the daemon's user."
   -- Read before the environment is opened, because one of the things it says is which environment
   -- to open: what a task needs installed is a property of the repository, and the repository is
   -- where that is written down.
-  let repoConfig ← guardCheckout (RepoConfig.loadRepoConfig repoPath configRoot)
+  let repoConfig ← guardCheckout (RepoConfig.loadRepoConfig configRoot)
   -- Where build output carried between task chains lives for this repository, on a backend that
   -- keeps workspaces. See `Exec.SessionSpec.seedDir`.
   let seedDir ← if persistent && !isolated then
@@ -1063,14 +1084,7 @@ toolchain file say runs as the daemon's user."
                  appConfig.additionalSandboxPaths repoPath ioTask.readOnly pluginDirs memoryDirs
                  ((tmpDir.map (·.toString)).getD "/tmp")
                  ++ (kleisBundle.map Kleis.bundleGrant).toArray
-                 -- A checkout task's hooks are read from the daemon's copy of the default branch's
-                 -- `.orchestra/`, which a backend that runs them elsewhere has to carry there.
-                 -- Only where the hooks run somewhere else, which has to be given the copy: on this
-                 -- machine they read it in place, and the agent has no business seeing it.
-                 ++ (if appConfig.execution.scriptsRunOnHost then #[] else
-                      (configRoot.map fun p =>
-                        ({ path := p.toString, access := .rox, from_ := .orchestra }
-                          : Exec.PathGrant)).toArray)
+                 ++ scriptGrants
     label   := taskId
     -- The upstream, not the fork: what a repository runs in is a property of the project, and an
     -- operator writing `execution.options.images` writes down the name the project is known by.
@@ -1261,8 +1275,7 @@ handed to the next daemon"
     -- that had got past it does not run it again.
     if reattach.all (·.state.phase == .init) then
       recordStep .init 0
-      RepoConfig.runInitIfNeeded session repoPath (runId := some (stepRunId "init"))
-        (configRoot := configRoot)
+      RepoConfig.runInitIfNeeded session repoPath configRoot (runId := some (stepRunId "init"))
     -- 6. Validation loop: before.sh → agent → validation.sh, retry on failure
     let baseSystemPrompt ← loadSystemPrompt ioTask.systemPrompt
     -- Ordered: what the operator wrote, then who the agent is, then the directories it may write
@@ -1295,8 +1308,8 @@ handed to the next daemon"
     let mut lastResultSubtype : Option StreamFormat.ResultSubtype := none
     -- A task picked up at a retry needs the validation output that retry's prompt quotes. It is in
     -- the pod, in the run of the attempt before (`validate-<k>`), which this replays.
-    if firstAttempt > 0 && (← RepoConfig.hasValidationScript repoPath configRoot) then
-      let (_, out) ← RepoConfig.runValidation session repoPath (configRoot := configRoot)
+    if firstAttempt > 0 && (← RepoConfig.hasValidationScript configRoot) then
+      let (_, out) ← RepoConfig.runValidation session repoPath configRoot
         (runId := some (stepRunId "validate" (some (firstAttempt - 1))))
       lastValidationOutput := out
     let mut lastAttempt := firstAttempt
@@ -1306,8 +1319,8 @@ handed to the next daemon"
       if attempt < firstAttempt then continue
       lastAttempt := attempt
       recordStep .attempt attempt
-      RepoConfig.runHook session repoPath "before.sh"
-        (runId := some (stepRunId "before" (some attempt))) (configRoot := configRoot)
+      RepoConfig.runHook session repoPath configRoot "before.sh"
+        (runId := some (stepRunId "before" (some attempt)))
       let prompt :=
         if attempt == 0 then baseTaskPrompt
         else repoConfig.validation.retryPrompt.replace "{{validation_output}}" lastValidationOutput
@@ -1365,12 +1378,12 @@ handed to the next daemon"
           Usage.markLimited backendName label ioTask.model "agent reported a usage limit"
             (resetHint := result.rateLimitReset)
         break
-      if !(← RepoConfig.hasValidationScript repoPath configRoot) then
+      if !(← RepoConfig.hasValidationScript configRoot) then
         IO.println "  No validation script found, skipping validation."
         break
       IO.println "  Running validation script..."
       let (valid, validationOutput) ←
-        RepoConfig.runValidation session repoPath (configRoot := configRoot)
+        RepoConfig.runValidation session repoPath configRoot
         (runId := some (stepRunId "validate" (some attempt)))
       lastValidationOutput := validationOutput
       if !validationOutput.isEmpty then
@@ -1384,8 +1397,7 @@ handed to the next daemon"
         IO.eprintln s!"  Validation still failing after {repoConfig.validation.maxRetries} retries"
     -- 7. Run after hook and shut down MCP server
     recordStep .after lastAttempt
-    RepoConfig.runHook session repoPath "after.sh" (runId := some (stepRunId "after"))
-      (configRoot := configRoot)
+    RepoConfig.runHook session repoPath configRoot "after.sh" (runId := some (stepRunId "after"))
     -- Here as well as in the `finally`, so the agent's tool endpoint is gone before the task's
     -- bookkeeping runs rather than merely by the time the task is over. `shutdownOnce` is what
     -- makes saying it twice safe.

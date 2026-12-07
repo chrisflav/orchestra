@@ -1,5 +1,6 @@
 import Orchestra.Exec.Backend
 import Orchestra.Exec.Runner
+import Orchestra.Utils.Tree
 
 /-!
 # The Kubernetes backend: one pod per task
@@ -1020,49 +1021,124 @@ private def putHomeFileInPod (cfg : Config) (podName home rel mode content : Str
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write ~/{rel} in the pod: {err.trimAscii}")
 
-/-- Copy one directory back out of the pod, replacing what is on disk.
+/-- The `tar` flag that leaves a checkout's own `.git` out of what the pod's `tar` sends: only the
+    top-level one, which is the only one the daemon's git ever reads. A request to the pod's `tar`,
+    which is the agent's to replace, so not what keeps `.git` out: `unpackFromPod` removes it. -/
+def gitExcludeArgs : Array String := #["--exclude=./.git"]
+
+/-- Unpack `archive`, a tree that came out of a pod, into `dest`, which is emptied first, and check
+    what came out before anything uses it. With `dropGit`, a top-level `.git` is removed once it is
+    unpacked — whichever way the archive spelt its members (`./.git/...`, `.git/...`,
+    `././.git/...`, `.//.git/...`, `/.git/...`), which no list of `--exclude` patterns is sure to
+    catch. A `.git` further down (a nested repository among the build output) stays.
+
+    Everything in a pod is the agent's, `tar` included, so the archive is not trusted to be what
+    `tar -cf` would make. It is unpacked into a fresh directory, never over a tree that is already
+    there: GNU `tar` refuses members with `..` and strips a leading `/`, and holds back a symlink
+    with an absolute or `..` target until everything else is out, so nothing in the archive is
+    written outside `dest`. What it cannot refuse is a link that is *left behind* pointing outside —
+    and the daemon's next write into the tree, or the next unpack merged over it, would follow
+    that. So a tree holding a symlink that leads outside `dest`, or nowhere, is refused whole
+    (`Utils.refuseEscapingSymlinks`), and `dest` removed. -/
+def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bool := false) :
+    IO Unit := do
+  Utils.removeTree dest
+  IO.FS.createDirAll dest
+  try
+    let out ← IO.Process.output {
+      cmd := "tar"
+      args := #["-C", dest.toString, "--no-same-owner", "-xf", archive.toString] }
+    unless out.exitCode == 0 do
+      throw (IO.userError s!"unpacking {what}: {out.stderr.trimAscii}")
+    -- `removeTree` follows no link: a `.git` that is one goes, and its target stays.
+    if dropGit then Utils.removeTree (dest / ".git")
+    Utils.refuseEscapingSymlinks dest what
+  catch e =>
+    try Utils.removeTree dest catch _ => pure ()
+    throw e
+
+/-- Copy one directory back out of the pod.
 
     The checkout is swapped rather than extracted over: `tar` never deletes, so extracting on top
     of the old tree would resurrect every file the agent removed. The new tree is assembled beside
-    the old one and moved into place, so a transfer that fails leaves the checkout as it was.
+    the old one and moved into place, so a transfer that fails leaves the checkout as it was. Its
+    `.git` does not come back: the pod's is the agent's, and a hook or a `core.fsmonitor` planted in
+    it would run on this machine the next time the daemon runs `git` in the slot. The host's own
+    `.git` is moved across into the new tree instead, so the slot keeps the daemon's repository and
+    takes the pod's working tree; what the agent committed, it pushed.
 
     `merge` is for the paths where a swap would be wrong — memory directories, which other tasks
     may be writing to at the same time. There, a file the agent deleted survives, which is the
-    lesser mistake. -/
+    lesser mistake.
+
+    Either way the pod's archive is unpacked into a fresh directory and checked first
+    (`unpackFromPod`); a merge then removes any link in the directory on this side that leads
+    outside it before copying over, so nothing is written through one. -/
 private def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
     : IO Unit := do
+  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
--- tar -C {shellEscape podPath} {String.intercalate " " (excludeArgs cfg).toList} -cf - ."
+-- tar -C {shellEscape podPath} {String.intercalate " " (excludes.map shellEscape).toList} -cf - ."
+  let incoming := System.FilePath.mk (hostPath ++ ".orchestra-incoming")
+  let archive := System.FilePath.mk (hostPath ++ ".orchestra-incoming.tar")
   if merge then
     unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
-    let (code, _, err) ← shell s!"{kubectlTar} | tar -C {shellEscape hostPath} -xf -"
-    if code != 0 then
-      IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: {err.trimAscii}"
+  -- Fetched to a file and unpacked from there, so a stream that breaks half way installs nothing.
+  let fetched ← try
+      let (code, _, err) ← shell s!"{kubectlTar} > {shellEscape archive.toString}"
+      if code != 0 then throw (IO.userError err.trimAscii.toString)
+      unpackFromPod archive incoming s!"{podPath} from pod {podName}" (dropGit := !merge)
+      pure true
+    catch e => do
+      IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod, so {hostPath} \
+still holds what it held before: {e}"
+      pure false
+  try IO.FS.removeFile archive catch _ => pure ()
+  unless fetched do return ()
+  if merge then
+    -- Checked, then extracted over: a link made in between would be followed. Only the daemon
+    -- writes the host's memory directories (no agent runs on this machine with this backend), so
+    -- nothing makes one; were that to change, this would need an unpack that refuses to follow.
+    let mut ok := true
+    try
+      for l in ← Utils.escapingSymlinks (System.FilePath.mk hostPath) do
+        IO.eprintln s!"  [k8s] warning: removing {l}, a symlink leading outside {hostPath}"
+        IO.FS.removeFile l
+    catch e =>
+      IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
+      ok := false
+    if ok then
+      let (code, _, err) ← shell s!"tar -C {shellEscape incoming.toString} -cf - . | \
+tar -C {shellEscape hostPath} --no-same-owner -xf -"
+      if code != 0 then
+        IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: {err.trimAscii}"
+    try Utils.removeTree incoming catch _ => pure ()
     return ()
-  let incoming := hostPath ++ ".orchestra-incoming"
   let previous := hostPath ++ ".orchestra-previous"
   -- `excludes` means "not carried in either direction". On a tree that is replaced wholesale that
   -- would read as "deleted here", which is the opposite of what the setting is for: what people
   -- put in it is build output, and `orchestra prepare` exists to warm exactly that. The old tree
   -- still has it, so it is moved across into the new one before the swap. Nothing crosses the
-  -- network and nothing is lost.
+  -- network and nothing is lost. The same for the host's `.git`, which never left.
+  --
+  -- Whatever `.git` the archive held is removed before that (`unpackFromPod` already removes it;
+  -- this does not depend on it), so the one in the new tree is always the host's or none.
   --
   -- Unescaped on purpose — these are globs, and `Config.fromJson` has already refused any pattern
   -- with a character that could be anything but one.
-  let preserve := String.join (cfg.excludes.toList.map fun pat =>
+  let preserve := String.join ((".git" :: cfg.excludes.toList).map fun pat =>
     s!"for src in \"$prev\"/{pat}; do\n\
-  [ -e \"$src\" ] || continue\n\
+  [ -e \"$src\" ] || [ -L \"$src\" ] || continue\n\
   dst=\"$inc/$\{src#\"$prev\"/}\"\n\
   mkdir -p \"$(dirname \"$dst\")\"\n\
   rm -rf \"$dst\"\n\
   mv \"$src\" \"$dst\"\n\
 done\n")
   let script := s!"set -e\n\
-inc={shellEscape incoming}\n\
+inc={shellEscape incoming.toString}\n\
 prev={shellEscape previous}\n\
-rm -rf \"$inc\" \"$prev\"\n\
-mkdir -p \"$inc\"\n\
-{kubectlTar} | tar -C \"$inc\" -xf -\n\
+rm -rf \"$prev\"\n\
+rm -rf \"$inc/.git\"\n\
 if [ -d {shellEscape hostPath} ]; then mv {shellEscape hostPath} \"$prev\"; fi\n\
 {preserve}\
 mv \"$inc\" {shellEscape hostPath}\n\
@@ -1074,7 +1150,7 @@ rm -rf \"$prev\"\n"
     -- so restoring it is both possible and the only thing that leaves the slot usable.
     let recovery := s!"if [ ! -e {shellEscape hostPath} ] && [ -d {shellEscape previous} ]; then \
 mv {shellEscape previous} {shellEscape hostPath}; fi\n\
-rm -rf {shellEscape incoming} {shellEscape previous}\n"
+rm -rf {shellEscape incoming.toString} {shellEscape previous}\n"
     let _ ← shell recovery
     if ← System.FilePath.pathExists (System.FilePath.mk hostPath) then
       IO.eprintln s!"  [k8s] warning: could not copy the checkout back out of the pod, so \
@@ -1679,36 +1755,54 @@ abandoned"
   catch e =>
     IO.eprintln s!"  [k8s] warning: finish command could not run: {e}"
 
-/-- Copy the seed paths back out of the pod into the daemon's seed directory, each replacing what
-    was there. Best effort, like staging them. Serialised per repository with `flock`, so two tasks
-    ending at once cannot interleave their swaps; the archive is written to a file before anything
-    is moved, so a broken stream leaves the previous seed whole rather than installing half of one. -/
-private def exportSeeds (cfg : Config) (tv : TaskVolumes) (podName : String)
-    (seedDir : System.FilePath) (mount : String) : IO Unit := do
-  for p in tv.seedPaths do
-    let target := (seedDir / p).toString
-    let tag ← randomHex 4
-    let incoming := s!"{target}.orchestra-incoming-{tag}"
-    let previous := s!"{target}.orchestra-previous-{tag}"
-    let archive := s!"{target}.orchestra-{tag}.tar"
-    let kubectl := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} --"
-    let script := s!"set -e\n\
+/-- Copy seed path `p` back out of the pod into the daemon's seed directory, replacing what was
+    there (`exportSeeds`). -/
+private def exportSeed (cfg : Config) (podName : String) (seedDir : System.FilePath)
+    (mount p : String) : IO Unit := do
+  let target := (seedDir / p).toString
+  let tag ← randomHex 4
+  let incoming := s!"{target}.orchestra-incoming-{tag}"
+  let previous := s!"{target}.orchestra-previous-{tag}"
+  let archive := s!"{target}.orchestra-{tag}.tar"
+  let kubectl := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} --"
+  let fetch := s!"set -e\n\
 mkdir -p {shellEscape seedDir.toString} \"$(dirname {shellEscape target})\"\n\
+{kubectl} test -d {shellEscape s!"{mount}/{p}"} || exit 3\n\
+{kubectl} tar -C {shellEscape s!"{mount}/{p}"} -cf - . > {shellEscape archive}\n"
+  try
+    let (code, _, err) ← shell fetch
+    -- 3: the pod has no such directory, and there is nothing to keep.
+    if code == 3 then return ()
+    if code != 0 then throw (IO.userError err.trimAscii.toString)
+    unpackFromPod archive incoming s!"the seed {p} from pod {podName}"
+    let swap := s!"set -e\n\
 exec 9> {shellEscape (seedDir / ".lock").toString}\n\
 flock 9\n\
-{kubectl} test -d {shellEscape s!"{mount}/{p}"} || exit 0\n\
-trap 'rm -rf {shellEscape incoming} {shellEscape archive}' EXIT\n\
-{kubectl} tar -C {shellEscape s!"{mount}/{p}"} -cf - . > {shellEscape archive}\n\
-mkdir -p {shellEscape incoming}\n\
-tar -C {shellEscape incoming} -xf {shellEscape archive}\n\
-if [ -e {shellEscape target} ]; then mv -T {shellEscape target} {shellEscape previous}; fi\n\
+if [ -e {shellEscape target} ] || [ -L {shellEscape target} ]; then \
+mv -T {shellEscape target} {shellEscape previous}; fi\n\
 mv -T {shellEscape incoming} {shellEscape target}\n\
 rm -rf {shellEscape previous}\n"
-    let (code, _, err) ← shell script
+    let (code, _, err) ← shell swap
     if code != 0 then
       let _ ← shell s!"if [ ! -e {shellEscape target} ] && [ -d {shellEscape previous} ]; then \
 mv -T {shellEscape previous} {shellEscape target}; fi"
-      IO.eprintln s!"  [k8s] warning: could not keep {p} as the seed for the next task: {err.trimAscii}"
+      throw (IO.userError err.trimAscii.toString)
+  catch e =>
+    IO.eprintln s!"  [k8s] warning: could not keep {p} as the seed for the next task: {e}"
+  finally
+    try IO.FS.removeFile archive catch _ => pure ()
+    try Utils.removeTree incoming catch _ => pure ()
+
+/-- Copy the seed paths back out of the pod into the daemon's seed directory, each replacing what
+    was there. Best effort, like staging them. The archive is written to a file and unpacked into a
+    fresh directory and checked (`unpackFromPod`) before anything is moved, so a broken stream, or
+    a tree holding a link that leads outside it, leaves the previous seed whole rather than
+    installing it. The swap is serialised per repository with `flock`, so two tasks ending at once
+    cannot interleave their swaps. -/
+private def exportSeeds (cfg : Config) (tv : TaskVolumes) (podName : String)
+    (seedDir : System.FilePath) (mount : String) : IO Unit := do
+  for p in tv.seedPaths do
+    exportSeed cfg podName seedDir mount p
 
 /-! ## The session -/
 
