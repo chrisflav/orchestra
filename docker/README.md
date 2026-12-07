@@ -131,6 +131,71 @@ curl -H "Authorization: Bearer $ORCHESTRA_DASHBOARD_PASSWORD" \
      http://127.0.0.1:8080/api/overview
 ```
 
+### Logging in through an OpenID Connect provider
+
+The password can be joined by a **Log in with …** button that sends people to an OpenID Connect
+provider — Keycloak, Authentik, Dex, GitLab, Google, anything that serves
+`/.well-known/openid-configuration`. It is off unless `ORCHESTRA_OIDC_ISSUER` is set, and the
+password and bearer-token login keep working beside it either way. Register a confidential client
+with the provider, with this redirect URI:
+
+```
+https://orchestra.example.com/api/oidc/callback
+```
+
+and set, in `.env`:
+
+```sh
+ORCHESTRA_PUBLIC_URL=https://orchestra.example.com    # where browsers reach the dashboard
+ORCHESTRA_OIDC_ISSUER=https://id.example.com/realms/main
+ORCHESTRA_OIDC_CLIENT_ID=orchestra
+ORCHESTRA_OIDC_CLIENT_SECRET=…
+ORCHESTRA_OIDC_NAME=Keycloak                          # the button says "Log in with Keycloak"
+ORCHESTRA_OIDC_ALLOW=email:alice@example.com, group:orchestra-admins
+```
+
+`ORCHESTRA_OIDC_ALLOW` is required: without it every account the provider knows could log in.
+Entries are `sub:<id>`, `email:<address>` (only when the provider marks it verified) or
+`group:<name>`, matched against the `groups` claim of the ID token (`ORCHESTRA_OIDC_GROUPS_CLAIM`
+renames it; the provider has to be set up to include it). `ORCHESTRA_OIDC_SCOPES` defaults to
+`openid email profile`, and `groups` is added when the allowlist has a `group:` entry; a list you
+set is used as written, and the server warns at start-up if it lacks `groups` while `group:`
+entries need it. A refused login says why in `docker compose logs dashboard`.
+
+With [pyle](https://github.com/chrisflav/pyle) as the provider, register the client with
+
+```sh
+pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
+```
+
+and set the scopes explicitly. pyle releases the `groups` claim only when the `groups` scope is
+requested, and `email` is not a default scope for its clients — add it only if the client is
+registered with it:
+
+```sh
+ORCHESTRA_OIDC_ISSUER=https://id.example.com
+ORCHESTRA_OIDC_CLIENT_ID=orchestra
+ORCHESTRA_OIDC_CLIENT_SECRET=…
+ORCHESTRA_OIDC_NAME=pyle
+ORCHESTRA_OIDC_SCOPES=openid profile groups
+ORCHESTRA_OIDC_ALLOW=group:orchestra-admins
+```
+
+pyle's mandatory PKCE (S256) is always sent, and its ES256-signed ID tokens need no setting: the
+token is authenticated by the TLS connection it arrives on, as below.
+
+Starting a login is limited to ten a minute per client address. Behind a reverse proxy — which
+reaches the container from Docker's private network — that is the address the proxy appends last
+to `X-Forwarded-For`, so have the proxy set it (Caddy, nginx's `proxy_add_x_forwarded_for` and
+Traefik all do).
+
+The issuer has to be `https://`. That is what the server relies on instead of checking the ID
+token's signature: it receives the token directly from the provider's token endpoint over a TLS
+connection it made itself, which OpenID Connect Core §3.1.3.7 allows in place of a signature
+check. The dashboard itself should be behind TLS too, with `--secure-cookie` (see below). A
+provider login ends in the same in-memory session as the password, so a restart signs those people
+out as well.
+
 What it shows: the queue and concert runs, listeners and their last check, task history with the
 full structured log of each run, projects with their issue dependency graph, and **Auth** — every
 configured authentication source with the usage limits last reported for it. That last page is

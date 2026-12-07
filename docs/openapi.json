@@ -4,7 +4,7 @@
     "title": "orchestra dashboard API",
     "version": "1.0.0",
     "summary": "HTTP API over a running orchestra backend: reads everything it knows, and changes what it is configured with.",
-    "description": "Everything the daemon knows about its queue, task history, listeners, projects and authentication sources, as JSON. Every read is also available as a Server-Sent Events stream at the same path under `/sse/v1/`, pushed every two seconds and only when the payload has changed.\n\nThree resources are configuration and are writable: **listeners**, **roles** and **skills**. Everything else — the queue, task history, concerts, projects, authentication sources — is a record of something that already happened or is owned by another system, and is read-only here. The operator's credential enqueues nothing; that is the daemon's control socket. `POST /api/v1/queue/{id}/cancel` stops one task the daemon is running \u2014 it writes nothing, and forwards a single message naming that entry to the socket, which stays off the network itself. `POST /api/v1/queue` puts a task on the queue for an **API client**: a system with a token of its own, held to the policy in its client file, and reaching its own entries and nothing else.\n\n## Writing\n\n- Every route that is not a `GET` requires a credential. `POST /api/login` is the only exception, since it is how one is obtained.\n- Every write must be sent as `application/json`. A request without that content type is a `415`. This is the second of the two locks on a cookie-authenticated write: the session cookie is `SameSite=Strict`, so a cross-site request carries no credential, and an HTML form cannot send JSON, so it cannot form the request at all.\n- `POST` to a collection creates and refuses to overwrite (`409`), taking the name from the body. `PUT` to a member creates or replaces, taking the name from the path; a body naming a different one is a `400`. Listeners are the exception and have no `POST`: a listener config carries no name of its own — its file names it — so `PUT /api/v1/listeners/{name}` is both how one is created and how it is replaced.\n- `DELETE` answers `204`, or `404` when there was nothing there.\n- A rejected body changes nothing on disk: validation runs to completion before anything is written, and every write is a write-and-rename, so a reader never sees a partial file.\n- Listener configs and roles are stored **verbatim**, not re-serialised. That is what keeps `{{secret}}` placeholders — and any field a client does not know about — intact across an edit. Fetch the `config` field of a detail response, change it, and `PUT` it back.\n\n## Conventions\n\n- Instants are RFC 3339 in UTC (`2026-07-23T10:04:11Z`) and live in a field named `...At`.\n- Durations are integer seconds, in a field named `...Seconds`.\n- An absent value is `null`, never an empty string.\n- Enumerations are the lower-case names the daemon itself uses.\n- Collections answer in a common envelope (`items`, `total`, `limit`, `offset`) and accept `limit`, `offset` and — where the collection is ordered by time — `since`.\n- A parameter that is malformed, or that the collection cannot honour, is a `400`. Parameters this version does not define are ignored.",
+    "description": "Everything the daemon knows about its queue, task history, listeners, projects and authentication sources, as JSON. Every read is also available as a Server-Sent Events stream at the same path under `/sse/v1/`, pushed every two seconds and only when the payload has changed.\n\nThree resources are configuration and are writable: **listeners**, **roles** and **skills**. Everything else — the queue, task history, concerts, projects, authentication sources — is a record of something that already happened or is owned by another system, and is read-only here. The operator's credential enqueues nothing; that is the daemon's control socket. `POST /api/v1/queue/{id}/cancel` stops one task the daemon is running \u2014 it writes nothing, and forwards a single message naming that entry to the socket, which stays off the network itself. `POST /api/v1/queue` puts a task on the queue for an **API client**: a system with a token of its own, held to the policy in its client file, and reaching its own entries and nothing else.\n\n## Writing\n\n- Every route that is not a `GET` requires a credential. `POST /api/login` is the only exception, since it is how one is obtained. (The login through an OpenID Connect provider, `GET /api/oidc/login` and `GET /api/oidc/callback`, is uncredentialed for the same reason.)\n- Every write must be sent as `application/json`. A request without that content type is a `415`. This is the second of the two locks on a cookie-authenticated write: the session cookie is `SameSite=Strict`, so a cross-site request carries no credential, and an HTML form cannot send JSON, so it cannot form the request at all.\n- `POST` to a collection creates and refuses to overwrite (`409`), taking the name from the body. `PUT` to a member creates or replaces, taking the name from the path; a body naming a different one is a `400`. Listeners are the exception and have no `POST`: a listener config carries no name of its own — its file names it — so `PUT /api/v1/listeners/{name}` is both how one is created and how it is replaced.\n- `DELETE` answers `204`, or `404` when there was nothing there.\n- A rejected body changes nothing on disk: validation runs to completion before anything is written, and every write is a write-and-rename, so a reader never sees a partial file.\n- Listener configs and roles are stored **verbatim**, not re-serialised. That is what keeps `{{secret}}` placeholders — and any field a client does not know about — intact across an edit. Fetch the `config` field of a detail response, change it, and `PUT` it back.\n\n## Conventions\n\n- Instants are RFC 3339 in UTC (`2026-07-23T10:04:11Z`) and live in a field named `...At`.\n- Durations are integer seconds, in a field named `...Seconds`.\n- An absent value is `null`, never an empty string.\n- Enumerations are the lower-case names the daemon itself uses.\n- Collections answer in a common envelope (`items`, `total`, `limit`, `offset`) and accept `limit`, `offset` and — where the collection is ordered by time — `since`.\n- A parameter that is malformed, or that the collection cannot honour, is a `400`. Parameters this version does not define are ignored.",
     "license": { "name": "See repository" }
   },
   "servers": [
@@ -656,7 +656,7 @@
       "get": {
         "tags": ["session"],
         "summary": "Whether the caller holds a valid credential",
-        "description": "Reachable without one, deliberately: it is what a client asks on load to decide between logging in and proceeding, and it discloses nothing that trying any other endpoint would not.",
+        "description": "Reachable without one, deliberately: it is what a client asks on load to decide between logging in and proceeding, and it discloses nothing that trying any other endpoint would not. `oidc` says whether the server also offers a login through an OpenID Connect provider, and what the login screen should call it.",
         "security": [],
         "operationId": "getSession",
         "responses": {
@@ -666,12 +666,74 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["authenticated"],
-                  "properties": { "authenticated": { "type": "boolean" } }
+                  "required": ["authenticated", "oidc"],
+                  "properties": {
+                    "authenticated": { "type": "boolean" },
+                    "oidc": {
+                      "description": "The provider browsers may log in through, or `null` when none is configured and the password is the only way in.",
+                      "oneOf": [
+                        { "type": "null" },
+                        {
+                          "type": "object",
+                          "required": ["name", "loginUrl"],
+                          "properties": {
+                            "name": { "type": "string", "description": "What the button calls the provider: \"Log in with <name>\"." },
+                            "loginUrl": { "type": "string", "const": "/api/oidc/login" }
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
           }
+        }
+      }
+    },
+    "/api/oidc/login": {
+      "get": {
+        "tags": ["session"],
+        "summary": "Start a login through the OpenID Connect provider",
+        "description": "For browsers, as a top-level navigation: the answer sends the browser to the provider with an authorization code request (PKCE S256, `state`, `nonce`). The flow's secrets stay on the server; the browser is given only a short-lived `SameSite=Lax` cookie binding the flow to it. `404` when no provider is configured.",
+        "security": [],
+        "operationId": "oidcLogin",
+        "responses": {
+          "303": {
+            "description": "To the provider's authorization endpoint, or to `/?oidc_error=unavailable` when its discovery document cannot be fetched.",
+            "headers": {
+              "Location": { "schema": { "type": "string" } },
+              "Set-Cookie": {
+                "description": "`orchestra_oidc=<state>; HttpOnly; SameSite=Lax; Path=/api/oidc/; Max-Age=600`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/oidc/callback": {
+      "get": {
+        "tags": ["session"],
+        "summary": "Finish a login through the OpenID Connect provider",
+        "description": "Where the provider sends the browser back. Checks `state` against the server's record and the flow cookie, redeems the code at the token endpoint, checks the ID token's `iss`, `aud`/`azp`, `exp` and `nonce`, and applies the allowlist. On success it issues the same `SameSite=Strict` session cookie `POST /api/login` does. `404` when no provider is configured.",
+        "security": [],
+        "operationId": "oidcCallback",
+        "parameters": [
+          { "name": "state", "in": "query", "schema": { "type": "string" } },
+          { "name": "code", "in": "query", "schema": { "type": "string" } },
+          { "name": "error", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "303": {
+            "description": "To `/` with the session cookie set, or to `/?oidc_error=<reason>` — one of `denied`, `expired`, `failed`, `forbidden` — with none. Either way the flow cookie is cleared.",
+            "headers": {
+              "Location": { "schema": { "type": "string" } },
+              "Set-Cookie": { "schema": { "type": "string" } }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
     },
@@ -761,7 +823,7 @@
       "get": {
         "tags": ["queue"],
         "summary": "Queue entries",
-        "description": "Work waiting or running, newest first. Includes entries in terminal states that have not yet been cleared.",
+        "description": "Work waiting or running, newest first. Includes entries in terminal states that have not yet been cleared. An API client sees only its own entries (and, for a resident's client, those the resident queued with `queue_task`), and `since` does not apply to it.",
         "operationId": "listQueue",
         "parameters": [
           { "$ref": "#/components/parameters/limit" },
@@ -1496,7 +1558,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`. A client whose file names a `resident` also reaches that resident's watches: `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`. Those routes answer any other client `404`, as if the resident did not exist."
+        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`. It may also list its own entries with `GET /api/v1/queue` (not streamed). A client whose file names a `resident` owns, besides, the entries that resident queued with `queue_task`, and reaches that resident's state and watches: `GET /api/v1/residents/{name}`, `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`. Those routes answer any other client `404`, as if the resident did not exist."
       },
       "sessionCookie": {
         "type": "apiKey",

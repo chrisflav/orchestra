@@ -199,18 +199,28 @@ private def prepareHandler (p : Parsed) : IO UInt32 := do
     -- Through the configured execution backend, because that is where the hook has to run to be
     -- worth anything: on a daemon that dispatches into a cluster, this machine may have no
     -- toolchain to install and nothing that reads what it installed.
-    let repoConfig ← RepoConfig.loadRepoConfig slotPath
-    let session ← execBackend.openSession {
-      workdir := slotPath
-      grants  := #[{ path := slotPath.toString, access := .rwx, required := true
-                   , from_ := .orchestra }]
-      label   := s!"prepare-{slot}"
-      repo    := some upstream.toString
-      image   := repoConfig.image }
+    --
+    -- From the default branch, like a task's (`Repo.prepareScripts`): a slot is a tree agents have
+    -- written.
+    let label := s!"prepare-{slot}-{← Orchestra.Exec.randomHex 6}"
+    let configRoot ← Repo.prepareScripts fork upstream label slotPath
+    let repoConfig ← RepoConfig.loadRepoConfig (some configRoot)
+    let session ← try
+        execBackend.openSession {
+          workdir := slotPath
+          grants  := #[{ path := slotPath.toString, access := .rwx, required := true
+                       , from_ := .orchestra }] ++
+            (if execConfig.scriptsRunOnHost then #[] else
+              #[{ path := configRoot.toString, access := .rox, from_ := .orchestra }])
+          label   := s!"prepare-{slot}"
+          repo    := some upstream.toString
+          image   := repoConfig.image }
+      catch e => do Repo.removeTaskDir configRoot; throw e
     try
-      RepoConfig.runInitIfNeeded session slotPath
+      RepoConfig.runInitIfNeeded session slotPath (some configRoot)
     finally
       session.close
+      Repo.removeTaskDir configRoot
     IO.println slotPath.toString
   return (0 : UInt32)
 
@@ -636,6 +646,8 @@ private def dashboardHandler (p : Parsed) : IO UInt32 := do
     ++ passNatFlag p "port" ++ passFlag p "host" ++ passFlag p "password"
     ++ passFlag p "site" ++ passFlag p "config" ++ passNatFlag p "session-ttl"
     ++ passSwitch p "secure-cookie"
+    ++ #["oidc-issuer", "oidc-client-id", "oidc-client-secret-file", "public-url", "oidc-scopes",
+         "oidc-name", "oidc-allow", "oidc-groups-claim"].flatMap (passFlag p ·)
   execServer args
 
 private def queueListHandler (p : Parsed) : IO UInt32 := do
@@ -1359,6 +1371,28 @@ private def queueWithdrawHandler (p : Parsed) : IO UInt32 := do
     apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" "{}") fun _ =>
       IO.println s!"Cancelled {id}."
 
+private def queueMineHandler (p : Parsed) : IO UInt32 := do
+  let limit := (p.flag? "limit" |>.map (·.as! Nat)).getD 20
+  withClient p fun cfg =>
+    apiCall (Client.get cfg s!"/api/v1/queue?limit={limit}") fun j => do
+      let (rows, total) := Client.items j
+      if rows.isEmpty then IO.println "Nothing queued."
+      else
+        for r in rows do
+          let task := match Client.str r "taskId" with | "" => "" | t => s!"  task {t}"
+          IO.println s!"{entryLine r}{task}"
+        if total > rows.size then IO.println s!"\n{rows.size} of {total}; --limit for more."
+
+private def queueMineCmd : Cmd := `[Cli|
+  mine VIA queueMineHandler; ["0.1.0"]
+  "List the entries this API client queued, newest first -- for a resident's client, also those the resident queued with queue_task -- with their status and task."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    «limit» : Nat; "How many to show (default: 20)"
+]
+
 private def queueSubmitCmd : Cmd := `[Cli|
   submit VIA queueSubmitHandler; ["0.1.0"]
   "Queue a task over the API, as an API client, held to its client file's queue_policy."
@@ -1416,7 +1450,8 @@ private def queueCmd : Cmd := `[Cli|
     queueRetryCmd;
     queueSubmitCmd;
     queueEntryCmd;
-    queueWithdrawCmd
+    queueWithdrawCmd;
+    queueMineCmd
 ]
 
 /-- `orchestra usage` — what every configured authentication source has left.
@@ -1562,6 +1597,20 @@ private def dashboardCmd : Cmd := `[Cli|
     c, config : String; "Path to config file (read for the auth-sources page)"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
     "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
+password (or $ORCHESTRA_OIDC_ISSUER)"
+    "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"
+    "oidc-client-secret-file" : String; "File holding the OIDC client secret (or \
+$ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIENT_SECRET)"
+    "public-url" : String; "Where browsers reach the dashboard; the OIDC redirect URI is \
+<public-url>/api/oidc/callback (or $ORCHESTRA_PUBLIC_URL)"
+    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile', plus \
+'groups' when --oidc-allow has a group: entry; or $ORCHESTRA_OIDC_SCOPES)"
+    "oidc-name" : String; "What the login button calls the provider (or $ORCHESTRA_OIDC_NAME)"
+    "oidc-allow" : String; "Who may log in through OIDC: comma-separated sub:<id>, email:<address>, \
+group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
+    "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
+$ORCHESTRA_OIDC_GROUPS_CLAIM)"
 ]
 
 -- All optional tool permission tokens recognised by --tools.
@@ -2163,7 +2212,13 @@ execution.options.task_volumes); this one starts every session afresh."
     Usage.markUsed backendName label
   -- The same session a queued task gets, for the same reasons: it is what carries the checkout
   -- to wherever the agent runs, and what brings it back when the person is done with it.
-  let repoConfig ← RepoConfig.loadRepoConfig repoPath
+  -- The default branch's, not the checkout's: a session that came back to a tree its agent wrote
+  -- must not have that agent choose what it runs in (`Repo.prepareScripts`).
+  let repoConfig ← match repo with
+    | some r =>
+      RepoConfig.loadDefaultBranchConfig r.fork r.upstream sessionId repoPath
+        (if token.isEmpty then none else some token)
+    | none => pure {}
   -- The conversation to reopen, when picking up a queued task: the session id its run recorded. An
   -- earlier interactive session recorded none; its conversation is in the restored home all the
   -- same, and the agent's own `/resume` lists it.

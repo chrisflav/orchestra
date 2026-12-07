@@ -509,9 +509,9 @@ the agent's `$HOME`, and keeps it after the pod is gone:
   continuing an earlier task in the chain (or retrying a continuation) resumes that task's
   conversation in the later tree. And while a continuation's predecessor is still running the
   queue holds it back, since its workspace is in use.
-- **The repository's hooks are found in the daemon's checkout of the default branch**, as the
-  task's configuration is: a branch that adds or removes `.orchestra/validation.sh` takes effect
-  for continuations once it is merged.
+- **The repository's hooks are the default branch's**, copied by the daemon when the task starts
+  and carried into the pod read-only, as the task's configuration is: a branch that adds or removes
+  `.orchestra/validation.sh` takes effect for continuations once it is merged.
 - **`seed_paths`** are what a fresh task starts from instead of nothing: when a task ends, those
   paths are copied back to the daemon (`<work>/<owner>/<name>-seed`), and the next fresh claim on
   the repository is filled with them. Build output is the point — a fresh task on a large Lean
@@ -771,6 +771,16 @@ When the task ends:
 - **memory directories** are merged, because other tasks may be writing to them at the same time. A
   file the agent deleted survives, which is the lesser mistake;
 - **read-only paths**, such as plugin directories, are not copied back at all.
+
+What comes back is not trusted: everything in the pod is the agent's, `tar` included. The checkout's
+own **`.git` never comes back** — a hook, a `core.fsmonitor` or a filter driver planted in the pod's
+`.git/config` would otherwise run on this machine the next time the daemon runs `git` in the slot.
+The daemon's `.git` is moved across into the new tree instead, so the slot keeps the daemon's
+repository and takes the pod's working tree; what the agent committed, it pushed. Every archive
+(checkout, memories, seeds) is written to a file, unpacked into a fresh directory with GNU `tar`
+(which refuses `..` and absolute members), and refused whole if it leaves a symlink leading outside
+itself, or nowhere; a merge into a memory directory first removes any such link already there, so
+nothing is written through one.
 
 `excludes` keeps build output off the wire in both directions (`.lake`, `target`, `node_modules`).
 It costs a rebuild in the pod and saves copying hundreds of megabytes twice. It does not cost you

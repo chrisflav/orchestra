@@ -195,7 +195,8 @@ deriving Repr, BEq, Inhabited
     whether the agent's work is finished, and a validation run on a different machine from the one
     the work happened on is answering a different question. -/
 structure ScriptSpec where
-  /-- The script, as a path in the checkout. -/
+  /-- The script: the daemon's copy of the default branch's (`RepoConfig`), never the checkout's. A
+      backend running it elsewhere has been granted the copy and maps the path there. -/
   path : String
   /-- Where to run it: the checkout. -/
   workdir : System.FilePath
@@ -647,23 +648,47 @@ def ofInheritChild
 
 end Handle
 
-/-- Run a repository script on this machine, as `bash <script>` in the checkout.
+/-- The variables a repository script run on this machine keeps from the daemon's environment
+    (`hostRunScript`): what a build needs to find its tools, its locale and the network. Nothing
+    else — the daemon's environment can hold its GitHub token, the agents' tokens and its database
+    URL, and a script runs whatever the tree it builds says.
 
-    Shared by the two backends that run the agent here, and unchanged from what the task runner
-    did itself before sessions existed: the hooks inherit the daemon's streams, and
-    `validation.sh` has its output captured for the retry prompt. -/
+    This scrubs the environment only. `HOME` is kept, because builds need it, and a script runs
+    unsandboxed as the daemon's user: it can still read `~/.config/gh/hosts.yml` and orchestra's
+    own configuration from disk. What keeps a script from that is that it is the default branch's
+    copy (`RepoConfig`), not the agent's — and, for the tree it builds, #226. -/
+def hostScriptEnvKeep : List String := [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "TMPDIR", "LANG", "LANGUAGE",
+  "LC_ALL", "LC_CTYPE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
+  "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"]
+
+/-- `env` arguments starting a program with only `hostScriptEnvKeep` of this process's
+    environment. -/
+def hostScriptEnvArgs : IO (Array String) := do
+  let mut out := #["-i"]
+  for k in hostScriptEnvKeep do
+    if let some v ← IO.getEnv k then out := out.push s!"{k}={v}"
+  return out
+
+/-- Run a repository script on this machine, as `bash <script>` in the checkout, with a scrubbed
+    environment (`hostScriptEnvKeep`).
+
+    Shared by the two backends that run the agent here: the hooks inherit the daemon's streams,
+    and `validation.sh` has its output captured for the retry prompt. The script is the daemon's
+    copy of the default branch's (`RepoConfig`), never the checkout's. -/
 def hostRunScript (spec : ScriptSpec) : IO ScriptResult := do
+  let envArgs ← hostScriptEnvArgs
   match spec.stdio with
   | .inherit =>
     let child ← IO.Process.spawn {
-      cmd := "bash", args := #[spec.path], cwd := spec.workdir
+      cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
       stdout := .inherit, stderr := .inherit }
     return { exitCode := ← child.wait }
   -- `.stream` never reaches here — a repository's script is run, not conversed with — and is
   -- captured like any other output rather than being a case nobody can hit.
   | .piped | .stream =>
     let child ← IO.Process.spawn {
-      cmd := "bash", args := #[spec.path], cwd := spec.workdir
+      cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
       stdout := .piped, stderr := .piped }
     -- Both pipes drained at once: a build writing more than a pipe buffer to stderr would
     -- otherwise block there while stdout is read to the end, and never finish.
@@ -740,5 +765,38 @@ def randomHex (bytes : Nat) : IO String := do
     refusing to launch. -/
 def hostHome : IO String :=
   return (← IO.getEnv "HOME").getD ""
+
+/-- The ports orchestra itself answers on, which no agent may listen on (`Landrun.usable`).
+
+    Starts with `8080`, where `orchestrad dashboard` listens unless told otherwise and where the
+    CLI sends the bearer password unless told otherwise (`Client.defaultBaseUrl`) — whether or not
+    a dashboard runs in this process, since the one the CLI will talk to may be in another.
+    `orchestrad dashboard` and `serve` add the port they actually bound (`reserveOrchestraPort`). -/
+initialize orchestraPortsRef : IO.Ref (Array UInt16) ← IO.mkRef #[8080]
+
+/-- Record that orchestra answers on `port`, so that no agent is let listen on it. -/
+def reserveOrchestraPort (port : UInt16) : IO Unit :=
+  orchestraPortsRef.modify fun ps => if ps.contains port then ps else ps.push port
+
+/-- The port of a loopback `http://` URL, if it is one: `http://127.0.0.1:9090/x` is `9090`,
+    `http://localhost/` is `80`. Anything else is `none`. -/
+def loopbackPort? (url : String) : Option UInt16 := do
+  let rest ← if url.startsWith "http://" then some (url.drop "http://".length).toString else none
+  let hostPort := (rest.splitOn "/").headD ""
+  let (host, port) := match hostPort.splitOn ":" with
+    | [h, p] => (h, p.toNat?)
+    | [h]    => (h, some 80)
+    | _      => ("", none)
+  unless host == "127.0.0.1" || host == "localhost" do none
+  let p ← port
+  if p < 65536 then some (UInt16.ofNat p) else none
+
+/-- `orchestraPortsRef`, plus the port of `$ORCHESTRA_API_URL` when it names this machine: that
+    is where the CLI on this machine sends the password. -/
+def orchestraPorts : IO (Array UInt16) := do
+  let ps ← orchestraPortsRef.get
+  match (← IO.getEnv "ORCHESTRA_API_URL").bind loopbackPort? with
+  | some p => return if ps.contains p then ps else ps.push p
+  | none   => return ps
 
 end Orchestra.Exec

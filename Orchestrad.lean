@@ -1,5 +1,6 @@
 import Orchestra.Daemon
 import Orchestra.Dashboard
+import Orchestra.Oidc
 import Orchestra.Store.Import
 import Orchestra.Project
 import Orchestra.Utils.Streams
@@ -59,9 +60,23 @@ private def startDashboard (p : Parsed) : IO (Option UInt16) := do
       IO.eprintln "Build it first:  cd web && npm ci && npm run build"
       IO.eprintln s!"then point --site at web/dist (given here: {dir})."
       return none
+  -- Checked before the port is bound: a provider that is half-configured is a start-up error,
+  -- not a login page that quietly lacks its button.
+  let oidc? ← (try
+      pure (Oidc.Config.ofSettings
+        (← Oidc.resolveSettings fun n => p.flag? n |>.map (·.as! String)))
+    catch e => pure (.error (toString e)))
+  if let .error e := oidc? then
+    IO.eprintln s!"error: {e}"
+    return none
+  let oidc := match oidc? with
+    | .ok c    => c
+    | .error _ => none
+  if let some c := oidc then
+    for w in c.warnings do IO.eprintln s!"warning: {w}"
   let (boundPort, _shutdown) ← Dashboard.serve
     { password, port := port.toUInt16, host, siteDir, configPath, sessionTtlSeconds := sessionTtl,
-      secureCookie := p.hasFlag "secure-cookie" }
+      secureCookie := p.hasFlag "secure-cookie", oidc }
   match siteDir with
   | some _ => IO.println s!"Orchestra API and dashboard on http://{host}:{boundPort}"
   | none   => IO.println s!"Orchestra API (no front-end) on http://{host}:{boundPort}"
@@ -77,6 +92,9 @@ private def startDashboard (p : Parsed) : IO (Option UInt16) := do
     IO.println "Log in with the configured password (--password / \
 $ORCHESTRA_DASHBOARD_PASSWORD / <data>/dashboard.secret)."
   IO.println "Scripts and the orchestra CLI authenticate with 'Authorization: Bearer <password>'."
+  if let some c := oidc then
+    IO.println s!"Browsers may also log in with {c.displayName} (OpenID Connect, issuer {c.issuer})."
+    IO.println s!"Register this redirect URI with the provider: {c.redirectUri}"
   if siteDir.isNone then
     IO.println "Pass --site web/dist to serve the built front-end from here as well."
   return some boundPort
@@ -128,6 +146,20 @@ generated, persisted one)"
     c, config : String; "Path to config file (read for the auth-sources page)"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
     "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
+password (or $ORCHESTRA_OIDC_ISSUER)"
+    "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"
+    "oidc-client-secret-file" : String; "File holding the OIDC client secret (or \
+$ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIENT_SECRET)"
+    "public-url" : String; "Where browsers reach the dashboard; the OIDC redirect URI is \
+<public-url>/api/oidc/callback (or $ORCHESTRA_PUBLIC_URL)"
+    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile', plus \
+'groups' when --oidc-allow has a group: entry; or $ORCHESTRA_OIDC_SCOPES)"
+    "oidc-name" : String; "What the login button calls the provider (or $ORCHESTRA_OIDC_NAME)"
+    "oidc-allow" : String; "Who may log in through OIDC: comma-separated sub:<id>, email:<address>, \
+group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
+    "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
+$ORCHESTRA_OIDC_GROUPS_CLAIM)"
 ]
 
 private def serveCmd : Cmd := `[Cli|
@@ -143,6 +175,20 @@ generated, persisted one)"
     c, config : String; "Path to config file"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
     "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
+password (or $ORCHESTRA_OIDC_ISSUER)"
+    "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"
+    "oidc-client-secret-file" : String; "File holding the OIDC client secret (or \
+$ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIENT_SECRET)"
+    "public-url" : String; "Where browsers reach the dashboard; the OIDC redirect URI is \
+<public-url>/api/oidc/callback (or $ORCHESTRA_PUBLIC_URL)"
+    "oidc-scopes" : String; "Scopes to request (default: 'openid email profile', plus \
+'groups' when --oidc-allow has a group: entry; or $ORCHESTRA_OIDC_SCOPES)"
+    "oidc-name" : String; "What the login button calls the provider (or $ORCHESTRA_OIDC_NAME)"
+    "oidc-allow" : String; "Who may log in through OIDC: comma-separated sub:<id>, email:<address>, \
+group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
+    "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
+$ORCHESTRA_OIDC_GROUPS_CLAIM)"
     d, debug; "Print the landrun command before executing each task"
     parallel : Nat; "Maximum number of tasks to run in parallel"
     "parallel-per-repo" : Nat; "Maximum tasks on any one repository"

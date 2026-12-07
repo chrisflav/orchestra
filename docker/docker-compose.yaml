@@ -142,6 +142,19 @@ services:
       # to data/orchestra/dashboard.secret on first start — the container prints it, so
       # `docker compose logs dashboard` is the quickest way to read it.
       ORCHESTRA_DASHBOARD_PASSWORD: ${ORCHESTRA_DASHBOARD_PASSWORD:-}
+      # Optional: a login through an OpenID Connect provider, offered beside the password (see
+      # docker/README.md#logging-in-through-an-openid-connect-provider). Off while the issuer is
+      # empty. The client secret is the one credential here that belongs to this container alone;
+      # it is read from the environment, never from the command line.
+      ORCHESTRA_OIDC_ISSUER: ${ORCHESTRA_OIDC_ISSUER:-}
+      ORCHESTRA_OIDC_CLIENT_ID: ${ORCHESTRA_OIDC_CLIENT_ID:-}
+      ORCHESTRA_OIDC_CLIENT_SECRET: ${ORCHESTRA_OIDC_CLIENT_SECRET:-}
+      ORCHESTRA_OIDC_NAME: ${ORCHESTRA_OIDC_NAME:-}
+      ORCHESTRA_OIDC_SCOPES: ${ORCHESTRA_OIDC_SCOPES:-}
+      ORCHESTRA_OIDC_ALLOW: ${ORCHESTRA_OIDC_ALLOW:-}
+      ORCHESTRA_OIDC_GROUPS_CLAIM: ${ORCHESTRA_OIDC_GROUPS_CLAIM:-}
+      # Where browsers reach the dashboard; the redirect URI is <this>/api/oidc/callback.
+      ORCHESTRA_PUBLIC_URL: ${ORCHESTRA_PUBLIC_URL:-}
     # So the daemon is the container that renders config.json on a first `up`; the dashboard
     # never writes one. Compose only orders the *starts*, so the dashboard can come up before
     # config.json exists — the auth page re-reads it per request and fills in on its own.
