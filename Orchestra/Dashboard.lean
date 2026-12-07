@@ -574,7 +574,11 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
     -- The container resources the task's pod asks for in place of `execution.options.resources`,
     -- where its task file named them: what explains a pod sized other than the rest, or one
     -- waiting on the namespace's quota when the others are not.
-    ("resources",      e.resources.getD .null)
+    ("resources",      e.resources.getD .null),
+    -- The node selector the task's pod is placed by in place of `execution.options.node_selector`,
+    -- where it named one: what explains an entry that keeps going back to `pending` while the
+    -- cluster has room, because the one node it may run on has none.
+    ("nodeSelector",   e.nodeSelector.getD .null)
   ]
 
 private def taskRecJson (r : TaskStore.TaskRecord) : Json :=

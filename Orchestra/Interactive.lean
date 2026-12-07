@@ -811,6 +811,10 @@ without a repository ({e}); starting it without one"
       image   := repoConfig.image
       -- The resident's own image, when its block names one: it has no repository to ask for one.
       taskImage := resident.bind (·.2.executionImage)
+      -- And its own pod resources and node selector, when its block names them: in place of the
+      -- configured ones, as a task file's are (`Kubernetes.resourcesFor`, `nodeSelectorFor`).
+      resources := resident.bind (·.2.resources)
+      nodeSelector := resident.bind (·.2.nodeSelector)
       resident := resident.map (·.1)
       volumeSize := if isResident then mgr.cfg.residents.volumeSize else none }
     -- Its checkout goes with it: closing the environment is the one thing every way out of a

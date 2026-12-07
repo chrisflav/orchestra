@@ -736,6 +736,13 @@ Fields:
   asking for more than it leaves room for waits and goes back to `pending`. Ignored by landrun and
   local. Task files set it, and so can anything that reaches the daemon's control socket →
   [sizing one task's pod](docs/kubernetes.md#sizing-one-tasks-pod)
+- `node_selector` — Kubernetes `nodeSelector` for the task's pod on the `kubernetes` backend, e.g.
+  `{"kubernetes.io/hostname": "attic"}`, for a task that must run on one node of several. Replaces
+  `execution.options.node_selector` whole for this task, and is kept by retries, resumes and
+  continuations; it must be an object of strings. `orchestra queue add --node <name>` sets the
+  hostname form for every task it queues (`--node-selector <json>` any other). A pod whose node has
+  no room waits and goes back to `pending`. Ignored by landrun and local → [several
+  nodes](docs/kubernetes.md#several-nodes)
 
 ## checking out a commit
 
@@ -1921,8 +1928,12 @@ curl -X POST -H "Authorization: Bearer $CLIENT_TOKEN" -H 'Content-Type: applicat
 
 A request may carry `prompt` (required), `goal`, `upstream`, `backend`, `model`, `tools`,
 `budget` (at least 0.01), `issue_number`, `external_id`, `kleis_narrow`, `execution_image`
-(one `queue_policy.images` lists) and `checkout` (a commit of the request's `upstream`, see
-[checking out a commit](#checking-out-a-commit)); any other field is a
+(one `queue_policy.images` lists), `checkout` (a commit of the request's `upstream`, see
+[checking out a commit](#checking-out-a-commit)), `node` (a node name `queue_policy.nodes` lists;
+the task's pod is pinned to it, see [several nodes](docs/kubernetes.md#several-nodes)) and
+`auth_sources` (a list of auth source labels `queue_policy.auth_sources` lists; the accounts the
+task runs on, otherwise the backend's default). `orchestra queue submit --node <name>
+--auth-source a,b` sends the last two. Any other field is a
 `400`, so a `priority` or a `fork` the client believes it set is never silently ignored. What it
 never chooses:
 

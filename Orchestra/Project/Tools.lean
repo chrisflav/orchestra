@@ -438,7 +438,14 @@ def queueTaskToolDef : Json :=
                 "instead of the default branch: {\"commit\": <full sha>, \"fetch_ref\": " ++
                 "\"refs/pull/<n>/head\" or \"refs/heads/<branch>\", \"isolate\": true to " ++
                 "leave it with no other refs}. The commit must be reachable from fetch_ref, or " ++
-                "from one of the repository's branches. Default: the default branch.") ]) ]
+                "from one of the repository's branches. Default: the default branch.") ])
+        , ("node", strProp
+            ("The cluster node to run it on, by name — for work that must run on one " ++
+             "particular machine. Default: wherever orchestra's configuration puts it; not " ++
+             "this task's node."))
+        , ("auth_sources", strArrayProp
+            ("The accounts to run it on, by auth source label, tried in order of the " ++
+             "backend's auth mode. Default: the backend's default account; not this task's.")) ]
         ["prompt"]) ]
 
 /-- Tool definition for `project_info`, exposed separately because it is
@@ -682,8 +689,15 @@ def tryParseToolCall (name : String) (args : Json) : Option (Except String Proje
       -- Checked for being an image reference here, and against the policy's `images` later.
       let executionImage ← parseExecutionImage? args
       let checkout ← parseCheckout? args
+      -- Strict, like the rest: a pin or an account read as absent runs the task on the default
+      -- node and account, which may be exactly the ones it was asked to stay off.
+      let node ← optStrArg args "node"
+      let authSources ← match args.getObjVal? "auth_sources" with
+        | .error _ | .ok .null => pure []
+        | .ok j => (FromJson.fromJson? j : Except String (List String))
+            |>.mapError fun _ => "'auth_sources' must be a list of auth source labels"
       return .queueTask { prompt, backend, model, tools, repo, budget, issueId, preClaim,
-                          kleisNarrow, executionImage, checkout }
+                          kleisNarrow, executionImage, checkout, node, authSources }
   | "project_info" => some (.ok .projectInfo)
   | _ => none
 

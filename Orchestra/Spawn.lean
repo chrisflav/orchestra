@@ -27,7 +27,7 @@ build their entries from). See `docs/queue-task.md`.
 ## The rules a policy states
 
 The choices a policy bounds — `backend`, `model`, `repo`, `execution_image` and `tools` — all
-follow one rule:
+follow one rule (`node` and `auth_sources` follow a narrower one, below):
 
 > **Omitted means "the same as mine".** A named value must appear in the policy's list for that
 > field; an empty list means nothing may be named, so the child inherits and the agent has no
@@ -49,6 +49,12 @@ one field where "what I have" is a value a caller reasonably wants to make expli
 tools the spawning task does not hold, and that is deliberate rather than an oversight. A
 read-only planner queueing an implementor that can open a pull request is the case the tool
 exists for, and the operator writing the policy is the one deciding it.
+
+`node` and `auth_sources` are bounded by `nodes` and `auth_sources` the same way — named means
+listed, and an empty list means nothing may be named — but they are never inherited. Omitted
+means what it means for a task file that names neither: the configured node selector and the
+backend's default account. A pin and an account belong to one piece of work, and a task that
+queues another one somewhere else should not drag its own along unasked.
 
 ## Two bounds worth stating, because they are not symmetric
 
@@ -109,6 +115,12 @@ structure SpawnRequest where
       backend that runs those hooks on the daemon's machine, unless the operator allows it
       (`ExecutionConfig.checkoutRefusal?`, checked when the task is queued). -/
   checkout : Option CheckoutSpec := none
+  /-- The node the queued task's pod is pinned to, by name (`Config.hostnameSelector`). Bounded
+      by the policy's `nodes`; never inherited. -/
+  node : Option String := none
+  /-- The authentication sources the queued task runs on, by label (`QueueEntry.authSources`).
+      Every one bounded by the policy's `auth_sources`; never inherited. Empty: the default. -/
+  authSources : List String := []
 deriving Repr, Inhabited
 
 /-- What the spawning task itself has, which is what every omitted field inherits. -/
@@ -142,6 +154,11 @@ structure SpawnContext where
   executionImage : Option String := none
 deriving Repr, Inhabited
 
+/-- `Json` has no `Repr` of its own, and `ResolvedSpawn` derives one; the compressed document is
+    what a reader of a printed spawn wants to see (as in `Config`). -/
+local instance : Repr Json where
+  reprPrec j _ := Std.Format.text j.compress
+
 /-- A spawn the policy has approved, in the shape the queue needs it. -/
 structure ResolvedSpawn where
   prompt    : String
@@ -172,6 +189,10 @@ structure ResolvedSpawn where
   executionImage : Option String := none
   /-- The commit the queued task is checked out at, as asked for. -/
   checkout : Option CheckoutSpec := none
+  /-- The queued task's `node_selector`: the hostname of a node the policy lists, or none. -/
+  nodeSelector : Option Lean.Json := none
+  /-- The authentication sources it runs on, all listed by the policy; empty for the default. -/
+  authSources : List String := []
   /-- Carried through so the enqueuing side can report the ceiling it enforced with the number
       in it, rather than saying "too many" and leaving the agent to guess. -/
   maxTasks  : Nat
@@ -218,6 +239,25 @@ own ({ctx.repo.map (·.toString) |>.getD "none"}); no repositories are listed in
 allows {String.intercalate ", " (p.repos.map (·.toString))}"
   if r.checkout.isSome && repo.isNone then
     .error "'checkout' names a commit of the queued task's repository, and it has none"
+  -- Named means listed, and nothing named means none — not this task's (see the module docs).
+  let nodeSelector ← match r.node with
+    | none => .ok none
+    | some n =>
+      if p.nodes.contains n then .ok (some (hostnameSelector n))
+      else if p.nodes.isEmpty then
+        .error "this task may not pin a task it queues to a node; no nodes are listed in its \
+spawn policy"
+      else
+        .error s!"node '{n}' is not one this task may queue onto; the spawn policy allows \
+{String.intercalate ", " p.nodes}"
+  let unlisted := r.authSources.filter (!p.authSources.contains ·)
+  unless unlisted.isEmpty do
+    if p.authSources.isEmpty then
+      .error "this task may not choose the auth sources of a task it queues, only leave them to \
+the default; no auth_sources are listed in its spawn policy"
+    else
+      .error s!"auth source(s) {String.intercalate ", " unlisted} are not ones this task may \
+queue onto; the spawn policy allows {String.intercalate ", " p.authSources}"
   let tools ← match r.tools with
     | none => .ok ctx.tools
     | some want =>
@@ -258,6 +298,7 @@ set 'allow_pre_claim'"
          , kleisNarrow := (ctx.kleisNarrow ++ r.kleisNarrow).eraseDups
          , executionImage
          , checkout := r.checkout
+         , nodeSelector, authSources := r.authSources.eraseDups
          , maxTasks := p.maxTasks }
 
 end Orchestra

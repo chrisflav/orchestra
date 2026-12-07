@@ -53,6 +53,8 @@ statement about planners, not about the listener that happens to dispatch them.
     "tools": ["create_pr", "work_issues"],
     "repos": ["acme/widgets", "acme/docs"],
     "images": ["ghcr.io/acme/reviewer:1.4"],
+    "nodes": ["lana"],
+    "auth_sources": ["lana-max"],
     "max_tasks": 5,
     "allow_pre_claim": true,
     "max_budget": 6.0,
@@ -96,6 +98,16 @@ the same backend, model, repository and image, and the tools it already holds, a
   `allowed_task_images`. Unlike the other fields, naming the image the task would inherit anyway
   is allowed unlisted: a caller that always states its image should not be refused for asking for
   what it already has.
+- **`nodes`** — cluster nodes the queued task may be pinned to, by name: a request's `node`
+  becomes the task's `node_selector`, `{"kubernetes.io/hostname": "<node>"}` ([several
+  nodes](kubernetes.md#several-nodes)). **`auth_sources`** — the authentication-source labels a
+  request's `auth_sources` (a list) may name: the accounts the queued task runs on, as a queue
+  entry's `auth_sources`. Both follow a narrower rule than the fields above: named means listed,
+  an empty list means nothing may be named — and omitted is **not** inherited. A task that names
+  neither gets the configured node selector and the backend's default account, whatever the
+  queueing task ran on. A node or label outside the list is refused with the list in the message.
+  Together they are how one node's owner lets a resident or a client queue work onto that node,
+  on that owner's accounts, without letting it reach anyone else's.
 - **`tools`** — by the same names a role's `permissions` use, and checked against the same
   vocabulary (`create_pr`, `comment`, `label_issue`, `manage_issues`, `work_issues`,
   `review_issues`) wherever a policy is validated (see below), so a policy cannot *list*
@@ -160,11 +172,15 @@ back from `queue_task` at once. `tools` distinguishes
 absent (inherit the spawning task's set) from `[]` (a task with no optional tools at all), which
 is a thing worth being able to ask for.
 
+`queue_task` takes `node` and `auth_sources`, bounded by the policy's `nodes` and `auth_sources`
+as above.
+
 A task file's `resources` — the size of its pod on the `kubernetes` backend — is neither taken nor
 inherited here: a queued task's pod gets the configured `execution.options.resources`, whatever
 the queueing task's was. Only task files, and anything that can reach the daemon's control socket
 (operator-only once that socket is authenticated, PR #224), can name one ([sizing one task's
-pod](kubernetes.md#sizing-one-tasks-pod)).
+pod](kubernetes.md#sizing-one-tasks-pod)). The same holds for a raw `node_selector`; a policy
+can only let a request pin a task by node name (`nodes`, above).
 
 **`max_budget` is a ceiling *and* a default; `tools` is a ceiling only.** An agent that omits
 `tools` gets what the queueing task holds, not the policy's whole list — so a planner holding

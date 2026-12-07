@@ -249,6 +249,11 @@ structure QueueEntry where
       is: a retry of a build that ran out of memory needs the memory it was given, not the
       default's. -/
   resources : Option Json := none
+  /-- The `nodeSelector` of the task's pod (`Config.IOTask.nodeSelector`), when the task file or
+      `orchestra queue add --node` named one, in place of `execution.options.node_selector`. On the
+      entry for the reason `resources` is: a retry of a task pinned to the node whose accounts it
+      uses has to run on that node again. -/
+  nodeSelector : Option Json := none
 
 /-- The pool this entry draws its workspace slot from.
 
@@ -315,6 +320,7 @@ instance : ToJson QueueEntry where
     let fields := if let some s := e.executionImage then fields ++ [("execution_image", Json.str s)]  else fields
     let fields := if let some c := e.checkout     then fields ++ [("checkout",      ToJson.toJson c)] else fields
     let fields := if let some r := e.resources    then fields ++ [("resources",     r)]               else fields
+    let fields := if let some n := e.nodeSelector then fields ++ [("node_selector", n)]               else fields
     Json.mkObj fields
 
 instance : FromJson QueueEntry where
@@ -383,6 +389,9 @@ instance : FromJson QueueEntry where
     -- override that cannot be read costs the override — the task runs with the default — rather
     -- than the whole entry. The same rule as for its row (`taskResourcesObject?`).
     let resources := (j.getObjVal? "resources").toOption.bind taskResourcesObject?
+    -- Lenient for the same reason, by its own rule (`taskNodeSelectorObject?`): a selector that
+    -- cannot be read costs the pin, and the task runs wherever the configuration puts it.
+    let nodeSelector := (j.getObjVal? "node_selector").toOption.bind taskNodeSelectorObject?
     return { id, createdAt, status, repo, mode, prompt, goal,
              agent, systemPrompt, prependPrompt, backend, model, continuesFrom, series, taskId, configPath,
              budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow,
@@ -390,7 +399,7 @@ instance : FromJson QueueEntry where
              readOnly, priority, concertStepKey, concertId, inputType, outputType, inputJson, outputJson,
              issueNumber, projectId, issueId, role, prLabels, triageAddLabels, triageRemoveLabels,
              listenerName, spawnPolicy, spawnedBy, scopeRoot, apiClient, externalId,
-             executionImage, checkout, resources }
+             executionImage, checkout, resources, nodeSelector }
 
 -- Directories and paths
 
@@ -480,7 +489,8 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
     external_id          := e.externalId
     execution_image      := e.executionImage
     checkout             := e.checkout.map Store.jsonColumn
-    resources            := Store.rawJsonColumn e.resources }
+    resources            := Store.rawJsonColumn e.resources
+    node_selector        := Store.rawJsonColumn e.nodeSelector }
 
 /-- The entry a row holds, or why this build cannot read it.
 
@@ -530,6 +540,9 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
   -- override that is not JSON, or not an object, falls back to the default.
   let resources          := (Store.rawJsonOfColumn? "resources" row.resources).toOption.join
                               |>.bind taskResourcesObject?
+  -- And the node selector, by its own rule (`taskNodeSelectorObject?`).
+  let nodeSelector       := (Store.rawJsonOfColumn? "node_selector" row.node_selector).toOption.join
+                              |>.bind taskNodeSelectorObject?
   return { id := row.id
            createdAt := row.created_at
            status, repo, mode
@@ -571,7 +584,7 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
            apiClient := row.api_client
            externalId := row.external_id
            executionImage := row.execution_image
-           checkout, resources }
+           checkout, resources, nodeSelector }
 
 /-- The concert run as a row of the `concert_run` table. -/
 def ConcertRun.toRow (r : ConcertRun) : Store.ConcertRunRow :=
@@ -773,16 +786,18 @@ def entryForTask (taskId : String) : IO (Option QueueEntry) := do
     than silently carrying nothing.
 
     The pod's `resources` come along too: the second half of a build that needed more memory than
-    the default needs it as much as the first half did. -/
+    the default needs it as much as the first half did. And its `node_selector`: the second half
+    of work pinned to a node runs on that node, where its accounts and its image are. -/
 def carriedForContinuation (taskId : String) :
-    IO (Option String × Option CheckoutSpec × Option Json) := do
+    IO (Option String × Option CheckoutSpec × Option Json × Option Json) := do
   match ← entryForTask taskId with
-  | some e => return (e.executionImage, e.checkout, e.resources)
+  | some e => return (e.executionImage, e.checkout, e.resources, e.nodeSelector)
   | none =>
     IO.eprintln s!"  note: no queue entry ran task {taskId}, so there is no execution_image, \
-checkout or resources to carry; the continuation runs in whatever image its repository and the \
-configuration choose, on the default branch, with the configured resources"
-    return (none, none, none)
+checkout, resources or node_selector to carry; the continuation runs in whatever image its \
+repository and the configuration choose, on the default branch, with the configured resources, \
+on whichever node the configuration allows"
+    return (none, none, none, none)
 
 open Db.Query.DSL in
 /-- The entry addressed by either of the two ids it answers to: its own, or the task its run
@@ -1428,7 +1443,8 @@ structure ResumeFacts where
     a little more of it — the issue, project, role and tool settings too, since a resume is not a
     new decision about any of them. `executionImage` is carried with them: the conversation being
     resumed was had with the tools that image holds, and it would go on to call them. So are
-    the pod's `resources`, which the dead run needed as much as its image.
+    the pod's `resources`, which the dead run needed as much as its image, and its
+    `nodeSelector`, which put it on the node it has to run on.
     `authSource` is carried, because it is what whoever queued the work asked for;
     `resolvedAuthSource`, the account the daemon picked for the dead run, is not, so a resume is
     not pinned to an account that may be at its limit now. `spawnPolicy` is carried too: an
@@ -1500,7 +1516,8 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     apiClient     := entry.apiClient
     executionImage := entry.executionImage
     checkout      := entry.checkout
-    resources     := entry.resources }
+    resources     := entry.resources
+    nodeSelector  := entry.nodeSelector }
 
 /-- The entry `orchestra queue retry` queues for `entry`, continuing from `continuesFrom` — which
     the caller decides, since it takes the task store to know whether the dead run left a
@@ -1514,7 +1531,8 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     client queued comes back as one the client can neither see nor cancel; and without
     `executionImage` a task that needs a CLI only its image carries comes back in the default
     image and fails at the first call to it; without `resources` a build that was
-    given the memory it needs comes back with the default's, and runs out of it again.
+    given the memory it needs comes back with the default's, and runs out of it again; and
+    without `nodeSelector` a task pinned to one node comes back on whichever node has room.
 
     Narrower than `resumeEntryFor`, deliberately: a retry is a person deciding to run the work
     again, and the issue, project and role a dispatcher bound it to are the dispatcher's to bind
@@ -1548,7 +1566,8 @@ def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id creat
     apiClient     := entry.apiClient
     executionImage := entry.executionImage
     checkout      := entry.checkout
-    resources     := entry.resources }
+    resources     := entry.resources
+    nodeSelector  := entry.nodeSelector }
 
 /-- Queue a restart resume (`resumeEntryFor`) for each entry recorded in `interruptedFile`, and
     answer how many were queued. The caller decides whether to call this at all: only with

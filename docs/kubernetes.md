@@ -327,7 +327,7 @@ needs](#what-you-need), a non-root `USER` included.
 | listener action (`execution_image`), also for its workflow's steps that name none | the operator | — |
 | workflow step (`execution-image`) | the operator: since workflows are parsed before an event is filled in, no event text can reach this field ([what an event fills in](workflow.md#what-an-event-fills-in)) | — |
 | API client file (`execution_image`) | the operator | — |
-| an identity's `resident` block (`execution_image`), for the resident's own pod; not inherited by what it queues | the operator | — |
+| an identity's `resident` block (`execution_image`), for the resident's own pod; not inherited by what it queues. Also `resources` and `node_selector` ([several nodes](#several-nodes)) | the operator | — |
 | an API client's request (`POST /api/v1/queue`) | the client | its `queue_policy.images` |
 | an agent's `queue_task` | the agent | its `spawn_policy.images` |
 | inheritance: a task queued by `queue_task`, or by a client, that names none | — | the parent's own image, onto any repository the policy's `repos` reaches |
@@ -454,8 +454,10 @@ forever. Keep every task's `resources` within the quota.
   quota](#operating-it)): the entry goes back to `pending` and is tried again. One that asks for
   more than the quota allows at all is put back again and again and never runs (above). A quota that
   covers `limits.cpu` or `limits.memory` also refuses a pod with no limits outright, unless a
-  `LimitRange` fills them in. A pod the quota admits but no node can hold stays `Pending`
-  (unschedulable) until `startup_timeout_seconds`, and then fails with the scheduler's reason.
+  `LimitRange` fills them in. A pod the quota admits but no node can hold right now stays
+  `Pending` (unschedulable); it is waited on like a full quota and then put back to `pending`
+  ([several nodes](#several-nodes)). One no node could ever hold is put back forever, as for the
+  quota's hard limit.
 - **Continuations keep it**, as they keep the image: `orchestra queue retry`, a restart resume, and
   the three continuations built from a task record (`orchestra resume <series>`, `orchestra queue
   add --resume`, `orchestra issue continue`), which read it from the entry that ran the task.
@@ -464,7 +466,8 @@ forever. Keep every task's `resources` within the quota.
   queued with `queue_task` does not inherit its parent's. The control socket's `add_task` takes a
   whole queue entry, `resources` included, and is not authenticated yet, so whoever can open the
   socket can size a pod; it becomes operator-only once the socket is authenticated (PR #224).
-  Interactive sessions and residents always get the configured `resources`.
+  Interactive sessions always get the configured `resources`; a resident gets its block's own
+  `resources` when it names them ([several nodes](#several-nodes)).
 - **A merger task** (`"backend": "merger"`) whose task file names `resources` gets them for the pod
   its validation runs in, too.
 - **On landrun and local** there is nothing to size: the field is ignored, and the daemon's log
@@ -472,6 +475,76 @@ forever. Keep every task's `resources` within the quota.
 
 The daemon logs the override when it creates the pod, and the dashboard's queue API shows it on the
 entry (`resources`).
+
+
+## several nodes
+
+One daemon can serve a cluster of several nodes: every node that joins the cluster is somewhere a
+task's pod may run, and the daemon needs to know nothing about which nodes there are.
+
+**Placement and load are the scheduler's.** Orchestra creates a pod; Kubernetes puts it on a node.
+The scheduler places a pod where its *requests* fit, and spreads pods across the nodes that fit
+them — not by how busy a node actually is. How many task pods a node takes is therefore its
+allocatable resources (its capacity less what its kubelet reserves, `systemReserved` and
+`kubeReserved`) divided by what each task pod requests: with a `requests.cpu` of 4 a node with 16
+allocatable cpus takes four tasks, and a node that should keep room for its owner reserves that
+room in its kubelet configuration. The namespace's `ResourceQuota` caps the total across all nodes;
+`queue.parallel` caps what this daemon runs at once. `node_selector` in the options limits every
+task to the nodes it matches (`{"orchestra.dev/worker": "true"}`, say, with that label on the nodes
+meant for tasks).
+
+**Pinning one task to a node.** Some tasks must run on one particular node: the Claude accounts they
+use belong to that node's owner, or their image exists only in that node's containerd (built
+there, never pushed). Such a task names its own `node_selector`, which replaces the configured one
+whole for its pod — the two are not merged, so a pin can also drop a label the options require:
+
+```json
+{
+  "tasks": [
+    {
+      "upstream": "acme/widgets", "fork": "acme-bot/widgets",
+      "prompt": "Rebuild the documentation.",
+      "node_selector": { "kubernetes.io/hostname": "attic" }
+    }
+  ]
+}
+```
+
+or on the command line, for every task of the file: `orchestra queue add --node attic tasks.json`,
+which is shorthand for `--node-selector '{"kubernetes.io/hostname": "attic"}'`. The command line's
+replaces the task file's; giving both flags is refused. `orchestra queue add --resume` takes them
+too, and otherwise keeps the series' own.
+
+- **It must be an object of strings.** `orchestra queue add` refuses anything else; whether the
+  labels name a node that exists is the cluster's to know (below).
+- **Continuations keep it**, as they keep `resources`: retries, restart resumes, and the three
+  continuations built from a task record.
+- **Who may set it**: task files, `orchestra queue add`, an identity's `resident` block, and
+  anything that can reach the daemon's control socket, in full; an agent's `queue_task` and an API
+  client's request only by node name (`node`), and only a node their policy's `nodes` lists
+  ([queue-task.md](queue-task.md)), together with the accounts its `auth_sources` lists. Roles,
+  listener actions and workflow steps cannot, and a task queued with `queue_task` does not
+  inherit its parent's.
+- **A resident** may name `node_selector` and `resources` in its block, for its own pod (not what it
+  queues): one whose `execution_image` is only on one node, and one that should not take the large
+  cpu request a cluster uses to size its nodes for tasks — a resident mostly waits, and its pod
+  lives for hours.
+- **On landrun and local** there is one node, this machine: the field is ignored, and the daemon's
+  log says so once for the task.
+
+**A pinned task waiting for its node goes back to the queue.** The quota can have room while the one
+node a task may run on has none. Its pod is then created and stays `Pending`, with the scheduler's
+condition `PodScheduled=False`, reason `Unschedulable`. The daemon treats that as it treats a full
+quota: it logs `pod … fits on no node it may run on; waiting for one`, waits up to ten minutes (the
+same `SessionSpec.roomWaitSeconds`; none at all for a chat), then deletes the pod, lets go of the
+workspace claim, and puts the entry back to `pending`, to be tried again when the queue next reaches
+it. A cancel or a stop ends the wait. Only `Unschedulable` counts: a pod that was placed and then
+cannot pull its image or start its container still fails the task after `startup_timeout_seconds`.
+A selector no node will ever match — a misspelt hostname, a node that left the cluster — is put
+back forever too, so check the log line above when a pinned entry keeps coming back.
+
+The daemon logs a task's own selector when it creates the pod, and the dashboard's queue API shows
+it on the entry (`nodeSelector`).
 
 
 ## per-task volumes
@@ -956,6 +1029,8 @@ the log) to be claimed again. Interactive sessions do not wait: a full cluster i
 Size `queue.parallel` so that the daemon's own tasks fit; what fills a quota beyond that is pods
 nobody is running any more — orphans, above — and they are the thing to clear. A pod that could
 never fit (its own request above the quota's limit) is put back again and again; the log says so.
+A pod the quota admits but no node has room for is waited on and put back the same way
+([several nodes](#several-nodes)).
 
 **Long silences.** Some load balancers and API-server configurations drop `kubectl exec` streams
 that go idle. For a queued task that costs nothing: the agent and the scripts run detached in the
@@ -991,7 +1066,7 @@ the cluster was actually asked for.
 | `image_pull_policy` | *(cluster default)* | `Always`, `IfNotPresent` or `Never` |
 | `allowed_image_prefixes` | `[]` | prefixes a repository-declared image must start with; empty allows any |
 | `allowed_task_images` | `[]` | images a task's `execution_image` must be (exact, or under a prefix ending in `/`); empty allows any |
-| `node_selector` | *(none)* | `nodeSelector`, verbatim |
+| `node_selector` | *(none)* | `nodeSelector`, verbatim; a task file's own `node_selector` (or `orchestra queue add --node`) replaces it for that task ([several nodes](#several-nodes)) |
 | `resources` | *(none)* | `resources` for the container, verbatim; a task file's own `resources` replaces it for that task ([sizing one task's pod](#sizing-one-tasks-pod)) |
 | `volumes` / `volume_mounts` | `[]` | extra volumes and mounts, verbatim — a build cache, most usefully |
 | `home_path` | `/home/agent` | where the agent's `$HOME` is in the pod |

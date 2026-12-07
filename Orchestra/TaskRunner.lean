@@ -202,7 +202,11 @@ by task {e.taskId}"
       , executionImage := resolved.executionImage
       -- What the agent asked for, already checked to name a commit (`parseCheckout?`); that it is
       -- one of the upstream's is checked when the task's checkout is made (`Repo.prepareCheckout`).
-      , checkout := resolved.checkout }
+      , checkout := resolved.checkout
+      -- A node and accounts the policy's `nodes` and `auth_sources` list, when the agent named
+      -- them; never this task's own.
+      , nodeSelector := resolved.nodeSelector
+      , authSources := resolved.authSources }
     -- A claim taken for an entry that then failed to be written is held by an id no entry has,
     -- and nothing downstream would ever release it: the daemon releases on behalf of the entry
     -- it is running, and there would be none.
@@ -273,7 +277,8 @@ private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : S
     repo    := some pr.repo.toString
     image   := repoConfig.image
     taskImage := ioTask.executionImage
-    resources := ioTask.resources }
+    resources := ioTask.resources
+    nodeSelector := ioTask.nodeSelector }
   let (valid, validOutput) ← try
       RepoConfig.runValidation session repoPath configRoot
     finally
@@ -1096,6 +1101,8 @@ toolchain file say runs as the daemon's user."
     taskImage := ioTask.executionImage
     -- And how much of the cluster it takes, in place of `execution.options.resources`.
     resources := ioTask.resources
+    -- And where in it, in place of `execution.options.node_selector`.
+    nodeSelector := ioTask.nodeSelector
     -- Past this point the pod is gone and the task cannot be handed to another daemon: see
     -- `Exec.enterReattachable` below.
     beforeRelease := Exec.leaveReattachable taskId }

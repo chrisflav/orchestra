@@ -267,7 +267,7 @@ deriving Inhabited
 
 private def requestKeys : List String :=
   ["prompt", "goal", "upstream", "backend", "model", "tools", "budget", "issue_number",
-   "external_id", "kleis_narrow", "execution_image", "checkout"]
+   "external_id", "kleis_narrow", "execution_image", "checkout", "node", "auth_sources"]
 
 /-- Read a queue request out of a request body, strictly: an unknown field is refused, because a
     field the client believes it set — a `priority`, a `fork` — and the server ignored is a task
@@ -333,8 +333,15 @@ def parseRequest (j : Json) : Except String QueueRequest := do
   let checkout ← parseCheckout? j
   if checkout.isSome && repo.isNone then
     .error "'checkout' names a commit of the 'upstream', and the request names none"
+  -- Checked against `queue_policy.nodes` and `queue_policy.auth_sources` by `resolve`.
+  let node ← optString j "node" "the request"
+  let authSources ← match j.getObjVal? "auth_sources" with
+    | .error _ | .ok .null => pure []
+    | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
+      | .ok ls => pure ls
+      | .error _ => .error "'auth_sources' must be a list of auth source labels"
   return { spawn := { prompt, backend, model, tools, repo, budget, kleisNarrow, executionImage,
-                      checkout }
+                      checkout, node, authSources }
          , goal, issueNumber, externalId }
 
 /-- Check `r` against the client's policy and fill in everything it left out. Pure. -/
@@ -372,6 +379,10 @@ def ApiClient.entry (c : ApiClient) (r : QueueRequest) (resolved : ResolvedSpawn
   , externalId := r.externalId
   -- The client's image, or one its policy lists that the request named.
   , executionImage := resolved.executionImage
-  , checkout := resolved.checkout }
+  , checkout := resolved.checkout
+  -- The node and the accounts the request named, both listed by the policy; absent, the
+  -- configured node selector and the backend's default source.
+  , nodeSelector := resolved.nodeSelector
+  , authSources := resolved.authSources }
 
 end Orchestra.ApiClient

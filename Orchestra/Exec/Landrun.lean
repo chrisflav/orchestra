@@ -270,6 +270,7 @@ def backend : Backend where
   openSession spec := do
     spec.noteImageIgnored "landrun"
     spec.noteResourcesIgnored "landrun"
+    spec.noteNodeSelectorIgnored "landrun"
     newSession
 
 def factory : BackendFactory where

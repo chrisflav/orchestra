@@ -227,7 +227,8 @@ structure Config where
       mirror sets `["ghcr.io/acme/", "registry.internal/"]` and lets repositories pick within it.
       Never applied to a pin or to `image`: those are the operator's own. -/
   allowedImagePrefixes : Array String := #[]
-  /-- `nodeSelector`, verbatim. -/
+  /-- `nodeSelector`, verbatim. A task that names its own (`SessionSpec.nodeSelector`) gets that
+      instead, whole (`nodeSelectorFor`). -/
   nodeSelector : Option Json := none
   /-- `resources` for the container, verbatim. A task that names its own (`SessionSpec.resources`)
       gets those instead, whole (`resourcesFor`). -/
@@ -679,6 +680,26 @@ def resourcesFor (cfg : Config) (spec : SessionSpec) : Option Json :=
   | some r@(.obj _) => some r
   | _ => cfg.resources
 
+/-- The `nodeSelector` a task's pod is placed by: the task's own (`SessionSpec.nodeSelector`) when
+    it names one, otherwise the configured `node_selector`, otherwise none.
+
+    The task's replaces the configured one whole, as its `resources` do (`resourcesFor`), and for
+    the same reason: what the pod asks for is what one document says. Merging would also make a
+    pin impossible to loosen — a task could add labels to the configured selector but never drop
+    one. Who may name one is who may name `resources`: a task file, `orchestra queue add --node`,
+    a resident's block, and what can reach the daemon's control socket.
+
+    Placement is otherwise the scheduler's: among the nodes the selector allows, it puts the pod
+    where its requests fit. A pinned task whose node has no room stays unscheduled, and is put back
+    to `pending` once it has waited `SessionSpec.roomWaitSeconds` for it (`awaitPodReady`).
+
+    Only an object is used, as for `resourcesFor`: an entry read back from the queue is read
+    leniently, and what is returned here goes into the pod manifest verbatim. -/
+def nodeSelectorFor (cfg : Config) (spec : SessionSpec) : Option Json :=
+  match spec.nodeSelector with
+  | some n@(.obj _) => some n
+  | _ => cfg.nodeSelector
+
 /-- The pod manifest for a task. -/
 def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     (staged : Array StagedPath) (workspaceClaim : Option String := none) : Json :=
@@ -773,7 +794,7 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     ("volumes", .arr volumes)
   ] ++ initContainers ++ (match cfg.serviceAccount with
         | some sa => [("serviceAccountName", Json.str sa)] | none => [])
-     ++ (match cfg.nodeSelector with | some n => [("nodeSelector", n)] | none => [])
+     ++ (match nodeSelectorFor cfg spec with | some n => [("nodeSelector", n)] | none => [])
      ++ (if cfg.imagePullSecrets.isEmpty then [] else
           [("imagePullSecrets", .arr (cfg.imagePullSecrets.map fun n =>
             Json.mkObj [("name", .str n)]))]))
@@ -1191,6 +1212,47 @@ private def startupDiagnosis (cfg : Config) (podName : String) : IO String := do
 {.status.containerStatuses[*].state.waiting.message} \
 {.status.conditions[?(@.type=='PodScheduled')].message}"]
   return phase.trimAscii.toString
+
+/-- The `kubectl get pod` output `podUnschedulable` reads: the status, reason and message of the
+    pod's `PodScheduled` condition, tab-separated. -/
+def schedulingJsonPath : String :=
+  "jsonpath={.status.conditions[?(@.type=='PodScheduled')].status}{\"\\t\"}\
+{.status.conditions[?(@.type=='PodScheduled')].reason}{\"\\t\"}\
+{.status.conditions[?(@.type=='PodScheduled')].message}"
+
+/-- Whether `out` — a pod's `PodScheduled` condition, as `schedulingJsonPath` prints it — says the
+    scheduler found no node for the pod: status `False`, reason `Unschedulable`. With the
+    scheduler's message, which says why (`0/3 nodes are available: 1 Insufficient cpu, 2 node(s)
+    didn't match Pod's node affinity/selector`), when it is.
+
+    Only that reason. A pod that is scheduled and then fails to pull its image, or whose container
+    will not start, has `PodScheduled=True` and is the task's problem, not the cluster's; it fails
+    as it always did. -/
+def podUnschedulable (out : String) : Option String :=
+  match out.trimAscii.toString.splitOn "\t" with
+  | status :: reason :: rest =>
+    if status.trimAscii == "False" && reason.trimAscii == "Unschedulable" then
+      some ("\t".intercalate rest).trimAscii.toString
+    else none
+  | _ => none
+
+/-- Whether `kubectl wait` gave up because its own `--timeout` ran out, rather than because the pod
+    is gone or the API server did not answer. -/
+def waitTimedOut (err : String) : Bool :=
+  (err.splitOn "timed out waiting").length > 1
+
+/-- How a pod's start ended (`awaitPodReady`). -/
+inductive PodStart where
+  /-- Ready: its container is running. -/
+  | ready
+  /-- Never placed: no node the pod may run on had room for it, for as long as the task may wait
+      for room. With the scheduler's message. -/
+  | noNode (why : String)
+  /-- Cancelled, or the daemon is stopping, while it waited for a node. -/
+  | gaveUp
+  /-- Anything else: it did not become ready in time, or could not be asked about. With
+      `kubectl wait`'s error. -/
+  | failed (waitErr : String)
 
 /-- What the cluster says about a pod's existence, as the three answers that call for three
     different things.
@@ -1927,6 +1989,58 @@ private def removePodOf (cfg : Config) (podName : String)
           catch _ => pure (1, "", "")
   return code == 0
 
+/-- Wait for a pod just created to become ready, and say how that ended.
+
+    Ready, not merely created: the next thing `openSession` does is copy a repository through
+    `kubectl exec`, which needs a container that has actually started. Up to
+    `startup_timeout_seconds` for that, as one `kubectl wait` used to; in steps of
+    `quotaPollSeconds`, so that between them it can ask whether the scheduler has placed the pod
+    at all.
+
+    A pod the namespace's quota admitted can still find no node with room: most often one pinned to
+    a node (`nodeSelectorFor`) that is busy while the others are not. That is the full quota's case
+    again — not the task's fault, and gone once tasks finish — so it is answered the same way: the
+    pod is waited on for up to `SessionSpec.roomWaitSeconds` from when it was first seen
+    unschedulable, and then the task is `noNode`, which `openSession` turns into `noRoom` and the
+    daemon into a `pending` entry. Cancellation and a stop end that wait as they end the quota's.
+    An unschedulable pod at the startup deadline is `noNode` too: it never had the chance to start.
+
+    Only `Unschedulable` counts (`podUnschedulable`). An image that cannot be pulled, or a
+    container that will not start, waits out the startup timeout and fails, as before.
+
+    `keepClaim` is called while it waits for a node, to keep the task's workspace claim marked as
+    its own, as the quota loop does. -/
+private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
+    (keepClaim : IO Unit) : IO PodStart := do
+  let startMs ← IO.monoMsNow
+  let startupMs := cfg.startupTimeoutSeconds * 1000
+  -- When the pod was first seen unschedulable, in this unbroken stretch of it.
+  let mut unschedulableSince : Option Nat := none
+  repeat
+    let left := (startupMs - ((← IO.monoMsNow) - startMs)) / 1000
+    let (code, _, err) ← kube cfg #["wait", "--for=condition=Ready", s!"pod/{podName}",
+      s!"--timeout={max 1 (min quotaPollSeconds left)}s"]
+    if code == 0 then return .ready
+    -- Not found, or no answer: nothing waiting longer would change.
+    unless waitTimedOut err do return .failed err
+    let (_, scheduling, _) ← kube cfg #["get", "pod", podName, "-o", schedulingJsonPath]
+    let now ← IO.monoMsNow
+    let pastStartup := now - startMs ≥ startupMs
+    match podUnschedulable scheduling with
+    | some why =>
+      if unschedulableSince.isNone then
+        IO.println s!"  [k8s] pod {podName} fits on no node it may run on; waiting for one \
+(up to {spec.roomWaitSeconds}s): {why}"
+      let since := unschedulableSince.getD now
+      unschedulableSince := some since
+      if (← spec.cancelled) || (← Exec.stopRequested) then return .gaveUp
+      if pastStartup || now - since ≥ spec.roomWaitSeconds * 1000 then return .noNode why
+      keepClaim
+    | none =>
+      unschedulableSince := none
+      if pastStartup then return .failed err
+  return .failed "the wait for the pod ended without an answer"
+
 /-- The session over a pod that exists and is set up: the run helper staged, the checkout in.
     Shared by `openSession`, which has just made it so, and `reopenSession`, which finds it so. -/
 private def sessionOf (cfg : Config) (spec : SessionSpec) (home : String) (ctx : PodContext) :
@@ -2171,6 +2285,11 @@ is pinned absolutely to {image} (execution.options.images), which wins"
   if let some r@(.obj _) := spec.resources then
     IO.println s!"  [k8s] {spec.label} asks for its own resources {r.compress}, in place of \
 execution.options.resources"
+  -- And a pod pinned other than the configured default: for the task that then waits for its node
+  -- while the rest of the cluster has room (`nodeSelectorFor`).
+  if let some n@(.obj _) := spec.nodeSelector then
+    IO.println s!"  [k8s] {spec.label} asks for its own node selector {n.compress}, in place of \
+execution.options.node_selector"
   -- A task volume only for what asks for one (`taskId`): the merger and `prepare` have nothing
   -- to continue and nothing worth keeping, and get the throwaway pod they always had.
   let volume : Option (TaskVolumes × String × Bool) ← match cfg.taskVolumes, spec.taskId with
@@ -2251,11 +2370,23 @@ execution.options.resources"
   let createdEpoch ← epochNow
   let failPod : IO Unit := do
     if ← removePodOf cfg podName volume then abandonClaim
-  -- Ready, not merely created: the next thing this does is copy a repository through
-  -- `kubectl exec`, which needs a container that has actually started.
-  let (waitCode, _, waitErr) ← kube cfg #["wait", "--for=condition=Ready", s!"pod/{podName}",
-    s!"--timeout={cfg.startupTimeoutSeconds}s"]
-  if waitCode != 0 then
+  -- Ready, or the reason it is not (`awaitPodReady`). A pod no node has room for is deleted and
+  -- its claim let go of like any other that failed to start, and the task put back as for a full
+  -- quota — or, cancelled while it waited, told so as there.
+  let keepClaim : IO Unit := match volume with
+    | some (_, claim, _) => renewWorkspace cfg claim (spec.taskId.getD "")
+    | none => pure ()
+  match ← awaitPodReady cfg spec podName keepClaim with
+  | .ready => pure ()
+  | .noNode why =>
+    failPod
+    throw (Exec.noRoom s!"no node has room for pod {podName}: {why}")
+  | .gaveUp =>
+    failPod
+    if ← spec.cancelled then
+      throw (IO.userError s!"kubernetes: cancelled while pod {podName} waited for a node")
+    throw (Exec.noRoom s!"stopping while pod {podName} waited for a node")
+  | .failed waitErr =>
     let why ← startupDiagnosis cfg podName
     failPod
     throw (IO.userError s!"kubernetes: pod {podName} did not become ready within \

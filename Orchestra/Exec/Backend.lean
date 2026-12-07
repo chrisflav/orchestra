@@ -480,6 +480,11 @@ structure SessionSpec where
       containers reads it (`kubernetes`); one that runs them on this machine has nothing to size,
       and says so (`SessionSpec.noteResourcesIgnored`). -/
   resources : Option Lean.Json := none
+  /-- The `nodeSelector` the task asked for (`Config.IOTask.nodeSelector`), verbatim, in place of
+      whatever the backend is configured to place every task by. Only a backend that runs tasks
+      on a cluster reads it (`kubernetes`); one that runs them on this machine has only the one
+      node, and says so (`SessionSpec.noteNodeSelectorIgnored`). -/
+  nodeSelector : Option Lean.Json := none
 
 /-- Say, once for the task, that the image it asked for (`taskImage`) is not where it runs: for
     the backends that run tasks on this machine, which have no image to change. The task then runs
@@ -503,6 +508,15 @@ def SessionSpec.noteResourcesIgnored (backendName : String) (spec : SessionSpec)
   if spec.resources.isSome then
     IO.eprintln s!"  [exec] {spec.label} asks for its own container resources; the '{backendName}' \
 backend runs tasks on this machine and has no container to size, so they are ignored"
+
+/-- Say, once for the task, that the node it asked to run on (`nodeSelector`) chooses nothing: for
+    the backends that run tasks on this machine, which is the only node they have. The task runs
+    here as usual — which is not the node it named, if that node is another machine. -/
+def SessionSpec.noteNodeSelectorIgnored (backendName : String) (spec : SessionSpec) : IO Unit := do
+  if spec.nodeSelector.isSome then
+    IO.eprintln s!"  [exec] {spec.label} asks for a node by its node_selector; the \
+'{backendName}' backend runs tasks on this machine and has no nodes to choose from, so it runs \
+here"
 
 /-- What `Backend.probe` found of an environment a previous daemon left. -/
 inductive ProbeResult where

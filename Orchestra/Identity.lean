@@ -109,7 +109,23 @@ structure ResidentSpec where
       It is the session's task image (`SessionSpec.taskImage`), so it is held to
       `allowed_task_images` like any task's; what the resident queues does not inherit it. -/
   executionImage : Option String := none
+  /-- The container `resources` of its pod (`resources`), in place of
+      `execution.options.resources`, whole, as a task file's are (`Config.IOTask.resources`): a
+      resident mostly waits for messages, and a cluster that sizes its nodes by the large cpu
+      request every task asks for would otherwise reserve that much for it around the clock. -/
+  resources : Option Json := none
+  /-- The `nodeSelector` of its pod (`node_selector`), in place of
+      `execution.options.node_selector`, whole, as a task file's is
+      (`Config.IOTask.nodeSelector`): for a resident whose image is only in one node's
+      containerd, or whose accounts belong to that node's owner. What it queues inherits neither
+      this nor its `resources`. -/
+  nodeSelector : Option Json := none
 deriving Inhabited
+
+/-- `Json` has no `Repr` of its own, and `ResidentSettings` derives one; the compressed document is
+    what a reader of printed settings wants to see (as in `Config`). -/
+local instance : Repr Json where
+  reprPrec j _ := Std.Format.text j.compress
 
 /-- A resident's settings with every default filled in. -/
 structure ResidentSettings where
@@ -122,6 +138,8 @@ structure ResidentSettings where
   agent : String
   spawnPolicy : Option SpawnPolicy := none
   executionImage : Option String := none
+  resources : Option Json := none
+  nodeSelector : Option Json := none
 deriving Inhabited, Repr
 
 /-- The block's own values, and the configuration's where it has none. -/
@@ -133,7 +151,8 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
                             (r.processIdleSeconds.getD cfg.processIdleSeconds)
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
-    spawnPolicy := r.spawnPolicy, executionImage := r.executionImage }
+    spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
+    resources := r.resources, nodeSelector := r.nodeSelector }
 
 /-- Read a `resident` block. Strict: a block that half-parsed would be a resident running on
     defaults nobody wrote — a hundred dollars a day instead of the five the operator asked for. -/
@@ -143,7 +162,8 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     if (j.getObjVal? key).isOk then
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
-    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image"]
+    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
+    "resources", "node_selector"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
       throw s!"{who}: unknown field '{k}' in 'resident' (known: {", ".intercalate known})"
@@ -182,7 +202,10 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       | .error e => throw s!"{who}: resident.{e}"
       | .ok () => pure (some p)
   let executionImage ← parseExecutionImage? j s!"{who}: resident.execution_image"
-  return { budgetPerDay, tools, feeds, spawnPolicy, executionImage
+  -- Read by the rules a task file's are read by, so the two cannot come to mean different things.
+  let resources ← parseTaskResources? j s!"{who}: resident.resources"
+  let nodeSelector ← parseTaskNodeSelector? j s!"{who}: resident.node_selector"
+  return { budgetPerDay, tools, feeds, spawnPolicy, executionImage, resources, nodeSelector
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"
            batchWindowSeconds := ← optNat "batch_window_seconds"
