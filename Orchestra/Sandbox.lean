@@ -128,7 +128,13 @@ def grantsFor (paths additional : SandboxPaths) (repoPath : System.FilePath) (re
     , from_ := .orchestra }
   -- `/tmp` unless the task has a scratch directory of its own (`tmpDir`): an isolated checkout's,
   -- since `/tmp` is shared with every other task on the machine and with what they leave there.
-  grants := grants.push { path := tmpDir, access := .rw, required := true }
+  -- That scratch directory is orchestra's own, like the checkout: it lives inside the data
+  -- directory (`Repo.checkoutTmpPath`), where `Landrun.usable` refuses every grant the
+  -- environment asks for and lets through only what orchestra grants (`Landrun.reachesGuarded`).
+  -- The shared `/tmp` is the machine's.
+  grants := grants.push
+    { path := tmpDir, access := .rw, required := true
+    , from_ := if tmpDir == "/tmp" then .environment else .orchestra }
   -- The agent backend's declared needs.
   grants := grants ++ ofList .absolute .rox false paths.rox
   grants := grants ++ ofList .absolute .ro  false paths.ro
@@ -158,12 +164,14 @@ def grantsFor (paths additional : SandboxPaths) (repoPath : System.FilePath) (re
     Everything but the MCP port and 443 is granted in both directions, because the reason a port
     is named here is a local service the agent both starts and talks to (an Ollama, a language
     server). The two orchestra grants are outbound only: the agent has no business listening on
-    them. -/
+    them, so an extra port that happens to be the MCP server's is connected to and never bound.
+    Nor may it listen where orchestra's own dashboard does; `Landrun.usable` takes those out
+    (`Exec.orchestraPorts`). -/
 def portsFor (paths additional : SandboxPaths) (mcp : McpEndpoint) (extraPorts : Array Nat)
     : Ports := Id.run do
   let extra : Array UInt16 :=
     paths.extraPorts.toArray ++ additional.extraPorts.toArray ++ extraPorts.map UInt16.ofNat
-  return { connect := #[mcp.port, 443] ++ extra, bind := extra }
+  return { connect := #[mcp.port, 443] ++ extra, bind := extra.filter (· != mcp.port) }
 
 /-- The environment every agent run starts with, whichever way it was launched.
 
