@@ -909,6 +909,17 @@ could set `core.hooksPath` or a `url.*.insteadOf` there would run code, or redir
 next time the daemon touched a clone. `~/.config/gh` is not granted at all: its `hosts.yml` is the
 operator's own GitHub login, and an agent's `gh` authenticates with the `GH_TOKEN` it is given.
 
+**Nothing an agent started outlives its task.** Landlock limits what a process may touch, not how
+long it lives. Each agent run (under `landrun` and `local` alike) is started in a session and
+process group of its own, and when the task ends every one of those groups is killed. A build
+server or a `nohup`ed loop the agent left behind cannot go on writing to the clone the next task
+is handed. A process that leaves its group by calling `setsid` itself does escape this; only a
+cgroup could catch it. An interactive run in orchestra's own terminal keeps the terminal's group.
+Being in sessions of their own, the daemon's agent runs are also out of reach of the terminal the
+daemon was started from: Ctrl-C there signals the daemon alone, not the agents. An agent run
+ends with its task; one left behind by a daemon that was killed outright has to be stopped by
+hand (`ps -o pid,pgid,args`, then `kill -- -<pgid>`).
+
 `orchestra run --debug` prints the exact landrun invocation before executing it, which is the
 quickest way to find out why an agent cannot see a path. A path that does not exist cannot be
 granted — orchestra warns about missing `$HOME`-relative paths rather than letting the agent hang.
@@ -1363,6 +1374,20 @@ removed, fetches name the upstream's URL rather than a remote, the default branc
 upstream names rather than the one the clone's refs say, and a `.git` that is a symlink, a
 `gitdir:` file or a linked worktree is not reused at all. Under the `kubernetes` backend the pod's
 `.git` never comes back to this machine (see there).
+
+**Upgrading from a version before this.** Three things behave differently the first time the new
+daemon runs:
+
+- The hooks and `config.json` are read from the default branch, as above. A change to
+  `.orchestra/` on a feature branch, or in a pull request, takes effect only once it is merged; a
+  task working on that branch runs the default branch's scripts in the meantime.
+- The markers moved out of the trees they describe: which task last held a slot is recorded in
+  `<slot>.occupant` beside the slot, and that `init.sh` has run in `<tree>.orchestra-initialized`
+  beside the tree. The old markers inside the checkouts are no longer read, so on the first run
+  every slot counts as unoccupied — a continuation does not find its predecessor's slot and
+  starts from a fresh one — and `init.sh` runs once more in every tree.
+- A slot whose `.git` holds a symlink, a hard link or a special file is not reused: it is
+  removed and cloned again, which costs one full clone per such slot.
 
 `execution.image` is how a repository says what it needs installed, for a backend that runs tasks
 in an image; the landrun backend ignores it, since what is installed on the daemon's machine is

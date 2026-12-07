@@ -207,8 +207,9 @@ def preflight : IO (Except String Unit) := do
     return .error "landrun is not on PATH. Install it (see the prerequisites in README.md), or \
 select another execution backend with \"execution\": {\"backend\": \"local\"} in config.json."
 
-/-- Start `spec` under landrun. -/
-def start (spec : RunSpec) : IO Handle := do
+/-- Start `spec` under landrun. In a process group of its own unless it is given orchestra's
+    terminal, as `Local.start`. -/
+def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : IO Handle := do
   let spec ← usable spec
   let args := argv spec
   match spec.stdio with
@@ -222,28 +223,42 @@ def start (spec : RunSpec) : IO Handle := do
     let child ← IO.Process.spawn {
       cmd := "landrun", args, cwd := spec.workdir
       stdin := .null, stdout := .piped, stderr := .piped
+      setsid := true
     }
-    return Handle.ofPipedChild child
+    onGroup child.pid
+    return Handle.ofPipedChild child (group := true)
   | .stream =>
     let child ← IO.Process.spawn {
       cmd := "landrun", args, cwd := spec.workdir
       stdin := .piped, stdout := .piped, stderr := .piped
+      setsid := true
     }
-    Handle.ofStreamChild child
+    onGroup child.pid
+    Handle.ofStreamChild child (group := true)
 
 /-- The environment a task gets here: this machine.
 
-    There is nothing to open and nothing to close — the checkout is already where the daemon put
-    it, and every launch builds its own ruleset. The repository's scripts run outside the sandbox,
+    There is nothing to open — the checkout is already where the daemon put it, and every launch
+    builds its own ruleset. What there is to close is what the runs left running, which this
+    shared value does not track: a task gets its own from `newSession`. The repository's scripts run outside the sandbox,
     as they always have: they are the operator's own code, not the agent's, and they set up and
     check a working tree the agent is not running in at the time. -/
 def session : Session where
   id := "this machine"
   mcpEndpoint := pure
   describe := describe
-  start := start
+  start := fun spec => start spec
   runScript := hostRunScript
   close := pure ()
+
+/-- `session`, for one task: closing it kills every process group its runs were started in
+    (`ProcessGroups`). Landlock confines what a process may touch, not how long it lives, and an
+    agent's leftover build server still writes to the checkout the next task is handed. -/
+def newSession : IO Session := do
+  let groups ← ProcessGroups.new
+  return { session with
+    start := fun spec => start spec groups.add
+    close := groups.killAll }
 
 /-- landrun as an execution backend.
 
@@ -255,7 +270,7 @@ def backend : Backend where
   openSession spec := do
     spec.noteImageIgnored "landrun"
     spec.noteResourcesIgnored "landrun"
-    pure session
+    newSession
 
 def factory : BackendFactory where
   name := "landrun"

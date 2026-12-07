@@ -1069,18 +1069,29 @@ def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bo
 
     `merge` is for the paths where a swap would be wrong — memory directories, which other tasks
     may be writing to at the same time. There, a file the agent deleted survives, which is the
-    lesser mistake.
+    lesser mistake. Every name this uses beside `hostPath` is the call's own, and a merge holds a
+    `flock` on `hostPath` while it checks and copies, so two tasks closing at once each merge their
+    own checked tree.
 
     Either way the pod's archive is unpacked into a fresh directory and checked first
     (`unpackFromPod`); a merge then removes any link in the directory on this side that leads
-    outside it before copying over, so nothing is written through one. -/
-private def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
-    : IO Unit := do
-  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg
+    outside it before copying over, so nothing is written through one.
+
+    `alsoStaged` are the pod paths of the other staged directories. One nested under `podPath`
+    (a project's memory directory inside the global one) is left out of the archive, as `stageIn`
+    leaves it out on the way in (`nestedUnder`): it comes back on its own, under its own lock, and
+    copying it twice would merge it into the same directory through two doors at once. -/
+def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
+    (alsoStaged : Array String := #[]) : IO Unit := do
+  let nested := (nestedUnder podPath alsoStaged).flatMap fun n => #["--exclude", n]
+  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg ++ nested
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
 -- tar -C {shellEscape podPath} {String.intercalate " " (excludes.map shellEscape).toList} -cf - ."
-  let incoming := System.FilePath.mk (hostPath ++ ".orchestra-incoming")
-  let archive := System.FilePath.mk (hostPath ++ ".orchestra-incoming.tar")
+  -- Named per call: a memory directory is merged into by every task that has it, and two of them
+  -- closing at once would otherwise unpack into, check and remove the same directory.
+  let tag ← randomHex 4
+  let incoming := System.FilePath.mk s!"{hostPath}.orchestra-incoming-{tag}"
+  let archive := System.FilePath.mk s!"{hostPath}.orchestra-{tag}.tar"
   if merge then
     unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
   -- Fetched to a file and unpacked from there, so a stream that breaks half way installs nothing.
@@ -1098,23 +1109,35 @@ still holds what it held before: {e}"
   if merge then
     -- Checked, then extracted over: a link made in between would be followed. Only the daemon
     -- writes the host's memory directories (no agent runs on this machine with this backend), so
-    -- nothing makes one; were that to change, this would need an unpack that refuses to follow.
-    let mut ok := true
+    -- nothing makes one but another task's merge — which is why the check and the copy hold an
+    -- exclusive `flock` on the directory itself, as `exportSeed` holds one on the seeds. On the
+    -- directory, not on a lock file beside it: a project's memory directory is inside the global
+    -- one, and a file left beside it would be in every pod's memory from then on.
     try
-      for l in ← Utils.escapingSymlinks (System.FilePath.mk hostPath) do
-        IO.eprintln s!"  [k8s] warning: removing {l}, a symlink leading outside {hostPath}"
-        IO.FS.removeFile l
-    catch e =>
-      IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
-      ok := false
-    if ok then
-      let (code, _, err) ← shell s!"tar -C {shellEscape incoming.toString} -cf - . | \
+      let dir ← IO.FS.Handle.mk hostPath .read
+      dir.lock
+      try
+        let mut ok := true
+        try
+          for l in ← Utils.escapingSymlinks (System.FilePath.mk hostPath) do
+            IO.eprintln s!"  [k8s] warning: removing {l}, a symlink leading outside {hostPath}"
+            IO.FS.removeFile l
+        catch e =>
+          IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
+          ok := false
+        if ok then
+          let (code, _, err) ← shell s!"tar -C {shellEscape incoming.toString} -cf - . | \
 tar -C {shellEscape hostPath} --no-same-owner -xf -"
-      if code != 0 then
-        IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: {err.trimAscii}"
+          if code != 0 then
+            IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: \
+{err.trimAscii}"
+      finally
+        dir.unlock
+    catch e =>
+      IO.eprintln s!"  [k8s] warning: could not lock {hostPath} to copy {podPath} back into it: {e}"
     try Utils.removeTree incoming catch _ => pure ()
     return ()
-  let previous := hostPath ++ ".orchestra-previous"
+  let previous := s!"{hostPath}.orchestra-previous-{tag}"
   -- `excludes` means "not carried in either direction". On a tree that is replaced wholesale that
   -- would read as "deleted here", which is the opposite of what the setting is for: what people
   -- put in it is build output, and `orchestra prepare` exists to warm exactly that. The old tree
@@ -2033,6 +2056,7 @@ from the start ({n} bytes read before)"
       for st in staged do
         if st.writable && !st.isFile && !st.isWorkspace then
           try syncOut cfg podName st.hostPath st.podPath (merge := true)
+                (alsoStaged := staged.map (·.podPath))
           catch e => IO.eprintln s!"  [k8s] could not bring {st.hostPath} back from {podName}: {e}"
     runScript := fun script => do
       -- The repository's own scripts, run where the agent works. `bash` because that is what the
@@ -2109,11 +2133,13 @@ directory is lost."
                 -- off because the agent pushes its work and nothing local reads the tree afterwards.
                 if cfg.syncBack then
                   syncOut cfg podName st.hostPath st.podPath (merge := false)
+                    (alsoStaged := staged.map (·.podPath))
             else
               -- Memory directories come back either way. "The agent pushes its code" is not a
               -- reason to throw away what it learned, and a memory that does not outlive the pod
               -- is not a memory.
               syncOut cfg podName st.hostPath st.podPath (merge := true)
+                (alsoStaged := staged.map (·.podPath))
         -- Last, and only in a pod that is still running: everything the task owes the daemon is
         -- back by now, so the most a slow or hung command can cost is its own result.
         if let some (command, mount) := finish then

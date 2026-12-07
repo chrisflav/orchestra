@@ -604,15 +604,45 @@ def killPid (pid : UInt32) : IO Unit := do
     let _ ← killer.wait
   catch _ => pure ()
 
-/-- A handle over a local child process whose streams orchestra reads. -/
+/-- Kill every process in process group `pgid`, and say nothing if there is none. For a run started
+    with `setsid` (`SpawnArgs.setsid`), whose process id is its group's: what it started in the
+    background, and did not move out of the group itself, goes with it. -/
+def killGroup (pgid : UInt32) : IO Unit := do
+  -- 0 and 1 would name the caller's own group and every process there is.
+  if pgid ≤ 1 then return
+  try
+    let killer ← IO.Process.spawn {
+      cmd := "kill"
+      args := #["-9", "--", s!"-{pgid}"]
+      stdin := .null, stdout := .null, stderr := .null
+    }
+    let _ ← killer.wait
+  catch _ => pure ()
+
+/-- Whether process group `pgid` still has a process in it. -/
+def groupAlive (pgid : UInt32) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let out ← IO.Process.output {
+      cmd := "kill", args := #["-0", "--", s!"-{pgid}"], stdin := .null }
+    return out.exitCode == 0
+  catch _ => return false
+
+/-- `killPid`, and with `group` (a child started with `setsid`) its whole process group too. -/
+private def killChild (pid : UInt32) (group : Bool) : IO Unit := do
+  if group then killGroup pid
+  killPid pid
+
+/-- A handle over a local child process whose streams orchestra reads. `group`: it was started with
+    `setsid`, and `kill` takes its process group with it. -/
 def ofPipedChild (child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped })
-    : Handle :=
+    (group : Bool := false) : Handle :=
   { stdout    := some child.stdout
     stderr    := some child.stderr
     wait      := child.wait
     tryWait   := child.tryWait
     terminate := (try child.kill catch _ => pure ())
-    kill      := killPid child.pid
+    kill      := killChild child.pid group
     id        := s!"pid {child.pid}" }
 
 /-- A handle over a local child process orchestra both writes to and reads from.
@@ -621,7 +651,7 @@ def ofPipedChild (child : IO.Process.Child { stdin := .null, stdout := .piped, s
     delivers EOF; a child that still held one would make the close unobservable. -/
 def ofStreamChild
     (spawned : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .piped })
-    : IO Handle := do
+    (group : Bool := false) : IO Handle := do
   let (stdinHandle, child) ← spawned.takeStdin
   return {
       stdout    := some child.stdout
@@ -630,7 +660,7 @@ def ofStreamChild
       wait      := child.wait
       tryWait   := child.tryWait
       terminate := (try child.kill catch _ => pure ())
-      kill      := killPid child.pid
+      kill      := killChild child.pid group
       id        := s!"pid {child.pid}" }
 
 
@@ -647,6 +677,46 @@ def ofInheritChild
     id        := s!"pid {child.pid}" }
 
 end Handle
+
+/-- The process groups the runs of one session on this machine were started in (`Local`,
+    `Landrun`), so that closing the session ends whatever they left behind.
+
+    A run's own exit is not the end of what it started: an agent's shell can leave a build server,
+    a watcher or a `nohup`ed loop running, still writing into the checkout — which the next task
+    in the slot is then handed, with a stranger still editing it. Each run is started in a session
+    and process group of its own (`setsid`), and `killAll` kills every one of those groups. What a
+    descendant moved out of its group by calling `setsid` itself is beyond this; a cgroup would be
+    needed for that.
+
+    A group id is a process id, and once the group is empty the kernel may hand that id to a new
+    process, which can make itself a group leader under it. So a group is forgotten once it is
+    found empty, which `add` checks for every group it holds: a long-lived session (a resident)
+    does not carry a stale id from its first run to its close. A group that empties after the
+    last `add` and whose id is reused before the close is still killed; a cgroup or a pidfd would
+    be needed to rule that out. -/
+structure ProcessGroups where
+  private groups : IO.Ref (Array UInt32)
+
+namespace ProcessGroups
+
+def new : IO ProcessGroups := return ⟨← IO.mkRef #[]⟩
+
+/-- Record a run's process group, and forget the recorded ones that are empty by now. -/
+def add (g : ProcessGroups) (pgid : UInt32) : IO Unit := do
+  let mut live := #[]
+  for old in ← g.groups.modifyGet fun gs => (gs, #[]) do
+    if ← Handle.groupAlive old then live := live.push old
+  g.groups.modify (· ++ live.push pgid)
+
+/-- The groups recorded and not yet forgotten. -/
+def recorded (g : ProcessGroups) : IO (Array UInt32) := g.groups.get
+
+/-- Kill every recorded group, and forget them. -/
+def killAll (g : ProcessGroups) : IO Unit := do
+  for pgid in ← g.groups.modifyGet fun gs => (gs, #[]) do
+    Handle.killGroup pgid
+
+end ProcessGroups
 
 /-- The variables a repository script run on this machine keeps from the daemon's environment
     (`hostRunScript`): what a build needs to find its tools, its locale and the network. Nothing
