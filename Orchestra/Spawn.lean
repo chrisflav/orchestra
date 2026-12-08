@@ -230,7 +230,7 @@ instruction"
   let repo ← match r.repo with
     | none => .ok ctx.repo
     | some want =>
-      if p.repos.contains want then .ok (some want)
+      if p.repos.any (·.covers want) then .ok (some want)
       else if p.repos.isEmpty then
         .error s!"this task may not choose the repository of a task it queues, only inherit its \
 own ({ctx.repo.map (·.toString) |>.getD "none"}); no repositories are listed in its spawn policy"

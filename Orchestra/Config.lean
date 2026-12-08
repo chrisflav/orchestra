@@ -81,6 +81,12 @@ instance : ToString Repository where
 instance : ToJson Repository where
   toJson r := Json.str r.toString
 
+/-- Whether a policy's `repos` entry admits `want`: the same repository, or, for an entry
+    `owner/*`, any repository of that owner. A whole organisation is how an owner that keeps
+    adding repositories is granted without a list to keep in step. -/
+def Repository.covers (entry want : Repository) : Bool :=
+  entry == want || (entry.name == "*" && entry.owner == want.owner)
+
 instance : FromJson Repository where
   fromJson? j := do
     let s ← FromJson.fromJson? (α := String) j

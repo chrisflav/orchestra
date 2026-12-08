@@ -140,4 +140,22 @@ def aClientMayQueueOntoItsListedNodeAndAccounts : Test := do
   | .ok _ => TestM.fail "auth_sources as a bare string should be refused where it is read"
   | .error e => TestM.assert (mentions e "auth_sources") e
 
+/-! ## A whole owner -/
+
+@[test]
+def anOwnerWildcardAdmitsEveryRepositoryOfThatOwner : Test := do
+  let p : SpawnPolicy := { repos := [{ owner := "lana-agents", name := "*" }] }
+  for name in ["formal-schemes", "a-repository-added-later"] do
+    match p.resolve {} { prompt := "ship it", repo := some { owner := "lana-agents", name } } with
+    | .error e => TestM.fail s!"lana-agents/{name} should be admitted by lana-agents/*: {e}"
+    | .ok r => TestM.assert (r.repo == some { owner := "lana-agents", name }) "the one asked for"
+  match p.resolve {} { prompt := "ship it", repo := some { owner := "chrisflav", name := "x" } } with
+  | .ok _ => TestM.fail "another owner's repository should be refused"
+  | .error e => TestM.assert (mentions e "lana-agents/*") s!"names the allowed ones: {e}"
+  -- Read from a policy file as written there.
+  match (FromJson.fromJson? (Json.mkObj [("repos", Json.arr #["lana-agents/*"])])
+      : Except String SpawnPolicy) with
+  | .error e => TestM.fail s!"lana-agents/* should parse: {e}"
+  | .ok q => TestM.assert (q.repos.any (·.covers { owner := "lana-agents", name := "oka" })) "covers"
+
 end OrchestraTest.SpawnPlacement

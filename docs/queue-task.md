@@ -79,7 +79,8 @@ the same backend, model, repository and image, and the tools it already holds, a
   against the backend: orchestra holds no per-backend model list, and one written into a config
   would go stale on the vendor's schedule rather than the operator's. A model the backend does
   not know fails when the task runs, the same way it does when a role names one.
-- **`repos`** — upstream repositories, as `owner/name`. The fork is never named here; it is
+- **`repos`** — upstream repositories, as `owner/name`, or `owner/*` for every repository of
+  that owner, including ones created later. The fork is never named here; it is
   resolved when the task is queued by the same rule every other dispatch path uses (the target
   itself when the GitHub App can push to it, a fork in `default_organization` otherwise), and it
   is resolved even when the repository was inherited rather than named, so one rule decides where
