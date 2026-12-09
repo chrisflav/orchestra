@@ -1292,7 +1292,11 @@ private def matchReason (group : String) : Bool :=
       these before the pod's selector, so an away node might also be one the pod could never run
       on; the wait is then spent for nothing, and once the node is back the message says
       `didn't match` and the task fails as below. A Node that was deleted is not counted at all,
-      so a pin to it is `noMatch`.
+      so a pin to it is `noMatch`. In the same way, while one node is away every unschedulable
+      pod's message names it, so any pod no other node takes waits for room — even one whose own
+      reason, alone, would fail it at once. That costs at most the room wait per attempt, and the
+      put-back entry is then held for longer each time (`Queue.putBackDelaySeconds`), so it is
+      bounded rather than a slot taken for ever.
     - `noMatch` when there is no such node and every node was turned down because it does not match
       the pod's node selector or affinity, or because the pod's volume lives on another node
       (`volume node affinity conflict`: a continuation pinned away from the node its workspace

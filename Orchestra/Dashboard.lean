@@ -578,7 +578,12 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
     -- The node selector the task's pod is placed by in place of `execution.options.node_selector`,
     -- where it named one: what explains an entry that keeps going back to `pending` while the
     -- cluster has room, because the one node it may run on has none.
-    ("nodeSelector",   e.nodeSelector.getD .null)
+    ("nodeSelector",   e.nodeSelector.getD .null),
+    -- When a pending entry put back for want of room may be claimed again, and how many times it
+    -- has been put back (`Queue.putBackDelaySeconds`): what explains a pending entry the daemon
+    -- passes over while it has free slots. Still `pending`: nothing is wrong with it.
+    ("notBefore",      optEpochIso e.notBefore),
+    ("putBacks",       Json.num e.putBacks)
   ]
 
 private def taskRecJson (r : TaskStore.TaskRecord) : Json :=

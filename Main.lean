@@ -332,10 +332,9 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
     | throw (.userError s!"series '{seriesName}' not found")
   let some prevRecord ← TaskStore.loadTask prevId
     | throw (.userError s!"task '{prevId}' not found in store")
-  -- The record keeps none of the image, the checkout and the pod's resources and node selector;
-  -- the entry that ran it does.
-  let (carriedImage, carriedCheckout, carriedResources, carriedNodeSelector) ←
-    Queue.carriedForContinuation prevId
+  -- The record keeps none of the image, the checkout, the pod's resources and node selector and
+  -- the accounts; the entry that ran it does.
+  let carried ← Queue.carriedForContinuation prevId
   let task : Task := {
     i := .unit, o := .unit
     ioTask := {
@@ -350,10 +349,13 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
       prependPrompt := prevRecord.prependPrompt
       budget        := budgetFlag.orElse (fun _ => prevRecord.budget)
       priority      := prevRecord.priority
-      executionImage := carriedImage
-      checkout      := carriedCheckout
-      resources     := carriedResources
-      nodeSelector  := carriedNodeSelector
+      executionImage := carried.executionImage
+      checkout      := carried.checkout
+      resources     := carried.resources
+      nodeSelector  := carried.nodeSelector
+      authSource    := carried.authSource
+      authSources   := carried.authSources
+      authMode      := carried.authMode
     }
   }
   let _ ← TaskRunner.runTask appConfig task 0 debug
@@ -412,8 +414,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       | throw (.userError s!"series '{seriesName}' not found")
     let some prevRecord ← TaskStore.loadTask prevId
       | throw (.userError s!"task '{prevId}' not found in store")
-    let (carriedImage, carriedCheckout, carriedResources, carriedNodeSelector) ←
-      Queue.carriedForContinuation prevId
+    let carried ← Queue.carriedForContinuation prevId
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
     let entry : Queue.QueueEntry := {
@@ -433,11 +434,15 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       budget        := budgetFlag.orElse (fun _ => prevRecord.budget)
       priority      := priorityFlag.getD prevRecord.priority
       -- As for `orchestra resume`: from the entry that ran the task.
-      executionImage := carriedImage
-      checkout      := carriedCheckout
-      resources     := carriedResources
+      executionImage := carried.executionImage
+      checkout      := carried.checkout
+      resources     := carried.resources
       -- The command line's node, if it named one; otherwise where the series ran.
-      nodeSelector  := nodeSelectorFlag.orElse (fun _ => carriedNodeSelector)
+      nodeSelector  := nodeSelectorFlag.orElse (fun _ => carried.nodeSelector)
+      -- And on the accounts the series ran on, which belong with its node.
+      authSource    := carried.authSource
+      authSources   := carried.authSources
+      authMode      := carried.authMode
     }
     let req := Lean.Json.mkObj [("type", "add_task"), ("entry", Lean.ToJson.toJson entry)]
     let _ ← daemonRequest req
@@ -698,13 +703,20 @@ private def queueListHandler (p : Parsed) : IO UInt32 := do
   IO.println ""
   IO.println s!"{padRight "ID" 16} {padRight "CREATED" 20} {padRight "FORK" 28} {padRight "STATUS" 9} {padRight "PRI" 4} {padRight "SERIES" 16} CONCERT"
   IO.println (String.ofList (List.replicate 110 '-'))
+  let now ← Usage.nowEpoch
   for e in entries do
     let status := match e.status with
       | .pending => "pending" | .running => "running" | .done => "done" | .failed => "failed"
       | .unfinished => "unfinished" | .cancelled => "cancelled"
     let concertLabel := e.concertId.getD ""
     let seriesLabel := e.series.getD ""
-    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}"
+    -- A pending entry put back for want of room, and held until later
+    -- (`Queue.putBackDelaySeconds`).
+    let held := match e.status, e.notBefore with
+      | .pending, some t =>
+        if t > now then s!" (put back; not before {Resident.isoOfEpoch t.toNat})" else ""
+      | _, _ => ""
+    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{held}"
   return (0 : UInt32)
 
 /-! ## Configuration, over the API

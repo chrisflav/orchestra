@@ -133,7 +133,7 @@ def theStoreKeepsTheNodeSelectorAndAContinuationTakesIt : Test := do
   let (stored, carried) ← Orchestra.withTempData "nodeselector" do
     Queue.saveEntry { pinned with status := .done }
     let stored := (← Queue.loadEntry "q-1").bind (·.nodeSelector)
-    let carried := (← Queue.carriedForContinuation "t-1").2.2.2
+    let carried := (← Queue.carriedForContinuation "t-1").nodeSelector
     return (stored, carried)
   TestM.assert (stored == some onNodeA) "the column round-trips"
   TestM.assert (carried == some onNodeA) "a continuation built from the record takes it"
@@ -308,5 +308,87 @@ def alternatingReasonsCannotHoldTheSlotForEver : Test := do
     "waiting for room at the cap: noNode, back to the queue"
   TestM.assert (pollAll (upTo 1800 ++ [(1800, claim)]) == .done (.failed "timed out waiting"))
     "otherwise at the cap: failed"
+
+/-! ## A put-back entry waits its turn -/
+
+@[test]
+def thePutBackHoldGrowsToAnHour : Test := do
+  TestM.assertEqual ([1, 2, 3, 4, 5, 6, 40].map Queue.putBackDelaySeconds)
+    [300, 600, 1200, 2400, 3600, 3600, 3600]
+  let once := pinned.putBack 1000
+  TestM.assert (once.status == .pending && once.putBacks == 1 && once.notBefore == some 1300)
+    "pending, counted, held five minutes"
+  let twice := once.putBack 2000
+  TestM.assert (twice.putBacks == 2 && twice.notBefore == some 2600) "then ten"
+
+/-- A context with room for two tasks, nothing running, at `now`. -/
+private def claimAt (now : Option Int) : Queue.ClaimContext :=
+  { occupiedSlots := {}, total := 0, exclusiveActive := false, parallelLimit := 2
+    perRepoLimit := 2, parallelSafe := fun _ => true, now }
+
+@[test]
+def aPutBackEntryIsPassedOverUntilItsTime : Test := do
+  -- Older, so first in claim order were it not held.
+  let back := ({ pinned with status := .pending, taskId := none }).putBack 1000
+  let later : Queue.QueueEntry :=
+    { id := "q-2", createdAt := "2026-12-06T09:00:00Z", status := .pending
+    , repo := none, prompt := "unpinned work" }
+  let all := #[back, later]
+  let claimed (now : Option Int) : IO (Option String) := do
+    return (← Queue.claimDecision (claimAt now) all (fun _ => pure none)
+      (fun _ _ => pure none)).map (·.entry.id)
+  TestM.assertEqual (← claimed (some 1100)) (some "q-2")
+    (msg := "while it is held, the slot goes to the entry behind it")
+  TestM.assertEqual (← claimed (some 1300)) (some "q-1")
+    (msg := "once its time is up, it is first again")
+  TestM.assertEqual (← claimed none) (some "q-1") (msg := "without a time, nothing is held")
+  TestM.assertEqual ((Queue.pendingCandidates #[back] {} 1 (some 1299)).map (·.id)) #[]
+    (msg := "one second early is still held")
+
+@[test]
+def theHoldIsKeptThroughJsonAndTheStore : Test := do
+  let back := ({ pinned with status := .pending }).putBack 1000
+  match (FromJson.fromJson? (ToJson.toJson back) : Except String Queue.QueueEntry) with
+  | .error e => TestM.fail s!"the entry should read back: {e}"
+  | .ok b => TestM.assert (b.notBefore == some 1300 && b.putBacks == 1) "through its JSON"
+  match Queue.QueueEntry.ofRow? back.toRow with
+  | .error e => TestM.fail s!"the row should read back: {e}"
+  | .ok b => TestM.assert (b.notBefore == some 1300 && b.putBacks == 1) "through its row"
+  let stored ← Orchestra.withTempData "notbefore" do
+    Queue.saveEntry back
+    return (← Queue.pendingEntries).map fun e => (e.id, e.notBefore, e.putBacks)
+  TestM.assert (stored == #[("q-1", some 1300, 1)]) s!"the columns round-trip: {repr stored}"
+  let shown := Dashboard.queueEntryJson back
+  TestM.assert ((shown.getObjVal? "status").toOption == some (Json.str "pending")) "still pending"
+  TestM.assert ((shown.getObjVal? "notBefore").toOption == some (Json.str "1970-01-01T00:21:40Z"))
+    "and when it may run"
+  TestM.assert ((Queue.retryEntryFor back none "q-9" "2026-12-06T10:00:00Z").notBefore.isNone)
+    "a retry is not held"
+  TestM.assertEqual ((Store.migrations.map (·.name)).drop 14) ["0015_queue_not_before"]
+    (msg := "its migration is the fifteenth")
+
+/-! ## The accounts go with the node -/
+
+private def onLanasAccounts : Queue.QueueEntry :=
+  { pinned with authSources := ["lana-max", "lana-pro"], authMode := some .distribute
+                authSource := some "lana-max" }
+
+@[test]
+def aRetryKeepsTheNodeAndTheAccounts : Test := do
+  let retried := Queue.retryEntryFor onLanasAccounts (some "t-1") "q-2" "2026-12-06T09:00:00Z"
+  TestM.assert (retried.nodeSelector == some onNodeA) "the node"
+  TestM.assertEqual retried.authSources ["lana-max", "lana-pro"] (msg := "the accounts")
+  TestM.assert (retried.authMode == some .distribute && retried.authSource == some "lana-max")
+    "and how they are chosen"
+
+@[test]
+def aContinuationKeepsTheNodeAndTheAccounts : Test := do
+  let carried ← Orchestra.withTempData "carriedauth" do
+    Queue.saveEntry { onLanasAccounts with status := .done }
+    Queue.carriedForContinuation "t-1"
+  TestM.assert (carried.nodeSelector == some onNodeA) "the node"
+  TestM.assertEqual carried.authSources ["lana-max", "lana-pro"] (msg := "the accounts")
+  TestM.assert (carried.authMode == some .distribute && carried.authSource == some "lana-max")
+    "and how they are chosen"
 
 end OrchestraTest.TaskNodeSelector

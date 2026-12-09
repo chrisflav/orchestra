@@ -510,10 +510,9 @@ def issueContinueHandler (p : Parsed) : IO UInt32 := do
       return 1
   -- 3. Build the continuation entry. projectId/issueId are inherited from the
   --    issue (so the daemon's claim-release hook fires on terminal status).
-  -- The image, the checkout and the pod's resources and node selector, which the record does not
-  -- keep and the entry that ran it does.
-  let (carriedImage, carriedCheckout, carriedResources, carriedNodeSelector) ←
-    Queue.carriedForContinuation claim.taskId
+  -- The image, the checkout, the pod's resources and node selector and the accounts, which the
+  -- record does not keep and the entry that ran it does.
+  let carried ← Queue.carriedForContinuation claim.taskId
   let id ← TaskStore.generateId
   let createdAt ← currentIso8601
   let entry : Queue.QueueEntry :=
@@ -545,10 +544,13 @@ def issueContinueHandler (p : Parsed) : IO UInt32 := do
     , kleisSpec     := prevRecord.kleisSpec
     , kleisRoleSpec := prevRecord.kleisRoleSpec
     , kleisNarrow   := prevRecord.kleisNarrow
-    , executionImage := carriedImage
-    , checkout      := carriedCheckout
-    , resources     := carriedResources
-    , nodeSelector  := carriedNodeSelector
+    , executionImage := carried.executionImage
+    , checkout      := carried.checkout
+    , resources     := carried.resources
+    , nodeSelector  := carried.nodeSelector
+    , authSource    := carried.authSource
+    , authSources   := carried.authSources
+    , authMode      := carried.authMode
     , tools        := some (toolsOverride?.getD defaultContinueTools) }
   -- 4. Drop into the queue dir; the running daemon picks it up on next poll.
   --    No daemon-running precheck — the entry persists and runs whenever the

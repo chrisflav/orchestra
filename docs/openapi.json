@@ -2015,7 +2015,7 @@
       "QueueEntry": {
         "type": "object",
         "description": "Work waiting or running. Becomes a Task when it is claimed; `taskId` is that run.",
-        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "series", "backend", "model", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector"],
+        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "series", "backend", "model", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
         "properties": {
           "id": { "type": "string" },
           "status": { "$ref": "#/components/schemas/QueueStatus" },
@@ -2037,7 +2037,9 @@
           "checkout": { "oneOf": [{ "$ref": "#/components/schemas/Checkout" }, { "type": "null" }], "description": "The commit the entry's task is checked out at instead of the default branch, when whatever queued it named one." },
           "resources": { "type": ["object", "null"], "additionalProperties": true, "description": "The Kubernetes container `resources` (`requests`, `limits`) the entry's pod asks for in place of `execution.options.resources`, when its task file named them. Replaces the configured object whole; the namespace's ResourceQuota still applies. Ignored by the landrun and local backends." },
           "nodeSelector": { "type": ["object", "null"], "additionalProperties": { "type": "string" }, "description": "The Kubernetes `nodeSelector` the entry's pod is placed by in place of `execution.options.node_selector`, when its task file or `orchestra queue add --node` named one. Replaces the configured object whole. A pod no node it may run on has room for is put back to `pending`. Ignored by the landrun and local backends." },
-          "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." }
+          "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." },
+          "notBefore": { "type": ["string", "null"], "format": "date-time", "description": "For a pending entry put back for want of room (its node full or away): the earliest time the daemon claims it again, so that the slot goes to other work meanwhile. 5 minutes after the first put-back, doubling each time, at most an hour. Null for an entry never put back; a time in the past means it is claimable." },
+          "putBacks": { "type": "integer", "description": "How many times the entry has been put back to `pending` for want of room." }
         }
       },
       "Task": {

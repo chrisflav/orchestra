@@ -13,6 +13,7 @@ import Orchestra.Store.Migrations.ExecutionImage
 import Orchestra.Store.Migrations.Checkout
 import Orchestra.Store.Migrations.TaskResources
 import Orchestra.Store.Migrations.TaskNodeSelector
+import Orchestra.Store.Migrations.QueueNotBefore
 
 /-!
 # The shape of orchestra's database
@@ -161,6 +162,10 @@ structure QueueEntryRow where
   resources : Option String
   /-- The `nodeSelector` of the entry's pod (`Config.IOTask.nodeSelector`), as JSON. -/
   node_selector : Option String
+  /-- When a put-back entry may be claimed again, in epoch seconds (`QueueEntry.notBefore`). -/
+  not_before : Option Int
+  /-- How many times the entry has been put back for want of room; NULL for none. -/
+  put_backs : Option Int
   deriving Repr
 
 /-- Where a running task has got to, for a daemon that picks the task up after a restart instead of
@@ -437,6 +442,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0011_execution_image,
    Orchestra.Store.Migrations.migration_0012_checkout,
    Orchestra.Store.Migrations.migration_0013_task_resources,
-   Orchestra.Store.Migrations.migration_0014_task_node_selector]
+   Orchestra.Store.Migrations.migration_0014_task_node_selector,
+   Orchestra.Store.Migrations.migration_0015_queue_not_before]
 
 end Orchestra.Store
