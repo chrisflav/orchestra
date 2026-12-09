@@ -545,7 +545,7 @@ it. A cancel or a stop ends the wait. `startup_timeout_seconds` does not run whi
 for room, and starts afresh once it has a node: a pod that waited nine minutes still gets the full
 startup timeout to pull its image and start.
 
-Only a node without room is waited on. The daemon reads the scheduler's message, which counts the
+Only a node without room, or one away for now, is waited on. The daemon reads the scheduler's message, which counts the
 nodes by why each turned the pod down (`0/2 nodes are available: 1 Insufficient cpu, 1 node(s)
 didn't match Pod's node affinity/selector.`), and decides:
 
@@ -553,14 +553,28 @@ didn't match Pod's node affinity/selector.`), and decides:
   `Too many pods`): the pod waits, as above. The scheduler weighs a node's room only once the node
   matches the pod's selector and taints, so such a node is one the pod may run on, merely full —
   the example is this case.
+- **Some node is away for now**: cordoned (`node(s) were unschedulable`), or tainted
+  `node.kubernetes.io/unreachable` or `node.kubernetes.io/not-ready` because its kubelet stopped
+  reporting — a node that is rebooting, or whose agent is restarting. The node exists and matches;
+  it is just away, and the pod waits for it as for room. (The scheduler checks these before the
+  selector, so an away node may also be one the pod could never use; the wait is then wasted, and
+  once the node is back the message says `didn't match` and the task fails as below.) A node that
+  was deleted from the cluster is not counted at all, so a pin to it fails.
 - **Every node fails to match** the pod's node selector or affinity, or has a `volume node affinity
   conflict` (a continuation pinned away from the node its workspace volume lives on): nothing
   finishing will change that, so the task fails at once with the scheduler's message — a misspelt
   hostname, a node that left the cluster, a pin that contradicts the volume. Before, such an entry
   went back to `pending` for ever.
-- **Anything else** — a taint, a cordoned or not-ready node, a claim not yet bound, a message the
-  daemon cannot read: it may pass and may not, so the pod gets `startup_timeout_seconds` to be
-  placed and start, and the task fails at its end, as a pod that cannot pull its image does.
+- **Anything else** — another taint (the operator's statement about who may run there), a claim
+  not yet bound, a message the daemon cannot read: it may pass and may not, so the pod gets
+  `startup_timeout_seconds` to be placed and start, and the task fails at its end, as a pod that
+  cannot pull its image does.
+
+Each change of reason restarts the clock it starts, so a pod whose reasons alternate — full, then a
+claim being bound, then full again — would never reach either timeout. A start therefore ends after
+the room wait plus twice `startup_timeout_seconds` from the pod's creation in any case (half an hour
+with the defaults): put back to `pending` if it is waiting for room at that moment, failed
+otherwise.
 
 The daemon logs a task's own selector when it creates the pod, and the dashboard's queue API shows
 it on the entry (`nodeSelector`).
@@ -1093,7 +1107,7 @@ the cluster was actually asked for.
 | `mcp_bind` | `0.0.0.0` | address the daemon's MCP server binds |
 | `mcp_ports` | *(any free port)* | `[from, to]` the MCP server may listen on, for a daemon something has to route to |
 | `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod |
-| `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count |
+| `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count, up to a cap of the room wait plus twice this ([several nodes](#several-nodes)) |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `instance` | `default` | value of the `orchestra.dev/instance` label on every pod, for selecting one daemon's pods by hand; informational — the startup cleanup decides by the daemon's own database, not by this. 1–63 of letters, digits, `.`, `_`, `-` |

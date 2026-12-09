@@ -215,9 +215,19 @@ preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
 had volume node affinity conflict.", .noMatch)
     , ("0/3 nodes are available: 3 node(s) didn't match node selector.", .noMatch)
+    -- A pinned node that is away for now is waited for: it exists and matches.
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
-had untolerated taint {node.kubernetes.io/unreachable: }.", .other)
-    , ("0/1 nodes are available: 1 node(s) were unschedulable.", .other)
+had untolerated taint {node.kubernetes.io/unreachable: }.", .noRoom)
+    , ("0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }. \
+preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.", .noRoom)
+    , ("0/2 nodes are available: 1 node(s) had taint {node.kubernetes.io/unreachable: }, that the \
+pod didn't tolerate, 1 node(s) didn't match Pod's node affinity/selector.", .noRoom)
+    , ("0/1 nodes are available: 1 node(s) were unschedulable.", .noRoom)
+    -- Any other taint is the operator's, and is not waited out as room.
+    , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
+had untolerated taint {dedicated: gpu}.", .other)
+    , ("0/1 nodes are available: 1 node(s) had taint {dedicated: gpu}, that the pod didn't \
+tolerate.", .other)
     , ("0/0 nodes are available.", .other)
     , ("pod has unbound immediate PersistentVolumeClaims", .other)
     , ("", .other) ]
@@ -228,7 +238,7 @@ open Orchestra.Exec.Kubernetes in
 /-- Run `podStartPoll` over a pod's looks at it, each a time (s) and its `PodScheduled` condition,
     with a 600 s startup timeout and a 600 s room wait; the last answer. -/
 private def pollAll (looks : List (Nat × String)) : StartPoll := Id.run do
-  let mut clock : StartClock := { since := 0 }
+  let mut clock : StartClock := { since := 0, created := 0 }
   let mut last : StartPoll := .wait
   for (t, scheduling) in looks do
     let (c, p) := podStartPoll 600000 600000 clock (t * 1000) scheduling "timed out waiting"
@@ -267,9 +277,36 @@ def aPodNoNodeMatchesFailsAtOnce : Test := do
   TestM.assert (pollAll [(15, s!"False\tUnschedulable\t{nowhere}")] == .done (.unplaceable nowhere))
     "a selector no node matches is not waited on"
   -- Unschedulable for a reason that may pass: the startup timeout, not the room wait, decides.
-  let tainted := "False\tUnschedulable\t0/1 nodes are available: 1 node(s) were unschedulable."
-  TestM.assert (pollAll [(15, tainted)] == .wait) "a cordoned node is given time"
+  let tainted := "False\tUnschedulable\t0/1 nodes are available: 1 node(s) had untolerated \
+taint {dedicated: gpu}."
+  TestM.assert (pollAll [(15, tainted)] == .wait) "another taint is given time"
   TestM.assert (pollAll [(15, tainted), (600, tainted)] == .done (.failed "timed out waiting"))
     "and fails at the startup timeout"
+  -- A cordoned node is waited for as room is, on the room wait's clock.
+  let cordoned := "0/1 nodes are available: 1 node(s) were unschedulable."
+  TestM.assert (pollAll [(15, s!"False\tUnschedulable\t{cordoned}")] ==
+    .waitForRoom cordoned true) "a cordoned node is waited for"
+
+open Orchestra.Exec.Kubernetes in
+@[test]
+def alternatingReasonsCannotHoldTheSlotForEver : Test := do
+  -- 600 s startup and 600 s room wait: the cap is 600 + 2 × 600 = 1800 s from creation.
+  TestM.assertEqual (startCapMs 600000 600000) 1800000
+  let fullWhy := "0/1 nodes are available: 1 Insufficient cpu."
+  let full := s!"False\tUnschedulable\t{fullWhy}"
+  let claim := "False\tUnschedulable\tpod has unbound immediate PersistentVolumeClaims"
+  -- Full for 500 s, then another reason for 500 s, then full again, and so on: every change
+  -- restarts a clock, so neither timeout is ever reached on its own.
+  let alternating := (List.range 4).foldl (fun acc k =>
+    acc ++ ((List.range 33).map fun i => (k * 1000 + i * 15, full))
+        ++ ((List.range 33).map fun i => (k * 1000 + 500 + i * 15, claim))) []
+  let upTo (t : Nat) := alternating.filter (·.1 < t)
+  TestM.assert (pollAll (upTo 1800) != .done (.failed "timed out waiting") &&
+    pollAll (upTo 1800) != .done (.noNode fullWhy)) "within the cap it goes on"
+  -- Past the cap: ended the way the current phase ends.
+  TestM.assert (pollAll (upTo 1800 ++ [(1800, full)]) == .done (.noNode fullWhy))
+    "waiting for room at the cap: noNode, back to the queue"
+  TestM.assert (pollAll (upTo 1800 ++ [(1800, claim)]) == .done (.failed "timed out waiting"))
+    "otherwise at the cap: failed"
 
 end OrchestraTest.TaskNodeSelector

@@ -162,8 +162,11 @@ structure QueueEntry where
       for hours, and the source that was free when a listener queued it may be exhausted by the
       time a worker is ready for it. -/
   authSources   : List String := []
-  /-- How to choose among the candidates. Absent defers to the backend's `default_auth_mode`,
-      which is what a pooled `default_auth_source` is walked with. -/
+  /-- How to choose among the candidates. Absent: the entry's own `authSources` are walked
+      `ordered`, and without any of its own the backend's pool is walked in its
+      `default_auth_mode` (`Usage.resolutionFor`). An entry queued by `queue_task` or an API
+      client with candidates of its own carries the backend's `default_auth_mode` here explicitly
+      (`ResolvedSpawn.withDefaultAuthMode`). -/
   authMode      : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones.
       When absent, allowed tools are derived from `mode` for backwards compatibility. -/

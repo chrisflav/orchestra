@@ -110,6 +110,8 @@ def enqueueReviewerImpl (project : Project.Project) (iid : Taxis.IssueId)
     find the bound issue's project and to claim it. -/
 def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
     IO (Except String String) := do
+  -- Sources the agent named are chosen between in the backend's mode: it has no field for one.
+  let resolved := resolved.withDefaultAuthMode appConfig
   try
     -- Refused when queued as well as when run, so the agent hears it in the same turn.
     if let some e := appConfig.execution.checkoutRefusal? resolved.checkout resolved.backend then
@@ -206,7 +208,9 @@ by task {e.taskId}"
       -- A node and accounts the policy's `nodes` and `auth_sources` list, when the agent named
       -- them; never this task's own.
       , nodeSelector := resolved.nodeSelector
-      , authSources := resolved.authSources }
+      , authSources := resolved.authSources
+      -- Chosen between in the backend's `default_auth_mode` (`withDefaultAuthMode`, above).
+      , authMode := resolved.authMode }
     -- A claim taken for an entry that then failed to be written is held by an id no entry has,
     -- and nothing downstream would ever release it: the daemon releases on behalf of the entry
     -- it is running, and there would be none.

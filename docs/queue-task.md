@@ -105,7 +105,9 @@ the same backend, model, repository and image, and the tools it already holds, a
   becomes the task's `node_selector`, `{"kubernetes.io/hostname": "<node>"}` ([several
   nodes](kubernetes.md#several-nodes)). **`auth_sources`** — the authentication-source labels a
   request's `auth_sources` (a list) may name: the accounts the queued task runs on, as a queue
-  entry's `auth_sources`. Both follow a narrower rule than the fields above: named means listed,
+  entry's `auth_sources`, tried in the backend's `default_auth_mode` — a request has no field for
+  a mode, so the entry is given the backend's (a task file that names `auth_sources` without
+  `auth_mode` gets `ordered`). Both follow a narrower rule than the fields above: named means listed,
   an empty list means nothing may be named — and omitted is **not** inherited. A task that names
   neither gets the configured node selector and the backend's default account, whatever the
   queueing task ran on. A node or label outside the list is refused with the list in the message.

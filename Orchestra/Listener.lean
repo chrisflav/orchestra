@@ -281,8 +281,8 @@ structure ActionConfig where
       decided when the daemon claims it, not here. -/
   authSources    : List String := []
   /-- How to choose among the candidates: `"ordered"` or `"distribute"`.
-      Absent leaves it to the backend's `default_auth_mode`, which is what a pooled
-      `default_auth_source` is walked with. -/
+      Absent: `authSources` are walked `ordered`; with none named, the backend's pool is
+      walked in its `default_auth_mode` (`Usage.resolutionFor`). -/
   authMode       : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones.
       When absent, allowed tools are derived from `mode` for backwards compatibility. -/

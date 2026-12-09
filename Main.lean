@@ -2342,7 +2342,7 @@ private def interactiveCmd : Cmd := `[Cli|
     budget      : String; "Maximum spend in USD (default: 4.0)"
     auth_source : String; "Authentication source label to use (overrides default_auth_source)"
     auth_sources : String; "Comma-separated candidate auth source labels, tried per --auth_mode"
-    auth_mode   : String; "How to pick among --auth_sources: ordered or distribute (default: the backend's default_auth_mode)"
+    auth_mode   : String; "How to pick among --auth_sources: ordered (default) or distribute"
     resume      : String; "Task or interactive-session id whose kept workspace to pick up (backends with per-task workspaces)"
 ]
 

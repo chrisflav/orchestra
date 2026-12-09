@@ -383,6 +383,9 @@ def ApiClient.entry (c : ApiClient) (r : QueueRequest) (resolved : ResolvedSpawn
   -- The node and the accounts the request named, both listed by the policy; absent, the
   -- configured node selector and the backend's default source.
   , nodeSelector := resolved.nodeSelector
-  , authSources := resolved.authSources }
+  , authSources := resolved.authSources
+  -- The backend's `default_auth_mode` for them, when the caller has filled it in
+  -- (`ResolvedSpawn.withDefaultAuthMode`): a request has no field for a mode.
+  , authMode := resolved.authMode }
 
 end Orchestra.ApiClient

@@ -900,9 +900,14 @@ structure IOTask (i o : ResultType) where
   authSources : List String := []
   /-- How to choose among the candidates. Ignored when fewer than two are in play.
 
-      `none` means the task did not say, and the backend's `default_auth_mode` decides — which is
-      the only way a pooled default gets walked in the mode it was configured with. Absent is
-      therefore not the same as `ordered`, and the two must stay distinguishable. -/
+      `none` means the task did not say. With no `authSources` of its own, the task takes the
+      backend's pool and the backend's `default_auth_mode` decides — the only way a pooled default
+      gets walked in the mode it was configured with, so absent is not the same as `ordered`, and
+      the two must stay distinguishable. With `authSources` of its own and no mode, the list is
+      walked `ordered`, in the order written (`Usage.resolutionFor`). The paths that can name
+      candidates but have no field for a mode — `queue_task` and API clients — write the
+      backend's `default_auth_mode` here explicitly instead
+      (`ResolvedSpawn.withDefaultAuthMode`). -/
   authMode : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones (health, refresh_token,
       get_pr_comments): `"create_pr"`, `"merge_pr"`, `"label_issue"`, `"comment"`,

@@ -1893,6 +1893,10 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     let appConfig ← loadAppConfig configPath
     if let some e := appConfig.execution.checkoutRefusal? resolved.checkout resolved.backend then
       return .badRequest e
+  -- Sources the request named are chosen between in the backend's `default_auth_mode`: a request
+  -- has no field for a mode (`ResolvedSpawn.withDefaultAuthMode`).
+  let resolved ← if resolved.authSources.isEmpty then pure resolved
+    else pure (resolved.withDefaultAuthMode (← loadAppConfig configPath))
   -- A read-only task works in the upstream itself and pushes nothing, as the auto-reviewer does;
   -- forking for it would create a repository per reviewed upstream for nothing. A writable one
   -- gets its fork by the rule every other dispatch path uses — outside the lock, since probing

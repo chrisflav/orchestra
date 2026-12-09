@@ -166,27 +166,6 @@ def aClientsPolicyMayRequireBoth : Test := do
         TestM.assert (mentions e "its queue_policy") e
         TestM.assert (mentions e "lana") e
 
-/-! ## The mode the accounts are chosen in -/
-
-@[test]
-def namedAccountsAreWalkedInTheBackendsDefaultMode : Test := do
-  let cfg (mode : AuthMode) : AppConfig :=
-    { appId := 1, privateKeyPath := ""
-      agentAuthConfigs := #[{
-        name := "claude", defaultAuthMode := mode
-        authSources := #["lana-max", "lana-pro"].map fun l =>
-          { label := l, kind := .oauthToken "t" } }] }
-  let (candidates, mode) :=
-    Usage.resolutionFor (cfg .distribute) "claude" ["lana-max", "lana-pro"] none none
-  TestM.assertEqual candidates ["lana-max", "lana-pro"]
-  TestM.assert (mode == .distribute) "named accounts without a mode: the backend's default_auth_mode"
-  TestM.assert ((Usage.resolutionFor (cfg .distribute) "claude" ["lana-max", "lana-pro"] none
-    (some .ordered)).2 == .ordered) "a mode the task names still wins"
-  TestM.assert ((Usage.resolutionFor (cfg .ordered) "claude" ["lana-max", "lana-pro"] none
-    none).2 == .ordered) "ordered where the backend says so"
-  TestM.assert ((Usage.resolutionFor (cfg .distribute) "codex" ["a", "b"] none none).2 == .ordered)
-    "and where the backend configures nothing"
-
 /-! ## The agent's `queue_task` -/
 
 @[test]
@@ -240,6 +219,55 @@ def aClientMayQueueOntoItsListedNodeAndAccounts : Test := do
       ApiClient.parseRequest with
   | .ok _ => TestM.fail "auth_sources as a bare string should be refused where it is read"
   | .error e => TestM.assert (mentions e "auth_sources") e
+
+/-! ## The mode the accounts are chosen in -/
+
+private def distributing : AppConfig :=
+  { appId := 1, privateKeyPath := ""
+    agentAuthConfigs := #[{
+      name := "claude", defaultAuthMode := .distribute
+      authSources := #["lana-max", "lana-pro"].map fun l =>
+        { label := l, kind := .oauthToken "t" } }] }
+
+@[test]
+def accountsAQueuedTaskNamesAreWalkedInTheBackendsMode : Test := do
+  -- `queue_task` and an API client have no field for a mode: the entry gets the backend's.
+  match policy.resolve {} { prompt := "ship it", authSources := ["lana-max", "lana-pro"] } with
+  | .error e => TestM.fail s!"listed accounts should be allowed: {e}"
+  | .ok r =>
+    let r := r.withDefaultAuthMode distributing
+    TestM.assert (r.authMode == some .distribute) "the backend's default_auth_mode"
+    let (candidates, mode) :=
+      Usage.resolutionFor distributing "claude" r.authSources none r.authMode
+    TestM.assertEqual candidates ["lana-max", "lana-pro"]
+    TestM.assert (mode == .distribute) "and that is how they are walked"
+  match policy.resolve {} { prompt := "ship it" } with
+  | .error e => TestM.fail s!"naming none should be allowed: {e}"
+  | .ok r =>
+    TestM.assert ((r.withDefaultAuthMode distributing).authMode.isNone)
+      "no accounts named: nothing written, the pool keeps its own mode"
+  -- The API client's entry carries it.
+  let some c := pmClient.toOption | TestM.fail "the client file should parse"
+  match (Json.parse "{\"prompt\": \"x\", \"auth_sources\": [\"lana-max\"]}") >>=
+      ApiClient.parseRequest with
+  | .error e => TestM.fail s!"the request should parse: {e}"
+  | .ok q =>
+    match c.resolve q with
+    | .error e => TestM.fail s!"a listed account should be allowed: {e}"
+    | .ok res =>
+      let e := c.entry q (res.withDefaultAuthMode distributing) none "e1" "2026-12-06T00:00:00Z"
+      TestM.assert (e.authMode == some .distribute) "the client's entry names the mode"
+
+@[test]
+def accountsATaskNamesItselfStayOrdered : Test := do
+  -- A task file, a listener, `orchestra run`: whoever wrote the list could have written the mode,
+  -- and the order is theirs.
+  let (candidates, mode) :=
+    Usage.resolutionFor distributing "claude" ["lana-pro", "lana-max"] none none
+  TestM.assertEqual candidates ["lana-pro", "lana-max"]
+  TestM.assert (mode == .ordered) "its own list, in its own order, despite distribute"
+  TestM.assert ((Usage.resolutionFor distributing "claude" ["lana-pro", "lana-max"] none
+    (some .distribute)).2 == .distribute) "unless it names a mode"
 
 /-! ## A whole owner -/
 

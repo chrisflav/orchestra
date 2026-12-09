@@ -199,10 +199,30 @@ structure ResolvedSpawn where
   nodeSelector : Option Lean.Json := none
   /-- The authentication sources it runs on, all listed by the policy; empty for the default. -/
   authSources : List String := []
+  /-- How `authSources` are chosen between: never asked for — a request has no field for it —
+      and filled in from the backend's `default_auth_mode` by `withDefaultAuthMode`, which needs
+      the configuration this pure check does not have. -/
+  authMode : Option AuthMode := none
   /-- Carried through so the enqueuing side can report the ceiling it enforced with the number
       in it, rather than saying "too many" and leaving the agent to guess. -/
   maxTasks  : Nat
 deriving Repr, Inhabited
+
+/-- `r` with the mode its `authSources` are chosen between: the backend's `default_auth_mode`
+    (`cfg`'s, for `r.backend`, `claude` when unnamed, as the daemon reads an entry's), when it
+    names sources; otherwise unchanged.
+
+    An entry with its own sources and no mode is walked `ordered` (`Usage.resolutionFor`), which
+    is right for a task file or a listener: whoever wrote the list could also have written the
+    mode, and the order is theirs. A `queue_task` call or an API client's request can name sources
+    but has no field for a mode, so its silence is not a choice of `ordered`; read so, it would
+    put every task it queues on the list's first account while the operator who set `distribute`
+    meant them spread. The mode is written onto the entry at queue time, as what was asked for. -/
+def ResolvedSpawn.withDefaultAuthMode (r : ResolvedSpawn) (cfg : AppConfig) : ResolvedSpawn :=
+  if r.authSources.isEmpty then r
+  else
+    let backend := r.backend.getD "claude"
+    { r with authMode := (cfg.agentAuthConfigs.find? (·.name == backend)).map (·.defaultAuthMode) }
 
 /-- One field's worth of the inherit-or-name rule, shared by `backend` and `model` so the two
     cannot drift: `none` takes `mine`, and anything named has to be on `allowed`. -/

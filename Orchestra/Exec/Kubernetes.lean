@@ -1239,12 +1239,13 @@ def podUnschedulable (out : String) : Option String :=
 /-- What an unschedulable pod's scheduler message (`podUnschedulable`) says stands in its way
     (`unschedulableCause`). -/
 inductive Unschedulable where
-  /-- A node the pod may run on lacks room for it: that passes as tasks finish there. -/
+  /-- A node the pod may run on lacks room for it, or is away for now (unreachable, not ready,
+      cordoned): that passes as tasks finish there, or as the node comes back. -/
   | noRoom
   /-- No node will take it as things are: none matches its node selector or affinity, or the one
       its volume lives on is not among those it may run on. -/
   | noMatch
-  /-- Something else, or a message not read: a taint, a cordoned node, a claim not yet bound. -/
+  /-- Something else, or a message not read: another taint, a claim not yet bound. -/
   | other
   deriving BEq, Repr
 
@@ -1252,6 +1253,20 @@ inductive Unschedulable where
     the pod. -/
 private def roomReason (group : String) : Bool :=
   group.startsWith "Insufficient " || group.startsWith "Too many pods"
+
+/-- A reason group of the scheduler's message, its count dropped, that says a node is away for
+    now: cordoned (`were unschedulable`), or tainted by the node controller because its kubelet
+    stopped reporting (`node.kubernetes.io/unreachable`) or is not ready
+    (`node.kubernetes.io/not-ready`). The node exists and still carries its labels; it is merely
+    not taking pods — a rebooting laptop, an agent restarting, a drain. Current schedulers write
+    `had untolerated taint {key: }`, older ones `had taint {key: }, that the pod didn't tolerate`
+    (whose tail `unschedulableCause` drops before splitting at `, `). Other taints are an
+    operator's statement about who may run there, and are not waited out. -/
+private def awayReason (group : String) : Bool :=
+  let taints := ["node(s) had untolerated taint {", "node(s) had taint {"]
+  let keys := ["node.kubernetes.io/unreachable:", "node.kubernetes.io/not-ready:"]
+  group.startsWith "node(s) were unschedulable"
+    || taints.any fun t => keys.any fun k => group.startsWith (t ++ k)
 
 /-- A reason group of the scheduler's message, its count dropped, that says a node can never take
     the pod as things are. Older schedulers say `didn't match node selector`, current ones
@@ -1271,22 +1286,31 @@ private def matchReason (group : String) : Bool :=
       pods`. The scheduler weighs a node's room only once the node has passed the pod's selector,
       affinity and the node's taints, so such a node is one the pod may run on and is merely full.
       The example above is this case: the one node that matches is busy. Waiting is the answer.
+    - `noRoom` too when any node is away for now (`awayReason`): cordoned, unreachable or not
+      ready. The node exists and matches, it is just away, and waiting for it is what the room
+      wait is for; a pinned task should not fail because its node rebooted. The scheduler checks
+      these before the pod's selector, so an away node might also be one the pod could never run
+      on; the wait is then spent for nothing, and once the node is back the message says
+      `didn't match` and the task fails as below. A Node that was deleted is not counted at all,
+      so a pin to it is `noMatch`.
     - `noMatch` when there is no such node and every node was turned down because it does not match
       the pod's node selector or affinity, or because the pod's volume lives on another node
       (`volume node affinity conflict`: a continuation pinned away from the node its workspace
       volume is on). Nothing finishing changes that — a misspelt node, a node that is gone, a pin
       that contradicts the volume — and waiting for room would put the task back to `pending` and
       pick it up again for ever. So it fails, with the scheduler's message.
-    - `other` for everything else: a taint, a cordoned node, a claim not yet bound, a message not
-      of this shape. That may pass and may not; the pod gets the startup timeout, as every
-      unschedulable pod did before there was waiting for room, and fails at its end.
+    - `other` for everything else: another taint, a claim not yet bound, a message not of this
+      shape. That may pass and may not; the pod gets the startup timeout, as every unschedulable
+      pod did before there was waiting for room, and fails at its end.
 
     Only the part before `preemption:` is read: the rest says what evicting other pods would do,
     which this daemon does not ask for. The groups are split at `, `, which can also split a
-    taint's `{key: value}` list; such a fragment is neither kind of reason, so it makes the whole
-    `other` — the safe side. -/
+    taint's `{key: value}` list; such a fragment is no kind of reason, so it makes the whole
+    `other` — the safe side. The older taint wording's `, that the pod didn't tolerate` is dropped
+    first, so that it is not such a fragment. -/
 def unschedulableCause (why : String) : Unschedulable :=
   let placement := (why.splitOn "preemption:").headD why
+  let placement := placement.replace "}, that the pod didn't tolerate" "}"
   match placement.splitOn "nodes are available:" with
   | [_, groups] =>
     let reasons := (groups.splitOn ", ").map fun g =>
@@ -1295,7 +1319,7 @@ def unschedulableCause (why : String) : Unschedulable :=
       let g := if g.endsWith "." then (g.dropEnd 1).toString else g
       (g.dropWhile Char.isDigit).trimAscii.toString
     let reasons := reasons.filter (!·.isEmpty)
-    if reasons.any roomReason then .noRoom
+    if reasons.any (fun r => roomReason r || awayReason r) then .noRoom
     else if !reasons.isEmpty && reasons.all matchReason then .noMatch
     else .other
   | _ => .other
@@ -1309,8 +1333,8 @@ def waitTimedOut (err : String) : Bool :=
 inductive PodStart where
   /-- Ready: its container is running. -/
   | ready
-  /-- Never placed: no node the pod may run on had room for it, for as long as the task may wait
-      for room. With the scheduler's message. -/
+  /-- Never placed: no node the pod may run on had room for it (or was back), for as long as the
+      task may wait for room. With the scheduler's message. -/
   | noNode (why : String)
   /-- Never placed, and never will be as things are: no node matches its selector or affinity, or
       its volume's node is not one it may run on (`Unschedulable.noMatch`). With the scheduler's
@@ -1330,9 +1354,19 @@ structure StartClock where
       startup's: a pod that waited nine minutes for one still gets its full startup timeout once
       it has one, to pull its image and start. -/
   since : Nat
+  /-- When the pod was made: what the overall cap counts from (`podStartPoll`). -/
+  created : Nat
   /-- When the pod was first seen waiting for room, in the unbroken stretch it has been so. -/
   roomSince : Option Nat := none
   deriving BEq, Repr
+
+/-- The longest a pod's start may take altogether, in ms (`podStartPoll`): one room wait and two
+    startup timeouts. That is the longest an orderly course needs — not placed for a reason the
+    startup timeout covers (a claim being bound) for up to one startup's worth, then a full room
+    wait, then a startup's worth to pull and start — and it is what keeps a pod whose reasons
+    alternate from holding its slot for ever: each change of reason restarts a clock, and without
+    a cap a pod that is full, then tainted, then full again would never reach either timeout. -/
+def startCapMs (startupMs roomWaitMs : Nat) : Nat := roomWaitMs + 2 * startupMs
 
 /-- What to do after a look at a starting pod (`podStartPoll`). -/
 inductive StartPoll where
@@ -1353,20 +1387,26 @@ inductive StartPoll where
     Two clocks, one at a time: while the pod waits for room (`Unschedulable.noRoom`) only
     `roomWaitMs` counts, from when it was first seen so; otherwise `startupMs` counts, from the
     pod's creation or from when it stopped waiting for room (`StartClock.since`). A pod that can
-    never be placed as things are (`Unschedulable.noMatch`) ends at once. -/
+    never be placed as things are (`Unschedulable.noMatch`) ends at once.
+
+    And a cap over both (`startCapMs`), from the pod's creation: past it, the pod ends the way
+    the phase it is in ends on its own timeout — `noNode` while it waits for room, `failed`
+    otherwise. -/
 def podStartPoll (startupMs roomWaitMs : Nat) (clock : StartClock) (now : Nat)
     (scheduling waitErr : String) : StartClock × StartPoll :=
+  let capped := now - clock.created ≥ startCapMs startupMs roomWaitMs
   -- Not waiting for room (any more): the startup clock runs, restarted if room was just found.
   let starting : StartClock × StartPoll :=
-    let c := if clock.roomSince.isSome then { since := now } else clock
-    (c, if now - c.since ≥ startupMs then .done (.failed waitErr) else .wait)
+    let c := if clock.roomSince.isSome then { clock with since := now, roomSince := none }
+      else clock
+    (c, if capped || now - c.since ≥ startupMs then .done (.failed waitErr) else .wait)
   match podUnschedulable scheduling with
   | some why =>
     match unschedulableCause why with
     | .noRoom =>
       let since := clock.roomSince.getD now
       let c := { clock with roomSince := some since }
-      if now - since ≥ roomWaitMs then (c, .done (.noNode why))
+      if capped || now - since ≥ roomWaitMs then (c, .done (.noNode why))
       else (c, .waitForRoom why clock.roomSince.isNone)
     | .noMatch => (clock, .done (.unplaceable why))
     | .other => starting
@@ -2127,18 +2167,21 @@ private def removePodOf (cfg : Config) (podName : String)
     a pod that found a node after nine minutes needs that as much as one that found it at once.
 
     Only `Unschedulable` counts as unplaced (`podUnschedulable`), and of that only a node without
-    room is waited on as such (`unschedulableCause`). A pod no node will ever take as things are —
-    a selector no node matches, a volume on a node it may not run on — fails at once with the
-    scheduler's message, rather than going back to `pending` for ever. Anything else — an image
-    that cannot be pulled, a container that will not start, a taint — waits out the startup
-    timeout and fails, as before. `podStartPoll` has the rule.
+    room, or one away for now (unreachable, not ready, cordoned), is waited on as such
+    (`unschedulableCause`). A pod no node will ever take as things are — a selector no node
+    matches, a volume on a node it may not run on — fails at once with the scheduler's message,
+    rather than going back to `pending` for ever. Anything else — an image that cannot be pulled,
+    a container that will not start, another taint — waits out the startup timeout and fails, as
+    before. Altogether a start takes at most `startCapMs`, however its reasons alternate.
+    `podStartPoll` has the rule.
 
     `keepClaim` is called while it waits for a node, to keep the task's workspace claim marked as
     its own, as the quota loop does. -/
 private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
     (keepClaim : IO Unit) : IO PodStart := do
   let startupMs := cfg.startupTimeoutSeconds * 1000
-  let mut clock : StartClock := { since := ← IO.monoMsNow }
+  let createdMs ← IO.monoMsNow
+  let mut clock : StartClock := { since := createdMs, created := createdMs }
   repeat
     -- Waiting for room, the room wait's step; otherwise no further than the startup deadline.
     let left := (startupMs - ((← IO.monoMsNow) - clock.since)) / 1000
