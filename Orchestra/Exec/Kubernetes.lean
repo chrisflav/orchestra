@@ -1236,6 +1236,70 @@ def podUnschedulable (out : String) : Option String :=
     else none
   | _ => none
 
+/-- What an unschedulable pod's scheduler message (`podUnschedulable`) says stands in its way
+    (`unschedulableCause`). -/
+inductive Unschedulable where
+  /-- A node the pod may run on lacks room for it: that passes as tasks finish there. -/
+  | noRoom
+  /-- No node will take it as things are: none matches its node selector or affinity, or the one
+      its volume lives on is not among those it may run on. -/
+  | noMatch
+  /-- Something else, or a message not read: a taint, a cordoned node, a claim not yet bound. -/
+  | other
+  deriving BEq, Repr
+
+/-- A reason group of the scheduler's message, its count dropped, that says a node lacks room for
+    the pod. -/
+private def roomReason (group : String) : Bool :=
+  group.startsWith "Insufficient " || group.startsWith "Too many pods"
+
+/-- A reason group of the scheduler's message, its count dropped, that says a node can never take
+    the pod as things are. Older schedulers say `didn't match node selector`, current ones
+    `didn't match Pod's node affinity/selector`. -/
+private def matchReason (group : String) : Bool :=
+  group.startsWith "node(s) didn't match node selector"
+    || group.startsWith "node(s) didn't match Pod's node affinity"
+    || group.startsWith "node(s) had volume node affinity conflict"
+
+/-- What stands in the way of a pod the scheduler found no node for, read from its message (`why`,
+    as `podUnschedulable` returns it). The message counts the nodes by the reason each was turned
+    down for: `0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node
+    affinity/selector. preemption: …`.
+
+    The rule, conservative in both directions:
+    - `noRoom` when any node was turned down for room: `Insufficient <resource>` or `Too many
+      pods`. The scheduler weighs a node's room only once the node has passed the pod's selector,
+      affinity and the node's taints, so such a node is one the pod may run on and is merely full.
+      The example above is this case: the one node that matches is busy. Waiting is the answer.
+    - `noMatch` when there is no such node and every node was turned down because it does not match
+      the pod's node selector or affinity, or because the pod's volume lives on another node
+      (`volume node affinity conflict`: a continuation pinned away from the node its workspace
+      volume is on). Nothing finishing changes that — a misspelt node, a node that is gone, a pin
+      that contradicts the volume — and waiting for room would put the task back to `pending` and
+      pick it up again for ever. So it fails, with the scheduler's message.
+    - `other` for everything else: a taint, a cordoned node, a claim not yet bound, a message not
+      of this shape. That may pass and may not; the pod gets the startup timeout, as every
+      unschedulable pod did before there was waiting for room, and fails at its end.
+
+    Only the part before `preemption:` is read: the rest says what evicting other pods would do,
+    which this daemon does not ask for. The groups are split at `, `, which can also split a
+    taint's `{key: value}` list; such a fragment is neither kind of reason, so it makes the whole
+    `other` — the safe side. -/
+def unschedulableCause (why : String) : Unschedulable :=
+  let placement := (why.splitOn "preemption:").headD why
+  match placement.splitOn "nodes are available:" with
+  | [_, groups] =>
+    let reasons := (groups.splitOn ", ").map fun g =>
+      -- `1 Insufficient cpu`, the last one with a full stop: the count and the stop go.
+      let g := g.trimAscii.toString
+      let g := if g.endsWith "." then (g.dropEnd 1).toString else g
+      (g.dropWhile Char.isDigit).trimAscii.toString
+    let reasons := reasons.filter (!·.isEmpty)
+    if reasons.any roomReason then .noRoom
+    else if !reasons.isEmpty && reasons.all matchReason then .noMatch
+    else .other
+  | _ => .other
+
 /-- Whether `kubectl wait` gave up because its own `--timeout` ran out, rather than because the pod
     is gone or the API server did not answer. -/
 def waitTimedOut (err : String) : Bool :=
@@ -1248,11 +1312,65 @@ inductive PodStart where
   /-- Never placed: no node the pod may run on had room for it, for as long as the task may wait
       for room. With the scheduler's message. -/
   | noNode (why : String)
+  /-- Never placed, and never will be as things are: no node matches its selector or affinity, or
+      its volume's node is not one it may run on (`Unschedulable.noMatch`). With the scheduler's
+      message. -/
+  | unplaceable (why : String)
   /-- Cancelled, or the daemon is stopping, while it waited for a node. -/
   | gaveUp
   /-- Anything else: it did not become ready in time, or could not be asked about. With
       `kubectl wait`'s error. -/
   | failed (waitErr : String)
+  deriving BEq, Repr
+
+/-- Where a pod's start stands between two looks at it (`podStartPoll`). -/
+structure StartClock where
+  /-- When the startup timeout began to count: when the pod was made, or when it last stopped
+      waiting for room. Time spent waiting for a node with room is the room wait's, not the
+      startup's: a pod that waited nine minutes for one still gets its full startup timeout once
+      it has one, to pull its image and start. -/
+  since : Nat
+  /-- When the pod was first seen waiting for room, in the unbroken stretch it has been so. -/
+  roomSince : Option Nat := none
+  deriving BEq, Repr
+
+/-- What to do after a look at a starting pod (`podStartPoll`). -/
+inductive StartPoll where
+  /-- Look again: it is starting, or not placed for a reason the startup timeout covers. -/
+  | wait
+  /-- Look again: it waits for a node with room, since `first` was false. With the scheduler's
+      message. -/
+  | waitForRoom (why : String) (first : Bool)
+  /-- Stop: this is how it ended. -/
+  | done (how : PodStart)
+  deriving BEq, Repr
+
+/-- One look at a pod that is not ready yet, at monotonic time `now` (ms): its `PodScheduled`
+    condition (`scheduling`, as `schedulingJsonPath` prints it) and the error of the `kubectl wait`
+    that just ran out (`waitErr`). Kept apart from `awaitPodReady` so that how the two clocks run
+    can be checked without a cluster.
+
+    Two clocks, one at a time: while the pod waits for room (`Unschedulable.noRoom`) only
+    `roomWaitMs` counts, from when it was first seen so; otherwise `startupMs` counts, from the
+    pod's creation or from when it stopped waiting for room (`StartClock.since`). A pod that can
+    never be placed as things are (`Unschedulable.noMatch`) ends at once. -/
+def podStartPoll (startupMs roomWaitMs : Nat) (clock : StartClock) (now : Nat)
+    (scheduling waitErr : String) : StartClock × StartPoll :=
+  -- Not waiting for room (any more): the startup clock runs, restarted if room was just found.
+  let starting : StartClock × StartPoll :=
+    let c := if clock.roomSince.isSome then { since := now } else clock
+    (c, if now - c.since ≥ startupMs then .done (.failed waitErr) else .wait)
+  match podUnschedulable scheduling with
+  | some why =>
+    match unschedulableCause why with
+    | .noRoom =>
+      let since := clock.roomSince.getD now
+      let c := { clock with roomSince := some since }
+      if now - since ≥ roomWaitMs then (c, .done (.noNode why))
+      else (c, .waitForRoom why clock.roomSince.isNone)
+    | .noMatch => (clock, .done (.unplaceable why))
+    | .other => starting
+  | none => starting
 
 /-- What the cluster says about a pod's existence, as the three answers that call for three
     different things.
@@ -2000,45 +2118,53 @@ private def removePodOf (cfg : Config) (podName : String)
     A pod the namespace's quota admitted can still find no node with room: most often one pinned to
     a node (`nodeSelectorFor`) that is busy while the others are not. That is the full quota's case
     again — not the task's fault, and gone once tasks finish — so it is answered the same way: the
-    pod is waited on for up to `SessionSpec.roomWaitSeconds` from when it was first seen
-    unschedulable, and then the task is `noNode`, which `openSession` turns into `noRoom` and the
-    daemon into a `pending` entry. Cancellation and a stop end that wait as they end the quota's.
-    An unschedulable pod at the startup deadline is `noNode` too: it never had the chance to start.
+    pod is waited on for up to `SessionSpec.roomWaitSeconds` from when it was first seen without
+    room, and then the task is `noNode`, which `openSession` turns into `noRoom` and the daemon
+    into a `pending` entry. Cancellation and a stop end that wait as they end the quota's.
 
-    Only `Unschedulable` counts (`podUnschedulable`). An image that cannot be pulled, or a
-    container that will not start, waits out the startup timeout and fails, as before.
+    The startup timeout does not run while the pod waits for room, and starts afresh when it stops
+    waiting (`StartClock.since`): it is the time a placed pod gets to pull its image and start, and
+    a pod that found a node after nine minutes needs that as much as one that found it at once.
+
+    Only `Unschedulable` counts as unplaced (`podUnschedulable`), and of that only a node without
+    room is waited on as such (`unschedulableCause`). A pod no node will ever take as things are —
+    a selector no node matches, a volume on a node it may not run on — fails at once with the
+    scheduler's message, rather than going back to `pending` for ever. Anything else — an image
+    that cannot be pulled, a container that will not start, a taint — waits out the startup
+    timeout and fails, as before. `podStartPoll` has the rule.
 
     `keepClaim` is called while it waits for a node, to keep the task's workspace claim marked as
     its own, as the quota loop does. -/
 private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
     (keepClaim : IO Unit) : IO PodStart := do
-  let startMs ← IO.monoMsNow
   let startupMs := cfg.startupTimeoutSeconds * 1000
-  -- When the pod was first seen unschedulable, in this unbroken stretch of it.
-  let mut unschedulableSince : Option Nat := none
+  let mut clock : StartClock := { since := ← IO.monoMsNow }
   repeat
-    let left := (startupMs - ((← IO.monoMsNow) - startMs)) / 1000
+    -- Waiting for room, the room wait's step; otherwise no further than the startup deadline.
+    let left := (startupMs - ((← IO.monoMsNow) - clock.since)) / 1000
+    let step := if clock.roomSince.isSome then quotaPollSeconds
+      else max 1 (min quotaPollSeconds left)
     let (code, _, err) ← kube cfg #["wait", "--for=condition=Ready", s!"pod/{podName}",
-      s!"--timeout={max 1 (min quotaPollSeconds left)}s"]
+      s!"--timeout={step}s"]
     if code == 0 then return .ready
     -- Not found, or no answer: nothing waiting longer would change.
     unless waitTimedOut err do return .failed err
     let (_, scheduling, _) ← kube cfg #["get", "pod", podName, "-o", schedulingJsonPath]
-    let now ← IO.monoMsNow
-    let pastStartup := now - startMs ≥ startupMs
-    match podUnschedulable scheduling with
-    | some why =>
-      if unschedulableSince.isNone then
+    let (next, poll) := podStartPoll startupMs (spec.roomWaitSeconds * 1000) clock
+      (← IO.monoMsNow) scheduling err
+    clock := next
+    match poll with
+    | .wait => pure ()
+    | .waitForRoom why first =>
+      if first then
         IO.println s!"  [k8s] pod {podName} fits on no node it may run on; waiting for one \
 (up to {spec.roomWaitSeconds}s): {why}"
-      let since := unschedulableSince.getD now
-      unschedulableSince := some since
       if (← spec.cancelled) || (← Exec.stopRequested) then return .gaveUp
-      if pastStartup || now - since ≥ spec.roomWaitSeconds * 1000 then return .noNode why
       keepClaim
-    | none =>
-      unschedulableSince := none
-      if pastStartup then return .failed err
+    | .done how@(.noNode _) =>
+      if (← spec.cancelled) || (← Exec.stopRequested) then return .gaveUp
+      return how
+    | .done how => return how
   return .failed "the wait for the pod ended without an answer"
 
 /-- The session over a pod that exists and is set up: the run helper staged, the checkout in.
@@ -2381,6 +2507,11 @@ execution.options.node_selector"
   | .noNode why =>
     failPod
     throw (Exec.noRoom s!"no node has room for pod {podName}: {why}")
+  | .unplaceable why =>
+    -- Not `noRoom`: put back, it would come back to the same answer for ever.
+    failPod
+    throw (IO.userError s!"kubernetes: pod {podName} can run on no node as things are \
+(a node selector no node matches, or a workspace volume on a node the pod may not run on): {why}")
   | .gaveUp =>
     failPod
     if ← spec.cancelled then

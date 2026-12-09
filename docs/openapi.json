@@ -879,8 +879,8 @@
                   "kleis_narrow": { "type": "array", "items": { "type": "string" }, "description": "Narrowings added to the client's own on the task's kleis token." },
                   "checkout": { "$ref": "#/components/schemas/Checkout" },
                   "execution_image": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The image the task runs in on the `kubernetes` backend: one the policy's `images` lists. Omitted, the client file's own `execution_image`, or none. A task's image beats the repository's own and the operator's per-repository pin, unless that pin is absolute, and is held to the backend's `allowed_task_images`." },
-                  "node": { "type": "string", "minLength": 1, "description": "The cluster node the task's pod is pinned to, by name: one the policy's `nodes` lists. Becomes the entry's `nodeSelector`, `{\"kubernetes.io/hostname\": <node>}`. Omitted, the configured `execution.options.node_selector`; never the client's own." },
-                  "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels the task runs on, tried in the backend's auth mode: every one listed by the policy's `auth_sources`. Omitted, the backend's default source." }
+                  "node": { "type": "string", "minLength": 1, "description": "The cluster node the task's pod is pinned to, by name: one the policy's `nodes` lists. Becomes the entry's `nodeSelector`, `{\"kubernetes.io/hostname\": <node>}`. Omitted, the configured `execution.options.node_selector`; never the client's own. Required when the policy sets `require_node`." },
+                  "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels the task runs on, chosen between in the backend's `default_auth_mode`: every one listed by the policy's `auth_sources`. Omitted, the backend's default source; refused when the policy sets `require_auth_sources`." }
                 }
               }
             }
@@ -2225,7 +2225,9 @@
           "read_only": { "type": "boolean", "description": "Whether the queued task's workspace is mounted read-only. Absent inherits the queueing task's own answer, so an empty policy cannot hand a read-only task a read-write child." },
           "images": { "type": "array", "items": { "type": "string" }, "description": "Images (`execution_image`) a queued task may run in. Empty: only the queueing task's own. An exact list, since a task's image beats the operator's per-repository pin." },
           "nodes": { "type": "array", "items": { "type": "string" }, "description": "Cluster nodes a queued task may be pinned to by name (the request's `node`). Empty: none may be named. Never inherited: a task that names none runs wherever the configuration puts it." },
-          "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels a queued task may run on (the request's `auth_sources`); every label named must be listed. Empty: none may be named. Never inherited: a task that names none gets the backend's default source." }
+          "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels a queued task may run on (the request's `auth_sources`); every label named must be listed. Empty: none may be named. Never inherited: a task that names none gets the backend's default source." },
+          "require_node": { "type": "boolean", "default": false, "description": "Whether a request must name a `node`: one that names none is refused, with `nodes` in the message. Without it `nodes` only bounds what may be named. Refused when `nodes` is empty, which would refuse every request." },
+          "require_auth_sources": { "type": "boolean", "default": false, "description": "Whether a request must name `auth_sources`: one that names none is refused, with `auth_sources` in the message, rather than run on the backend's default source. Refused when `auth_sources` is empty, which would refuse every request." }
         }
       },
       "Role": {

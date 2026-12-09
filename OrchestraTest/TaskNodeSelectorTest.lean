@@ -15,7 +15,9 @@ restart resume and a continuation built from a task record; and the kubernetes b
 the pod manifest whole.
 
 And a pod the scheduler finds no node for goes back to the queue, as one the quota has no room for
-does: `podUnschedulable` is what tells that state from every other a pod may fail to start in.
+does: `podUnschedulable` is what tells that state from every other a pod may fail to start in,
+`unschedulableCause` tells a full node from one that will never match, and `podStartPoll` keeps
+the room wait and the startup timeout on separate clocks.
 -/
 
 namespace OrchestraTest.TaskNodeSelector
@@ -196,5 +198,78 @@ affinity/selector."
     "error: timed out waiting for the condition on pods/orchestra-abc123") "a wait that ran out"
   TestM.assert (!Exec.Kubernetes.waitTimedOut
     "Error from server (NotFound): pods \"orchestra-abc123\" not found") "a pod that is gone"
+
+open Orchestra.Exec.Kubernetes in
+@[test]
+def onlyANodeWithoutRoomIsWaitedFor : Test := do
+  let cases : List (String × Unschedulable) :=
+    [ ("0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node \
+affinity/selector. preemption: 0/2 nodes are available: 1 No preemption victims found for \
+incoming pod, 1 Preemption is not helpful for scheduling.", .noRoom)
+    , ("0/1 nodes are available: 1 Insufficient memory.", .noRoom)
+    , ("0/2 nodes are available: 2 Too many pods.", .noRoom)
+    , ("0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient memory, 1 node(s) had volume \
+node affinity conflict.", .noRoom)
+    , ("0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector. \
+preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.", .noMatch)
+    , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
+had volume node affinity conflict.", .noMatch)
+    , ("0/3 nodes are available: 3 node(s) didn't match node selector.", .noMatch)
+    , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
+had untolerated taint {node.kubernetes.io/unreachable: }.", .other)
+    , ("0/1 nodes are available: 1 node(s) were unschedulable.", .other)
+    , ("0/0 nodes are available.", .other)
+    , ("pod has unbound immediate PersistentVolumeClaims", .other)
+    , ("", .other) ]
+  for (why, cause) in cases do
+    TestM.assert (unschedulableCause why == cause) s!"{why}: {repr (unschedulableCause why)}"
+
+open Orchestra.Exec.Kubernetes in
+/-- Run `podStartPoll` over a pod's looks at it, each a time (s) and its `PodScheduled` condition,
+    with a 600 s startup timeout and a 600 s room wait; the last answer. -/
+private def pollAll (looks : List (Nat × String)) : StartPoll := Id.run do
+  let mut clock : StartClock := { since := 0 }
+  let mut last : StartPoll := .wait
+  for (t, scheduling) in looks do
+    let (c, p) := podStartPoll 600000 600000 clock (t * 1000) scheduling "timed out waiting"
+    clock := c
+    last := p
+  return last
+
+open Orchestra.Exec.Kubernetes in
+@[test]
+def theStartupTimeoutCountsFromWhenThePodHasANode : Test := do
+  let full := "False\tUnschedulable\t0/2 nodes are available: 1 Insufficient cpu, 1 node(s) \
+didn't match Pod's node affinity/selector."
+  let placed := "True\t\t"
+  -- Unschedulable for 580 s, then placed and starting for 30 s: still within its startup time.
+  let waited := (List.range 39).map (fun i => (i * 15, full)) ++ [(585, placed), (615, placed)]
+  TestM.assert (pollAll waited == .wait) s!"the pod still starts: {repr (pollAll waited)}"
+  -- And given the whole startup timeout from there, no more.
+  TestM.assert (pollAll (waited ++ [(1180, placed)]) == .wait) "595 s after it got its node"
+  TestM.assert (pollAll (waited ++ [(1185, placed)]) == .done (.failed "timed out waiting"))
+    "600 s after it got its node"
+  -- A pod placed at once has the startup timeout from its creation, as before.
+  TestM.assert (pollAll [(15, placed), (600, placed)] == .done (.failed "timed out waiting"))
+    "placed from the start"
+  -- The room wait is its own clock: it ends the wait however long the pod has existed.
+  TestM.assert (pollAll [(15, placed), (30, full), (630, full)] == .done (.noNode
+    "0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node \
+affinity/selector.")) "ten minutes without room"
+  TestM.assert (pollAll [(15, full), (30, full)] == .waitForRoom "0/2 nodes are available: 1 \
+Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector." false)
+    "waiting for room, said once"
+
+open Orchestra.Exec.Kubernetes in
+@[test]
+def aPodNoNodeMatchesFailsAtOnce : Test := do
+  let nowhere := "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."
+  TestM.assert (pollAll [(15, s!"False\tUnschedulable\t{nowhere}")] == .done (.unplaceable nowhere))
+    "a selector no node matches is not waited on"
+  -- Unschedulable for a reason that may pass: the startup timeout, not the room wait, decides.
+  let tainted := "False\tUnschedulable\t0/1 nodes are available: 1 node(s) were unschedulable."
+  TestM.assert (pollAll [(15, tainted)] == .wait) "a cordoned node is given time"
+  TestM.assert (pollAll [(15, tainted), (600, tainted)] == .done (.failed "timed out waiting"))
+    "and fails at the startup timeout"
 
 end OrchestraTest.TaskNodeSelector

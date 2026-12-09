@@ -457,7 +457,8 @@ forever. Keep every task's `resources` within the quota.
   `LimitRange` fills them in. A pod the quota admits but no node can hold right now stays
   `Pending` (unschedulable); it is waited on like a full quota and then put back to `pending`
   ([several nodes](#several-nodes)). One no node could ever hold is put back forever, as for the
-  quota's hard limit.
+  quota's hard limit: the scheduler reports it as `Insufficient …` too, which is all the daemon can
+  go by.
 - **Continuations keep it**, as they keep the image: `orchestra queue retry`, a restart resume, and
   the three continuations built from a task record (`orchestra resume <series>`, `orchestra queue
   add --resume`, `orchestra issue continue`), which read it from the entry that ran the task.
@@ -513,7 +514,9 @@ whole for its pod — the two are not merged, so a pin can also drop a label the
 or on the command line, for every task of the file: `orchestra queue add --node attic tasks.json`,
 which is shorthand for `--node-selector '{"kubernetes.io/hostname": "attic"}'`. The command line's
 replaces the task file's; giving both flags is refused. `orchestra queue add --resume` takes them
-too, and otherwise keeps the series' own.
+too, and otherwise keeps the series' own. A workflow file refuses them: its steps are queued by
+the daemon from the workflow, which has nowhere to put a node, and a flag dropped there would leave
+a workflow the caller thinks is pinned running anywhere.
 
 - **It must be an object of strings.** `orchestra queue add` refuses anything else; whether the
   labels name a node that exists is the cluster's to know (below).
@@ -538,10 +541,26 @@ condition `PodScheduled=False`, reason `Unschedulable`. The daemon treats that a
 quota: it logs `pod … fits on no node it may run on; waiting for one`, waits up to ten minutes (the
 same `SessionSpec.roomWaitSeconds`; none at all for a chat), then deletes the pod, lets go of the
 workspace claim, and puts the entry back to `pending`, to be tried again when the queue next reaches
-it. A cancel or a stop ends the wait. Only `Unschedulable` counts: a pod that was placed and then
-cannot pull its image or start its container still fails the task after `startup_timeout_seconds`.
-A selector no node will ever match — a misspelt hostname, a node that left the cluster — is put
-back forever too, so check the log line above when a pinned entry keeps coming back.
+it. A cancel or a stop ends the wait. `startup_timeout_seconds` does not run while the pod waits
+for room, and starts afresh once it has a node: a pod that waited nine minutes still gets the full
+startup timeout to pull its image and start.
+
+Only a node without room is waited on. The daemon reads the scheduler's message, which counts the
+nodes by why each turned the pod down (`0/2 nodes are available: 1 Insufficient cpu, 1 node(s)
+didn't match Pod's node affinity/selector.`), and decides:
+
+- **Some node lacks room** (`Insufficient cpu`, `Insufficient memory`, any other `Insufficient …`,
+  `Too many pods`): the pod waits, as above. The scheduler weighs a node's room only once the node
+  matches the pod's selector and taints, so such a node is one the pod may run on, merely full —
+  the example is this case.
+- **Every node fails to match** the pod's node selector or affinity, or has a `volume node affinity
+  conflict` (a continuation pinned away from the node its workspace volume lives on): nothing
+  finishing will change that, so the task fails at once with the scheduler's message — a misspelt
+  hostname, a node that left the cluster, a pin that contradicts the volume. Before, such an entry
+  went back to `pending` for ever.
+- **Anything else** — a taint, a cordoned or not-ready node, a claim not yet bound, a message the
+  daemon cannot read: it may pass and may not, so the pod gets `startup_timeout_seconds` to be
+  placed and start, and the task fails at its end, as a pod that cannot pull its image does.
 
 The daemon logs a task's own selector when it creates the pod, and the dashboard's queue API shows
 it on the entry (`nodeSelector`).
@@ -1029,8 +1048,8 @@ the log) to be claimed again. Interactive sessions do not wait: a full cluster i
 Size `queue.parallel` so that the daemon's own tasks fit; what fills a quota beyond that is pods
 nobody is running any more — orphans, above — and they are the thing to clear. A pod that could
 never fit (its own request above the quota's limit) is put back again and again; the log says so.
-A pod the quota admits but no node has room for is waited on and put back the same way
-([several nodes](#several-nodes)).
+A pod the quota admits but no node has room for is waited on and put back the same way; one no
+node matches fails ([several nodes](#several-nodes)).
 
 **Long silences.** Some load balancers and API-server configurations drop `kubectl exec` streams
 that go idle. For a queued task that costs nothing: the agent and the scripts run detached in the
@@ -1074,7 +1093,7 @@ the cluster was actually asked for.
 | `mcp_bind` | `0.0.0.0` | address the daemon's MCP server binds |
 | `mcp_ports` | *(any free port)* | `[from, to]` the MCP server may listen on, for a daemon something has to route to |
 | `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod |
-| `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready |
+| `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `instance` | `default` | value of the `orchestra.dev/instance` label on every pod, for selecting one daemon's pods by hand; informational — the startup cleanup decides by the daemon's own database, not by this. 1–63 of letters, digits, `.`, `_`, `-` |

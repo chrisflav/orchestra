@@ -442,10 +442,11 @@ def queueTaskToolDef : Json :=
         , ("node", strProp
             ("The cluster node to run it on, by name — for work that must run on one " ++
              "particular machine. Default: wherever orchestra's configuration puts it; not " ++
-             "this task's node."))
+             "this task's node. Required if the spawn policy says so."))
         , ("auth_sources", strArrayProp
-            ("The accounts to run it on, by auth source label, tried in order of the " ++
-             "backend's auth mode. Default: the backend's default account; not this task's.")) ]
+            ("The accounts to run it on, by auth source label, chosen between in the " ++
+             "backend's default_auth_mode. Default: the backend's default account; not this " ++
+             "task's. Required if the spawn policy says so.")) ]
         ["prompt"]) ]
 
 /-- Tool definition for `project_info`, exposed separately because it is

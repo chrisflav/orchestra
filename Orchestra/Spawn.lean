@@ -56,6 +56,12 @@ means what it means for a task file that names neither: the configured node sele
 backend's default account. A pin and an account belong to one piece of work, and a task that
 queues another one somewhere else should not drag its own along unasked.
 
+Omitted is allowed unless the policy sets `require_node` (resp. `require_auth_sources`); then a
+request that names no node (no auth source) is refused, with the listed values in the refusal.
+Allowing alone cannot confine a client: one that names nothing runs wherever the configuration puts
+it, on the default account. Requiring is how an operator lets a client queue only onto one node, on
+that node's own accounts.
+
 ## Two bounds worth stating, because they are not symmetric
 
 `max_budget` is both a ceiling and the default a queued task gets when the agent names none.
@@ -213,6 +219,10 @@ private def chooseFrom (field : String) (allowed : List String) (mine : Option S
       .error s!"{field} '{a}' is not one this task may queue onto; the spawn policy allows \
 {String.intercalate ", " allowed}"
 
+/-- What a refusal says a policy list allows: the values, or that there are none. -/
+private def listedOrNone (allowed : List String) : String :=
+  if allowed.isEmpty then "none (the list is empty)" else String.intercalate ", " allowed
+
 /-- Check `r` against `p` and fill in everything the agent left out. Pure: the queue, taxis and
     GitHub are all the caller's business, and this is the part worth testing without them. -/
 def SpawnPolicy.resolve (p : SpawnPolicy) (ctx : SpawnContext) (r : SpawnRequest) :
@@ -241,7 +251,11 @@ allows {String.intercalate ", " (p.repos.map (·.toString))}"
     .error "'checkout' names a commit of the queued task's repository, and it has none"
   -- Named means listed, and nothing named means none — not this task's (see the module docs).
   let nodeSelector ← match r.node with
-    | none => .ok none
+    | none =>
+      if p.requireNode then
+        .error s!"this task must pin a task it queues to a node; its spawn policy sets \
+'require_node' and allows {listedOrNone p.nodes}"
+      else .ok none
     | some n =>
       if p.nodes.contains n then .ok (some (hostnameSelector n))
       else if p.nodes.isEmpty then
@@ -258,6 +272,9 @@ the default; no auth_sources are listed in its spawn policy"
     else
       .error s!"auth source(s) {String.intercalate ", " unlisted} are not ones this task may \
 queue onto; the spawn policy allows {String.intercalate ", " p.authSources}"
+  if p.requireAuthSources && r.authSources.isEmpty then
+    .error s!"this task must name the auth sources of a task it queues; its spawn policy sets \
+'require_auth_sources' and allows {listedOrNone p.authSources}"
   let tools ← match r.tools with
     | none => .ok ctx.tools
     | some want =>

@@ -55,6 +55,8 @@ statement about planners, not about the listener that happens to dispatch them.
     "images": ["ghcr.io/acme/reviewer:1.4"],
     "nodes": ["lana"],
     "auth_sources": ["lana-max"],
+    "require_node": false,
+    "require_auth_sources": false,
     "max_tasks": 5,
     "allow_pre_claim": true,
     "max_budget": 6.0,
@@ -107,8 +109,21 @@ the same backend, model, repository and image, and the tools it already holds, a
   an empty list means nothing may be named — and omitted is **not** inherited. A task that names
   neither gets the configured node selector and the backend's default account, whatever the
   queueing task ran on. A node or label outside the list is refused with the list in the message.
-  Together they are how one node's owner lets a resident or a client queue work onto that node,
-  on that owner's accounts, without letting it reach anyone else's.
+- **`require_node`** / **`require_auth_sources`** (default `false`) — make naming one mandatory:
+  a request that names no node (no auth source) is refused, with the policy's `nodes`
+  (`auth_sources`) in the message. Without them the two lists only bound what may be named, and a
+  request that names nothing still runs wherever the configuration puts it, on the default
+  account. Set with the lists, they are how one node's owner lets a resident or a client queue
+  work onto that node only, on that owner's accounts only:
+
+  ```json
+  "queue_policy": { "nodes": ["lana"], "require_node": true,
+                    "auth_sources": ["lana-max"], "require_auth_sources": true }
+  ```
+
+  Either one set over an empty list would refuse every request, and the policy is refused when it
+  is read instead. Both must be `true` or `false` if given: anything else is refused rather than
+  read as `false`, which would quietly let the client run anywhere.
 - **`tools`** — by the same names a role's `permissions` use, and checked against the same
   vocabulary (`create_pr`, `comment`, `label_issue`, `manage_issues`, `work_issues`,
   `review_issues`) wherever a policy is validated (see below), so a policy cannot *list*
@@ -174,7 +189,7 @@ absent (inherit the spawning task's set) from `[]` (a task with no optional tool
 is a thing worth being able to ask for.
 
 `queue_task` takes `node` and `auth_sources`, bounded by the policy's `nodes` and `auth_sources`
-as above.
+(and required by `require_node` and `require_auth_sources`) as above.
 
 A task file's `resources` — the size of its pod on the `kubernetes` backend — is neither taken nor
 inherited here: a queued task's pod gets the configured `execution.options.resources`, whatever

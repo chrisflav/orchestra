@@ -446,6 +446,13 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
   | none, some taskFile =>
     -- Workflow-file mode: validate the YAML locally then ask the daemon to start the concert.
     if isWorkflowFile taskFile then
+      -- A concert's steps are queued by the daemon from the workflow, which has no field for a
+      -- node, and there is nothing here to carry one to them. Refused rather than dropped: a
+      -- workflow the caller believes pinned would run wherever the configuration puts it.
+      if nodeSelectorFlag.isSome then
+        IO.eprintln "--node and --node-selector apply to task files, not to workflow files: a \
+workflow's steps run where execution.options.node_selector puts them"
+        return 1
       let yaml ← IO.FS.readFile taskFile
       match Workflow.WorkflowProgram.parseYaml yaml with
       | .error e =>
@@ -1091,7 +1098,7 @@ private def queueAddCmd : Cmd := `[Cli|
     budget : String; "Maximum spend in USD, overrides task file (default: 4.0)"
     priority : Nat; "Priority for the queued entry (default: 10)"
     vars : String; "Initial workflow variable bindings as a JSON object, e.g. '{\"key\":\"value\"}' (workflow files only)"
-    node : String; "Run the task(s) on this Kubernetes node: shorthand for --node-selector '{\"kubernetes.io/hostname\":\"<name>\"}'"
+    node : String; "Run the task(s) on this Kubernetes node: shorthand for --node-selector '{\"kubernetes.io/hostname\":\"<name>\"}' (task files and --resume, not workflow files)"
     "node-selector" : String; "The pod's nodeSelector as a JSON object, replacing the task file's and execution.options.node_selector"
 
   ARGS:
@@ -2335,7 +2342,7 @@ private def interactiveCmd : Cmd := `[Cli|
     budget      : String; "Maximum spend in USD (default: 4.0)"
     auth_source : String; "Authentication source label to use (overrides default_auth_source)"
     auth_sources : String; "Comma-separated candidate auth source labels, tried per --auth_mode"
-    auth_mode   : String; "How to pick among --auth_sources: ordered (default) or distribute"
+    auth_mode   : String; "How to pick among --auth_sources: ordered or distribute (default: the backend's default_auth_mode)"
     resume      : String; "Task or interactive-session id whose kept workspace to pick up (backends with per-task workspaces)"
 ]
 

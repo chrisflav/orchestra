@@ -412,10 +412,25 @@ private def sourceRepos : Listener.SourceConfig → List Listener.RepoEntry
   | .githubLabels (repos := r) .. => r
   | _ => []
 
+/-- The keys of `kcfg`'s `images` that no repository in `known` names, where an `owner/*` entry of
+    a policy's `repos` names every repository of that owner (`Repository.covers`): a pin for
+    `lana-agents/oka` is matched by a policy that admits `lana-agents/*`, since that is a
+    repository the policy lets work run against. Without its wildcard, which is no repository's
+    name, it would be reported as matching nothing. Without regard to case, as
+    `Kubernetes.Config.unmatchedPins` is. -/
+def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String) : List String :=
+  let lowered (s : String) : Option Repository := (Repository.parse s.toLower).toOption
+  let wildcards := known.filterMap lowered |>.filter (·.name == "*")
+  kcfg.unmatchedPins known |>.filter fun pin =>
+    match lowered pin with
+    | some r => !wildcards.any (·.covers r)
+    | none => true
+
 /-- Say once, at startup, which `execution.options.images` keys name no repository orchestra has
     been told about anywhere — a listener's sources and action, a role's or a listener's
-    `spawn_policy.repos`, an API client's `queue_policy.repos`. A pin under a misspelt key pins
-    nothing, and an absolute one that matches nothing is a guarantee that does not hold.
+    `spawn_policy.repos`, an API client's `queue_policy.repos`, where an `owner/*` there names all
+    of the owner's (`unmatchedPinsCovering`). A pin under a misspelt key pins nothing, and an
+    absolute one that matches nothing is a guarantee that does not hold.
 
     Only what is on this disk is read; projects live on the tracker and are not consulted, so a
     repository only a project names is reported here too, and the line says so. Best effort. -/
@@ -434,7 +449,7 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
       known := known ++ ((r.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
     for c in ← ApiClient.loadAllClients do
       known := known ++ c.policy.repos.toArray.map (·.toString)
-    let unmatched := kcfg.unmatchedPins known.toList
+    let unmatched := unmatchedPinsCovering kcfg known.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \
 which no listener, role, API client or spawn policy names (projects on the tracker were not \

@@ -11,7 +11,10 @@ open Orchestra.Project.Tools
 A spawn policy — a task's `spawn_policy`, an API client's `queue_policy` — may let what it governs
 pin the task it queues to a node (`nodes`, the request's `node`) and name the accounts it runs on
 (`auth_sources`, the request's `auth_sources`). Named means listed, and an empty list means
-nothing may be named; neither is inherited from the queueing task.
+nothing may be named; neither is inherited from the queueing task. `require_node` and
+`require_auth_sources` make naming one mandatory, which is what confines a client to one node and
+its owner's accounts. Accounts named without a mode are chosen between in the backend's
+`default_auth_mode`.
 -/
 
 namespace OrchestraTest.SpawnPlacement
@@ -85,6 +88,104 @@ def anAuthSourceOutsideThePolicyIsRefused : Test := do
   match ({} : SpawnPolicy).resolve {} { prompt := "ship it", authSources := ["lana-max"] } with
   | .ok _ => TestM.fail "a policy listing no auth sources lets none be named"
   | .error e => TestM.assert (mentions e "auth_sources") e
+
+/-! ## Requiring a node and accounts -/
+
+private def confining : SpawnPolicy :=
+  { policy with requireNode := true, requireAuthSources := true }
+
+@[test]
+def aPolicyReadsTheRequirementsStrictly : Test := do
+  let j := Json.mkObj [("nodes", Json.arr #["lana"]), ("require_node", true),
+                       ("auth_sources", Json.arr #["lana-max"]), ("require_auth_sources", true)]
+  match (FromJson.fromJson? j : Except String SpawnPolicy) with
+  | .error e => TestM.fail s!"the policy should parse: {e}"
+  | .ok p =>
+    TestM.assert (p.requireNode && p.requireAuthSources) "both read"
+    match (FromJson.fromJson? (ToJson.toJson p) : Except String SpawnPolicy) with
+    | .error e => TestM.fail s!"the policy should read back: {e}"
+    | .ok back => TestM.assert (back.requireNode && back.requireAuthSources) "both round-trip"
+  match (FromJson.fromJson? (Json.mkObj []) : Except String SpawnPolicy) with
+  | .error e => TestM.fail s!"an empty policy should parse: {e}"
+  | .ok p => TestM.assert (!p.requireNode && !p.requireAuthSources) "off by default"
+  TestM.assert (((ToJson.toJson ({} : SpawnPolicy)).getObjVal? "require_node").toOption.isNone)
+    "not written when off"
+  -- Strict: a requirement misread as off would let the client run anywhere.
+  for key in ["require_node", "require_auth_sources"] do
+    match (FromJson.fromJson? (Json.mkObj [(key, "yes")]) : Except String SpawnPolicy) with
+    | .ok _ => TestM.fail s!"{key} as a string should be refused"
+    | .error e => TestM.assert (mentions e key) e
+  -- And one over an empty list would refuse every request.
+  let overNothing : List (SpawnPolicy × String) :=
+    [({ requireNode := true }, "require_node"),
+     ({ requireAuthSources := true }, "require_auth_sources")]
+  for (p, key) in overNothing do
+    match p.validate [] with
+    | .ok _ => TestM.fail s!"{key} with nothing listed should be refused"
+    | .error e => TestM.assert (mentions e key) e
+
+@[test]
+def aRequiredNodeOrAccountMustBeNamed : Test := do
+  match confining.resolve {} { prompt := "ship it", authSources := ["lana-max"] } with
+  | .ok _ => TestM.fail "a request naming no node should be refused under require_node"
+  | .error e =>
+    TestM.assert (mentions e "require_node") e
+    TestM.assert (mentions e "lana") s!"names the allowed ones: {e}"
+  match confining.resolve {} { prompt := "ship it", node := some "lana" } with
+  | .ok _ => TestM.fail "a request naming no account should be refused under require_auth_sources"
+  | .error e =>
+    TestM.assert (mentions e "require_auth_sources") e
+    TestM.assert (mentions e "lana-max, lana-pro") s!"names the allowed ones: {e}"
+  match confining.resolve {} { prompt := "ship it", node := some "lana",
+                               authSources := ["lana-pro"] } with
+  | .error e => TestM.fail s!"a request naming both should be allowed: {e}"
+  | .ok r =>
+    TestM.assert (r.nodeSelector == some onLana) "pinned"
+    TestM.assertEqual r.authSources ["lana-pro"]
+  -- Requiring does not widen: what is named still has to be listed.
+  match confining.resolve {} { prompt := "ship it", node := some "castor",
+                               authSources := ["lana-pro"] } with
+  | .ok _ => TestM.fail "an unlisted node is still refused"
+  | .error e => TestM.assert (mentions e "castor") e
+
+@[test]
+def aClientsPolicyMayRequireBoth : Test := do
+  let file := "{\"token\": \"{{pm_token}}\", \"queue_policy\": {\"nodes\": [\"lana\"], \
+\"require_node\": true, \"auth_sources\": [\"lana-max\"], \"require_auth_sources\": true}}"
+  match (Json.parse file) >>= fun j =>
+      ApiClient.parse "product-manager" j [("pm_token", "0123456789abcdef0123456789abcdef")] with
+  | .error e => TestM.fail s!"the client file should parse: {e}"
+  | .ok c =>
+    match (Json.parse "{\"prompt\": \"ship it\"}") >>= ApiClient.parseRequest with
+    | .error e => TestM.fail s!"the request should parse: {e}"
+    | .ok r =>
+      match c.resolve r with
+      | .ok _ => TestM.fail "a request naming no node should be refused"
+      | .error e =>
+        TestM.assert (mentions e "client 'product-manager'") e
+        TestM.assert (mentions e "its queue_policy") e
+        TestM.assert (mentions e "lana") e
+
+/-! ## The mode the accounts are chosen in -/
+
+@[test]
+def namedAccountsAreWalkedInTheBackendsDefaultMode : Test := do
+  let cfg (mode : AuthMode) : AppConfig :=
+    { appId := 1, privateKeyPath := ""
+      agentAuthConfigs := #[{
+        name := "claude", defaultAuthMode := mode
+        authSources := #["lana-max", "lana-pro"].map fun l =>
+          { label := l, kind := .oauthToken "t" } }] }
+  let (candidates, mode) :=
+    Usage.resolutionFor (cfg .distribute) "claude" ["lana-max", "lana-pro"] none none
+  TestM.assertEqual candidates ["lana-max", "lana-pro"]
+  TestM.assert (mode == .distribute) "named accounts without a mode: the backend's default_auth_mode"
+  TestM.assert ((Usage.resolutionFor (cfg .distribute) "claude" ["lana-max", "lana-pro"] none
+    (some .ordered)).2 == .ordered) "a mode the task names still wins"
+  TestM.assert ((Usage.resolutionFor (cfg .ordered) "claude" ["lana-max", "lana-pro"] none
+    none).2 == .ordered) "ordered where the backend says so"
+  TestM.assert ((Usage.resolutionFor (cfg .distribute) "codex" ["a", "b"] none none).2 == .ordered)
+    "and where the backend configures nothing"
 
 /-! ## The agent's `queue_task` -/
 

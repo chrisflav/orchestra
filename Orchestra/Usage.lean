@@ -1622,6 +1622,12 @@ The single entry point every running mode shares. -/
     pinning a pool exists to undo. A task that *does* say `auth_mode` still gets it, whether or
     not it brought its own candidates.
 
+    That holds for a task's own candidates too: a list with no mode is walked in the backend's
+    `default_auth_mode`, as `IOTask.authMode` and `QueueEntry.authMode` say. Some paths can name
+    candidates but not a mode — an API client's request, an agent's `queue_task` (`Spawn`) — and
+    reading their silence as `ordered` would put every task they queue on the list's first
+    account, where the operator who set `distribute` meant to spread them.
+
     A pool naming a label the backend does not configure drops that label. Under `distribute` an
     unknown label would otherwise win outright — nothing has been recorded against it, so it
     looks like the least-consumed source — and the task would then fail in `resolveAuthEnv`
@@ -1633,16 +1639,18 @@ The single entry point every running mode shares. -/
     label", not as an error, so those installs keep working untouched. -/
 def resolutionFor (cfg : AppConfig) (backend : String) (authSources : List String)
     (authSource : Option String) (mode : Option AuthMode) : List String × AuthMode :=
-  let taskMode := mode.getD .ordered
+  let auth := cfg.agentAuthConfigs.find? (·.name == backend)
+  -- Unless the task names one, the backend's: `ordered` only where it configures none.
+  let taskMode := mode.getD (auth.map (·.defaultAuthMode) |>.getD .ordered)
   if !authSources.isEmpty then (authSources, taskMode)
   else match authSource with
     | some l => ([l], taskMode)
     | none   =>
-      match cfg.agentAuthConfigs.find? (·.name == backend) with
+      match auth with
       | none   => ([], taskMode)
       | some a =>
         let pool := a.defaultAuthSources.filter fun l => a.authSources.any (·.label == l)
-        if !pool.isEmpty then (pool, mode.getD a.defaultAuthMode)
+        if !pool.isEmpty then (pool, taskMode)
         else if a.authSources.size == 1 then ([a.authSources[0]!.label], taskMode)
         else ([], taskMode)
 

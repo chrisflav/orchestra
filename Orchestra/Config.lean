@@ -436,6 +436,17 @@ structure SpawnPolicy where
       label named must be listed; whether it exists in the backend's `auth_sources` is checked
       when the task runs, like an entry's. -/
   authSources   : List String := []
+  /-- Whether a queued task must be pinned to one of `nodes`: a request that names no node is
+      refused. Off by default, and then naming none is allowed — which is the point of having it:
+      `nodes` alone only bounds what may be named, so a client could still leave the node out and
+      run wherever the configuration puts it. With this on, an operator can confine a client to
+      one node. -/
+  requireNode   : Bool := false
+  /-- Whether a queued task must name its accounts from `authSources`: a request that names none
+      is refused, rather than run on the backend's default source. Off by default; the
+      counterpart of `requireNode`, and set with it for a client that must run on one node's
+      owner's accounts and nobody else's. -/
+  requireAuthSources : Bool := false
 deriving Repr, Inhabited
 
 instance : ToJson SpawnPolicy where
@@ -449,6 +460,8 @@ instance : ToJson SpawnPolicy where
     let f := if p.nodes.isEmpty    then f else f ++ [("nodes",    ToJson.toJson p.nodes)]
     let f := if p.authSources.isEmpty then f
       else f ++ [("auth_sources", ToJson.toJson p.authSources)]
+    let f := if p.requireNode then f ++ [("require_node", Json.bool true)] else f
+    let f := if p.requireAuthSources then f ++ [("require_auth_sources", Json.bool true)] else f
     let f := f ++ [("max_tasks", Json.num p.maxTasks)]
     let f := if p.allowPreClaim then f ++ [("allow_pre_claim", Json.bool true)] else f
     let f := match p.maxBudget with
@@ -484,8 +497,17 @@ instance : FromJson SpawnPolicy where
     let maxBudget     := j.getObjValAs? Float "max_budget"      |>.toOption
     let priority      := j.getObjValAs? Nat   "priority"        |>.toOption |>.getD 10
     let readOnly      := j.getObjValAs? Bool  "read_only"       |>.toOption
+    -- Strictly, as the lists are: a `require_node: "yes"` read as false would let a client the
+    -- operator meant to confine run anywhere, and still parse.
+    let flag (key : String) : Except String Bool :=
+      match j.getObjVal? key with
+      | .error _ | .ok .null => .ok false
+      | .ok (.bool b) => .ok b
+      | .ok _ => .error s!"'{key}' must be true or false"
+    let requireNode ← flag "require_node"
+    let requireAuthSources ← flag "require_auth_sources"
     return { backends, models, tools, repos, maxTasks, allowPreClaim, maxBudget, priority,
-             readOnly, images, nodes, authSources }
+             readOnly, images, nodes, authSources, requireNode, requireAuthSources }
 
 /-- Read a `spawn_policy` out of the object `j`.
 
@@ -518,6 +540,12 @@ the tools a queued task may be granted are {String.intercalate ", " knownTools}"
   if p.maxTasks == 0 then
     .error "spawn_policy 'max_tasks' is 0, which refuses every call; drop the whole \
 'spawn_policy' block to take the tool away instead"
+  -- Requiring a value from an empty list refuses every call, as `max_tasks = 0` does.
+  if p.requireNode && p.nodes.isEmpty then
+    .error "spawn_policy sets 'require_node' but lists no 'nodes', which refuses every call"
+  if p.requireAuthSources && p.authSources.isEmpty then
+    .error "spawn_policy sets 'require_auth_sources' but lists no 'auth_sources', which refuses \
+every call"
   if let some b := p.maxBudget then
     if b ≤ 0.0 then
       .error "spawn_policy 'max_budget' must be greater than 0; a task budgeted at nothing \
@@ -958,9 +986,12 @@ structure IOTask (i o : ResultType) where
       object replaces the configured one; the two are never merged.
 
       Set by a task file or `orchestra queue add --node`/`--node-selector`, and carried on its
-      queue entry as `resources` is, through retries, restart resumes and continuations. Not
-      something an agent's `queue_task` or an API client can ask for, for the reason `resources`
-      is not: where work runs is the operator's decision. -/
+      queue entry as `resources` is, through retries, restart resumes and continuations. An
+      agent's `queue_task` and an API client may ask only for a node by name (`node`, which
+      becomes `hostnameSelector`), and only one their policy lists in `nodes` (`require_node` can
+      make naming one mandatory); never an arbitrary selector, for the reason they cannot ask for
+      `resources`: where work runs is the operator's decision, and a list of node names is what
+      the operator can read off and grant. -/
   nodeSelector : Option Json := none
 deriving Repr, Inhabited
 

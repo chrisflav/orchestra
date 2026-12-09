@@ -474,9 +474,10 @@ instead of one, and say how to choose between them:
 }
 ```
 
-- `ordered` (default) — use the sources in the order listed, falling through
+- `ordered` — use the sources in the order listed, falling through
   to the next when one is out of quota. Burn the subscription first, then the
-  API key.
+  API key. The default, unless the backend sets `default_auth_mode` (below):
+  a task that names candidates but no mode is walked in that.
 - `distribute` — spread work across every source that is not limited, by where
   each source's limits are *projected* to stand rather than where the last poll
   left them. The projection adds, to the polled session and weekly usage, what
@@ -527,7 +528,8 @@ the same things. It is what the pool is walked with when the task says nothing �
 which is the point, since a task that names no mode must not be read as asking
 for `ordered`, and walking a pool in `ordered` picks the first account every
 time. A task that *does* set `auth_mode` still gets it, with or without
-candidates of its own.
+candidates of its own; one that brings candidates but no mode gets
+`default_auth_mode` for them too.
 
 The narrower forms win. A task's own `auth_sources` beats the pool, a task's
 `auth_source` pins past it, and a `default_auth_source` written as a plain
@@ -696,7 +698,8 @@ Fields:
 - `auth_source` — label of the authentication source to use
 - `auth_sources` — candidate authentication sources, tried per `auth_mode`; takes precedence over
   `auth_source` → [authentication sources](#using-several-sources-and-failing-over-between-them)
-- `auth_mode` — `"ordered"` (default) or `"distribute"`
+- `auth_mode` — `"ordered"` or `"distribute"`; absent, the backend's `default_auth_mode`
+  (`"ordered"` unless set)
 - `system_prompt` — optional name of a file in `~/.config/orchestra/prompts/` (without
   `.md`); defaults to `default.md` if present
 - `budget` — maximum spend in USD (default `4.0`)
