@@ -1080,7 +1080,9 @@ freed, being as old and as urgent as before: while a node is away, every entry p
 take a slot, mint its credentials, wait out the room wait and come back, over and over, and work
 another node could run would wait behind it.
 
-An entry put back because its node is only busy, or the quota full, is not held: those free up as
+An entry put back because its node is only busy, or the quota full, is not held — also when
+another node is away at the same time: a node turned down for room is one the pod may run on, so
+castor's work is not held up because lana is away. Those free up as
 tasks finish, the room wait was the pause, and the entry takes the next room in its turn, by
 priority and age. Such a put-back also clears a hold and the count an earlier away put-back left,
 so a node that came back busy does not keep the hour's backoff. The hold is the last attempt's:

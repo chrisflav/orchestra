@@ -1289,11 +1289,14 @@ private def matchReason (group : String) : Bool :=
       pods`. The scheduler weighs a node's room only once the node has passed the pod's selector,
       affinity and the node's taints, so such a node is one the pod may run on and is merely full.
       The example above is this case: the one node that matches is busy. Waiting is the answer.
-    - `noRoom`, marked `away`, when any node is away for now (`awayReason`): cordoned, unreachable
-      or not ready. The node exists and matches, it is just away, and waiting for it is what the
-      room wait is for; a pinned task should not fail because its node rebooted. The scheduler checks
-      these before the pod's selector, so an away node might also be one the pod could never run
-      on; the wait is then spent for nothing, and once the node is back the message says
+    - `noRoom` when any node is away for now (`awayReason`): cordoned, unreachable or not ready.
+      The node exists and matches, it is just away, and waiting for it is what the room wait is
+      for; a pinned task should not fail because its node rebooted. It is marked `away`, and its
+      entry held for longer each time, only when no node was turned down for room: a node that is
+      merely full is one the pod may run on, and the entry goes back at once, so that castor's
+      work is not held up because lana is away. The scheduler checks these before the pod's
+      selector, so an away node might also be one the pod could never run on; the wait is then
+      spent for nothing, and once the node is back the message says
       `didn't match` and the task fails as below. A Node that was deleted is not counted at all,
       so a pin to it is `noMatch`. In the same way, while one node is away every unschedulable
       pod's message names it, so any pod no other node takes waits for room — even one whose own
@@ -1326,7 +1329,7 @@ def unschedulableCause (why : String) : Unschedulable :=
       let g := if g.endsWith "." then (g.dropEnd 1).toString else g
       (g.dropWhile Char.isDigit).trimAscii.toString
     let reasons := reasons.filter (!·.isEmpty)
-    if reasons.any (fun r => roomReason r || awayReason r) then .noRoom (reasons.any awayReason)
+    if reasons.any (fun r => roomReason r || awayReason r) then .noRoom (!reasons.any roomReason)
     else if !reasons.isEmpty && reasons.all matchReason then .noMatch
     else .other
   | _ => .other

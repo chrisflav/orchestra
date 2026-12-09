@@ -223,6 +223,11 @@ preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.
     , ("0/2 nodes are available: 1 node(s) had taint {node.kubernetes.io/unreachable: }, that the \
 pod didn't tolerate, 1 node(s) didn't match Pod's node affinity/selector.", .noRoom true)
     , ("0/1 nodes are available: 1 node(s) were unschedulable.", .noRoom true)
+    -- One node full and another away: the full one may take the pod, so it is not held as away.
+    , ("0/2 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint \
+{node.kubernetes.io/unreachable: }. preemption: 0/2 nodes are available: 1 No preemption victims \
+found for incoming pod, 1 Preemption is not helpful for scheduling.", .noRoom false)
+    , ("0/2 nodes are available: 1 node(s) were unschedulable, 1 Too many pods.", .noRoom false)
     -- Any other taint is the operator's, and is not waited out as room.
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
 had untolerated taint {dedicated: gpu}.", .other)
