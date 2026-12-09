@@ -812,6 +812,24 @@ export interface ResidentWatch {
   until: string | null;
 }
 
+/** A scheduled wake-up (`docs/design/resident-sessions.md` §16). */
+export interface ResidentSchedule {
+  id: number;
+  resident: string;
+  kind: "at" | "cron";
+  /** The instant (UTC) for `at`; the cron expression for `cron`. */
+  spec: string;
+  timezone: string;
+  prompt: string;
+  createdBy: string;
+  createdAt: string;
+  nextFire: string | null;
+  lastFired: string | null;
+  enabled: boolean;
+  missed: "once" | "skip";
+  state: "scheduled" | "done" | "disabled";
+}
+
 export interface ResidentFeed {
   listener: string;
   name: string;
@@ -826,6 +844,8 @@ export interface ResidentFeed {
 export interface ResidentDetail extends ResidentSummary {
   inbox: { items: InboxItem[]; total: number };
   watches: ResidentWatch[];
+  /** Absent from a backend older than scheduled wake-ups. */
+  schedules?: ResidentSchedule[];
   feeds: ResidentFeed[];
 }
 

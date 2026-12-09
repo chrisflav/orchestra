@@ -9,6 +9,7 @@ import Orchestra.Project
 import Orchestra.Queue
 import Orchestra.Interactive
 import Orchestra.Resident.Zulip
+import Orchestra.Resident.Schedule
 import Orchestra.Repo
 import Orchestra.RepoConfig
 import Orchestra.TaskRunner
@@ -1535,6 +1536,15 @@ holds it. Marked unfinished."
       if ticks % 30 == 29 then
         try interactive.refreshResidents
         catch e => IO.eprintln s!"  Resident refresh error: {e}"
+      -- Every few seconds, the scheduled wake-ups that are due go into their residents' inboxes
+      -- (`Resident.fireDue`), from where this same loop hands them over. Before the delivery,
+      -- so a wake-up due now is handed over in this tick rather than the next.
+      if ticks % 5 == 0 && appConfig.residents.enabled then
+        try
+          let names ← interactive.configuredResidents
+          for line in ← Resident.fireDue names.toList (← Usage.nowEpoch) do
+            IO.println s!"  Scheduler: {line}"
+        catch e => IO.eprintln s!"  Resident scheduler error: {e}"
       try interactive.tickResidents appConfig cfg.debug
       catch e => IO.eprintln s!"  Resident delivery error: {e}"
       ticks := ticks + 1

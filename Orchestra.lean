@@ -21,6 +21,7 @@ import Orchestra.Utils.Http
 import Orchestra.Utils.Labels
 import Orchestra.Utils.Signals
 import Orchestra.Utils.Time
+import Orchestra.Utils.TimeZone
 import Orchestra.Utils.Tree
 import Orchestra.Utils.UnixSocket
 import Orchestra.Repo
@@ -40,6 +41,8 @@ import Orchestra.Resident.EnvFile
 import Orchestra.Resident.Cli
 import Orchestra.Resident.Feed
 import Orchestra.Resident.Watch
+import Orchestra.Resident.Cron
+import Orchestra.Resident.Schedule
 import Orchestra.Resident.Zulip
 import Orchestra.TaskRunner
 import Orchestra.Store

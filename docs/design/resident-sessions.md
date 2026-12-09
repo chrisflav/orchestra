@@ -1,7 +1,7 @@
 # Resident sessions: agents that are always available
 
 *Status: proposal, revised once after review (changes at the end). All three phases (§14) are
-implemented — `docs/interactive.md` § residents says how they work. §15.1 and §15.2 were verified:
+implemented, and scheduled wake-ups (§16) since; event triggers (§17) are designed, not built — `docs/interactive.md` § residents says how they work. §15.1 and §15.2 were verified:
 §15.1 with a finding that changed §7.3 (a stub that sources the env file, not the env file itself),
 §15.2 with a Zulip long poll held open through kleis, answered by a heartbeat after ~46s.*
 
@@ -29,6 +29,7 @@ Nothing here is specific to the secretary or to Zulip: a resident is any identit
 | **feed** | A long-lived event source the daemon runs for a resident: a Zulip event queue first. |
 | **inbox** | The resident's persistent queue of things to hand the agent: feed events and human messages. |
 | **watch** | A topic (or other feed-defined key) the resident asked to be told about. |
+| **schedule** | A wake-up the resident (or its operator) asked for, once or on a cron expression (§16). |
 | **asleep** | No agent process. **Warm**: asleep, pod kept. **Cold**: asleep, no pod. |
 | **wake** | Starting the agent process again on the same conversation (`--resume`), as `Interactive.wake` does today. |
 | **cycle** | Stopping the process between turns and waking it again at once — to rotate its kleis token or reset its budget. |
@@ -407,7 +408,8 @@ agent's own compaction; the memory directory is the durable part.
 
 * `orchestra resident list|show|pause|resume|reset|inbox <name>`.
 * Dashboard: each resident's state (running / idle / warm / cold / paused and why), inbox depth, last
-  event, today's spend against budget, its feeds' connection state, its watches; and the chat view,
+  event, today's spend against budget, its feeds' connection state, its watches, its scheduled
+  wake-ups (§16); and the chat view,
   where a person talks to it directly (through the inbox).
 * Every turn names the inbox items it carried, so the transcript shows what woke it.
 
@@ -470,6 +472,124 @@ needs. The design bounds it in layers:
 3. **Several Zulip servers**: one feed per site (proposed), or one per Zulip account the spec reaches?
 4. **Owner notifications**: the dashboard reports *paused: budget* and *paused: failed*; should they
    also reach a person — which would need a send-scoped token of its own?
+
+## 16. Scheduled wake-ups
+
+*Built (taxis #666).* A resident could not schedule its own future work: Claude Code's in-session
+cron (`CronCreate`) is lost at every session restart and reset, lapses after seven days and does
+not fire while the process is asleep; `ScheduleWakeup` works only in `/loop` mode. So a daily
+digest, a reminder, or "chase it if nobody answered in 24 hours" waited for a person to prompt the
+resident. Orchestra now keeps the schedules itself and delivers them through the inbox.
+
+### 16.1 Storage
+
+```
+resident_schedule(
+  id          bigserial,
+  resident    text,
+  kind        text,      -- "at" (once) or "cron" (recurring)
+  spec        text,      -- the instant (UTC, ISO 8601), or the cron expression
+  timezone    text,      -- IANA name; the cron expression and a wall-clock "at" are read in it
+  prompt      text,      -- what the turn hands the agent
+  created_by  text,      -- "resident" or "operator"
+  created_at  text,
+  next_fire   bigint null,  -- epoch seconds; NULL once a one-shot has fired
+  last_fired  bigint null,
+  enabled     boolean,
+  missed      text       -- "once" or "skip": what becomes of a run nobody was there for
+)
+```
+
+`timezone` defaults to the resident block's `timezone`, then `residents.timezone`. Zones come from
+the host's TZif files, read by orchestra itself (`Orchestra.TimeZone`) including the POSIX rule in
+the footer — a "slim" zone file has no transitions after its rules last changed, and the footer is
+what says when daylight-saving time starts in 2040. A wall-clock time the clocks skip (02:30 on the
+night Berlin moves from 02:00 to 03:00) runs just after the change, at 03:30; one they repeat runs
+at its first occurrence, once.
+
+### 16.2 Delivery
+
+A loop in the daemon's resident fiber (every five seconds, before the delivery tick) looks at the
+enabled schedules of the configured residents whose `next_fire` has come, and for each:
+
+1. **Busy**: if an earlier delivery of the same schedule is still in the inbox and not confirmed
+   (§4.2), nothing new is inserted — the waiting item stands for this run too — and `next_fire`
+   moves on. A resident that is paused, out of budget or slow does not collect a pile of "daily
+   digest" items.
+2. **Late** (more than two minutes past `next_fire` — the daemon, or the loop, was down): under
+   `missed: once` (the default) the run is delivered **once**, marked "late by 3h 5m", with how many
+   later runs were missed and folded into it; under `missed: skip` it is dropped. Either way the
+   next run is the first after *now*, so downtime never turns into a burst of every missed
+   recurrence.
+3. Otherwise the run becomes an inbox item: source `schedule`, event id `<schedule id>@<due>` (so
+   the unique key of §4.1 makes the insert idempotent if the loop dies between inserting and
+   recording), **trusted** — the resident or its operator wrote it — with the prompt as its text.
+   Then `next_fire` is advanced (a one-shot is disabled and kept, as done, for a week).
+
+From the inbox the item takes the path every other item takes: the delivery loop wakes the
+resident if it is asleep and hands it over within `max_awake`, `max_turns_per_hour`, the day's
+budget and any pause. In the turn it reads:
+
+```
+Scheduled wake-up (schedule 3, cron "0 9 * * 1-5" in Europe/Berlin, due 2026-12-10 09:00 Europe/Berlin, late by 3h; 2 later runs were missed as well and are folded into this one, item 812):
+  > Write the morning digest of #ops and send it to Christian.
+```
+
+so the agent can tell it from a person's message; the prompt is quoted line by line like every
+item's content, so it cannot forge a heading.
+
+### 16.3 Interfaces and limits
+
+| MCP tool | API | CLI |
+| --- | --- | --- |
+| `schedule(at? \| cron?, tz?, prompt, missed?)` | `POST /api/v1/residents/{name}/schedules` | `orchestra resident schedule <name> --at <time> \| --cron "<expr>" [--tz Z] --prompt … \| --prompt-file f` |
+| `list_schedules()` | `GET /api/v1/residents/{name}/schedules` | `orchestra resident schedules <name>` |
+| `unschedule(id)` | `DELETE /api/v1/residents/{name}/schedules/{id}` | `orchestra resident unschedule <name> <id>` |
+
+As with watches (§6), a resident with an API client of its own uses the CLI and is not offered the
+tools. Authorisation mirrors watches: a resident's tools and its client reach only its own
+schedules — an id is looked up among the caller's own, so another resident's is "not found" — and
+the operator reaches all of them. The API writes the store directly: nothing about a schedule needs
+the daemon's live state. `orchestra resident show` and the dashboard's resident page list them.
+
+`residents.max_schedules` (default 50) caps the schedules a resident has on; a fired one-shot does
+not count. `residents.min_schedule_interval` (default 5 minutes) is the fastest a cron expression
+may recur — checked over its next 200 runs, so `0,1 9 * * *` is refused too — and the soonest a
+one-shot may be due, so a resident cannot keep itself awake in a loop of wake-ups (the
+`max_turns_per_hour` cap would stop it, but only after an hour of turns). A cron expression that
+never fires (`0 0 30 2 *`), an unknown zone or an instant in the past is refused with the reason.
+
+Schedules carry over a reset (§3.2), like watches: they are standing configuration, not part of the
+conversation. A resident removed from configuration keeps its schedules and they do not fire; if it
+comes back, what came due meanwhile is delivered once, late.
+
+## 17. Event triggers (not built)
+
+The issue that asked for §16 also asked for wake-ups on events other than time: a new
+notification in the aggregator (angelia) matching a filter, or a mail matching one. They are not
+built; this is how they would fit.
+
+An event trigger is a schedule whose `kind` is an event source rather than a clock:
+`kind = "event"`, `spec` = `{"source": "angelia", "filter": {...}}`. It needs no new delivery path —
+the inbox is already where every source meets the resident:
+
+* **The source** is a feed (§5.4), a long-poll listener owned by the resident, reading through kleis
+  with the resident's key: the aggregator's `/api/sync` long poll, or IMAP IDLE behind kleis-mail.
+  Like the Zulip feed, it keeps a checkpoint in `listener_state` and catches up after a reconnect.
+* **The filter** is the trigger's: the feed, on each event, evaluates the resident's enabled event
+  triggers for that source — as the Zulip feed evaluates watches (§6) — and an event that matches
+  becomes an inbox item, source `trigger:<id>`, event id the source's own id (deduplicated by §4.1's
+  key), payload the trigger's prompt plus the event. Trusted is a question for the trigger, not the
+  event: the prompt is the resident's, the event's content is not, so the item would be rendered
+  as "Triggered wake-up (trigger 5: angelia, …)" with the prompt as trusted text and the event
+  quoted under a "[not from a trusted source]" marker, as a watched topic's messages are.
+* **Pile-up** is §16.2's rule: while an earlier item of the same trigger waits unconfirmed, new
+  matches are folded into it (a count, and the newest event) rather than queued.
+* **Interfaces and limits** are §16.3's: `trigger`/`untrigger`/`list_triggers` tools, the same API
+  shape under `/triggers`, `max_schedules` counting both kinds, and a rate cap per trigger in place
+  of the minimum interval.
+
+What is missing for it is the feeds, not the plumbing: neither an angelia nor a mail feed exists yet.
 
 ---
 

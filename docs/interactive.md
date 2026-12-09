@@ -259,9 +259,11 @@ Every field is optional and falls back to the `residents` block of `config.json`
 (`21600`), `batch_window_seconds` (`3`), `timezone` (`"UTC"`, for the budget day), `max_awake`
 (`4`, residents with a process at once, counted apart from `interactive.max_sessions`),
 `max_turns_per_hour` (`60`), `token_refresh_margin` (`"2h"`, or seconds; config only, below),
-`turn_timeout_seconds` (`1800`, or a span; config only, below) and
-`volume_size` (the backend's own size when absent). The block
-may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy` and `execution_image`;
+`turn_timeout_seconds` (`1800`, or a span; config only, below),
+`max_schedules` (`50`; config only, below), `min_schedule_interval` (`"5m"`, or seconds; config
+only, below) and `volume_size` (the backend's own size when absent). The block
+may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `execution_image` and
+`timezone` (the zone its scheduled wake-ups default to; `residents.timezone` when absent);
 it may not carry `upstream` or `fork`. `execution_image` is the image its pod runs in on the
 `kubernetes` backend, for a resident whose work needs tools the default agent image lacks: with no
 repository to ask for one, a resident otherwise always runs in `execution.options.image`. It is
@@ -279,8 +281,8 @@ allowance over its whole life would run out once and stay out.
 
 #### A resident on the CLI
 
-A resident can do both of the things its own tools are for — queueing work and managing its
-watches — with the `orchestra` CLI against the HTTP API instead, as any other client of orchestra
+A resident can do the things its own tools are for — queueing work, managing its watches and
+its scheduled wake-ups — with the `orchestra` CLI against the HTTP API instead, as any other client of orchestra
 does. Give it an [API client](../README.md#queueing-over-http) whose file names it:
 
 ```json
@@ -294,8 +296,9 @@ does. Give it an [API client](../README.md#queueing-over-http) whose file names 
 }
 ```
 
-With that file in place the resident is offered neither `queue_task` nor `watch`, `unwatch` and
-`list_watches` (`refresh_kleis_token` stays), and it runs:
+With that file in place the resident is offered neither `queue_task` nor `watch`, `unwatch`,
+`list_watches`, `schedule`, `unschedule` and `list_schedules` (`refresh_kleis_token` stays), and
+it runs:
 
 ```sh
 orchestra queue submit --upstream acme/widgets --model opus --tools create_pr --budget 6 \
@@ -307,6 +310,10 @@ orchestra resident show planner                  # awake or asleep, turns, spend
 orchestra resident watches planner
 orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
 orchestra resident unwatch planner releases "v2 plan"
+orchestra resident schedules planner
+orchestra resident schedule planner --cron "0 9 * * 1-5" --tz Europe/Berlin --prompt-file digest.md
+orchestra resident schedule planner --at 24h --prompt "Has acme/widgets#12 been answered? Chase it if not."
+orchestra resident unschedule planner 3
 ```
 
 The client owns what the resident queued through it and, so that the move from the tool does not
@@ -349,8 +356,9 @@ count, the backoff and the recent
 turns counted against `max_turns_per_hour` are kept in `resident_runtime`, so a daemon restart does
 not reset them. `DELETE /api/v1/interactive/{id}` is refused for it. Only `orchestra resident
 reset` ends its conversation, by starting a new one in the same session: the memory directory, the
-inbox and the **watches** carry over — watches are the resident's standing configuration, not part
-of the conversation — and the new conversation's first turn says so (`unwatch` drops one).
+inbox, the **watches** and the **scheduled wake-ups** carry over — they are the resident's standing
+configuration, not part of the conversation — and the new conversation's first turn says so
+(`unwatch` drops one).
 
 **Tokens** (§7 of the design). Every agent process a resident starts holds a kleis token of its
 own, derived from the identity's source (or minted): the first with the environment, each later
@@ -451,13 +459,37 @@ key)` and `list_watches(feed?)`. `watch` asks the server, with the feed's own to
 the bot can see, and refuses a private stream it is not subscribed to. Watches are kept in
 `resident_watch`, read on every event and for the catch-up, and lapse on their own at `until`.
 
+**Scheduled wake-ups** (§16 of the design). A resident can have itself woken later: once
+(`schedule(at, prompt)`, `at` a span such as `24h`, a wall-clock time such as `2026-12-10T09:00`
+read in the time zone, or an instant with an offset) or on a cron expression
+(`schedule(cron, prompt, tz?)`, five fields — `"0 9 * * 1-5"` is 09:00 on weekdays — or `@daily`
+and the like, read in `tz`, the resident block's `timezone` or `residents.timezone`, with
+daylight-saving changes taken care of: a time the clocks skip runs just after the change, a
+repeated one runs once). `list_schedules` and `unschedule(id)` go with it. Schedules are kept in
+`resident_schedule`, not in the agent's session, so they survive session restarts, resets and
+daemon restarts, and they wake a sleeping resident: when one is due the daemon puts its prompt in
+the inbox as a trusted item, which the turn heads "Scheduled wake-up (schedule 3, cron "0 9 * * *"
+in Europe/Berlin, due 2026-12-10 09:00 Europe/Berlin)", and delivers it like anything else — within
+`max_awake`, `max_turns_per_hour`, the day's budget and any pause. A run missed while the daemon
+was down is delivered **once** on the next start, marked "late by 3h" (with how many later runs it
+stands for), never as a burst; `missed: "skip"` drops missed runs instead. A run whose previous
+delivery is still waiting in the inbox is not delivered again. A fired one-shot stays listed, as
+done, for a week. Limits: `residents.max_schedules` (`50`) per resident, and
+`residents.min_schedule_interval` (`"5m"`) — no cron expression may recur faster and no one-shot be
+due sooner — so a resident cannot wake itself in a loop; a bad expression, an unknown zone or a
+breach of either is refused with the reason. Time zones are read from the host's zone database
+(`/usr/share/zoneinfo`, or `$TZDIR`), which the Docker image carries (`tzdata`). The CLI is
+`orchestra resident schedules|schedule|unschedule` (above), the API
+`GET`/`POST /api/v1/residents/{name}/schedules` and `DELETE …/schedules/{id}`: a resident's own
+API client reaches its own and no other resident's; the operator all of them.
+
 **Control.** `orchestra resident list|show|inbox|pause|resume|reset <name>` and
 `orchestra resident send <name> <text…>` go through the API (`/api/v1/residents…`), as
 `orchestra chat` does; `orchestra chat --resident <name>` attaches to its session. The
 dashboard's **Residents** page lists each one's state (running, idle, warm, cold, waking, paused
 and why), inbox depth, last event, today's spend against its budget, failures and backoff, and when
 its process's token expires; a resident's own page adds its feeds' connection and last error, its
-watches and its recent inbox, pause / resume / reset buttons, and a link to its chat.
+watches, its scheduled wake-ups and its recent inbox, pause / resume / reset buttons, and a link to its chat.
 
 **Who can do what.** Two consequences of the above that are easy to miss:
 

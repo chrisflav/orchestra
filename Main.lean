@@ -1995,6 +1995,20 @@ private def inboxLine (i : Lean.Json) : String :=
   s!"{padRight (toString (Client.nat i "id")) 6} {padRight (Client.str i "state") 10} \
 {padRight (Client.str i "source") 22} {padRight (Client.str i "receivedAt") 21} {first}"
 
+/-- One scheduled wake-up, as `orchestra resident schedules` lists it. -/
+private def scheduleLine (s : Lean.Json) : String :=
+  let what := if Client.str s "kind" == "cron" then
+      s!"cron \"{Client.str s "spec"}\" in {Client.str s "timezone"}"
+    else s!"once at {Client.str s "spec"}"
+  let next := match Client.str s "nextFire" with | "" => "" | t => s!", next {t}"
+  let last := match Client.str s "lastFired" with | "" => "" | t => s!", last fired {t}"
+  let state := match Client.str s "state" with | "scheduled" | "" => "" | st => s!" [{st}]"
+  let missed := if Client.str s "missed" == "skip" then ", missed runs skipped" else ""
+  let prompt := ((Client.str s "prompt").splitOn "\n").headD "" |>.trimAscii.toString
+  let prompt := if prompt.length > 60 then (prompt.take 57).toString ++ "..." else prompt
+  s!"{padRight (toString (Client.nat s "id")) 5} {what}{next}{last}{missed}{state} \
+(by {Client.str s "createdBy"}) — {prompt}"
+
 private def residentHandler (p : Parsed) : IO UInt32 := do
   let args := (p.variableArgsAs? String |>.getD #[]).toList
   let cmd ← match Resident.parseCommand args with
@@ -2002,6 +2016,22 @@ private def residentHandler (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln e; return 1
   withClient p fun cfg => do
     let (path, write) := cmd.route
+    let flagStr (flag : String) : Option String := p.flag? flag |>.map (·.as! String)
+    if let .unschedule _ _ := cmd then
+      return ← apiCall (Client.delete cfg path) fun j => IO.println (Client.str j "message")
+    if let .schedule _ := cmd then
+      let prompt ← match flagStr "prompt-file" with
+        | some f =>
+          match ← (IO.FS.readFile f).toBaseIO with
+          | .ok text => pure (some text)
+          | .error e => IO.eprintln s!"cannot read {f}: {e}"; return (1 : UInt32)
+        | none => pure (flagStr "prompt")
+      let body ← match Resident.scheduleBody (flagStr "at") (flagStr "cron") (flagStr "tz") prompt
+          (flagStr "missed") with
+        | .ok b => pure b
+        | .error e => IO.eprintln e; return (1 : UInt32)
+      return ← apiCall (Client.post cfg path body.compress) fun j =>
+        IO.println (Client.str j "message")
     if write then
       let watchArgs (stream : String) (topic : Option String) (full : Bool) : String :=
         let key := Lean.Json.mkObj ([("stream", Lean.Json.str stream)] ++
@@ -2050,6 +2080,10 @@ last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay
         unless items.isEmpty do
           IO.println s!"\n  Inbox ({total} item{if total == 1 then "" else "s"}, newest first):"
           for i in items do IO.println s!"  {inboxLine i}"
+        let ss := (j.getObjVal? "schedules" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+        unless ss.isEmpty do
+          IO.println s!"\n  Scheduled wake-ups ({ss.size}):"
+          for sc in ss do IO.println s!"  {scheduleLine sc}"
       | .inbox _ =>
         let (items, total) := Client.items j
         if items.isEmpty then IO.println "The inbox is empty."
@@ -2066,13 +2100,19 @@ last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay
           let lapses := match Client.str w "until" with | "" => "" | t => s!", until {t}"
           let note := match Client.str w "note" with | "" => "" | n => s!" — {n}"
           IO.println s!"- {Client.str w "feed"}: #{Client.str w "stream"}{topic}{lapses}{note}"
+      | .schedules _ =>
+        let ss := (j.getObjVal? "schedules" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+        if ss.isEmpty then IO.println "Nothing is scheduled."
+        else for sc in ss do IO.println (scheduleLine sc)
       | _ => pure ()
 
 private def residentCmd : Cmd := `[Cli|
   resident VIA residentHandler; ["0.1.0"]
   "Residents: identities with one session that never ends. \
 `list`, `show NAME`, `inbox NAME`, `pause NAME`, `resume NAME`, `reset NAME`, `send NAME TEXT…`, \
-`watches NAME`, `watch NAME STREAM [TOPIC…]`, `unwatch NAME STREAM [TOPIC…]`."
+`watches NAME`, `watch NAME STREAM [TOPIC…]`, `unwatch NAME STREAM [TOPIC…]`, `schedules NAME`, \
+`schedule NAME (--at TIME | --cron EXPR) [--tz ZONE] (--prompt TEXT | --prompt-file FILE)`, \
+`unschedule NAME ID`."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \
@@ -2082,6 +2122,13 @@ $ORCHESTRA_DASHBOARD_PASSWORD, or the persisted one)"
     feed : String; "watch/unwatch: the feed, when the resident has more than one"
     «until» : String; "watch: when it lapses — an instant, or a span from now (90m, 12h, 3d)"
     note : String; "watch: why, for later"
+    «at» : String; "schedule: once, at an instant (2026-12-10T09:00 in --tz, or …Z) or a span \
+from now (90m, 2h)"
+    cron : String; "schedule: recurring, on a cron expression (\"0 9 * * 1-5\")"
+    tz : String; "schedule: the time zone --cron and --at are read in (default: the resident's)"
+    prompt : String; "schedule: what the resident is handed when it fires"
+    "prompt-file" : String; "schedule: read the prompt from this file"
+    missed : String; "schedule: a run missed while nobody was there — once (default) or skip"
 
   ARGS:
     ...args : String; "The command and the resident's name"
