@@ -32,6 +32,8 @@ ws = wb.active
 ws.title = "Abrechnung"
 ws["A1"] = "Auslagenerstattung"
 ws["A2"] = "Fahrtkosten Müller"
+# Wide enough for the text: Calc clips a cell's overflow into a filled neighbour, and so does its PDF.
+ws.column_dimensions["A"].width = 30
 ws["B2"] = 42.5
 ws["B3"] = "=B2*2"
 wb.save("reimbursement.xlsx")
