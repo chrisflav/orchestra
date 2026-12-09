@@ -120,6 +120,9 @@ structure ResidentSpec where
       containerd, or whose accounts belong to that node's owner. What it queues inherits neither
       this nor its `resources`. -/
   nodeSelector : Option Json := none
+  /-- The time zone its scheduled wake-ups are read in when they name none (`Europe/Berlin`);
+      `none` is `residents.timezone`. -/
+  timezone : Option String := none
 deriving Inhabited
 
 /-- `Json` has no `Repr` of its own, and `ResidentSettings` derives one; the compressed document is
@@ -140,6 +143,8 @@ structure ResidentSettings where
   executionImage : Option String := none
   resources : Option Json := none
   nodeSelector : Option Json := none
+  /-- The time zone its scheduled wake-ups default to. -/
+  timezone : String := "UTC"
 deriving Inhabited, Repr
 
 /-- The block's own values, and the configuration's where it has none. -/
@@ -152,7 +157,8 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
     spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
-    resources := r.resources, nodeSelector := r.nodeSelector }
+    resources := r.resources, nodeSelector := r.nodeSelector,
+    timezone := r.timezone.getD cfg.timezone }
 
 /-- Read a `resident` block. Strict: a block that half-parsed would be a resident running on
     defaults nobody wrote — a hundred dollars a day instead of the five the operator asked for. -/
@@ -163,7 +169,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
     "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
-    "resources", "node_selector"]
+    "resources", "node_selector", "timezone"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
       throw s!"{who}: unknown field '{k}' in 'resident' (known: {", ".intercalate known})"
@@ -209,7 +215,8 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"
            batchWindowSeconds := ← optNat "batch_window_seconds"
-           model := ← optStr "model", agent := ← optStr "agent" }
+           model := ← optStr "model", agent := ← optStr "agent"
+           timezone := ← optStr "timezone" }
 
 /-- One identity, as configuration writes it and as a task carries it. -/
 structure Identity where

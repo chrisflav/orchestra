@@ -15,6 +15,7 @@ import Orchestra.Skill
 import Orchestra.Interactive.Store
 import Orchestra.Resident.Inbox
 import Orchestra.Resident.Zulip
+import Orchestra.Resident.Schedule
 import Orchestra.Identity
 import Orchestra.Utils.UnixSocket
 import Orchestra.Utils.Files
@@ -1458,6 +1459,7 @@ private def residentDetailApi (configPath : Option System.FilePath) (name : Stri
   let base ← residentJson configPath r
   let (recent, total) ← Resident.recent name 20
   let watches ← Resident.listWatches name
+  let schedules ← Resident.listSchedules name
   -- Its feeds and how each stands: the listener they are, connected or not, the last error.
   let feeds ← (← Resident.Zulip.feedsOf name).mapM fun (listener, f) => do
     let st ← Listener.loadListenerState listener
@@ -1471,6 +1473,7 @@ private def residentDetailApi (configPath : Option System.FilePath) (name : Stri
   return some (base.setObjVal! "inbox" (Json.mkObj [
     ("items", Json.arr (recent.map ToJson.toJson)), ("total", ToJson.toJson total)])
     |>.setObjVal! "watches" (Json.arr (watches.map ToJson.toJson))
+    |>.setObjVal! "schedules" (Json.arr (schedules.map ToJson.toJson))
     |>.setObjVal! "feeds" (Json.arr feeds.toArray))
 
 /-- A resident's detail as its own API client reads it: without the inbox, the last event's text
@@ -1575,6 +1578,11 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
       if (← Interactive.loadResidentSession seg).isNone then return .notFound
       let ws ← Resident.listWatches seg
       return .ok (Json.mkObj [("name", Json.str seg), ("watches", ToJson.toJson ws)])
+    if rest.endsWith "/schedules" then
+      let some seg := safeSegment (rest.dropEnd "/schedules".length).toString | return .notFound
+      if (← Interactive.loadResidentSession seg).isNone then return .notFound
+      let ss ← Resident.listSchedules seg
+      return .ok (Json.mkObj [("name", Json.str seg), ("schedules", ToJson.toJson ss)])
     if rest.endsWith "/inbox" then
       let some seg := safeSegment (rest.dropEnd "/inbox".length).toString | return .notFound
       match natParam q "limit" defaultLimit maxLimit with
@@ -2128,6 +2136,38 @@ private def residentWatch (name action body : String) : IO WriteResult := do
     return .ok (Json.mkObj [("name", Json.str name), ("action", Json.str action),
       ("message", Json.str message)])
 
+/-- Schedule a wake-up for a resident: the body is what its `schedule` tool takes (`at` or `cron`,
+    `prompt`, and optionally `tz`, `missed`). Written to the store here rather than forwarded to
+    the daemon: nothing about a schedule needs a live connection, and the daemon's scheduler reads
+    the store. `createdBy` says whose it is: `operator`, or `resident` for its own client. -/
+private def residentSchedule (configPath : Option System.FilePath) (name body createdBy : String) :
+    IO WriteResult := do
+  let args ← match Json.parse body with
+    | .ok j@(.obj _) => pure j
+    | _ => return .badRequest "the body must be a JSON object: the arguments of `schedule` \
+(\"at\" or \"cron\", \"prompt\", and optionally \"tz\", \"missed\")"
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  let req ← match Resident.parseScheduleArgs args with
+    | .ok r => pure r
+    | .error e => return .badRequest e
+  let (cfg, settings) ← residentSettingsFor configPath name
+  let tz := (settings.map (·.timezone)).getD cfg.timezone
+  match ← Resident.addSchedule name req createdBy (Resident.scheduleLimits cfg tz) with
+  | .error e => return .badRequest e
+  | .ok sched =>
+    return .created ((ToJson.toJson sched).setObjVal! "message"
+      (Json.str (← Resident.describeNew sched)))
+
+/-- Remove one of a resident's schedules, by id. Another resident's schedule of that id is not
+    found: the id is looked up among `name`'s own. -/
+private def residentUnschedule (name idStr : String) : IO WriteResult := do
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  let some id := idStr.toNat? | return .notFound
+  if ← Resident.removeSchedule name id then
+    return .ok (Json.mkObj [("name", Json.str name), ("id", ToJson.toJson id),
+      ("message", Json.str s!"Schedule {id} removed.")])
+  return .notFound
+
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
 private def interruptInteractive (id : String) : IO WriteResult := do
   if (← Interactive.loadSession id).isNone then return .notFound
@@ -2213,6 +2253,11 @@ its client file; queue as the operator with `orchestra queue add`")
   -- as much as for the operator: what its `watch` and `unwatch` tools do, over HTTP.
   | ["residents", name, "watches"], .post   => return some (← residentWatch name "watch" body)
   | ["residents", name, "unwatch"], .post   => return some (← residentWatch name "unwatch" body)
+  -- Its scheduled wake-ups, for the operator and for its own client alike (§16).
+  | ["residents", name, "schedules"], .post =>
+    let createdBy := match principal with | .operator => "operator" | .client _ => "resident"
+    return some (← residentSchedule configPath name body createdBy)
+  | ["residents", name, "schedules", id], .delete => return some (← residentUnschedule name id)
   | _, _ => return none
 
 /-! ## Server configuration and session state -/
@@ -2821,6 +2866,8 @@ def apiRoutes : Array (String × Array String) :=
     ("residents/{name}/reset",   #["post"]),
     ("residents/{name}/watches", #["get", "post"]),
     ("residents/{name}/unwatch", #["post"]),
+    ("residents/{name}/schedules", #["get", "post"]),
+    ("residents/{name}/schedules/{id}", #["delete"]),
     ("tasks",                    #["get"]),
     ("tasks/{id}",               #["get"]),
     ("concerts",                 #["get"]),
@@ -2881,8 +2928,9 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file
     names it, `ApiClient.resident`) may reach besides `clientRoute?`'s: reading its state, and
-    listing, adding and removing its watches. `none` for any other route. Not streamed: a
-    client polls. Not `private`, so that `OrchestraTest.ApiClient` can pin it as it pins `clientRoute?`. -/
+    listing, adding and removing its watches and its scheduled wake-ups. `none` for any other
+    route. Not streamed: a client polls. Not `private`, so that `OrchestraTest.ApiClient` can pin
+    it as it pins `clientRoute?`. -/
 def clientResidentRoute? (method : Method) (path : String) : Option String := do
   let kind ← apiKind s!"/api/{apiVersion}/" path
   let segs ← kindSegments kind
@@ -2892,6 +2940,9 @@ def clientResidentRoute? (method : Method) (path : String) : Option String := do
   | ["residents", name, "watches"], .get  => some name
   | ["residents", name, "watches"], .post => some name
   | ["residents", name, "unwatch"], .post => some name
+  | ["residents", name, "schedules"], .get  => some name
+  | ["residents", name, "schedules"], .post => some name
+  | ["residents", name, "schedules", _], .delete => some name
   | _, _ => none
 
 /-- What the dashboard does with an API client's request, before any arm runs. -/

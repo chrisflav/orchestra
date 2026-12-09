@@ -139,9 +139,10 @@ def theStoreKeepsTheNodeSelectorAndAContinuationTakesIt : Test := do
   TestM.assert (carried == some onNodeA) "a continuation built from the record takes it"
 
 @[test]
-def theNodeSelectorMigrationIsTheFourteenth : Test := do
+def theNodeSelectorMigrationIsTheFifteenth : Test := do
   let names := Store.migrations.map (·.name)
-  TestM.assertEqual ((names.drop 12).take 2) ["0013_task_resources", "0014_task_node_selector"]
+  TestM.assertEqual ((names.drop 12).take 3)
+    ["0013_task_resources", "0014_resident_schedules", "0015_task_node_selector"]
 
 @[test]
 def theQueueApiShowsAnEntrysNodeSelector : Test := do
@@ -402,8 +403,8 @@ def theHoldIsKeptThroughJsonAndTheStore : Test := do
     "and when it may run"
   TestM.assert ((Queue.retryEntryFor back none "q-9" "2026-12-06T10:00:00Z").notBefore.isNone)
     "a retry is not held"
-  TestM.assertEqual ((Store.migrations.map (·.name)).drop 14) ["0015_queue_not_before"]
-    (msg := "its migration is the fifteenth")
+  TestM.assertEqual ((Store.migrations.map (·.name)).drop 15) ["0016_queue_not_before"]
+    (msg := "its migration is the sixteenth")
 
 /-! ## The accounts go with the node -/
 

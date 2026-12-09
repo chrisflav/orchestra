@@ -637,6 +637,86 @@
         }
       }
     },
+    "/api/v1/residents/{name}/schedules": {
+      "get": {
+        "tags": ["residents"],
+        "summary": "A resident's scheduled wake-ups",
+        "description": "The wake-ups the resident (or its operator) scheduled, oldest first: when each is next due, what it delivers, and the one-shots that fired in the last week.\n\nAlso reachable by the resident's own API client: a client file naming it as `resident`.",
+        "operationId": "listResidentSchedules",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "The schedules.", "content": { "application/json": { "schema": { "type": "object", "properties": {
+            "name": { "type": "string" },
+            "schedules": { "type": "array", "items": { "type": "object", "properties": {
+              "id": { "type": "integer" }, "resident": { "type": "string" },
+              "kind": { "type": "string", "enum": ["at", "cron"] },
+              "spec": { "type": "string", "description": "For `at`, the instant (UTC, ISO 8601); for `cron`, the expression." },
+              "timezone": { "type": "string" }, "prompt": { "type": "string" },
+              "createdBy": { "type": "string", "description": "`operator`, or `resident` for one the resident scheduled itself." },
+              "createdAt": { "type": "string" },
+              "nextFire": { "type": ["string", "null"], "description": "When it is next due; `null` once a one-shot has fired." },
+              "lastFired": { "type": ["string", "null"] },
+              "enabled": { "type": "boolean" },
+              "missed": { "type": "string", "enum": ["once", "skip"] },
+              "state": { "type": "string", "enum": ["scheduled", "done", "disabled"] } } } } } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "post": {
+        "tags": ["residents"],
+        "summary": "Schedule a wake-up",
+        "description": "What the resident's `schedule` tool does: at the time named (`at`), or on every run of a cron expression (`cron`), the prompt goes into the resident's inbox as a trusted item headed \"Scheduled wake-up\", waking it if it is asleep. Kept in the store, so it survives session restarts, resets and daemon restarts. A run missed while the daemon was down is delivered once, marked late (or dropped, with `missed: skip`); a run whose previous delivery is still waiting in the inbox is not delivered again.\n\nRefused (`400`) when the time or the expression does not read, the time zone is unknown, a one-shot is less than `residents.min_schedule_interval` away or a cron expression recurs more often than that, or the resident already has `residents.max_schedules`.\n\nAlso reachable by the resident's own API client.",
+        "operationId": "scheduleResident",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["prompt"], "properties": {
+          "at": { "type": "string", "description": "Once: an instant with an offset (2026-12-10T09:00:00Z), a wall-clock time read in `tz` (2026-12-10T09:00), or a span from now (90m, 2h, 1d). Exactly one of `at` and `cron`." },
+          "cron": { "type": "string", "description": "Recurring: a five-field cron expression (minute hour day-of-month month day-of-week), or @hourly, @daily, @weekly, @monthly, @yearly." },
+          "tz": { "type": "string", "description": "The IANA time zone `cron` and a wall-clock `at` are read in. Defaults to the resident block's `timezone`, then `residents.timezone`." },
+          "prompt": { "type": "string", "description": "What the resident is handed when it fires." },
+          "missed": { "type": "string", "enum": ["once", "skip"], "default": "once", "description": "What becomes of a run nobody was there for." } } } } } },
+        "responses": {
+          "201": { "description": "Scheduled. The schedule, and `message`, the sentence the `schedule` tool would have shown.", "content": { "application/json": { "schema": { "type": "object", "properties": {
+              "id": { "type": "integer" }, "resident": { "type": "string" },
+              "kind": { "type": "string", "enum": ["at", "cron"] },
+              "spec": { "type": "string", "description": "For `at`, the instant (UTC, ISO 8601); for `cron`, the expression." },
+              "timezone": { "type": "string" }, "prompt": { "type": "string" },
+              "createdBy": { "type": "string", "description": "`operator`, or `resident` for one the resident scheduled itself." },
+              "createdAt": { "type": "string" },
+              "nextFire": { "type": ["string", "null"], "description": "When it is next due; `null` once a one-shot has fired." },
+              "lastFired": { "type": ["string", "null"] },
+              "enabled": { "type": "boolean" },
+              "missed": { "type": "string", "enum": ["once", "skip"] },
+              "state": { "type": "string", "enum": ["scheduled", "done", "disabled"] },
+              "message": { "type": "string" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/residents/{name}/schedules/{id}": {
+      "delete": {
+        "tags": ["residents"],
+        "summary": "Remove a scheduled wake-up",
+        "description": "What the resident's `unschedule` tool does. The id is looked up among this resident's schedules only: another resident's is a `404`.\n\nAlso reachable by the resident's own API client.",
+        "operationId": "unscheduleResident",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } },
+          { "name": "id", "in": "path", "required": true, "description": "The schedule's id.", "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": { "description": "Removed.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "id": { "type": "integer" }, "message": { "type": "string" } } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": ["session"],
@@ -1560,7 +1640,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`. It may also list its own entries with `GET /api/v1/queue` (not streamed). A client whose file names a `resident` owns, besides, the entries that resident queued with `queue_task`, and reaches that resident's state and watches: `GET /api/v1/residents/{name}`, `GET` and `POST /api/v1/residents/{name}/watches` and `POST /api/v1/residents/{name}/unwatch`. Those routes answer any other client `404`, as if the resident did not exist."
+        "description": "The dashboard password, sent as `Authorization: Bearer <password>`. This is the path for scripts. The password comes from `--password`, `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`.\n\nAn API client's token (`<config>/clients/<name>.json`) is sent the same way. It reaches `POST /api/v1/queue`, `GET /api/v1/queue/{id}` and its stream, and `POST /api/v1/queue/{id}/cancel` \u2014 the last two for its own entries only \u2014 and every other route answers it `403`. It may also list its own entries with `GET /api/v1/queue` (not streamed). A client whose file names a `resident` owns, besides, the entries that resident queued with `queue_task`, and reaches that resident's state, watches and schedules: `GET /api/v1/residents/{name}`, `GET` and `POST /api/v1/residents/{name}/watches`, `POST /api/v1/residents/{name}/unwatch`, `GET` and `POST /api/v1/residents/{name}/schedules` and `DELETE /api/v1/residents/{name}/schedules/{id}`. Those routes answer any other client `404`, as if the resident did not exist."
       },
       "sessionCookie": {
         "type": "apiKey",

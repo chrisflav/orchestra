@@ -1,4 +1,5 @@
 import Orchestra.Utils.Files
+import Lean.Data.Json
 
 /-!
 # `orchestra resident …`
@@ -26,11 +27,18 @@ inductive Command where
   | watch (name : String) (stream : String) (topic : Option String)
   /-- Stop watching a stream or topic. -/
   | unwatch (name : String) (stream : String) (topic : Option String)
+  /-- Its scheduled wake-ups (`docs/design/resident-sessions.md` §16). -/
+  | schedules (name : String)
+  /-- Schedule a wake-up; when, and the prompt, come from flags (`--at`/`--cron`, `--prompt`). -/
+  | schedule (name : String)
+  /-- Remove a scheduled wake-up, by id. -/
+  | unschedule (name : String) (id : Nat)
 deriving Repr, BEq, DecidableEq
 
 /-- The verbs, in the order the usage line names them. -/
 def verbs : List String :=
-  ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch"]
+  ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch",
+   "schedules", "schedule", "unschedule"]
 
 /-- A stream and, when words follow it, the topic they spell (a topic may have spaces in it). A
     leading `#` on the stream is dropped, as the tool drops it. -/
@@ -74,6 +82,14 @@ def parseCommand (args : List String) : Except String Command := do
     let (stream, topic) ← watchTarget stream topic
     pure (.unwatch name stream topic)
   | "unwatch" :: _ => throw "usage: orchestra resident unwatch <name> <stream> [<topic…>]"
+  | "schedules" :: rest => named "schedules" rest .schedules
+  | "schedule" :: rest => named "schedule" rest .schedule
+  | "unschedule" :: [name, id] => do
+    Utils.checkConfigName "resident" name
+    match id.toNat? with
+    | some i => pure (.unschedule name i)
+    | none => throw s!"'{id}' is not a schedule id (orchestra resident schedules {name} lists them)"
+  | "unschedule" :: _ => throw "usage: orchestra resident unschedule <name> <id>"
   | verb :: _ => throw s!"unknown resident command '{verb}'; {usage}"
 
 /-- The API path a command reads or writes, and whether it is a write. -/
@@ -88,5 +104,25 @@ def Command.route : Command → String × Bool
   | .watches n  => (s!"/api/v1/residents/{n}/watches", false)
   | .watch n _ _   => (s!"/api/v1/residents/{n}/watches", true)
   | .unwatch n _ _ => (s!"/api/v1/residents/{n}/unwatch", true)
+  | .schedules n   => (s!"/api/v1/residents/{n}/schedules", false)
+  | .schedule n    => (s!"/api/v1/residents/{n}/schedules", true)
+  | .unschedule n i => (s!"/api/v1/residents/{n}/schedules/{i}", true)
+
+/-- The body of `orchestra resident schedule`: the `schedule` tool's arguments, from the flags.
+    Exactly one of `at` and `cron`; the prompt from `--prompt`, or read from `--prompt-file` by the
+    caller and passed as `prompt`. -/
+def scheduleBody (at_ cron tz prompt missed : Option String) : Except String Lean.Json := do
+  let (k, v) ← match at_, cron with
+    | some a, none => pure ("at", a)
+    | none, some c => pure ("cron", c)
+    | some _, some _ => throw "give --at (once) or --cron (recurring), not both"
+    | none, none => throw "usage: orchestra resident schedule <name> (--at <time> | --cron \"<expr>\") \
+[--tz <zone>] (--prompt <text> | --prompt-file <file>) [--missed once|skip]"
+  let some p := prompt.filter (!·.trimAscii.isEmpty)
+    | throw "give the prompt it delivers: --prompt <text> or --prompt-file <file>"
+  let opt (key : String) (v : Option String) : List (String × Lean.Json) :=
+    (v.map fun x => [(key, Lean.Json.str x)]).getD []
+  return Lean.Json.mkObj ([(k, Lean.Json.str v), ("prompt", Lean.Json.str p)] ++ opt "tz" tz ++
+    opt "missed" missed)
 
 end Orchestra.Resident

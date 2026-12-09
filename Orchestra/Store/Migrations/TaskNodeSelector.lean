@@ -1,7 +1,7 @@
 import Db
 
 /-!
-# `0014_task_node_selector`
+# `0015_task_node_selector`
 
 Adds `queue_entry.node_selector`: the `nodeSelector` of the pod an entry's task runs in, when its
 task file or `orchestra queue add --node` named one (`Config.IOTask.nodeSelector`), as JSON.
@@ -15,8 +15,8 @@ from the entry that ran the task (`Queue.carriedForContinuation`).
 
 namespace Orchestra.Store.Migrations
 
-def migration_0014_task_node_selector : Db.Migration.Migration where
-  name := "0014_task_node_selector"
+def migration_0015_task_node_selector : Db.Migration.Migration where
+  name := "0015_task_node_selector"
   steps := [
     .addColumn "queue_entry" "node_selector" { type := .text, nullable := true }]
 

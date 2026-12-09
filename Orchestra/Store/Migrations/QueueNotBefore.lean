@@ -1,7 +1,7 @@
 import Db
 
 /-!
-# `0015_queue_not_before`
+# `0016_queue_not_before`
 
 Adds `queue_entry.not_before` and `queue_entry.put_backs`: when an entry put back to `pending`
 because its node is away may be claimed again (epoch seconds), and how many times in a row it has
@@ -16,8 +16,8 @@ a retry is a new entry and starts with neither.
 
 namespace Orchestra.Store.Migrations
 
-def migration_0015_queue_not_before : Db.Migration.Migration where
-  name := "0015_queue_not_before"
+def migration_0016_queue_not_before : Db.Migration.Migration where
+  name := "0016_queue_not_before"
   steps := [
     .addColumn "queue_entry" "not_before" { type := .int, nullable := true },
     .addColumn "queue_entry" "put_backs" { type := .int, nullable := true }]

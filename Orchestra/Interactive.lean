@@ -10,6 +10,7 @@ import Orchestra.TaskRunner
 import Orchestra.Usage
 import Orchestra.Resident.Inbox
 import Orchestra.Resident.Zulip
+import Orchestra.Resident.Schedule
 import Orchestra.Resident.EnvFile
 import Orchestra.ApiClient
 import Std.Sync
@@ -938,10 +939,12 @@ spawn_policy is not used: it queues through the client, under the client's queue
       identity
       authToken := mcpToken
       kleis := appConfig.kleis
-      -- A resident's own tools: its watches (`docs/design/resident-sessions.md` §6), and a new
-      -- kleis token for its commands (§7).
-      residentTools := resident.map fun (name, _) => (name, fun tool args =>
+      -- A resident's own tools: its watches (`docs/design/resident-sessions.md` §6), a new
+      -- kleis token for its commands (§7), and its scheduled wake-ups (§16).
+      residentTools := resident.map fun (name, settings) => (name, fun tool args =>
         if tool == "refresh_kleis_token" then refreshKleisToken
+        else if Server.scheduleToolNames.contains tool then
+          Resident.scheduleTool name (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" tool args
         else Resident.Zulip.residentTool name tool args)
       -- A resident may queue tasks when its block has a policy (`Identity.ResidentSpec`). What
       -- it queues is not the resident: no identity — its memory, tracker token and kleis spec

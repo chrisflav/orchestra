@@ -1397,6 +1397,11 @@ structure ResidentsConfig where
   /-- The longest a resident's turn may run. A turn still going after it is interrupted, the
       resident is put to sleep, and the turn's items are handed over again with the next one. -/
   turnTimeoutSeconds : Nat := 1800
+  /-- The most scheduled wake-ups one resident may have pending (`Orchestra.Resident.Schedule`). -/
+  maxSchedules : Nat := 50
+  /-- The shortest a recurring wake-up may recur, and the soonest a one-shot may be due: what
+      keeps a resident from waking itself in a loop. -/
+  minScheduleIntervalSeconds : Nat := 300
 deriving Repr, Inhabited
 
 /-- A span of time as configuration writes it: a whole number of seconds, or a string with a
@@ -1437,8 +1442,12 @@ instance : FromJson ResidentsConfig where
       | .ok v => (parseSpanSeconds v).mapError (s!"residents.turn_timeout_seconds: {·}")
     if turnTimeoutSeconds == 0 then
       throw "residents.turn_timeout_seconds must be at least 1"
+    let minScheduleIntervalSeconds ← match j.getObjVal? "min_schedule_interval" with
+      | .error _ | .ok .null => pure (nat "min_schedule_interval_seconds" d.minScheduleIntervalSeconds)
+      | .ok v => (parseSpanSeconds v).mapError (s!"residents.min_schedule_interval: {·}")
     return {
-      tokenRefreshMarginSeconds, turnTimeoutSeconds
+      tokenRefreshMarginSeconds, turnTimeoutSeconds, minScheduleIntervalSeconds
+      maxSchedules := nat "max_schedules" d.maxSchedules
       enabled := j.getObjValAs? Bool "enabled" |>.toOption |>.getD d.enabled
       budgetPerDay
       processIdleSeconds := nat "process_idle_seconds" d.processIdleSeconds
