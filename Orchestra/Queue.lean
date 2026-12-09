@@ -162,8 +162,11 @@ structure QueueEntry where
       for hours, and the source that was free when a listener queued it may be exhausted by the
       time a worker is ready for it. -/
   authSources   : List String := []
-  /-- How to choose among the candidates. Absent defers to the backend's `default_auth_mode`,
-      which is what a pooled `default_auth_source` is walked with. -/
+  /-- How to choose among the candidates. Absent: the entry's own `authSources` are walked
+      `ordered`, and without any of its own the backend's pool is walked in its
+      `default_auth_mode` (`Usage.resolutionFor`). An entry queued by `queue_task` or an API
+      client with candidates of its own carries the backend's `default_auth_mode` here explicitly
+      (`ResolvedSpawn.withDefaultAuthMode`). -/
   authMode      : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones.
       When absent, allowed tools are derived from `mode` for backwards compatibility. -/
@@ -249,6 +252,22 @@ structure QueueEntry where
       is: a retry of a build that ran out of memory needs the memory it was given, not the
       default's. -/
   resources : Option Json := none
+  /-- The `nodeSelector` of the task's pod (`Config.IOTask.nodeSelector`), when the task file or
+      `orchestra queue add --node` named one, in place of `execution.options.node_selector`. On the
+      entry for the reason `resources` is: a retry of a task pinned to the node whose accounts it
+      uses has to run on that node again. -/
+  nodeSelector : Option Json := none
+  /-- The earliest time (epoch seconds) the daemon may claim this pending entry; `none`, or a time
+      past, for any time. Set when the entry is put back because a node it may run on is away
+      (`QueueEntry.putBackFor`), so that an entry whose node is gone for now does not take the next
+      free slot at once — being older and as urgent as anything behind it, it would be first in
+      `claimOrder` every time — while work that could run elsewhere waits. Cleared by a put-back
+      for a merely busy node or a full quota, which is claimable at once. -/
+  notBefore : Option Int := none
+  /-- How many times in a row the entry has been put back because its node was away, which is
+      what makes each `notBefore` later than the last (`putBackDelaySeconds`); reset to 0 by a
+      put-back for any other want of room. Not carried to a retry: that is a new attempt. -/
+  putBacks : Nat := 0
 
 /-- The pool this entry draws its workspace slot from.
 
@@ -315,6 +334,9 @@ instance : ToJson QueueEntry where
     let fields := if let some s := e.executionImage then fields ++ [("execution_image", Json.str s)]  else fields
     let fields := if let some c := e.checkout     then fields ++ [("checkout",      ToJson.toJson c)] else fields
     let fields := if let some r := e.resources    then fields ++ [("resources",     r)]               else fields
+    let fields := if let some n := e.nodeSelector then fields ++ [("node_selector", n)]               else fields
+    let fields := if let some t := e.notBefore    then fields ++ [("not_before",    Json.num t)]      else fields
+    let fields := if e.putBacks > 0 then fields ++ [("put_backs", Json.num e.putBacks)] else fields
     Json.mkObj fields
 
 instance : FromJson QueueEntry where
@@ -383,6 +405,12 @@ instance : FromJson QueueEntry where
     -- override that cannot be read costs the override — the task runs with the default — rather
     -- than the whole entry. The same rule as for its row (`taskResourcesObject?`).
     let resources := (j.getObjVal? "resources").toOption.bind taskResourcesObject?
+    -- Lenient for the same reason, by its own rule (`taskNodeSelectorObject?`): a selector that
+    -- cannot be read costs the pin, and the task runs wherever the configuration puts it.
+    let nodeSelector := (j.getObjVal? "node_selector").toOption.bind taskNodeSelectorObject?
+    -- Lenient: a hold that cannot be read is no hold, and the entry is claimable at once.
+    let notBefore := (j.getObjValAs? Int "not_before").toOption
+    let putBacks := (j.getObjValAs? Nat "put_backs").toOption.getD 0
     return { id, createdAt, status, repo, mode, prompt, goal,
              agent, systemPrompt, prependPrompt, backend, model, continuesFrom, series, taskId, configPath,
              budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow,
@@ -390,7 +418,7 @@ instance : FromJson QueueEntry where
              readOnly, priority, concertStepKey, concertId, inputType, outputType, inputJson, outputJson,
              issueNumber, projectId, issueId, role, prLabels, triageAddLabels, triageRemoveLabels,
              listenerName, spawnPolicy, spawnedBy, scopeRoot, apiClient, externalId,
-             executionImage, checkout, resources }
+             executionImage, checkout, resources, nodeSelector, notBefore, putBacks }
 
 -- Directories and paths
 
@@ -480,7 +508,10 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
     external_id          := e.externalId
     execution_image      := e.executionImage
     checkout             := e.checkout.map Store.jsonColumn
-    resources            := Store.rawJsonColumn e.resources }
+    resources            := Store.rawJsonColumn e.resources
+    node_selector        := Store.rawJsonColumn e.nodeSelector
+    not_before           := e.notBefore
+    put_backs            := if e.putBacks == 0 then none else some (Int.ofNat e.putBacks) }
 
 /-- The entry a row holds, or why this build cannot read it.
 
@@ -530,6 +561,9 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
   -- override that is not JSON, or not an object, falls back to the default.
   let resources          := (Store.rawJsonOfColumn? "resources" row.resources).toOption.join
                               |>.bind taskResourcesObject?
+  -- And the node selector, by its own rule (`taskNodeSelectorObject?`).
+  let nodeSelector       := (Store.rawJsonOfColumn? "node_selector" row.node_selector).toOption.join
+                              |>.bind taskNodeSelectorObject?
   return { id := row.id
            createdAt := row.created_at
            status, repo, mode
@@ -571,7 +605,9 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
            apiClient := row.api_client
            externalId := row.external_id
            executionImage := row.execution_image
-           checkout, resources }
+           checkout, resources, nodeSelector
+           notBefore := row.not_before
+           putBacks := (row.put_backs.map Int.toNat).getD 0 }
 
 /-- The concert run as a row of the `concert_run` table. -/
 def ConcertRun.toRow (r : ConcertRun) : Store.ConcertRunRow :=
@@ -661,7 +697,52 @@ def claimOrder (entries : Array QueueEntry) : Array QueueEntry :=
     if a.2.priority != b.2.priority then a.2.priority > b.2.priority
     else Time.AgeKey.before (newest := false) a.1 b.1).map (·.2)
 
+/-- How long an entry put back because its node is away, for the `putBacks`-th time in a row
+    (counting from 1), is held before it may be claimed again: 5 minutes, doubling each time, at
+    most an hour — 5, 10, 20, 40, 60, 60, … minutes (`QueueEntry.putBackFor`).
+
+    Held at all because a put-back entry is otherwise the first thing claimed when a slot frees:
+    it is as old and as urgent as before. While its node is away, every entry pinned there would
+    take a slot, mint its credentials, wait out the room wait and come back, over and over, while
+    work that could run on another node waited behind it. Growing, because a node that is away for
+    an hour is likely away for longer, and each attempt still costs a slot for the whole room wait;
+    capped, so that an entry whose node is back runs within the hour. -/
+def putBackDelaySeconds (putBacks : Nat) : Nat :=
+  min 3600 (300 * 2 ^ (min (putBacks - 1) 4))
+
+/-- The time (epoch seconds) before which `e` may not be claimed: its `notBefore`, or none at all
+    (`0`). -/
+def heldUntil (e : QueueEntry) : Int := e.notBefore.getD 0
+
+/-- What `orchestra queue list` and `orchestra status` print after an entry still held at `now`
+    (epoch seconds): ` (put back; not before <instant>)`, and nothing for any other. A held entry
+    is `pending` like the rest, so without this a person reading the list sees the daemon pass it
+    over with free slots and no reason. -/
+def heldMarker (e : QueueEntry) (now : Int) : String :=
+  match e.status, e.notBefore with
+  | .pending, some t => if t > now then s!" (put back; not before {Time.secsToIso8601 t})" else ""
+  | _, _ => ""
+
+/-- `e` put back to `pending` for want of room at `now` (epoch seconds), `away` when a node it may
+    run on was away (`Exec.isNoRoomAway`) rather than busy or the namespace's quota full.
+
+    Away: counted, and held for `putBackDelaySeconds`, so that the slot goes to other work while
+    the node is gone. Otherwise not held at all, and the count and any hold an earlier away
+    put-back left are cleared: a busy node or a full quota frees up as tasks finish, the room wait
+    it has just spent is the pause, and the entry should take the next room in its turn — by
+    priority and age, as it always did — rather than sit out an hour's backoff earned while its
+    node was away and lose the room to newer or less urgent work. -/
+def QueueEntry.putBackFor (e : QueueEntry) (away : Bool) (now : Int) : QueueEntry :=
+  if away then
+    let n := e.putBacks + 1
+    { e with status := .pending, putBacks := n, notBefore := some (now + putBackDelaySeconds n) }
+  else { e with status := .pending, putBacks := 0, notBefore := none }
+
 /-- Every pending entry that may start now, in the order the daemon should try them.
+
+    With `now` (epoch seconds), an entry held until later (`heldUntil`, after a put-back) is left
+    out, so that the slot goes to the next one. Without it, as for `orchestra status`, nothing is
+    held back.
 
     `activePerRepo` maps a slot-pool key (`QueueEntry.slotKey`) to the number of tasks currently
     running in that pool; entries whose pool is already at `perRepoLimit` are excluded.
@@ -672,10 +753,11 @@ def claimOrder (entries : Array QueueEntry) : Array QueueEntry :=
     backend that needs the daemon to itself. Returning just the best candidate would let one
     such entry stall every other repository behind it for as long as its blocker runs. -/
 def pendingCandidates (all : Array QueueEntry) (activePerRepo : Std.HashMap String Nat)
-    (perRepoLimit : Nat) : Array QueueEntry :=
+    (perRepoLimit : Nat) (now : Option Int := none) : Array QueueEntry :=
   let pending := all.filter (fun e =>
     e.status == .pending &&
-    activePerRepo.getD e.slotKey 0 < perRepoLimit)
+    activePerRepo.getD e.slotKey 0 < perRepoLimit &&
+    now.all (heldUntil e ≤ ·))
   claimOrder pending
 
 /-! ## Query-shaped access
@@ -760,6 +842,24 @@ def entryForTask (taskId : String) : IO (Option QueueEntry) := do
     order_by_desc e.id
   return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
 
+/-- What a continuation built from a task record takes from the entry that ran the task, since the
+    record keeps none of it (`carriedForContinuation`). Named fields rather than a tuple: it has
+    grown one field per review, and a tuple read by position (`.2.2.1`) breaks silently. -/
+structure Carried where
+  executionImage : Option String := none
+  checkout : Option CheckoutSpec := none
+  resources : Option Json := none
+  nodeSelector : Option Json := none
+  authSource : Option String := none
+  authSources : List String := []
+  authMode : Option AuthMode := none
+
+/-- What entry `e` hands a continuation (`Carried`). -/
+def Carried.of (e : QueueEntry) : Carried :=
+  { executionImage := e.executionImage, checkout := e.checkout, resources := e.resources
+    nodeSelector := e.nodeSelector, authSource := e.authSource, authSources := e.authSources
+    authMode := e.authMode }
+
 /-- What a continuation of task `taskId` built from its task record takes from the entry that ran
     it, since the record keeps neither: the image and the checkout. The checkout is carried for the
     same reason as the image — the second half of a review of one commit is a review of that
@@ -773,16 +873,21 @@ def entryForTask (taskId : String) : IO (Option QueueEntry) := do
     than silently carrying nothing.
 
     The pod's `resources` come along too: the second half of a build that needed more memory than
-    the default needs it as much as the first half did. -/
-def carriedForContinuation (taskId : String) :
-    IO (Option String × Option CheckoutSpec × Option Json) := do
+    the default needs it as much as the first half did. And its `node_selector`: the second half
+    of work pinned to a node runs on that node, where its accounts and its image are — and so its
+    accounts come along as well (`authSource`, `authSources`, `authMode`), as the entry asked for
+    them, not the one a run happened to land on (`resolvedAuthSource`). A continuation pinned to a
+    node's owner's machine but run on the default account would spend somebody else's
+    subscription on that owner's work. -/
+def carriedForContinuation (taskId : String) : IO Carried := do
   match ← entryForTask taskId with
-  | some e => return (e.executionImage, e.checkout, e.resources)
+  | some e => return Carried.of e
   | none =>
     IO.eprintln s!"  note: no queue entry ran task {taskId}, so there is no execution_image, \
-checkout or resources to carry; the continuation runs in whatever image its repository and the \
-configuration choose, on the default branch, with the configured resources"
-    return (none, none, none)
+checkout, resources, node_selector or auth sources to carry; the continuation runs in whatever \
+image its repository and the configuration choose, on the default branch, with the configured \
+resources, on whichever node the configuration allows, on the backend's default account"
+    return {}
 
 open Db.Query.DSL in
 /-- The entry addressed by either of the two ids it answers to: its own, or the task its run
@@ -992,6 +1097,10 @@ structure ClaimContext where
       workspace by the backend, wherever it runs, so the slot is only a count of how many tasks a
       repository has running and a continuation neither waits for nor prefers one. -/
   slotsHoldTrees : Bool := true
+  /-- The time of the claim, in epoch seconds, against which a put-back entry's hold is judged
+      (`pendingCandidates`). `none` holds nothing back, which is what a test that is not about
+      holds wants; the daemon always passes the time. -/
+  now : Option Int := none
 
 /-- The outcome of a successful claim. -/
 structure Claim where
@@ -1035,7 +1144,7 @@ def claimDecision (ctx : ClaimContext) (pending : Array QueueEntry)
   if ctx.exclusiveActive then return none
   let counts := ctx.occupiedSlots.fold (fun m k slots => m.insert k slots.size)
     ({} : Std.HashMap String Nat)
-  let candidates := pendingCandidates pending counts ctx.perRepoLimit
+  let candidates := pendingCandidates pending counts ctx.perRepoLimit ctx.now
   for e in candidates do
     -- A backend that keeps per-run state at a fixed global path only starts when nothing else
     -- is running. `total == 0` means the daemon is idle.
@@ -1428,7 +1537,8 @@ structure ResumeFacts where
     a little more of it — the issue, project, role and tool settings too, since a resume is not a
     new decision about any of them. `executionImage` is carried with them: the conversation being
     resumed was had with the tools that image holds, and it would go on to call them. So are
-    the pod's `resources`, which the dead run needed as much as its image.
+    the pod's `resources`, which the dead run needed as much as its image, and its
+    `nodeSelector`, which put it on the node it has to run on.
     `authSource` is carried, because it is what whoever queued the work asked for;
     `resolvedAuthSource`, the account the daemon picked for the dead run, is not, so a resume is
     not pinned to an account that may be at its limit now. `spawnPolicy` is carried too: an
@@ -1500,7 +1610,8 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     apiClient     := entry.apiClient
     executionImage := entry.executionImage
     checkout      := entry.checkout
-    resources     := entry.resources }
+    resources     := entry.resources
+    nodeSelector  := entry.nodeSelector }
 
 /-- The entry `orchestra queue retry` queues for `entry`, continuing from `continuesFrom` — which
     the caller decides, since it takes the task store to know whether the dead run left a
@@ -1514,7 +1625,13 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     client queued comes back as one the client can neither see nor cancel; and without
     `executionImage` a task that needs a CLI only its image carries comes back in the default
     image and fails at the first call to it; without `resources` a build that was
-    given the memory it needs comes back with the default's, and runs out of it again.
+    given the memory it needs comes back with the default's, and runs out of it again; and
+    without `nodeSelector` a task pinned to one node comes back on whichever node has room; and
+    without `authSource`, `authSources` and `authMode` it comes back on that node, but on the
+    backend's default account rather than the node's owner's.
+
+    Not its `notBefore` or `putBacks`: those were the last attempt's, and a person asking for the
+    work again asks for it now.
 
     Narrower than `resumeEntryFor`, deliberately: a retry is a person deciding to run the work
     again, and the issue, project and role a dispatcher bound it to are the dispatcher's to bind
@@ -1548,7 +1665,14 @@ def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id creat
     apiClient     := entry.apiClient
     executionImage := entry.executionImage
     checkout      := entry.checkout
-    resources     := entry.resources }
+    resources     := entry.resources
+    nodeSelector  := entry.nodeSelector
+    -- The accounts it asked for, with its node: a retry pinned to one owner's node but run on the
+    -- default account would spend another owner's subscription on that owner's work. As asked,
+    -- not `resolvedAuthSource`: which account a run landed on is not a pin.
+    authSource    := entry.authSource
+    authSources   := entry.authSources
+    authMode      := entry.authMode }
 
 /-- Queue a restart resume (`resumeEntryFor`) for each entry recorded in `interruptedFile`, and
     answer how many were queued. The caller decides whether to call this at all: only with

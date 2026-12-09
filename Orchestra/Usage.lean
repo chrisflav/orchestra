@@ -1620,7 +1620,10 @@ The single entry point every running mode shares. -/
     nothing named are exactly the ones with no field to name a mode in (a dispatched role, a
     concert step), and walking a pool in `ordered` takes the first account every time — the
     pinning a pool exists to undo. A task that *does* say `auth_mode` still gets it, whether or
-    not it brought its own candidates.
+    not it brought its own candidates. A task that brings its own candidates and no mode gets
+    `ordered`: its list is in the order it wants them tried. (`queue_task` and API clients, which
+    can name candidates but not a mode, write the backend's mode onto the entry themselves:
+    `ResolvedSpawn.withDefaultAuthMode`.)
 
     A pool naming a label the backend does not configure drops that label. Under `distribute` an
     unknown label would otherwise win outright — nothing has been recorded against it, so it

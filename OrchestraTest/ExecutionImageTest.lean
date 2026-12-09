@@ -373,6 +373,11 @@ def aPinMatchesWithoutRegardToCase : Test := do
       (msg := "known repositories match whatever their case")
     TestM.assertEqual (c.unmatchedPins ["acme/widgets"]) ["ACME/Secrets"]
       (msg := "a key no configured repository names is reported")
+    -- A policy's `owner/*` names every repository of the owner, whatever the case.
+    TestM.assertEqual (Daemon.unmatchedPinsCovering c ["Acme/*"]) []
+      (msg := "an owner's wildcard covers both pins")
+    TestM.assertEqual (Daemon.unmatchedPinsCovering c ["other/*", "acme/widgets"]) ["ACME/Secrets"]
+      (msg := "another owner's wildcard covers neither")
 
 /-- The daemon refuses to start on settings the backend cannot read (`Daemon.run`), which is what
     makes a malformed pin an error at startup rather than a guarantee that silently does not hold. -/
@@ -401,8 +406,8 @@ def namingTheInheritedImagePassesUnlisted : Test := do
 def aContinuationTakesTheImageOfTheEntryThatRanTheTask : Test := do
   let (found, missing) ← Orchestra.withTempData "execution-image-continue" do
     Queue.saveEntry { imaged with status := .done, taskId := some "t-ran" }
-    let found := (← Queue.carriedForContinuation "t-ran").1
-    let missing := (← Queue.carriedForContinuation "t-run-by-hand").1
+    let found := (← Queue.carriedForContinuation "t-ran").executionImage
+    let missing := (← Queue.carriedForContinuation "t-run-by-hand").executionImage
     return (found, missing)
   TestM.assertEqual found (some reviewerImage)
   TestM.assertEqual missing none (msg := "no entry ran it: nothing to carry")

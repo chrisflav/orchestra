@@ -115,7 +115,9 @@ this machine cannot change images: it calls `SessionSpec.noteImageIgnored`, whic
 the log, and runs the task as usual, so the tools that image would carry have to be on the host.
 It also carries the task's own container `resources` (`resources`, from its task file), which a
 backend that runs tasks in containers uses in place of its configured ones — see [sizing one task's
-pod](kubernetes.md#sizing-one-tasks-pod) — and one that runs them on this machine ignores.
+pod](kubernetes.md#sizing-one-tasks-pod) — and one that runs them on this machine ignores. So
+is its own `nodeSelector` (`node_selector`, from its task file or `orchestra queue add --node`), for
+a task pinned to one node of a cluster — see [several nodes](kubernetes.md#several-nodes).
 
 For landrun and local there is nothing to open: the checkout is already where the daemon put it,
 and `runScript` is `bash` on this machine, exactly as the task runner did it before sessions

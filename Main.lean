@@ -332,9 +332,9 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
     | throw (.userError s!"series '{seriesName}' not found")
   let some prevRecord ← TaskStore.loadTask prevId
     | throw (.userError s!"task '{prevId}' not found in store")
-  -- The record keeps none of the image, the checkout and the pod's resources; the entry that ran
-  -- it does.
-  let (carriedImage, carriedCheckout, carriedResources) ← Queue.carriedForContinuation prevId
+  -- The record keeps none of the image, the checkout, the pod's resources and node selector and
+  -- the accounts; the entry that ran it does.
+  let carried ← Queue.carriedForContinuation prevId
   let task : Task := {
     i := .unit, o := .unit
     ioTask := {
@@ -349,9 +349,13 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
       prependPrompt := prevRecord.prependPrompt
       budget        := budgetFlag.orElse (fun _ => prevRecord.budget)
       priority      := prevRecord.priority
-      executionImage := carriedImage
-      checkout      := carriedCheckout
-      resources     := carriedResources
+      executionImage := carried.executionImage
+      checkout      := carried.checkout
+      resources     := carried.resources
+      nodeSelector  := carried.nodeSelector
+      authSource    := carried.authSource
+      authSources   := carried.authSources
+      authMode      := carried.authMode
     }
   }
   let _ ← TaskRunner.runTask appConfig task 0 debug
@@ -385,6 +389,14 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
   let prompt        := p.flag? "prompt"    |>.map (·.as! String)
   let budgetFlag    := p.flag? "budget"    |>.bind (fun f => parseFloat? (f.as! String))
   let priorityFlag  := p.flag? "priority"  |>.map (·.as! Nat)
+  -- The node the task(s) must run on, from the command line; replaces a task file's own
+  -- `node_selector` as `--budget` replaces its budget (`Config.nodeSelectorFromFlags`).
+  let nodeSelectorFlag ← match nodeSelectorFromFlags
+      (p.flag? "node-selector" |>.map (·.as! String)) (p.flag? "node" |>.map (·.as! String)) with
+    | .ok n => pure n
+    | .error e =>
+      IO.eprintln e
+      return 1
   let taskFile?     := (p.variableArgsAs? String |>.getD #[])[0]?
   match resumeSeries, taskFile? with
   | some _, some _ =>
@@ -402,7 +414,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       | throw (.userError s!"series '{seriesName}' not found")
     let some prevRecord ← TaskStore.loadTask prevId
       | throw (.userError s!"task '{prevId}' not found in store")
-    let (carriedImage, carriedCheckout, carriedResources) ← Queue.carriedForContinuation prevId
+    let carried ← Queue.carriedForContinuation prevId
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
     let entry : Queue.QueueEntry := {
@@ -422,9 +434,16 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       budget        := budgetFlag.orElse (fun _ => prevRecord.budget)
       priority      := priorityFlag.getD prevRecord.priority
       -- As for `orchestra resume`: from the entry that ran the task.
-      executionImage := carriedImage
-      checkout      := carriedCheckout
-      resources     := carriedResources
+      executionImage := carried.executionImage
+      checkout      := carried.checkout
+      resources     := carried.resources
+      -- The command line's node, if it named one; otherwise where the series ran.
+      nodeSelector  := nodeSelectorFlag.orElse (fun _ => carried.nodeSelector)
+      -- And on the accounts the series ran on, which belong with its node — kept even when
+      -- `--node` moves it: that is the operator's explicit choice (docs/kubernetes.md).
+      authSource    := carried.authSource
+      authSources   := carried.authSources
+      authMode      := carried.authMode
     }
     let req := Lean.Json.mkObj [("type", "add_task"), ("entry", Lean.ToJson.toJson entry)]
     let _ ← daemonRequest req
@@ -433,6 +452,13 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
   | none, some taskFile =>
     -- Workflow-file mode: validate the YAML locally then ask the daemon to start the concert.
     if isWorkflowFile taskFile then
+      -- A concert's steps are queued by the daemon from the workflow, which has no field for a
+      -- node, and there is nothing here to carry one to them. Refused rather than dropped: a
+      -- workflow the caller believes pinned would run wherever the configuration puts it.
+      if nodeSelectorFlag.isSome then
+        IO.eprintln "--node and --node-selector apply to task files, not to workflow files: a \
+workflow's steps run where execution.options.node_selector puts them"
+        return 1
       let yaml ← IO.FS.readFile taskFile
       match Workflow.WorkflowProgram.parseYaml yaml with
       | .error e =>
@@ -522,6 +548,8 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
         checkout         := task.ioTask.checkout
         -- And the resources its pod asks for (`Config.IOTask.resources`).
         resources        := task.ioTask.resources
+        -- And the node it must run on: the command line's `--node`, else the task file's.
+        nodeSelector     := nodeSelectorFlag.orElse (fun _ => task.ioTask.nodeSelector)
       }
       let req := Lean.Json.mkObj [("type", "add_task"), ("entry", Lean.ToJson.toJson entry)]
       let _ ← daemonRequest req
@@ -676,13 +704,14 @@ private def queueListHandler (p : Parsed) : IO UInt32 := do
   IO.println ""
   IO.println s!"{padRight "ID" 16} {padRight "CREATED" 20} {padRight "FORK" 28} {padRight "STATUS" 9} {padRight "PRI" 4} {padRight "SERIES" 16} CONCERT"
   IO.println (String.ofList (List.replicate 110 '-'))
+  let now ← Usage.nowEpoch
   for e in entries do
     let status := match e.status with
       | .pending => "pending" | .running => "running" | .done => "done" | .failed => "failed"
       | .unfinished => "unfinished" | .cancelled => "cancelled"
     let concertLabel := e.concertId.getD ""
     let seriesLabel := e.series.getD ""
-    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}"
+    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   return (0 : UInt32)
 
 /-! ## Configuration, over the API
@@ -904,14 +933,16 @@ private def queueStatusHandler (_ : Parsed) : IO UInt32 := do
     IO.println (String.ofList (List.replicate 102 '-'))
     -- Running first, then pending in the order the daemon ranks them: priority, then oldest.
     -- Which slots are free is the daemon's business and is not modelled here, so this is the
-    -- relative order it will try them in, not a prediction of what starts next.
+    -- relative order it will try them in, not a prediction of what starts next. An entry held
+    -- after its node was away is passed over until its time, and marked so (`Queue.heldMarker`).
     let running := active.filter (fun e => e.status == .running)
     let pendingArr := active.filter (fun e => e.status == .pending)
+    let now ← Usage.nowEpoch
     for e in running ++ Queue.claimOrder pendingArr do
       let status := if e.status == .running then "running" else "pending"
       let concertLabel := e.concertId.getD ""
       let seriesLabel := e.series.getD ""
-      IO.println s!"{padRight e.id 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}"
+      IO.println s!"{padRight e.id 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   -- Listener status
   let listenerConfigs ← Listener.loadAllListenerConfigs
   if !listenerConfigs.isEmpty then
@@ -1076,6 +1107,8 @@ private def queueAddCmd : Cmd := `[Cli|
     budget : String; "Maximum spend in USD, overrides task file (default: 4.0)"
     priority : Nat; "Priority for the queued entry (default: 10)"
     vars : String; "Initial workflow variable bindings as a JSON object, e.g. '{\"key\":\"value\"}' (workflow files only)"
+    node : String; "Run the task(s) on this Kubernetes node: shorthand for --node-selector '{\"kubernetes.io/hostname\":\"<name>\"}' (task files and --resume, not workflow files; with --resume the series keeps its accounts)"
+    "node-selector" : String; "The pod's nodeSelector as a JSON object, replacing the task file's and execution.options.node_selector"
 
   ARGS:
     ..."task-file" : String; "Path to the JSON task or workflow file (omit when using --resume)"
@@ -1344,6 +1377,8 @@ private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
         return 1
   let tools := (str "tools").map fun t =>
     (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+  let authSources := (str "auth-source").map fun t =>
+    (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let field (k : String) (v : Option Lean.Json) : List (String × Lean.Json) :=
     (v.map fun x => [(k, x)]).getD []
   let body := Lean.Json.mkObj <|
@@ -1354,6 +1389,9 @@ private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
     ++ field "goal" ((str "goal").map Lean.Json.str)
     ++ field "budget" budget
     ++ field "tools" (tools.map fun ts => Lean.toJson ts)
+    -- Both checked against the client's `queue_policy` (`nodes`, `auth_sources`) by the server.
+    ++ field "node" ((str "node").map Lean.Json.str)
+    ++ field "auth_sources" (authSources.map fun ls => Lean.toJson ls)
   withClient p fun cfg =>
     apiCall (Client.post cfg "/api/v1/queue" body.compress) fun j => do
       IO.println s!"Queued {Client.str j "id"} ({Client.str j "status"})."
@@ -1408,6 +1446,8 @@ private def queueSubmitCmd : Cmd := `[Cli|
     budget : String; "Budget in USD (default: the policy's max_budget)"
     tools : String; "Comma-separated permissions to grant, e.g. create_pr,comment"
     goal : String; "A short condition that says when the task is done"
+    node : String; "The cluster node to run it on, by name (must be in the policy's nodes)"
+    "auth-source" : String; "Comma-separated auth source labels to run it on (must be in the policy's auth_sources)"
 ]
 
 private def queueEntryCmd : Cmd := `[Cli|

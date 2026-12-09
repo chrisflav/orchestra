@@ -96,7 +96,7 @@ def theStoreKeepsResourcesAndAContinuationTakesThem : Test := do
   let (stored, carried) ← Orchestra.withTempData "resources" do
     Queue.saveEntry { sized with status := .done }
     let stored := (← Queue.loadEntry "q-1").bind (·.resources)
-    let carried := (← Queue.carriedForContinuation "t-1").2.2
+    let carried := (← Queue.carriedForContinuation "t-1").resources
     return (stored, carried)
   TestM.assert (stored == some big) "the column round-trips"
   TestM.assert (carried == some big) "a continuation built from the record takes them"

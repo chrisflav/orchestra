@@ -38,9 +38,22 @@ def handOffRequested : IO Bool := handOffRequestedRef.get
     wrong with the task. The daemon puts such an entry back to `pending` rather than failing it. -/
 def noRoomPrefix : String := "no room for the task yet"
 
-def noRoom (detail : String) : IO.Error := IO.userError s!"{noRoomPrefix}: {detail}"
+/-- What follows `noRoomPrefix` when the room is missing because a node the task may run on is
+    away for now (unreachable, not ready, cordoned) rather than busy (`isNoRoomAway`). -/
+def noRoomAwayMarker : String := "a node it may run on is away"
+
+/-- `noRoom`, with `away` when a node the task may run on is away rather than full or the quota at
+    its limit: the daemon holds such an entry back before claiming it again, and puts a merely
+    full one back to be claimed at once (`Queue.QueueEntry.putBackFor`). -/
+def noRoom (detail : String) (away : Bool := false) : IO.Error :=
+  if away then IO.userError s!"{noRoomPrefix}: {noRoomAwayMarker}: {detail}"
+  else IO.userError s!"{noRoomPrefix}: {detail}"
 
 def isNoRoom (e : IO.Error) : Bool := (toString e).startsWith noRoomPrefix
+
+/-- Whether `e` is a `noRoom` because a node is away (`noRoom (away := true)`). -/
+def isNoRoomAway (e : IO.Error) : Bool :=
+  (toString e).startsWith s!"{noRoomPrefix}: {noRoomAwayMarker}"
 
 /-! ## Handing running tasks over to the next daemon
 
@@ -480,6 +493,11 @@ structure SessionSpec where
       containers reads it (`kubernetes`); one that runs them on this machine has nothing to size,
       and says so (`SessionSpec.noteResourcesIgnored`). -/
   resources : Option Lean.Json := none
+  /-- The `nodeSelector` the task asked for (`Config.IOTask.nodeSelector`), verbatim, in place of
+      whatever the backend is configured to place every task by. Only a backend that runs tasks
+      on a cluster reads it (`kubernetes`); one that runs them on this machine has only the one
+      node, and says so (`SessionSpec.noteNodeSelectorIgnored`). -/
+  nodeSelector : Option Lean.Json := none
 
 /-- Say, once for the task, that the image it asked for (`taskImage`) is not where it runs: for
     the backends that run tasks on this machine, which have no image to change. The task then runs
@@ -503,6 +521,15 @@ def SessionSpec.noteResourcesIgnored (backendName : String) (spec : SessionSpec)
   if spec.resources.isSome then
     IO.eprintln s!"  [exec] {spec.label} asks for its own container resources; the '{backendName}' \
 backend runs tasks on this machine and has no container to size, so they are ignored"
+
+/-- Say, once for the task, that the node it asked to run on (`nodeSelector`) chooses nothing: for
+    the backends that run tasks on this machine, which is the only node they have. The task runs
+    here as usual — which is not the node it named, if that node is another machine. -/
+def SessionSpec.noteNodeSelectorIgnored (backendName : String) (spec : SessionSpec) : IO Unit := do
+  if spec.nodeSelector.isSome then
+    IO.eprintln s!"  [exec] {spec.label} asks for a node by its node_selector; the \
+'{backendName}' backend runs tasks on this machine and has no nodes to choose from, so it runs \
+here"
 
 /-- What `Backend.probe` found of an environment a previous daemon left. -/
 inductive ProbeResult where

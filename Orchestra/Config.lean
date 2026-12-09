@@ -81,6 +81,12 @@ instance : ToString Repository where
 instance : ToJson Repository where
   toJson r := Json.str r.toString
 
+/-- Whether a policy's `repos` entry admits `want`: the same repository, or, for an entry
+    `owner/*`, any repository of that owner. A whole organisation is how an owner that keeps
+    adding repositories is granted without a list to keep in step. -/
+def Repository.covers (entry want : Repository) : Bool :=
+  entry == want || (entry.name == "*" && entry.owner == want.owner)
+
 instance : FromJson Repository where
   fromJson? j := do
     let s ← FromJson.fromJson? (α := String) j
@@ -415,6 +421,32 @@ structure SpawnPolicy where
       is the strongest thing a policy can let an agent or an API client say about where its work
       runs, and an operator granting it should be able to read off exactly what was granted. -/
   images        : List String := []
+  /-- Nodes a queued task may be pinned to (`node`), by name — the `kubernetes.io/hostname` label
+      every node carries, which is what the queued task's `node_selector` becomes. Empty: the
+      request may name none, and the task runs wherever the configuration puts it. Not inherited
+      either way: a task queued by a pinned one is not pinned unless it asks.
+
+      For a cluster of several nodes whose owners are not interchangeable: a resident of one node's
+      owner queueing work that must run there, on that node's accounts (`authSources`) or in an
+      image only that node's containerd has. -/
+  nodes         : List String := []
+  /-- Authentication-source labels a queued task may name (`auth_sources`), as a queue entry's
+      `authSources`: the accounts it runs on, tried in the backend's `default_auth_mode`. Empty:
+      the request may name none, and the task gets the backend's default source, as today. Every
+      label named must be listed; whether it exists in the backend's `auth_sources` is checked
+      when the task runs, like an entry's. -/
+  authSources   : List String := []
+  /-- Whether a queued task must be pinned to one of `nodes`: a request that names no node is
+      refused. Off by default, and then naming none is allowed — which is the point of having it:
+      `nodes` alone only bounds what may be named, so a client could still leave the node out and
+      run wherever the configuration puts it. With this on, an operator can confine a client to
+      one node. -/
+  requireNode   : Bool := false
+  /-- Whether a queued task must name its accounts from `authSources`: a request that names none
+      is refused, rather than run on the backend's default source. Off by default; the
+      counterpart of `requireNode`, and set with it for a client that must run on one node's
+      owner's accounts and nobody else's. -/
+  requireAuthSources : Bool := false
 deriving Repr, Inhabited
 
 instance : ToJson SpawnPolicy where
@@ -425,6 +457,11 @@ instance : ToJson SpawnPolicy where
     let f := if p.tools.isEmpty    then f else f ++ [("tools",    ToJson.toJson p.tools)]
     let f := if p.repos.isEmpty    then f else f ++ [("repos",    ToJson.toJson p.repos)]
     let f := if p.images.isEmpty   then f else f ++ [("images",   ToJson.toJson p.images)]
+    let f := if p.nodes.isEmpty    then f else f ++ [("nodes",    ToJson.toJson p.nodes)]
+    let f := if p.authSources.isEmpty then f
+      else f ++ [("auth_sources", ToJson.toJson p.authSources)]
+    let f := if p.requireNode then f ++ [("require_node", Json.bool true)] else f
+    let f := if p.requireAuthSources then f ++ [("require_auth_sources", Json.bool true)] else f
     let f := f ++ [("max_tasks", Json.num p.maxTasks)]
     let f := if p.allowPreClaim then f ++ [("allow_pre_claim", Json.bool true)] else f
     let f := match p.maxBudget with
@@ -450,6 +487,8 @@ instance : FromJson SpawnPolicy where
     let models   ← listOr "models"
     let tools    ← listOr "tools"
     let images   ← listOr "images"
+    let nodes    ← listOr "nodes"
+    let authSources ← listOr "auth_sources"
     let repos ← match j.getObjVal? "repos" with
       | .error _ => pure []
       | .ok v    => (FromJson.fromJson? v : Except String (List Repository))
@@ -458,8 +497,17 @@ instance : FromJson SpawnPolicy where
     let maxBudget     := j.getObjValAs? Float "max_budget"      |>.toOption
     let priority      := j.getObjValAs? Nat   "priority"        |>.toOption |>.getD 10
     let readOnly      := j.getObjValAs? Bool  "read_only"       |>.toOption
+    -- Strictly, as the lists are: a `require_node: "yes"` read as false would let a client the
+    -- operator meant to confine run anywhere, and still parse.
+    let flag (key : String) : Except String Bool :=
+      match j.getObjVal? key with
+      | .error _ | .ok .null => .ok false
+      | .ok (.bool b) => .ok b
+      | .ok _ => .error s!"'{key}' must be true or false"
+    let requireNode ← flag "require_node"
+    let requireAuthSources ← flag "require_auth_sources"
     return { backends, models, tools, repos, maxTasks, allowPreClaim, maxBudget, priority,
-             readOnly, images }
+             readOnly, images, nodes, authSources, requireNode, requireAuthSources }
 
 /-- Read a `spawn_policy` out of the object `j`.
 
@@ -492,6 +540,12 @@ the tools a queued task may be granted are {String.intercalate ", " knownTools}"
   if p.maxTasks == 0 then
     .error "spawn_policy 'max_tasks' is 0, which refuses every call; drop the whole \
 'spawn_policy' block to take the tool away instead"
+  -- Requiring a value from an empty list refuses every call, as `max_tasks = 0` does.
+  if p.requireNode && p.nodes.isEmpty then
+    .error "spawn_policy sets 'require_node' but lists no 'nodes', which refuses every call"
+  if p.requireAuthSources && p.authSources.isEmpty then
+    .error "spawn_policy sets 'require_auth_sources' but lists no 'auth_sources', which refuses \
+every call"
   if let some b := p.maxBudget then
     if b ≤ 0.0 then
       .error "spawn_policy 'max_budget' must be greater than 0; a task budgeted at nothing \
@@ -603,6 +657,66 @@ def parseTaskResources? (j : Json) (what : String := "resources") :
   | .ok v@(.obj _) => .ok (some v)
   | .ok _ => .error s!"{what} must be an object of Kubernetes container resources, such as \
 {"{"}\"requests\": {"{"}\"cpu\": \"2\", \"memory\": \"8Gi\"}, \"limits\": {"{"}\"memory\": \"28Gi\"}}"
+
+/-! ## The node a task's pod is placed on (`docs/kubernetes.md`) -/
+
+/-- `j` as a task's `node_selector`, if it is one: an object, kept verbatim, or none. The rule a
+    queue entry's JSON and its row apply when they read an override back, as
+    `taskResourcesObject?` is for `resources`; lenient about what is inside, since orchestra wrote
+    it, and the API server judges it when the pod is created. -/
+def taskNodeSelectorObject? (j : Json) : Option Json :=
+  match j with
+  | .obj _ => some j
+  | _ => none
+
+/-- The example every refusal of a `node_selector` gives. -/
+private def nodeSelectorExample : String :=
+  "{\"kubernetes.io/hostname\": \"node-a\"}"
+
+/-- `v` as a task's `node_selector`, or why it is not one: an object whose values are all strings,
+    which is what a pod's `nodeSelector` is — labels to match, by name. Stricter than
+    `parseTaskResources?` about what is inside, because here the inside is simple enough to judge,
+    and a selector the API server refuses fails the task only once its credentials are minted. -/
+def taskNodeSelector? (v : Json) (what : String := "node_selector") : Except String Json :=
+  match v with
+  | .obj kvs =>
+    if kvs.toArray.all (fun (_, x) => x matches .str _) then .ok v
+    else .error s!"{what} must map node labels to strings, such as {nodeSelectorExample}"
+  | _ => .error s!"{what} must be an object of node labels, such as {nodeSelectorExample}"
+
+/-- Read an optional `node_selector` out of `j`: the labels a node must carry for the task's pod to
+    be placed on it, in place of the configured `execution.options.node_selector`. Strict, for the
+    reason `resources` is: a pin read as absent runs the task on whichever node the scheduler likes
+    — the one whose containerd has no copy of its image, or whose owner's accounts it must not
+    use. -/
+def parseTaskNodeSelector? (j : Json) (what : String := "node_selector") :
+    Except String (Option Json) :=
+  match j.getObjVal? "node_selector" with
+  | .error _ | .ok .null => .ok none
+  | .ok v => some <$> taskNodeSelector? v what
+
+/-- The `nodeSelector` that pins a pod to the node called `name`: its `kubernetes.io/hostname`
+    label, which the kubelet sets on every node to the node's name. What `--node` and a queue
+    request's `node` mean. -/
+def hostnameSelector (name : String) : Json :=
+  Json.mkObj [("kubernetes.io/hostname", .str name)]
+
+/-- The node selector `orchestra queue add` was asked for on its command line, if any: either
+    `--node-selector`, a JSON object as a task file would hold it, or `--node <name>`, shorthand
+    for the one label every node carries, `{"kubernetes.io/hostname": "<name>"}`. Both at once is
+    refused rather than one quietly winning: they say the same thing, and a command line that says
+    it twice probably says two different things. -/
+def nodeSelectorFromFlags (selector? node? : Option String) :
+    Except String (Option Json) :=
+  match selector?, node? with
+  | some _, some _ => .error "give either --node or --node-selector, not both"
+  | none, none => .ok none
+  | none, some n =>
+    if n.trimAscii.isEmpty then .error "--node needs the name of a node"
+    else .ok (some (hostnameSelector n.trimAscii.toString))
+  | some s, none => do
+    let v ← (Json.parse s).mapError (s!"--node-selector is not JSON: {·}")
+    some <$> taskNodeSelector? v "--node-selector"
 
 /-! ## The commit a task's workspace is checked out at (`Repo.prepareCheckout`) -/
 
@@ -786,9 +900,14 @@ structure IOTask (i o : ResultType) where
   authSources : List String := []
   /-- How to choose among the candidates. Ignored when fewer than two are in play.
 
-      `none` means the task did not say, and the backend's `default_auth_mode` decides — which is
-      the only way a pooled default gets walked in the mode it was configured with. Absent is
-      therefore not the same as `ordered`, and the two must stay distinguishable. -/
+      `none` means the task did not say. With no `authSources` of its own, the task takes the
+      backend's pool and the backend's `default_auth_mode` decides — the only way a pooled default
+      gets walked in the mode it was configured with, so absent is not the same as `ordered`, and
+      the two must stay distinguishable. With `authSources` of its own and no mode, the list is
+      walked `ordered`, in the order written (`Usage.resolutionFor`). The paths that can name
+      candidates but have no field for a mode — `queue_task` and API clients — write the
+      backend's `default_auth_mode` here explicitly instead
+      (`ResolvedSpawn.withDefaultAuthMode`). -/
   authMode : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones (health, refresh_token,
       get_pr_comments): `"create_pr"`, `"merge_pr"`, `"label_issue"`, `"comment"`,
@@ -865,6 +984,20 @@ structure IOTask (i o : ResultType) where
       can set it — its `add_task` takes a whole queue entry — which is operator-only once that
       socket is authenticated (PR #224). -/
   resources : Option Json := none
+  /-- The `nodeSelector` of this task's pod, on a backend that runs tasks in pods (`kubernetes`),
+      in place of the configured `execution.options.node_selector`: for the task that has to run
+      on one particular node of a cluster of several — because the Claude accounts it uses belong
+      to that node's owner, or because its image is only in that node's containerd. The whole
+      object replaces the configured one; the two are never merged.
+
+      Set by a task file or `orchestra queue add --node`/`--node-selector`, and carried on its
+      queue entry as `resources` is, through retries, restart resumes and continuations. An
+      agent's `queue_task` and an API client may ask only for a node by name (`node`, which
+      becomes `hostnameSelector`), and only one their policy lists in `nodes` (`require_node` can
+      make naming one mandatory); never an arbitrary selector, for the reason they cannot ask for
+      `resources`: where work runs is the operator's decision, and a list of node names is what
+      the operator can read off and grant. -/
+  nodeSelector : Option Json := none
 deriving Repr, Inhabited
 
 /-- The kind of authentication for an agent backend. -/
@@ -1040,13 +1173,14 @@ instance : FromJson Task where
     if checkout.isSome && repo.isNone then
       throw "'checkout' names a commit of the task's repository, and this task has none"
     let resources ← parseTaskResources? j
+    let nodeSelector ← parseTaskNodeSelector? j
     return { i, o, ioTask := { repo, mode, prompt, goal, agent, systemPrompt, prependPrompt, backend, model,
                                 budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec,
                                 kleisNarrow, authSource, authSources, authMode, tools, readOnly,
                                 series, priority,
                                 issueNumber, projectId, issueId, role, prLabels,
                                 triageAddLabels, triageRemoveLabels, spawnPolicy, scopeRoot,
-                                executionImage, checkout, resources } }
+                                executionImage, checkout, resources, nodeSelector } }
 
 /-- Filesystem paths to expose inside the landrun sandbox. -/
 structure SandboxPaths where

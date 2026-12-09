@@ -958,7 +958,9 @@
                   "external_id": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The client's own id for this work, unique per client." },
                   "kleis_narrow": { "type": "array", "items": { "type": "string" }, "description": "Narrowings added to the client's own on the task's kleis token." },
                   "checkout": { "$ref": "#/components/schemas/Checkout" },
-                  "execution_image": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The image the task runs in on the `kubernetes` backend: one the policy's `images` lists. Omitted, the client file's own `execution_image`, or none. A task's image beats the repository's own and the operator's per-repository pin, unless that pin is absolute, and is held to the backend's `allowed_task_images`." }
+                  "execution_image": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The image the task runs in on the `kubernetes` backend: one the policy's `images` lists. Omitted, the client file's own `execution_image`, or none. A task's image beats the repository's own and the operator's per-repository pin, unless that pin is absolute, and is held to the backend's `allowed_task_images`." },
+                  "node": { "type": "string", "minLength": 1, "description": "The cluster node the task's pod is pinned to, by name: one the policy's `nodes` lists. Becomes the entry's `nodeSelector`, `{\"kubernetes.io/hostname\": <node>}`. Omitted, the configured `execution.options.node_selector`; never the client's own. Required when the policy sets `require_node`." },
+                  "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels the task runs on, chosen between in the backend's `default_auth_mode`: every one listed by the policy's `auth_sources`. Omitted, the backend's default source; refused when the policy sets `require_auth_sources`." }
                 }
               }
             }
@@ -2093,7 +2095,7 @@
       "QueueEntry": {
         "type": "object",
         "description": "Work waiting or running. Becomes a Task when it is claimed; `taskId` is that run.",
-        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "series", "backend", "model", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources"],
+        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "series", "backend", "model", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
         "properties": {
           "id": { "type": "string" },
           "status": { "$ref": "#/components/schemas/QueueStatus" },
@@ -2114,7 +2116,10 @@
           "externalId": { "type": ["string", "null"], "description": "The client's own id for this entry, unique per client." },
           "checkout": { "oneOf": [{ "$ref": "#/components/schemas/Checkout" }, { "type": "null" }], "description": "The commit the entry's task is checked out at instead of the default branch, when whatever queued it named one." },
           "resources": { "type": ["object", "null"], "additionalProperties": true, "description": "The Kubernetes container `resources` (`requests`, `limits`) the entry's pod asks for in place of `execution.options.resources`, when its task file named them. Replaces the configured object whole; the namespace's ResourceQuota still applies. Ignored by the landrun and local backends." },
-          "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." }
+          "nodeSelector": { "type": ["object", "null"], "additionalProperties": { "type": "string" }, "description": "The Kubernetes `nodeSelector` the entry's pod is placed by in place of `execution.options.node_selector`, when its task file or `orchestra queue add --node` named one. Replaces the configured object whole. A pod no node it may run on has room for is put back to `pending`. Ignored by the landrun and local backends." },
+          "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." },
+          "notBefore": { "type": ["string", "null"], "format": "date-time", "description": "For a pending entry put back because a node it may run on is away (unreachable, not ready, cordoned): the earliest time the daemon claims it again, so that the slot goes to other work meanwhile. 5 minutes after the first such put-back in a row, doubling each time, at most an hour. Null for an entry not held: never put back, or put back only because its node was busy or the quota full, which is claimable at once. A time in the past means it is claimable." },
+          "putBacks": { "type": "integer", "description": "How many times in a row the entry has been put back to `pending` because its node was away; reset to 0 by a put-back for a busy node or a full quota." }
         }
       },
       "Task": {
@@ -2285,7 +2290,7 @@
       "SpawnPolicy": {
         "type": "object",
         "nullable": true,
-        "description": "What a task may itself put on the queue through the `queue_task` MCP tool. Absent (`null`) means nothing, and the tool is not offered at all \u2014 there is no permission label that enables it without a policy, since a label would be a second switch carrying none of the bounds. Every list *widens* what the agent may name; omitting a field always means \"the same as the queueing task's\", so an empty policy still lets a task queue a copy of itself and nothing else.",
+        "description": "What a task may itself put on the queue through the `queue_task` MCP tool. Absent (`null`) means nothing, and the tool is not offered at all \u2014 there is no permission label that enables it without a policy, since a label would be a second switch carrying none of the bounds. Every list *widens* what the agent may name; omitting a field means \"the same as the queueing task's\" (except `node` and `auth_sources`, which are never inherited), so an empty policy still lets a task queue a copy of itself and nothing else.",
         "properties": {
           "backends": { "type": "array", "items": { "type": "string" }, "description": "Backends a queued task may be put on. Empty: only the queueing task's own." },
           "models": { "type": "array", "items": { "type": "string" }, "description": "Models a queued task may be put on. Empty: only the queueing task's own. Not checked against the backend \u2014 orchestra holds no per-backend model list, and one written here would go stale on the vendor's schedule." },
@@ -2294,13 +2299,17 @@
             "items": { "type": "string", "enum": ["create_pr", "comment", "label_issue", "manage_issues", "work_issues", "review_issues"] },
             "description": "Tools a queued task may be granted, validated against the same vocabulary as a role's `permissions`. May name tools the queueing task does not hold \u2014 a read-only planner queueing an implementor that can open a pull request is the case this exists for \u2014 and what that task already holds is grantable without being listed."
           },
-          "repos": { "type": "array", "items": { "type": "string" }, "description": "Upstream repositories (`owner/name`) a queued task may run against. Empty: only the queueing task's own. The fork is never named here; it is resolved when the task is queued, by the rule every other dispatch path uses." },
+          "repos": { "type": "array", "items": { "type": "string" }, "description": "Upstream repositories (`owner/name`, or `owner/*` for every repository of that owner) a queued task may run against. Empty: only the queueing task's own. The fork is never named here; it is resolved when the task is queued, by the rule every other dispatch path uses." },
           "max_tasks": { "type": "integer", "default": 1, "description": "How many tasks one task may queue over its whole run, counted over the queue rather than in memory so a daemon restart cannot reset it. Terminal entries count: the ceiling is on work created, not work still running." },
           "allow_pre_claim": { "type": "boolean", "default": false, "description": "Whether the tool may claim the issue it binds, taking it out of every dispatcher's candidate set until the queued task ends." },
           "max_budget": { "type": "number", "description": "Ceiling in USD, and the budget a queued task gets when the agent names none. A budget over it is refused with the ceiling in it rather than silently lowered. Absent means the agent may not name a budget at all \u2014 closed like every other field \u2014 and a queued task takes orchestra's own default." },
           "priority": { "type": "integer", "default": 10, "description": "Priority of the queued task. Operator-set; the agent has no say, since a priority is only meaningful against every other entry in the queue." },
           "read_only": { "type": "boolean", "description": "Whether the queued task's workspace is mounted read-only. Absent inherits the queueing task's own answer, so an empty policy cannot hand a read-only task a read-write child." },
-          "images": { "type": "array", "items": { "type": "string" }, "description": "Images (`execution_image`) a queued task may run in. Empty: only the queueing task's own. An exact list, since a task's image beats the operator's per-repository pin." }
+          "images": { "type": "array", "items": { "type": "string" }, "description": "Images (`execution_image`) a queued task may run in. Empty: only the queueing task's own. An exact list, since a task's image beats the operator's per-repository pin." },
+          "nodes": { "type": "array", "items": { "type": "string" }, "description": "Cluster nodes a queued task may be pinned to by name (the request's `node`). Empty: none may be named. Never inherited: a task that names none runs wherever the configuration puts it." },
+          "auth_sources": { "type": "array", "items": { "type": "string" }, "description": "Authentication-source labels a queued task may run on (the request's `auth_sources`); every label named must be listed. Empty: none may be named. Never inherited: a task that names none gets the backend's default source." },
+          "require_node": { "type": "boolean", "default": false, "description": "Whether a request must name a `node`: one that names none is refused, with `nodes` in the message. Without it `nodes` only bounds what may be named. Refused when `nodes` is empty, which would refuse every request." },
+          "require_auth_sources": { "type": "boolean", "default": false, "description": "Whether a request must name `auth_sources`: one that names none is refused, with `auth_sources` in the message, rather than run on the backend's default source. Refused when `auth_sources` is empty, which would refuse every request." }
         }
       },
       "Role": {

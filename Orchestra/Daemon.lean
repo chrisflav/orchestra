@@ -413,10 +413,25 @@ private def sourceRepos : Listener.SourceConfig → List Listener.RepoEntry
   | .githubLabels (repos := r) .. => r
   | _ => []
 
+/-- The keys of `kcfg`'s `images` that no repository in `known` names, where an `owner/*` entry of
+    a policy's `repos` names every repository of that owner (`Repository.covers`): a pin for
+    `lana-agents/oka` is matched by a policy that admits `lana-agents/*`, since that is a
+    repository the policy lets work run against. Without its wildcard, which is no repository's
+    name, it would be reported as matching nothing. Without regard to case, as
+    `Kubernetes.Config.unmatchedPins` is. -/
+def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String) : List String :=
+  let lowered (s : String) : Option Repository := (Repository.parse s.toLower).toOption
+  let wildcards := known.filterMap lowered |>.filter (·.name == "*")
+  kcfg.unmatchedPins known |>.filter fun pin =>
+    match lowered pin with
+    | some r => !wildcards.any (·.covers r)
+    | none => true
+
 /-- Say once, at startup, which `execution.options.images` keys name no repository orchestra has
     been told about anywhere — a listener's sources and action, a role's or a listener's
-    `spawn_policy.repos`, an API client's `queue_policy.repos`. A pin under a misspelt key pins
-    nothing, and an absolute one that matches nothing is a guarantee that does not hold.
+    `spawn_policy.repos`, an API client's `queue_policy.repos`, where an `owner/*` there names all
+    of the owner's (`unmatchedPinsCovering`). A pin under a misspelt key pins nothing, and an
+    absolute one that matches nothing is a guarantee that does not hold.
 
     Only what is on this disk is read; projects live on the tracker and are not consulted, so a
     repository only a project names is reported here too, and the line says so. Best effort. -/
@@ -435,7 +450,7 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
       known := known ++ ((r.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
     for c in ← ApiClient.loadAllClients do
       known := known ++ c.policy.repos.toArray.map (·.toString)
-    let unmatched := kcfg.unmatchedPins known.toList
+    let unmatched := unmatchedPinsCovering kcfg known.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \
 which no listener, role, API client or spawn policy names (projects on the tracker were not \
@@ -818,6 +833,7 @@ daemon where they can be, finishing the rest before shutting down."
         parallelSafe    := TaskRunner.backendIsParallelSafe
         slotsHoldTrees
         resolveAuth     := resolveEntryAuth running
+        now             := some (← Usage.nowEpoch)
       }
       let some claim ← Queue.claimDecision ctx pending Queue.entryForTask Repo.poolOccupant
         | return none
@@ -958,6 +974,7 @@ its workspace; it will start from a clean checkout."
         executionImage     := entry.executionImage
         checkout           := entry.checkout
         resources          := entry.resources
+        nodeSelector       := entry.nodeSelector
       }
     }
     -- If this entry holds a pre-claimed issue, release it back to open on any
@@ -1049,8 +1066,25 @@ its workspace; it will start from a clean checkout."
         -- claimed. The task record this attempt made is left `running` here and closed as
         -- unfinished by `announce` when the entry is next claimed, or by the startup sweep.
         -- A pre-claimed issue stays with the entry, which still means to work on it.
-        IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
-        try finish .pending none none catch _ => pure ()
+        -- When a node it may run on is away, held for a while (`QueueEntry.putBackFor`), so that
+        -- the slot it frees goes to other work rather than straight back to this one; when the
+        -- node is only busy or the quota full, claimable at once in its turn. Unless the daemon is
+        -- stopping: then it is put back as it was, for the next start to claim.
+        if ← Exec.stopRequested then
+          IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
+          try finish .pending none none catch _ => pure ()
+        else
+          try
+            let cur := (← Queue.loadEntry entry.id).getD entry
+            let back := cur.putBackFor (Exec.isNoRoomAway e) (← Usage.nowEpoch)
+            Queue.saveEntry back
+            if back.notBefore.isSome then
+              IO.println s!"  Queue entry {entry.id} put back to pending, not claimed again for \
+{Queue.putBackDelaySeconds back.putBacks / 60} min (its node away {back.putBacks} time(s) in a \
+row): {e}"
+            else
+              IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
+          catch _ => pure ()
       else if abandoned then
         -- What it would have been without the hand-off: interrupted by the restart, and resumed in
         -- a new pod from its conversation (`Queue.resumeInterrupted`) — this entry alone, under a
