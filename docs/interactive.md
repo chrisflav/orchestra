@@ -266,7 +266,9 @@ it may not carry `upstream` or `fork`. `execution_image` is the image its pod ru
 `kubernetes` backend, for a resident whose work needs tools the default agent image lacks: with no
 repository to ask for one, a resident otherwise always runs in `execution.options.image`. It is
 the session's task image, so it is held to `allowed_task_images` ([kubernetes.md](kubernetes.md));
-what the resident queues does not inherit it. A resident is reached through its inbox: its feeds, the chat, and listeners
+what the resident queues does not inherit it. For a resident doing office work there is a published
+one, `ghcr.io/chrisflav/orchestra-secretary`, with LibreOffice, poppler, `openpyxl`, `python-docx`
+and TeX Live ([the secretary image](kubernetes.md#the-secretary-image)). A resident is reached through its inbox: its feeds, the chat, and listeners
 with `deliver_to`.
 
 **Queueing work.** With a `spawn_policy` ([queue-task.md](queue-task.md)) a resident is offered

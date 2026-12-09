@@ -169,6 +169,48 @@ image, or has one pinned for it; see
 The other three agent CLIs (`vibe`, `opencode`, `pi`) are not in it either — a deployment that runs
 those builds its own, and `docker/agent.Dockerfile` is a reasonable thing to copy.
 
+### the secretary image
+
+CI publishes a second image beside it, built `FROM` it: `docker/secretary.Dockerfile`, for a
+resident that does paperwork rather than code — filling a club's `.xlsx` reimbursement template and
+returning it as a PDF, converting a `.doc` form, checking what a PDF page looks like. It adds, and
+the agent image deliberately does not carry:
+
+- LibreOffice, headless (`soffice --headless --convert-to pdf|xlsx|docx|doc|xls`), with the
+  metric-compatible fonts a German form laid out in Arial, Times New Roman, Calibri or Cambria needs
+  to keep its page breaks: Liberation, Carlito, Caladea, DejaVu;
+- poppler: `pdftoppm`, `pdftotext`, `pdfunite`;
+- the Python libraries `openpyxl` and `python-docx`, on the system `python3` — there is no `pip` in
+  the sandbox, and anything installed under `$HOME` at runtime goes with the pod;
+- TeX Live, about `scheme-medium`: LuaLaTeX, KOMA-Script, German.
+
+Everything else — the CLI, the `agent` user, `jq`, `node`, `khal`, `vdirsyncer` — is the agent
+image's. It is tagged exactly like the agent image, so the same CLI version is in both:
+
+```
+ghcr.io/chrisflav/orchestra-secretary:latest
+ghcr.io/chrisflav/orchestra-secretary:claude-2.1.251
+```
+
+A resident has no repository to ask for an image, so it is the resident's `execution_image` that
+puts it there ([interactive.md](interactive.md)), and like every task image it is held to
+`allowed_task_images` when that is set ([who may name one](#what-is-installed-when-repositories-disagree)):
+
+```json
+// identities/secretary/identity.json
+{ "name": "secretary",
+  "resident": { "execution_image": "ghcr.io/chrisflav/orchestra-secretary:claude-2.1.251" } }
+```
+
+```json
+// config.json, execution.options — only needed when the list is not empty; exact references
+"allowed_task_images": ["ghcr.io/chrisflav/orchestra-secretary:claude-2.1.251"]
+```
+
+What the secretary queues does not inherit it. `docker/secretary-check.sh` is the check CI runs
+against the image before publishing it, and runs as well against one built locally (the comment at
+its top says how).
+
 To build it yourself — a private registry, a different CLI version, extra tooling:
 
 ```sh

@@ -96,6 +96,10 @@ the same backend, model, repository and image, and the tools it already holds, a
   `allowed_task_images`. Unlike the other fields, naming the image the task would inherit anyway
   is allowed unlisted: a caller that always states its image should not be refused for asking for
   what it already has.
+  A resident's own `execution_image` is not one it hands on: what a resident queues has no image
+  of its own unless it names one, so a secretary resident whose pod runs in the [secretary
+  image](kubernetes.md#the-secretary-image) and wants its office tools in a queued task names that
+  image and lists it here.
 - **`tools`** — by the same names a role's `permissions` use, and checked against the same
   vocabulary (`create_pr`, `comment`, `label_issue`, `manage_issues`, `work_issues`,
   `review_issues`) wherever a policy is validated (see below), so a policy cannot *list*

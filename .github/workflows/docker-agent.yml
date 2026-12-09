@@ -1,7 +1,11 @@
 name: Agent image
 
 # Builds docker/agent.Dockerfile — the image a task runs in under the kubernetes execution
-# backend — and publishes it to GitHub Container Registry as ghcr.io/<owner>/<repo>-agent.
+# backend — and publishes it to GitHub Container Registry as ghcr.io/<owner>/<repo>-agent. Then
+# builds docker/secretary.Dockerfile on top of it, the secretary resident's image with office
+# tools, and publishes that as ghcr.io/<owner>/<repo>-secretary under the same tags. One workflow
+# for both because the second is the first plus apt: a new claude-code release is a new secretary
+# image too, and building them apart would let the two drift by a week.
 #
 # Separate from `Docker image` (the daemon) on purpose. That build compiles Lean from source and
 # is allowed 90 minutes; this one is apt and npm and takes a couple, and it has a reason to run
@@ -19,11 +23,15 @@ on:
     paths:
       - 'docker/agent.Dockerfile'
       - 'docker/lean-cache-*.sh'
+      - 'docker/secretary.Dockerfile'
+      - 'docker/secretary-check.sh'
       - '.github/workflows/docker-agent.yml'
   pull_request:
     paths:
       - 'docker/agent.Dockerfile'
       - 'docker/lean-cache-*.sh'
+      - 'docker/secretary.Dockerfile'
+      - 'docker/secretary-check.sh'
       - '.github/workflows/docker-agent.yml'
   # Mondays, 04:17 UTC. The agent CLI is the one thing here that moves without a commit, so the
   # schedule is what turns a claude-code release into an image. Off-the-hour because every cron
@@ -44,7 +52,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The agent image takes a couple of minutes; the secretary's LibreOffice and TeX Live are most
+    # of the rest, uncached (see the secretary build below).
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -148,6 +158,59 @@ jobs:
             claude --version
           '
 
+      - name: Derive the secretary image's tags and labels
+        id: meta_secretary
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-secretary
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long,prefix=
+            # The CLI inside, as for the agent image: this one is that one plus office tools.
+            type=raw,value=claude-${{ steps.cli.outputs.version }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # On Docker's own builder (`default`, the docker driver) rather than the buildx one above,
+      # because that is the builder that sees the local image store: a pull request pushes nothing,
+      # so the agent image it builds on exists only as `agent-check`, loaded by the step before.
+      # Anything else builds on the agent image just pushed, by digest, so the published secretary
+      # image is on exactly that one. The price is no gha cache, which the docker driver cannot
+      # export to; apt is all this build does.
+      - name: Build the secretary image
+        env:
+          TAGS: ${{ steps.meta_secretary.outputs.tags }}
+          LABELS: ${{ steps.meta_secretary.outputs.labels }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base=agent-check
+          else
+            base="ghcr.io/${{ github.repository }}-agent@${{ steps.build.outputs.digest }}"
+          fi
+          args=(--tag secretary-check)
+          while IFS= read -r tag; do [ -n "$tag" ] && args+=(--tag "$tag"); done <<< "$TAGS"
+          while IFS= read -r label; do [ -n "$label" ] && args+=(--label "$label"); done <<< "$LABELS"
+          docker buildx build --builder default --load \
+            --build-arg "AGENT_IMAGE=${base}" \
+            --file docker/secretary.Dockerfile "${args[@]}" .
+          docker image ls secretary-check --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+
+      # Under the same conditions as the agent check: the pod's user, `$HOME` mounted over. The
+      # script writes an .xlsx and a .docx, converts both to PDF and reads them back.
+      - name: Check the secretary image does the work
+        run: |
+          docker run --rm --tmpfs /home/agent:mode=0777,exec \
+            -v "$PWD/docker/secretary-check.sh:/tmp/secretary-check.sh:ro" \
+            secretary-check sh /tmp/secretary-check.sh
+
+      # After the check, so an image that cannot convert a spreadsheet is never published.
+      - name: Push the secretary image
+        if: github.event_name != 'pull_request'
+        run: docker push --all-tags ghcr.io/${{ github.repository }}-secretary
+
       - name: Summarise
         if: github.event_name != 'pull_request'
         run: |
@@ -165,5 +228,11 @@ jobs:
             echo '  "execution": { "options": {'
             echo '    "image": "ghcr.io/${{ github.repository }}-agent:claude-${{ steps.cli.outputs.version }}"'
             echo '  } }'
+            echo '```'
+            echo
+            echo "For the secretary resident, in its \`resident\` block:"
+            echo
+            echo '```json'
+            echo '  "execution_image": "ghcr.io/${{ github.repository }}-secretary:claude-${{ steps.cli.outputs.version }}"'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
