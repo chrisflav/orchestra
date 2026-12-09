@@ -352,6 +352,33 @@ where
 def redeliveryNote : String :=
   "These may have reached you already; your previous turn was interrupted."
 
+/-- A span as people write one: `3h 5m`, `45m`, `2d 3h`, `40s`. -/
+def humanSpan (secs : Int) : String :=
+  let s := secs.toNat
+  if s < 60 then s!"{s}s"
+  else if s < 3600 then s!"{s / 60}m"
+  else if s < 86400 then
+    s!"{s / 3600}h" ++ (if s % 3600 / 60 == 0 then "" else s!" {s % 3600 / 60}m")
+  else s!"{s / 86400}d" ++ (if s % 86400 / 3600 == 0 then "" else s!" {s % 86400 / 3600}h")
+
+/-- The heading of a scheduled wake-up (`Orchestra.Resident.Schedule`): which schedule, what it
+    recurs on, when it was due, and — when nobody was there at the time — how late it is and how
+    many runs were folded into it. So the agent can tell it from a person's message. -/
+def scheduleHead (i : InboxItem) (trust : String) : String :=
+  let str (k : String) := oneLine ((i.payload.getObjValAs? String k).toOption.getD "")
+  let id := (i.payload.getObjValAs? Nat "schedule").toOption.map toString |>.getD "?"
+  let what := if str "scheduleKind" == "cron" then s!"cron \"{str "spec"}\" in {str "timezone"}"
+    else "one-shot"
+  let late := match (i.payload.getObjValAs? Int "lateBy").toOption with
+    | some l => s!", late by {humanSpan l}"
+    | none => ""
+  let missed := match (i.payload.getObjValAs? Nat "missedRuns").toOption.getD 0 with
+    | 0 => ""
+    | 1 => "; 1 later run was missed as well and is folded into this one"
+    | n => s!"; {n} later runs were missed as well and are folded into this one"
+  s!"Scheduled wake-up (schedule {id}, {what}, due {str "dueLocal"}{late}{missed}, \
+item {i.id}){trust}:"
+
 /-- How one item reads in a turn: a heading saying where it came from and whether it is trusted —
     on one line, whatever its fields hold — and then what it carries, quoted line by line
     (`quoteLines`), as a Zulip message is. Nothing an item carries can therefore start a line of the
@@ -362,6 +389,8 @@ def renderItem (i : InboxItem) : String :=
   let head :=
     if i.source == "human" then
       s!"Message from the chat (item {i.id}){trust}:"
+    else if i.source == "schedule" then
+      scheduleHead i trust
     else if i.source.startsWith "listener:" then
       let name := oneLine (i.source.drop "listener:".length).toString
       s!"Event from listener {name} (event {oneLine i.eventId}, item {i.id}){trust}:"

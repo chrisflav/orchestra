@@ -127,14 +127,16 @@ structure State where
       created a repository push to it. -/
   kleis : Option KleisConfig := none
   /-- The resident this server's session is, and how its own tools — `watch`, `unwatch`,
-      `list_watches` (`docs/design/resident-sessions.md` §6) — are served: given the tool and its
+      `list_watches` (`docs/design/resident-sessions.md` §6), `schedule`, `unschedule`,
+      `list_schedules` (§16) — are served: given the tool and its
       arguments, the text the agent is shown or why the call was refused. `none` for every
       session and task that is not a resident, which is what keeps the tools out of
       `tools/list` and refused by `evalToolCall`. A hook, so this module need not know feeds. -/
   residentTools : Option (String × (String → Json → IO (Except String String))) := none
-  /-- Whether a resident is offered its watch tools. `false` for a resident with an API client
-      (`ApiClient.resident`): it manages its watches with the `orchestra` CLI instead, through
-      that client, and `refresh_kleis_token` is all that is left of its own tools. -/
+  /-- Whether a resident is offered its watch and schedule tools. `false` for a resident with an
+      API client (`ApiClient.resident`): it manages its watches and schedules with the
+      `orchestra` CLI instead, through that client, and `refresh_kleis_token` is all that is left
+      of its own tools. -/
   residentWatchTools : Bool := true
 
 
@@ -541,7 +543,12 @@ Call this tool exactly once when the task is complete."),
   inputTool ++ outputTool
 
 /-- The names of a resident's own tools. -/
-def residentToolNames : List String := ["watch", "unwatch", "list_watches", "refresh_kleis_token"]
+def residentToolNames : List String :=
+  ["watch", "unwatch", "list_watches", "schedule", "unschedule", "list_schedules",
+   "refresh_kleis_token"]
+
+/-- The names of a resident's schedule tools (`docs/design/resident-sessions.md` §16). -/
+def scheduleToolNames : List String := ["schedule", "unschedule", "list_schedules"]
 
 private def watchKeySchema : Json := Json.mkObj [
   ("type", "object"),
@@ -579,7 +586,38 @@ span from now (90m, 12h, 3d, 2w). Leave out to watch until unwatch.")]),
     ("name", "list_watches"),
     ("description", "What you are watching, with notes and when each lapses."),
     ("inputSchema", Json.mkObj [("type", "object"), ("properties", Json.mkObj [
-      ("feed", feedSchema)])])]]
+      ("feed", feedSchema)])])],
+  Json.mkObj [
+    ("name", "schedule"),
+    ("description", "Schedule a wake-up: at the time you name, or on a cron expression, you are \
+handed the prompt as a turn — woken if you are asleep. It survives restarts and resets of your \
+session. Once with 'at', recurring with 'cron'. A run missed while you or orchestra were down is \
+delivered once, late (or dropped with missed: skip); a run is not delivered again while the last \
+one is still waiting for you."),
+    ("inputSchema", Json.mkObj [("type", "object"), ("properties", Json.mkObj [
+      ("at", Json.mkObj [("type", "string"), ("description",
+        "Once: an instant (2026-12-10T09:00 in the time zone, or 2026-12-10T09:00:00Z) or a span \
+from now (90m, 2h, 1d).")]),
+      ("cron", Json.mkObj [("type", "string"), ("description",
+        "Recurring: a five-field cron expression, minute hour day-of-month month day-of-week \
+(\"0 9 * * 1-5\" is 09:00 on weekdays), or @hourly, @daily, @weekly, @monthly.")]),
+      ("tz", Json.mkObj [("type", "string"), ("description",
+        "The time zone 'cron' and a wall-clock 'at' are read in (Europe/Berlin); yours by default.")]),
+      ("prompt", Json.mkObj [("type", "string"), ("description",
+        "What you will be handed when it fires: write it for yourself, with what you need to act.")]),
+      ("missed", Json.mkObj [("type", "string"), ("enum", .arr #["once", "skip"]),
+        ("description", "A run nobody was there for: once (default, delivered late) or skip.")])]),
+      ("required", .arr #["prompt"])])],
+  Json.mkObj [
+    ("name", "unschedule"),
+    ("description", "Remove one of your scheduled wake-ups, by its id."),
+    ("inputSchema", Json.mkObj [("type", "object"), ("properties", Json.mkObj [
+      ("id", Json.mkObj [("type", "integer"), ("description", "The id list_schedules shows.")])]),
+      ("required", .arr #["id"])])],
+  Json.mkObj [
+    ("name", "list_schedules"),
+    ("description", "Your scheduled wake-ups: when each fires next, and what it says."),
+    ("inputSchema", Json.mkObj [("type", "object"), ("properties", Json.mkObj [])])]]
 
 /-- `refresh_kleis_token` (`docs/design/resident-sessions.md` §7.3): offered to a resident that
     reaches the network through kleis. -/
@@ -704,7 +742,8 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
   | "health" => .health
   | "refresh_token" => .refreshToken
   | "project_info" => .project .projectInfo
-  | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token" => .resident name args
+  | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token"
+  | "schedule" | "unschedule" | "list_schedules" => .resident name args
   | "create_pr" =>
     let title := args.getObjValAs? String "title" |>.toOption |>.getD "Agent PR"
     let body  := args.getObjValAs? String "body"  |>.toOption |>.getD ""
@@ -1149,7 +1188,7 @@ created in; there is no other destination this tool will use)"
       if !state.residentWatchTools && tool != "refresh_kleis_token" then
         log s!"tool {tool}: denied (resident {name} uses the orchestra CLI)"
         return toolContent s!"{tool} is not offered to this resident: use the `orchestra` CLI \
-(`orchestra resident watch|unwatch|watches`)" (isError := true)
+(`orchestra resident watch|unwatch|watches|schedule|unschedule|schedules`)" (isError := true)
       log s!"tool {tool} (resident {name})"
       match ← (try serve tool args catch e => pure (.error (toString e))) with
       | .ok text => return toolContent text

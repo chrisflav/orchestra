@@ -79,7 +79,7 @@ FROM debian:bookworm-slim AS runtime
 # depends on taxis, builds taxis's gzip shim inside this container. The binaries themselves
 # carry no `-lz` — orchestra never calls Taxis.Compress, so gzip.o is never pulled out of the
 # static library.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg git openssl jq procps build-essential netcat-openbsd zlib1g-dev \
       `# libpq5 is what the binaries actually load at run time — libpq-dev in the build stage` \
       `# supplies the header and the .so symlink, this supplies the libpq.so.5 they name. psql is` \
@@ -87,6 +87,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       `# work, pg_stat_activity is the thing to look at, and a container with no client is a` \
       `# container where that means installing one first.` \
       libpq5 postgresql-client \
+      `# tzdata: the zone database a resident's scheduled wake-ups are read against` \
+      `# (Orchestra/Utils/TimeZone.lean), and the budget day's residents.timezone.` \
+      tzdata \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
          -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \

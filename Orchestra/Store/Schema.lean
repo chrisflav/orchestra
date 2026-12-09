@@ -12,6 +12,7 @@ import Orchestra.Store.Migrations.ApiClients
 import Orchestra.Store.Migrations.ExecutionImage
 import Orchestra.Store.Migrations.Checkout
 import Orchestra.Store.Migrations.TaskResources
+import Orchestra.Store.Migrations.ResidentSchedules
 
 /-!
 # The shape of orchestra's database
@@ -349,6 +350,27 @@ structure ResidentWatchRow where
   expires_at : Option String
   deriving Repr
 
+/-- A wake-up a resident (or its operator) scheduled (`docs/design/resident-sessions.md` §16):
+    one-shot (`kind` `at`, `spec` the instant, ISO 8601) or recurring (`kind` `cron`, `spec` the
+    five-field expression, read in `timezone`). `next_fire` is the epoch second it is next due —
+    `NULL` once a one-shot has fired — and `last_fired` when it last was. `missed` is what is done
+    with a run nobody was there for: `once` (delivered late, once) or `skip`. -/
+@[model (dbName := "resident_schedule") orchestra]
+structure ResidentScheduleRow where
+  id : AutoKey
+  resident : String
+  kind : String
+  spec : String
+  timezone : String
+  prompt : String
+  created_by : String
+  created_at : String
+  next_fire : Option Int
+  last_fired : Option Int
+  enabled : Bool
+  missed : String
+  deriving Repr
+
 /-- One store the legacy JSON import has carried over. The row is the marker that says so: it is
     written under its primary key before anything is read, so two processes starting at once
     cannot import the same directory twice. See `Orchestra.Store.Import`. -/
@@ -414,6 +436,8 @@ def target : DatabaseRecipe :=
         [{ name := "idx_resident_watch_key",
            keys := [{ column := .resident }, { column := .feed }, { column := .key }],
            unique := true }])
+    |>.withIndexes "resident_schedule" (tableIndexes ResidentScheduleRowIndex
+        [{ name := "idx_resident_schedule_resident", keys := [{ column := .resident }] }])
     |>.withIndexes "usage_window" (tableIndexes UsageWindowRowIndex
         [{ name := "idx_usage_window_backend_label_id",
            keys := [{ column := .backend }, { column := .label }, { column := .id }] }])
@@ -433,6 +457,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0010_api_clients,
    Orchestra.Store.Migrations.migration_0011_execution_image,
    Orchestra.Store.Migrations.migration_0012_checkout,
-   Orchestra.Store.Migrations.migration_0013_task_resources]
+   Orchestra.Store.Migrations.migration_0013_task_resources,
+   Orchestra.Store.Migrations.migration_0014_resident_schedules]
 
 end Orchestra.Store

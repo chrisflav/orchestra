@@ -121,7 +121,7 @@ function Controls({ r }: { r: ResidentSummary }) {
     if (
       action === "reset" &&
       !window.confirm(
-        `Reset ${r.name}? Its conversation ends and the next turn starts a new one; its memory directory, inbox and watches are kept.`,
+        `Reset ${r.name}? Its conversation ends and the next turn starts a new one; its memory directory, inbox, watches and scheduled wake-ups are kept.`,
       )
     ) {
       return;
@@ -238,6 +238,38 @@ export function ResidentDetail() {
                         w.feed,
                         w.note,
                         w.until !== null ? `until ${w.until}` : "until unwatched",
+                      ]}
+                    />
+                  ))
+                )}
+              </List>
+            </Section>
+
+            <Section title="Scheduled wake-ups" meta={`${(data.schedules ?? []).length}`}>
+              <List>
+                {(data.schedules ?? []).length === 0 ? (
+                  <Empty>Nothing is scheduled.</Empty>
+                ) : (
+                  (data.schedules ?? []).map((s) => (
+                    <Row
+                      key={s.id}
+                      title={s.prompt.split("\n")[0]}
+                      meta={[
+                        `#${s.id}`,
+                        s.kind === "cron" ? `cron ${s.spec} (${s.timezone})` : "once",
+                        s.nextFire !== null ? (
+                          <>
+                            next <Time key="n" iso={s.nextFire} />
+                          </>
+                        ) : null,
+                        s.lastFired !== null ? (
+                          <>
+                            last <Time key="l" iso={s.lastFired} />
+                          </>
+                        ) : null,
+                        s.state !== "scheduled" ? s.state : null,
+                        s.missed === "skip" ? "missed runs skipped" : null,
+                        `by ${s.createdBy}`,
                       ]}
                     />
                   ))
