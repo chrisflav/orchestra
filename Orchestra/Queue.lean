@@ -258,14 +258,15 @@ structure QueueEntry where
       uses has to run on that node again. -/
   nodeSelector : Option Json := none
   /-- The earliest time (epoch seconds) the daemon may claim this pending entry; `none`, or a time
-      past, for any time. Set when the entry is put back for want of room (`putBackDelaySeconds`),
-      so that an entry whose node is full or away does not take the next free slot at once — being
-      older and as urgent as anything behind it, it would be first in `claimOrder` every time —
-      while work that could run elsewhere waits. -/
+      past, for any time. Set when the entry is put back because a node it may run on is away
+      (`QueueEntry.putBackFor`), so that an entry whose node is gone for now does not take the next
+      free slot at once — being older and as urgent as anything behind it, it would be first in
+      `claimOrder` every time — while work that could run elsewhere waits. Cleared by a put-back
+      for a merely busy node or a full quota, which is claimable at once. -/
   notBefore : Option Int := none
-  /-- How many times the entry has been put back for want of room, which is what makes each
-      `notBefore` later than the last (`putBackDelaySeconds`). Not carried to a retry: that is a
-      new attempt, which starts at none. -/
+  /-- How many times in a row the entry has been put back because its node was away, which is
+      what makes each `notBefore` later than the last (`putBackDelaySeconds`); reset to 0 by a
+      put-back for any other want of room. Not carried to a retry: that is a new attempt. -/
   putBacks : Nat := 0
 
 /-- The pool this entry draws its workspace slot from.
@@ -696,18 +697,16 @@ def claimOrder (entries : Array QueueEntry) : Array QueueEntry :=
     if a.2.priority != b.2.priority then a.2.priority > b.2.priority
     else Time.AgeKey.before (newest := false) a.1 b.1).map (·.2)
 
-/-- How long an entry put back for want of room for the `putBacks`-th time (counting from 1) is
-    held before it may be claimed again: 5 minutes, doubling each time, at most an hour — 5, 10,
-    20, 40, 60, 60, … minutes.
+/-- How long an entry put back because its node is away, for the `putBacks`-th time in a row
+    (counting from 1), is held before it may be claimed again: 5 minutes, doubling each time, at
+    most an hour — 5, 10, 20, 40, 60, 60, … minutes (`QueueEntry.putBackFor`).
 
     Held at all because a put-back entry is otherwise the first thing claimed when a slot frees:
-    it is as old and as urgent as before. When its node is away, every entry pinned there would
+    it is as old and as urgent as before. While its node is away, every entry pinned there would
     take a slot, mint its credentials, wait out the room wait and come back, over and over, while
     work that could run on another node waited behind it. Growing, because a node that is away for
     an hour is likely away for longer, and each attempt still costs a slot for the whole room wait;
-    capped, so that an entry whose node is back runs within the hour. A full node, as against an
-    away one, frees up as tasks finish, and five minutes is short next to the room wait it has
-    just spent. -/
+    capped, so that an entry whose node is back runs within the hour. -/
 def putBackDelaySeconds (putBacks : Nat) : Nat :=
   min 3600 (300 * 2 ^ (min (putBacks - 1) 4))
 
@@ -715,11 +714,29 @@ def putBackDelaySeconds (putBacks : Nat) : Nat :=
     (`0`). -/
 def heldUntil (e : QueueEntry) : Int := e.notBefore.getD 0
 
-/-- `e` put back to `pending` for want of room at `now` (epoch seconds): counted, and held for
-    `putBackDelaySeconds`. -/
-def QueueEntry.putBack (e : QueueEntry) (now : Int) : QueueEntry :=
-  let n := e.putBacks + 1
-  { e with status := .pending, putBacks := n, notBefore := some (now + putBackDelaySeconds n) }
+/-- What `orchestra queue list` and `orchestra status` print after an entry still held at `now`
+    (epoch seconds): ` (put back; not before <instant>)`, and nothing for any other. A held entry
+    is `pending` like the rest, so without this a person reading the list sees the daemon pass it
+    over with free slots and no reason. -/
+def heldMarker (e : QueueEntry) (now : Int) : String :=
+  match e.status, e.notBefore with
+  | .pending, some t => if t > now then s!" (put back; not before {Time.secsToIso8601 t})" else ""
+  | _, _ => ""
+
+/-- `e` put back to `pending` for want of room at `now` (epoch seconds), `away` when a node it may
+    run on was away (`Exec.isNoRoomAway`) rather than busy or the namespace's quota full.
+
+    Away: counted, and held for `putBackDelaySeconds`, so that the slot goes to other work while
+    the node is gone. Otherwise not held at all, and the count and any hold an earlier away
+    put-back left are cleared: a busy node or a full quota frees up as tasks finish, the room wait
+    it has just spent is the pause, and the entry should take the next room in its turn — by
+    priority and age, as it always did — rather than sit out an hour's backoff earned while its
+    node was away and lose the room to newer or less urgent work. -/
+def QueueEntry.putBackFor (e : QueueEntry) (away : Bool) (now : Int) : QueueEntry :=
+  if away then
+    let n := e.putBacks + 1
+    { e with status := .pending, putBacks := n, notBefore := some (now + putBackDelaySeconds n) }
+  else { e with status := .pending, putBacks := 0, notBefore := none }
 
 /-- Every pending entry that may start now, in the order the daemon should try them.
 

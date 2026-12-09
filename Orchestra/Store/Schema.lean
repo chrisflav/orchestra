@@ -164,7 +164,8 @@ structure QueueEntryRow where
   node_selector : Option String
   /-- When a put-back entry may be claimed again, in epoch seconds (`QueueEntry.notBefore`). -/
   not_before : Option Int
-  /-- How many times the entry has been put back for want of room; NULL for none. -/
+  /-- How many times in a row the entry has been put back because its node was away; NULL for
+      none. -/
   put_backs : Option Int
   deriving Repr
 

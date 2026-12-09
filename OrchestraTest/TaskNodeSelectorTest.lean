@@ -205,11 +205,11 @@ def onlyANodeWithoutRoomIsWaitedFor : Test := do
   let cases : List (String × Unschedulable) :=
     [ ("0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node \
 affinity/selector. preemption: 0/2 nodes are available: 1 No preemption victims found for \
-incoming pod, 1 Preemption is not helpful for scheduling.", .noRoom)
-    , ("0/1 nodes are available: 1 Insufficient memory.", .noRoom)
-    , ("0/2 nodes are available: 2 Too many pods.", .noRoom)
+incoming pod, 1 Preemption is not helpful for scheduling.", .noRoom false)
+    , ("0/1 nodes are available: 1 Insufficient memory.", .noRoom false)
+    , ("0/2 nodes are available: 2 Too many pods.", .noRoom false)
     , ("0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient memory, 1 node(s) had volume \
-node affinity conflict.", .noRoom)
+node affinity conflict.", .noRoom false)
     , ("0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector. \
 preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.", .noMatch)
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
@@ -217,12 +217,12 @@ had volume node affinity conflict.", .noMatch)
     , ("0/3 nodes are available: 3 node(s) didn't match node selector.", .noMatch)
     -- A pinned node that is away for now is waited for: it exists and matches.
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
-had untolerated taint {node.kubernetes.io/unreachable: }.", .noRoom)
+had untolerated taint {node.kubernetes.io/unreachable: }.", .noRoom true)
     , ("0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }. \
-preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.", .noRoom)
+preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.", .noRoom true)
     , ("0/2 nodes are available: 1 node(s) had taint {node.kubernetes.io/unreachable: }, that the \
-pod didn't tolerate, 1 node(s) didn't match Pod's node affinity/selector.", .noRoom)
-    , ("0/1 nodes are available: 1 node(s) were unschedulable.", .noRoom)
+pod didn't tolerate, 1 node(s) didn't match Pod's node affinity/selector.", .noRoom true)
+    , ("0/1 nodes are available: 1 node(s) were unschedulable.", .noRoom true)
     -- Any other taint is the operator's, and is not waited out as room.
     , ("0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) \
 had untolerated taint {dedicated: gpu}.", .other)
@@ -265,7 +265,7 @@ didn't match Pod's node affinity/selector."
   -- The room wait is its own clock: it ends the wait however long the pod has existed.
   TestM.assert (pollAll [(15, placed), (30, full), (630, full)] == .done (.noNode
     "0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node \
-affinity/selector.")) "ten minutes without room"
+affinity/selector." false)) "ten minutes without room"
   TestM.assert (pollAll [(15, full), (30, full)] == .waitForRoom "0/2 nodes are available: 1 \
 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector." false)
     "waiting for room, said once"
@@ -302,24 +302,57 @@ def alternatingReasonsCannotHoldTheSlotForEver : Test := do
         ++ ((List.range 33).map fun i => (k * 1000 + 500 + i * 15, claim))) []
   let upTo (t : Nat) := alternating.filter (·.1 < t)
   TestM.assert (pollAll (upTo 1800) != .done (.failed "timed out waiting") &&
-    pollAll (upTo 1800) != .done (.noNode fullWhy)) "within the cap it goes on"
+    pollAll (upTo 1800) != .done (.noNode fullWhy false)) "within the cap it goes on"
   -- Past the cap: ended the way the current phase ends.
-  TestM.assert (pollAll (upTo 1800 ++ [(1800, full)]) == .done (.noNode fullWhy))
+  TestM.assert (pollAll (upTo 1800 ++ [(1800, full)]) == .done (.noNode fullWhy false))
     "waiting for room at the cap: noNode, back to the queue"
   TestM.assert (pollAll (upTo 1800 ++ [(1800, claim)]) == .done (.failed "timed out waiting"))
     "otherwise at the cap: failed"
 
-/-! ## A put-back entry waits its turn -/
+/-! ## A put-back entry whose node is away waits its turn -/
 
 @[test]
-def thePutBackHoldGrowsToAnHour : Test := do
+def anAwayPutBackIsHeldAndTheHoldGrowsToAnHour : Test := do
   TestM.assertEqual ([1, 2, 3, 4, 5, 6, 40].map Queue.putBackDelaySeconds)
     [300, 600, 1200, 2400, 3600, 3600, 3600]
-  let once := pinned.putBack 1000
+  let once := pinned.putBackFor true 1000
   TestM.assert (once.status == .pending && once.putBacks == 1 && once.notBefore == some 1300)
     "pending, counted, held five minutes"
-  let twice := once.putBack 2000
+  let twice := once.putBackFor true 2000
   TestM.assert (twice.putBacks == 2 && twice.notBefore == some 2600) "then ten"
+
+@[test]
+def aRoomPutBackIsNotHeldAndResetsTheCount : Test := do
+  -- A busy node: back in its turn, at once.
+  let busy := pinned.putBackFor false 1000
+  TestM.assert (busy.status == .pending && busy.notBefore.isNone && busy.putBacks == 0)
+    "a busy node: not held"
+  -- After its node was away three times, it came back busy: the backoff is gone with the absence.
+  let away := ((pinned.putBackFor true 1000).putBackFor true 2000).putBackFor true 3000
+  TestM.assert (away.putBacks == 3 && away.notBefore == some 4200) "away three times: twenty min"
+  let back := away.putBackFor false 5000
+  TestM.assert (back.notBefore.isNone && back.putBacks == 0) "busy now: hold and count cleared"
+  TestM.assert ((back.putBackFor true 6000).notBefore == some 6300) "and away again starts at five"
+
+@[test]
+def onlyAnAwayNodeIsSaidToBeAway : Test := do
+  -- The marker the daemon reads to decide whether to hold the entry (`Exec.isNoRoomAway`).
+  TestM.assert (Exec.isNoRoomAway (Exec.noRoom "no node has room for pod p: …" (away := true)))
+    "a pod waiting for an away node"
+  TestM.assert (Exec.isNoRoom (Exec.noRoom "x" (away := true))) "is still no room"
+  TestM.assert (!Exec.isNoRoomAway (Exec.noRoom "no node has room for pod p: 1 Insufficient cpu"))
+    "a busy node is not away"
+  -- A full quota, as `openSession` says it: never away, so never held.
+  TestM.assert (!Exec.isNoRoomAway (Exec.noRoom "namespace orchestra is at its quota: exceeded"))
+    "a full quota is not away"
+  TestM.assert (((pinned.putBackFor (Exec.isNoRoomAway
+    (Exec.noRoom "namespace orchestra is at its quota: exceeded")) 1000).notBefore).isNone)
+    "and its entry is claimable at once"
+  -- What the pod's start says when the room wait ends, by the last look's reasons.
+  let away := "0/2 nodes are available: 1 node(s) had untolerated taint \
+{node.kubernetes.io/unreachable: }, 1 node(s) didn't match Pod's node affinity/selector."
+  TestM.assert (pollAll [(15, s!"False\tUnschedulable\t{away}"),
+    (630, s!"False\tUnschedulable\t{away}")] == .done (.noNode away true)) "away, at the end"
 
 /-- A context with room for two tasks, nothing running, at `now`. -/
 private def claimAt (now : Option Int) : Queue.ClaimContext :=
@@ -329,7 +362,7 @@ private def claimAt (now : Option Int) : Queue.ClaimContext :=
 @[test]
 def aPutBackEntryIsPassedOverUntilItsTime : Test := do
   -- Older, so first in claim order were it not held.
-  let back := ({ pinned with status := .pending, taskId := none }).putBack 1000
+  let back := ({ pinned with status := .pending, taskId := none }).putBackFor true 1000
   let later : Queue.QueueEntry :=
     { id := "q-2", createdAt := "2026-12-06T09:00:00Z", status := .pending
     , repo := none, prompt := "unpinned work" }
@@ -347,7 +380,7 @@ def aPutBackEntryIsPassedOverUntilItsTime : Test := do
 
 @[test]
 def theHoldIsKeptThroughJsonAndTheStore : Test := do
-  let back := ({ pinned with status := .pending }).putBack 1000
+  let back := ({ pinned with status := .pending }).putBackFor true 1000
   match (FromJson.fromJson? (ToJson.toJson back) : Except String Queue.QueueEntry) with
   | .error e => TestM.fail s!"the entry should read back: {e}"
   | .ok b => TestM.assert (b.notBefore == some 1300 && b.putBacks == 1) "through its JSON"

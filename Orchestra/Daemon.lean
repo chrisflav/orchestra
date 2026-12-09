@@ -1065,19 +1065,24 @@ its workspace; it will start from a clean checkout."
         -- claimed. The task record this attempt made is left `running` here and closed as
         -- unfinished by `announce` when the entry is next claimed, or by the startup sweep.
         -- A pre-claimed issue stays with the entry, which still means to work on it.
-        -- Held for a while (`QueueEntry.putBack`), so that the slot it frees goes to the next
-        -- entry rather than straight back to this one, unless the daemon is stopping: then it is
-        -- put back as it was, for the next start to claim at once.
+        -- When a node it may run on is away, held for a while (`QueueEntry.putBackFor`), so that
+        -- the slot it frees goes to other work rather than straight back to this one; when the
+        -- node is only busy or the quota full, claimable at once in its turn. Unless the daemon is
+        -- stopping: then it is put back as it was, for the next start to claim.
         if ← Exec.stopRequested then
           IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
           try finish .pending none none catch _ => pure ()
         else
           try
             let cur := (← Queue.loadEntry entry.id).getD entry
-            let back := cur.putBack (← Usage.nowEpoch)
+            let back := cur.putBackFor (Exec.isNoRoomAway e) (← Usage.nowEpoch)
             Queue.saveEntry back
-            IO.println s!"  Queue entry {entry.id} put back to pending, not claimed again for \
-{Queue.putBackDelaySeconds back.putBacks / 60} min (put back {back.putBacks} time(s)): {e}"
+            if back.notBefore.isSome then
+              IO.println s!"  Queue entry {entry.id} put back to pending, not claimed again for \
+{Queue.putBackDelaySeconds back.putBacks / 60} min (its node away {back.putBacks} time(s) in a \
+row): {e}"
+            else
+              IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
           catch _ => pure ()
       else if abandoned then
         -- What it would have been without the hand-off: interrupted by the restart, and resumed in

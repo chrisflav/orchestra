@@ -439,7 +439,8 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       resources     := carried.resources
       -- The command line's node, if it named one; otherwise where the series ran.
       nodeSelector  := nodeSelectorFlag.orElse (fun _ => carried.nodeSelector)
-      -- And on the accounts the series ran on, which belong with its node.
+      -- And on the accounts the series ran on, which belong with its node — kept even when
+      -- `--node` moves it: that is the operator's explicit choice (docs/kubernetes.md).
       authSource    := carried.authSource
       authSources   := carried.authSources
       authMode      := carried.authMode
@@ -710,13 +711,7 @@ private def queueListHandler (p : Parsed) : IO UInt32 := do
       | .unfinished => "unfinished" | .cancelled => "cancelled"
     let concertLabel := e.concertId.getD ""
     let seriesLabel := e.series.getD ""
-    -- A pending entry put back for want of room, and held until later
-    -- (`Queue.putBackDelaySeconds`).
-    let held := match e.status, e.notBefore with
-      | .pending, some t =>
-        if t > now then s!" (put back; not before {Resident.isoOfEpoch t.toNat})" else ""
-      | _, _ => ""
-    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{held}"
+    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   return (0 : UInt32)
 
 /-! ## Configuration, over the API
@@ -938,14 +933,16 @@ private def queueStatusHandler (_ : Parsed) : IO UInt32 := do
     IO.println (String.ofList (List.replicate 102 '-'))
     -- Running first, then pending in the order the daemon ranks them: priority, then oldest.
     -- Which slots are free is the daemon's business and is not modelled here, so this is the
-    -- relative order it will try them in, not a prediction of what starts next.
+    -- relative order it will try them in, not a prediction of what starts next. An entry held
+    -- after its node was away is passed over until its time, and marked so (`Queue.heldMarker`).
     let running := active.filter (fun e => e.status == .running)
     let pendingArr := active.filter (fun e => e.status == .pending)
+    let now ← Usage.nowEpoch
     for e in running ++ Queue.claimOrder pendingArr do
       let status := if e.status == .running then "running" else "pending"
       let concertLabel := e.concertId.getD ""
       let seriesLabel := e.series.getD ""
-      IO.println s!"{padRight e.id 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}"
+      IO.println s!"{padRight e.id 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   -- Listener status
   let listenerConfigs ← Listener.loadAllListenerConfigs
   if !listenerConfigs.isEmpty then
@@ -1110,7 +1107,7 @@ private def queueAddCmd : Cmd := `[Cli|
     budget : String; "Maximum spend in USD, overrides task file (default: 4.0)"
     priority : Nat; "Priority for the queued entry (default: 10)"
     vars : String; "Initial workflow variable bindings as a JSON object, e.g. '{\"key\":\"value\"}' (workflow files only)"
-    node : String; "Run the task(s) on this Kubernetes node: shorthand for --node-selector '{\"kubernetes.io/hostname\":\"<name>\"}' (task files and --resume, not workflow files)"
+    node : String; "Run the task(s) on this Kubernetes node: shorthand for --node-selector '{\"kubernetes.io/hostname\":\"<name>\"}' (task files and --resume, not workflow files; with --resume the series keeps its accounts)"
     "node-selector" : String; "The pod's nodeSelector as a JSON object, replacing the task file's and execution.options.node_selector"
 
   ARGS:

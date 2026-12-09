@@ -579,7 +579,8 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
     -- where it named one: what explains an entry that keeps going back to `pending` while the
     -- cluster has room, because the one node it may run on has none.
     ("nodeSelector",   e.nodeSelector.getD .null),
-    -- When a pending entry put back for want of room may be claimed again, and how many times it
+    -- When a pending entry put back because its node is away may be claimed again, and how many
+    -- times in a row it
     -- has been put back (`Queue.putBackDelaySeconds`): what explains a pending entry the daemon
     -- passes over while it has free slots. Still `pending`: nothing is wrong with it.
     ("notBefore",      optEpochIso e.notBefore),

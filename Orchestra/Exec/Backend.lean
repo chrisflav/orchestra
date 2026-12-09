@@ -38,9 +38,22 @@ def handOffRequested : IO Bool := handOffRequestedRef.get
     wrong with the task. The daemon puts such an entry back to `pending` rather than failing it. -/
 def noRoomPrefix : String := "no room for the task yet"
 
-def noRoom (detail : String) : IO.Error := IO.userError s!"{noRoomPrefix}: {detail}"
+/-- What follows `noRoomPrefix` when the room is missing because a node the task may run on is
+    away for now (unreachable, not ready, cordoned) rather than busy (`isNoRoomAway`). -/
+def noRoomAwayMarker : String := "a node it may run on is away"
+
+/-- `noRoom`, with `away` when a node the task may run on is away rather than full or the quota at
+    its limit: the daemon holds such an entry back before claiming it again, and puts a merely
+    full one back to be claimed at once (`Queue.QueueEntry.putBackFor`). -/
+def noRoom (detail : String) (away : Bool := false) : IO.Error :=
+  if away then IO.userError s!"{noRoomPrefix}: {noRoomAwayMarker}: {detail}"
+  else IO.userError s!"{noRoomPrefix}: {detail}"
 
 def isNoRoom (e : IO.Error) : Bool := (toString e).startsWith noRoomPrefix
+
+/-- Whether `e` is a `noRoom` because a node is away (`noRoom (away := true)`). -/
+def isNoRoomAway (e : IO.Error) : Bool :=
+  (toString e).startsWith s!"{noRoomPrefix}: {noRoomAwayMarker}"
 
 /-! ## Handing running tasks over to the next daemon
 

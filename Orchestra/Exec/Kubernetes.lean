@@ -1240,8 +1240,11 @@ def podUnschedulable (out : String) : Option String :=
     (`unschedulableCause`). -/
 inductive Unschedulable where
   /-- A node the pod may run on lacks room for it, or is away for now (unreachable, not ready,
-      cordoned): that passes as tasks finish there, or as the node comes back. -/
-  | noRoom
+      cordoned): that passes as tasks finish there, or as the node comes back. `away` when any
+      node was turned down for being away (`awayReason`): a busy node frees up in minutes, an away
+      one may stay away for hours, and the daemon holds such a task back longer before it tries
+      again (`Queue.QueueEntry.putBackFor`). -/
+  | noRoom (away : Bool)
   /-- No node will take it as things are: none matches its node selector or affinity, or the one
       its volume lives on is not among those it may run on. -/
   | noMatch
@@ -1286,9 +1289,9 @@ private def matchReason (group : String) : Bool :=
       pods`. The scheduler weighs a node's room only once the node has passed the pod's selector,
       affinity and the node's taints, so such a node is one the pod may run on and is merely full.
       The example above is this case: the one node that matches is busy. Waiting is the answer.
-    - `noRoom` too when any node is away for now (`awayReason`): cordoned, unreachable or not
-      ready. The node exists and matches, it is just away, and waiting for it is what the room
-      wait is for; a pinned task should not fail because its node rebooted. The scheduler checks
+    - `noRoom`, marked `away`, when any node is away for now (`awayReason`): cordoned, unreachable
+      or not ready. The node exists and matches, it is just away, and waiting for it is what the
+      room wait is for; a pinned task should not fail because its node rebooted. The scheduler checks
       these before the pod's selector, so an away node might also be one the pod could never run
       on; the wait is then spent for nothing, and once the node is back the message says
       `didn't match` and the task fails as below. A Node that was deleted is not counted at all,
@@ -1323,7 +1326,7 @@ def unschedulableCause (why : String) : Unschedulable :=
       let g := if g.endsWith "." then (g.dropEnd 1).toString else g
       (g.dropWhile Char.isDigit).trimAscii.toString
     let reasons := reasons.filter (!·.isEmpty)
-    if reasons.any (fun r => roomReason r || awayReason r) then .noRoom
+    if reasons.any (fun r => roomReason r || awayReason r) then .noRoom (reasons.any awayReason)
     else if !reasons.isEmpty && reasons.all matchReason then .noMatch
     else .other
   | _ => .other
@@ -1338,8 +1341,9 @@ inductive PodStart where
   /-- Ready: its container is running. -/
   | ready
   /-- Never placed: no node the pod may run on had room for it (or was back), for as long as the
-      task may wait for room. With the scheduler's message. -/
-  | noNode (why : String)
+      task may wait for room. With the scheduler's message, and whether a node was away at the
+      last look (`Unschedulable.noRoom`). -/
+  | noNode (why : String) (away : Bool)
   /-- Never placed, and never will be as things are: no node matches its selector or affinity, or
       its volume's node is not one it may run on (`Unschedulable.noMatch`). With the scheduler's
       message. -/
@@ -1407,10 +1411,10 @@ def podStartPoll (startupMs roomWaitMs : Nat) (clock : StartClock) (now : Nat)
   match podUnschedulable scheduling with
   | some why =>
     match unschedulableCause why with
-    | .noRoom =>
+    | .noRoom away =>
       let since := clock.roomSince.getD now
       let c := { clock with roomSince := some since }
-      if capped || now - since ≥ roomWaitMs then (c, .done (.noNode why))
+      if capped || now - since ≥ roomWaitMs then (c, .done (.noNode why away))
       else (c, .waitForRoom why clock.roomSince.isNone)
     | .noMatch => (clock, .done (.unplaceable why))
     | .other => starting
@@ -2208,7 +2212,7 @@ private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
 (up to {spec.roomWaitSeconds}s): {why}"
       if (← spec.cancelled) || (← Exec.stopRequested) then return .gaveUp
       keepClaim
-    | .done how@(.noNode _) =>
+    | .done how@(.noNode _ _) =>
       if (← spec.cancelled) || (← Exec.stopRequested) then return .gaveUp
       return how
     | .done how => return how
@@ -2551,9 +2555,10 @@ execution.options.node_selector"
     | none => pure ()
   match ← awaitPodReady cfg spec podName keepClaim with
   | .ready => pure ()
-  | .noNode why =>
+  | .noNode why away =>
     failPod
-    throw (Exec.noRoom s!"no node has room for pod {podName}: {why}")
+    -- Saying whether a node was away, which decides how long the daemon holds the entry back.
+    throw (Exec.noRoom s!"no node has room for pod {podName}: {why}" (away := away))
   | .unplaceable why =>
     -- Not `noRoom`: put back, it would come back to the same answer for ever.
     failPod

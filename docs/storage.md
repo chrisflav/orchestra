@@ -180,8 +180,9 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   `execution_image` is the image the task asked to run in (migration 0011); `checkout` the commit
   it is checked out at (0012); `resources` the container resources its pod asks for instead of
   the configured ones (0013); `node_selector` the `nodeSelector` its pod is placed by instead of
-  the configured one (0014); `not_before` the epoch second before which an entry put back for
-  want of room is not claimed again, and `put_backs` how many times it has been (0015).
+  the configured one (0014); `not_before` the epoch second before which an entry put back
+  because its node is away is not claimed again, and `put_backs` how many times in a row it has
+  been (0015).
   Indexes: (created_at desc, id desc), (status), (task_id), (concert_id), (spawned_by),
   (listener_name), (project_id), (issue_id).
 - `concert_run` — **id**, started_at, status, name?, workflow_file?, finished_at?.

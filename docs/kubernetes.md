@@ -514,7 +514,10 @@ whole for its pod — the two are not merged, so a pin can also drop a label the
 or on the command line, for every task of the file: `orchestra queue add --node attic tasks.json`,
 which is shorthand for `--node-selector '{"kubernetes.io/hostname": "attic"}'`. The command line's
 replaces the task file's; giving both flags is refused. `orchestra queue add --resume` takes them
-too, and otherwise keeps the series' own. A workflow file refuses them: its steps are queued by
+too, and otherwise keeps the series' own. It replaces only the node: the continuation still runs
+on the accounts the series ran on (its `auth_sources`), so moving a series to another node's owner
+with `--resume --node` leaves it on the first owner's accounts — the operator's explicit choice,
+which the command does not second-guess. A workflow file refuses them: its steps are queued by
 the daemon from the workflow, which has nowhere to put a node, and a flag dropped there would leave
 a workflow the caller thinks is pinned running anywhere.
 
@@ -540,7 +543,8 @@ node a task may run on has none. Its pod is then created and stays `Pending`, wi
 condition `PodScheduled=False`, reason `Unschedulable`. The daemon treats that as it treats a full
 quota: it logs `pod … fits on no node it may run on; waiting for one`, waits up to ten minutes (the
 same `SessionSpec.roomWaitSeconds`; none at all for a chat), then deletes the pod, lets go of the
-workspace claim, and puts the entry back to `pending` (held for a while: [operating it](#operating-it)).
+workspace claim, and puts the entry back to `pending`, to be claimed again in its turn — or,
+when the node was away rather than busy, after a hold ([operating it](#operating-it)).
 A cancel or a stop ends the wait. `startup_timeout_seconds` does not run while the pod waits
 for room, and starts afresh once it has a node: a pod that waited nine minutes still gets the full
 startup timeout to pull its image and start.
@@ -1057,25 +1061,33 @@ that is still running keeps the few minutes' grace a pod that is still being cre
 **A full quota.** A pod the namespace's `ResourceQuota` has no room for is not a failed task. The
 task logs `namespace … is at its quota; waiting for room` and retries every 15 seconds for up to ten
 minutes; if there is still no room, or the task is cancelled, or the daemon is asked to stop, it
-gives up and the entry goes back to `pending` (`put back to pending, not claimed again for 5 min`
-in the log) to be claimed again once that time is up (below). Interactive sessions do not wait: a
-full cluster is reported at once.
+gives up and the entry goes back to `pending` (`put back to pending: no room for the task yet` in
+the log) to be claimed again in its turn, at once. Interactive sessions do not wait: a full cluster
+is reported at once.
 Size `queue.parallel` so that the daemon's own tasks fit; what fills a quota beyond that is pods
 nobody is running any more — orphans, above — and they are the thing to clear. A pod that could
 never fit (its own request above the quota's limit) is put back again and again; the log says so.
 A pod the quota admits but no node has room for is waited on and put back the same way; one no
 node matches fails ([several nodes](#several-nodes)).
 
-**Put-back entries wait their turn.** An entry put back for want
-of room is not claimed again at once: it is held for 5 minutes, then 10, 20, 40 and at most 60 on
-each further put-back (`queue_entry.not_before`, `put_backs`), and the daemon gives the slots to
-the entries behind it meanwhile. Without the hold it would be first in line again the moment a slot
+**An entry whose node is away waits its turn.** An entry put back because a node it may run on
+is away — unreachable, not ready or cordoned ([several nodes](#several-nodes)) — is not claimed
+again at once: it is held for 5 minutes, then 10, 20, 40 and at most 60 on each further such
+put-back in a row (`queue_entry.not_before`, `put_backs`; the log says `put back to pending, not
+claimed again for 5 min (its node away 1 time(s) in a row)`), and the daemon gives the slots to the
+entries behind it meanwhile. Without the hold it would be first in line again the moment a slot
 freed, being as old and as urgent as before: while a node is away, every entry pinned to it would
 take a slot, mint its credentials, wait out the room wait and come back, over and over, and work
-another node could run would wait behind it. The hold is the last attempt's: `orchestra queue
-retry` starts a new entry without one, and a daemon stopping mid-wait puts the entry back without
-one. `orchestra queue list` shows it after a held entry (`put back; not before …`), and the queue
-API as `notBefore` and `putBacks`; the entry is `pending` throughout.
+another node could run would wait behind it.
+
+An entry put back because its node is only busy, or the quota full, is not held: those free up as
+tasks finish, the room wait was the pause, and the entry takes the next room in its turn, by
+priority and age. Such a put-back also clears a hold and the count an earlier away put-back left,
+so a node that came back busy does not keep the hour's backoff. The hold is the last attempt's:
+`orchestra queue retry` starts a new entry without one, and a daemon stopping mid-wait puts the
+entry back as it was. `orchestra queue list` and `orchestra status` show it after a held entry
+(`put back; not before …`), and the queue API as `notBefore` and `putBacks`; the entry is
+`pending` throughout.
 
 **Long silences.** Some load balancers and API-server configurations drop `kubectl exec` streams
 that go idle. For a queued task that costs nothing: the agent and the scripts run detached in the
