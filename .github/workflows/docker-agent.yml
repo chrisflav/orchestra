@@ -196,7 +196,8 @@ jobs:
           docker buildx build --builder default --load \
             --build-arg "AGENT_IMAGE=${base}" \
             --file docker/secretary.Dockerfile "${args[@]}" .
-          docker image ls secretary-check --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+          # Both sizes, so what the office tools cost is in the log of every build.
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^(agent|secretary)-check:'
 
       # Under the same conditions as the agent check: the pod's user, `$HOME` mounted over. The
       # script writes an .xlsx and a .docx, converts both to PDF and reads them back.
