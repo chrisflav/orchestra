@@ -531,6 +531,21 @@ private def cStText : Queue.ConcertStatus → String
   | .running   => "running"  | .done      => "done"
   | .failed    => "failed"   | .cancelled => "cancelled"
 
+/-- The first line of a prompt that says anything, without Markdown heading marks, cut to
+    `width` characters: what a list of entries shows of each. Not `private`, so
+    `OrchestraTest.QueueInspect` can pin it. -/
+def promptPreview (prompt : String) (width : Nat := 100) : String :=
+  let lines := (prompt.splitOn "\n").map (·.trimAscii.toString)
+  let line := (lines.find? (!·.isEmpty)).getD ""
+  let line := (line.dropWhile (· == '#')).toString.trimAscii.toString
+  if line.length ≤ width then line
+  else (line.take (width - 1)).toString ++ "…"
+
+/-- An actor (`Queue.Transition`) as the API shows it: the string, and its kind and name apart. -/
+def actorJson (actor : String) : Json :=
+  let (kind, name) := Queue.actorParts actor
+  Json.mkObj [("actor", Json.str actor), ("kind", Json.str kind), ("name", optStr name)]
+
 /-- A queue entry as the API shows it (`QueueEntry` in `docs/openapi.json`). Not private, so the
     fields it promises can be checked without a running dashboard. -/
 def queueEntryJson (e : Queue.QueueEntry) : Json :=
@@ -542,7 +557,25 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
     ("upstream",       optStr (e.repo.map (·.upstream.toString))),
     ("fork",           optStr (e.repo.map (·.fork.toString))),
     ("prompt",         e.prompt),
+    -- Its first line, for a list that shows one line per entry.
+    ("promptPreview",  promptPreview e.prompt),
+    ("goal",           optStr e.goal),
+    -- Who put it on the queue, as far as the entry itself says (`QueueEntry.submitter`). An
+    -- entry's detail answers this from the record of its queueing instead, where there is one.
+    ("submittedBy",    actorJson e.submitter),
     ("series",         optStr e.series),
+    ("continuesFrom",  optStr e.continuesFrom),
+    ("listenerName",   optStr e.listenerName),
+    ("issueNumber",    optNum e.issueNumber),
+    -- What the task is granted: its optional tools (`null` = derived from its mode), whether its
+    -- workspace is read-only, its budget in USD (`null` = the default), and what it may queue in
+    -- turn (`null` = nothing).
+    ("tools",          ToJson.toJson e.tools),
+    ("readOnly",       Json.bool e.readOnly),
+    ("budget",         optNum e.budget),
+    ("spawnPolicy",    ToJson.toJson e.spawnPolicy),
+    ("authSources",    ToJson.toJson e.authSources),
+    ("resolvedAuthSource", optStr e.resolvedAuthSource),
     ("backend",        optStr e.backend),
     ("model",          optStr e.model),
     ("taskId",         optStr e.taskId),
@@ -881,34 +914,61 @@ private def overviewApi (configPath : Option System.FilePath) : IO Json := do
     ("taxisUrl",    optStr (← taxisUrl configPath))
   ]
 
-private def queueApi (p : Page) : IO Json := do
-  let (entries, total) ← Queue.entriesPage p.since p.skip p.size
+private def queueApi (status? : Option Queue.QueueStatus) (p : Page) : IO Json := do
+  let (entries, total) ← Queue.entriesPage p.since p.skip p.size status?
   return collection p total (entries.map queueEntryJson)
+
+/-- One recorded status change (`Queue.QueueEvent`) as the API shows it. -/
+def queueEventJson (ev : Queue.QueueEvent) : Json :=
+  Json.mkObj [
+    ("at",     normIso ev.changedAt),
+    ("status", ev.status),
+    ("actor",  (ev.actor.map actorJson).getD .null),
+    ("reason", optStr ev.reason)
+  ]
+
+/-- An entry with what its history says (`Queue.entryHistory`), oldest first:
+
+      * `history` — every recorded status change, with who made it and why;
+      * `submittedBy` — from the record of its queueing where there is one, with that record's
+        `reason` (a restart resume, a retry), and otherwise as `queueEntryJson` derives it;
+      * `lastChange` — the latest change, `null` with no history;
+      * `cancelled` — for a cancelled entry, who cancelled it, when and why; `null` otherwise, and
+        `null` too for one cancelled before changes were recorded.
+
+    Pure, so `OrchestraTest.QueueInspect` can pin it without a database. -/
+def entryWithHistoryJson (e : Queue.QueueEntry) (history : Array Queue.QueueEvent) : Json :=
+  let base := queueEntryJson e
+  let submitted := match history[0]? with
+    | some first =>
+      match first.actor with
+      | some a => (actorJson a).setObjVal! "reason" (optStr first.reason)
+        |>.setObjVal! "at" (normIso first.changedAt)
+      | none => (actorJson e.submitter).setObjVal! "reason" .null
+    | none => (actorJson e.submitter).setObjVal! "reason" .null
+  let last := history.back?
+  let cancelled :=
+    if e.status == .cancelled then
+      match last with
+      | some ev => if ev.status == "cancelled" then queueEventJson ev else .null
+      | none => .null
+    else .null
+  base
+    |>.setObjVal! "submittedBy" submitted
+    |>.setObjVal! "history" (Json.arr (history.map queueEventJson))
+    |>.setObjVal! "lastChange" ((last.map queueEventJson).getD .null)
+    |>.setObjVal! "cancelled" cancelled
+
+/-- `entryWithHistoryJson`, with the history read from the store. -/
+private def withHistoryJson (e : Queue.QueueEntry) : IO Json := do
+  return entryWithHistoryJson e (← Queue.entryHistory e.id)
 
 /-- The queue as an API client sees it: its own entries and nobody else's
     (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
-private def clientQueueApi (c : ApiClient.ApiClient) (p : Page) : IO Json := do
-  let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size
-  return collection p total (entries.map queueEntryJson)
-
-/-- One entry, by its own id or the id of the run it became (as `queue/{id}/cancel` takes it),
-    with `continuedBy`: the entry that carries its run on, when a restart resume or a retry of an
-    interrupted run has queued one — for a client's entry, one that is the client's too. That is
-    how a client that only knows the id it was given follows its work past an interrupted run,
-    which ends `unfinished` and is continued under a new id. -/
-private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : String) :
-    IO (Option Json) := do
-  let some e ← Queue.findEntry id | return none
-  let next ← match e.taskId with
-    | some tid =>
-      let cont ← Queue.continuationOf tid e.apiClient
-      -- A client is only ever pointed at an entry it may read: a resident's `queue_task` entry has
-      -- no client, and `continuationOf` would then answer any continuation, an operator's too.
-      pure <| match client with
-        | some c => (cont.filter (Queue.isClientEntry c.name c.resident)).map (·.id)
-        | none   => cont.map (·.id)
-    | none     => pure none
-  return some ((queueEntryJson e).setObjVal! "continuedBy" (optStr next))
+private def clientQueueApi (c : ApiClient.ApiClient) (status? : Option Queue.QueueStatus)
+    (p : Page) : IO Json := do
+  let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size status?
+  return collection p total (← entries.mapM withHistoryJson)
 
 private def concertsApi (p : Page) : IO Json := do
   let (runs, total) ← Queue.concertRunsPage p.since p.skip p.size
@@ -1234,14 +1294,13 @@ private def maxLogAttempts : Nat := 100
     then `<id>.retry1.log`, …), so the attempts are read in order and concatenated. Reading only
     the first would show a trace that stops dead the moment a retry begins, which is
     indistinguishable on screen from an agent that has stopped. -/
-private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
-    : IO (Array Json × Nat) := do
+private def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) := do
   let dir := (← Dirs.dataBase) / "logs" / repoLogDir repo
   let readLines (path : System.FilePath) : IO (List String) := do
     let raw ← IO.FS.readFile path
     return (raw.splitOn "\n").filter (!·.trimAscii.isEmpty)
   let base := dir / s!"{id}.log"
-  if !(← base.pathExists) then return (#[], 0)
+  if !(← base.pathExists) then return []
   -- Joined once at the end rather than appended to per attempt: this runs on every SSE tick,
   -- and `++` would recopy the whole run's log for each retry it has been through.
   let mut attempts : Array (List String) := #[← readLines base]
@@ -1249,7 +1308,11 @@ private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
     let path := dir / s!"{id}.retry{attempt}.log"
     if !(← path.pathExists) then break
     attempts := attempts.push (← readLines path)
-  let lines := attempts.toList.flatten
+  return attempts.toList.flatten
+
+private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
+    : IO (Array Json × Nat) := do
+  let lines ← taskLogLines repo id
   let total := lines.length
   let kept := if total ≤ atMost then lines else lines.drop (total - atMost)
   let mut out : Array Json := #[]
@@ -1295,6 +1358,116 @@ private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := d
       ("logLimit",     ToJson.toJson logLimit),
       ("logTruncated", Json.bool (total > log.size))
     ])
+
+/-- What a run's log says about how it went, for an entry's `task` (`taskSummaryJson`). -/
+structure LogSummary where
+  /-- What the agent reported spending, summed over every attempt's `result`. -/
+  costUsd     : Option Float := none
+  /-- The last `result`'s subtype: `success`, `error_max_budget_usd`, `error_max_turns`, ... -/
+  endReason   : Option String := none
+  numTurns    : Option Nat := none
+  /-- Pull request URLs the log mentions, in the order they first appear. -/
+  pullRequests : Array String := #[]
+deriving Repr, Inhabited
+
+/-- The GitHub pull request URLs in `text` (`https://github.com/<owner>/<name>/pull/<n>`), in
+    order, each once. -/
+def pullRequestUrls (text : String) : Array String := Id.run do
+  let pre := "https://github.com/"
+  let mut out : Array String := #[]
+  for piece in (text.splitOn pre).drop 1 do
+    let segs := (piece.splitOn "/").take 4
+    match segs with
+    | [owner, name, "pull", num] =>
+      let digits := (num.takeWhile Char.isDigit).toString
+      let ok (seg : String) := !seg.isEmpty &&
+        seg.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.'
+      if ok owner && ok name && !digits.isEmpty then
+        let url := s!"{pre}{owner}/{name}/pull/{digits}"
+        unless out.contains url do out := out.push url
+    | _ => pure ()
+  return out
+
+/-- Summarise a run's log lines (`taskLogLines`). Pure, so `OrchestraTest.QueueInspect` can pin
+    it on recorded lines. -/
+def summarizeLog (lines : List String) : LogSummary := Id.run do
+  let mut sum : LogSummary := {}
+  for line in lines do
+    -- Pull requests from any line: a `create_pr` answer is a tool result, a mention is text.
+    for url in pullRequestUrls line do
+      unless sum.pullRequests.contains url do
+        sum := { sum with pullRequests := sum.pullRequests.push url }
+    let some j := (Json.parse line).toOption | continue
+    unless (j.getObjValAs? String "type").toOption == some "result" do continue
+    let cost := match j.getObjVal? "total_cost_usd" with
+      | .ok (.num n) => some n.toFloat
+      | _ => none
+    sum := { sum with
+      costUsd := match sum.costUsd, cost with
+        | some a, some b => some (a + b)
+        | none, some b   => some b
+        | a, none        => a
+      endReason := (j.getObjValAs? String "subtype").toOption.orElse fun _ => sum.endReason
+      numTurns := (j.getObjValAs? Nat "num_turns").toOption.orElse fun _ => sum.numTurns }
+  return sum
+
+/-- The run an entry became, as its `task`: the record's status, what the log says it spent and
+    how it ended, the pull requests it mentions, and where it pushes. `null` for an entry that has
+    no run yet. -/
+private def taskSummaryJson (e : Queue.QueueEntry) : IO Json := do
+  let some tid := e.taskId | return .null
+  let record ← TaskStore.loadTask tid
+  let sum := summarizeLog (← taskLogLines e.repo tid)
+  return Json.mkObj [
+    ("id",           tid),
+    ("status",       optStr (record.map (tStText ·.status))),
+    ("createdAt",    optNormIso (record.map (·.createdAt))),
+    ("costUsd",      optNum sum.costUsd),
+    ("endReason",    optStr sum.endReason),
+    ("numTurns",     optNum sum.numTurns),
+    ("pullRequests", ToJson.toJson sum.pullRequests),
+    -- Where a writable task pushes its branches; the branch itself is the agent's to name.
+    ("forkUrl",      optStr (e.repo.map fun r => s!"https://github.com/{r.fork}"))
+  ]
+
+/-- One entry, by its own id or the id of the run it became (as `queue/{id}/cancel` takes it): the
+    entry with its history (`entryWithHistoryJson`), its run (`task`), and `continuedBy`: the
+    entry that carries its run on, when a restart resume or a retry of an interrupted run has
+    queued one — for a client's entry, one that is the client's too. That is how a client that
+    only knows the id it was given follows its work past an interrupted run, which ends
+    `unfinished` and is continued under a new id. -/
+private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : String) :
+    IO (Option Json) := do
+  let some e ← Queue.findEntry id | return none
+  let next ← match e.taskId with
+    | some tid =>
+      let cont ← Queue.continuationOf tid e.apiClient
+      -- A client is only ever pointed at an entry it may read: a resident's `queue_task` entry has
+      -- no client, and `continuationOf` would then answer any continuation, an operator's too.
+      pure <| match client with
+        | some c => (cont.filter (Queue.isClientEntry c.name c.resident)).map (·.id)
+        | none   => cont.map (·.id)
+    | none     => pure none
+  return some ((← withHistoryJson e)
+    |>.setObjVal! "continuedBy" (optStr next)
+    |>.setObjVal! "task" (← taskSummaryJson e))
+
+/-- The tail of the log of the run entry `id` became: what `tasks/{id}` serves, reachable by a
+    client for its own entries (`clientRoute?`). An entry with no run has an empty log. -/
+private def queueEntryLogApi (id : String) (logLimit : Nat) : IO (Option Json) := do
+  let some e ← Queue.findEntry id | return none
+  let (log, total) ← match e.taskId with
+    | some tid => loadTaskLog e.repo tid logLimit
+    | none     => pure (#[], 0)
+  return some (Json.mkObj [
+    ("id",           e.id),
+    ("taskId",       optStr e.taskId),
+    ("status",       qStText e.status),
+    ("log",          Json.arr log),
+    ("logTotal",     ToJson.toJson total),
+    ("logLimit",     ToJson.toJson logLimit),
+    ("logTruncated", Json.bool (total > log.size))
+  ])
 
 /-! ### Interactive sessions
 
@@ -1524,13 +1697,22 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     | .error e => return .badRequest e
     | .ok n    => return ← plain (usageApi configPath n)
   if kind == "queue"     then
+    -- `status` keeps the entries in that one status; anything that is not a status is refused.
+    let status? ← match q.get "status" with
+      | none => pure none
+      | some raw =>
+        match (FromJson.fromJson? (Json.str raw) : Except String Queue.QueueStatus) with
+        | .ok st => pure (some st)
+        | .error _ =>
+          return .badRequest s!"'status' must be one of \
+{String.intercalate ", " (Queue.allStatuses.map qStText)}, got '{raw}'"
     match client with
     | some c =>
       -- Refused rather than ignored, as everywhere a collection cannot honour a parameter.
       if let .error e := refuse q "since" "is not supported for an API client's own queue" then
         return .badRequest e
-      return ← paged (clientQueueApi c)
-    | none   => return ← paged queueApi
+      return ← paged (clientQueueApi c status?)
+    | none   => return ← paged (queueApi status?)
   if kind == "interactive" then return ← paged interactiveApi
   if kind == "residents" then return ← unpaged (residentsApi configPath)
   if kind == "concerts"  then return ← paged concertsApi
@@ -1548,6 +1730,15 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
+  -- An entry's log, matched before `queue/{id}`, which would otherwise take the whole of it.
+  if let ["queue", seg, "log"] := kind.splitOn "/" then
+    let some seg := safeSegment seg | return .notFound
+    match natParam q "logLimit" defaultLogLimit maxLogLimit with
+    | .error e => return .badRequest e
+    | .ok atMost =>
+      match ← queueEntryLogApi seg atMost with
+      | some j => return .ok j
+      | none   => return .notFound
   if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
   if let some r ← detail "projects/"  projectDetailApi  then return r
   if let some r ← detail "concerts/"  concertDetailApi  then return r
@@ -1792,6 +1983,32 @@ private def askDaemon (request : Json) : IO (Except String Json) := do
         return .error s!"the queue daemon refused the request: {msg}"
       return .ok j
 
+/-- A daemon message with who is acting and why (`DaemonRequest.transitionOf`), for the entry's
+    history. -/
+private def transitionFields (t : Queue.Transition) (fields : List (String × Json)) : Json :=
+  Json.mkObj (fields ++ [("actor", Json.str t.actor)] ++
+    ((t.reason.map fun r => [("reason", Json.str r)]).getD []))
+
+/-- The longest `reason` a cancel may carry. -/
+def maxCancelReason : Nat := 500
+
+/-- The optional `reason` of a cancel's body, recorded on the entry's history beside who cancelled
+    it. An empty body, `{}` and a `null` reason all mean none. Not `private`, so
+    `OrchestraTest.QueueInspect` can pin what it accepts. -/
+def cancelReason (body : String) : Except String (Option String) := do
+  if body.trimAscii.isEmpty then return none
+  let some j := (Json.parse body).toOption | .error "the body is not JSON"
+  if j.getObj?.toOption.isNone then .error "the body must be a JSON object"
+  match j.getObjVal? "reason" with
+  | .error _ | .ok .null => return none
+  | .ok (.str r) =>
+    let r := r.trimAscii.toString
+    if r.isEmpty then return none
+    if r.length > maxCancelReason then
+      .error s!"'reason' must be at most {maxCancelReason} characters"
+    return some r
+  | .ok _ => .error "'reason' must be a string"
+
 /-- Ask the queue daemon to cancel the one task `id` names.
 
     `id` is a queue entry's id or the id of the run it became, because both are ids the rest of
@@ -1832,7 +2049,7 @@ private def askDaemon (request : Json) : IO (Except String Json) := do
     the record's status and the record is the half that was never repaired. Answering "not
     running" and leaving the page still saying `running` is a dead end a reader can do nothing
     with, so the mismatch is closed on the way out. -/
-private def cancelEntry (id : String) : IO WriteResult := do
+private def cancelEntry (id : String) (who : Queue.Transition) : IO WriteResult := do
   let some entry ← Queue.findEntry id
     | return .notFound
   unless entry.status == .running do
@@ -1843,7 +2060,7 @@ private def cancelEntry (id : String) : IO WriteResult := do
       return .conflict s!"entry {entry.id} is {qStText entry.status}, not running; \
 the task record still said running and has been marked unfinished"
     return .conflict s!"entry {entry.id} is {qStText entry.status}, not running"
-  match ← askDaemon (Json.mkObj [("type", Json.str "cancel"), ("id", Json.str entry.id)]) with
+  match ← askDaemon (transitionFields who [("type", Json.str "cancel"), ("id", Json.str entry.id)]) with
   | .error why => return .conflict why
   | .ok _ =>
     return .ok (Json.mkObj [
@@ -1942,14 +2159,22 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     Withdrawn by the daemon (`withdraw` over its socket), under the lock its claims take, so the
     entry is either withdrawn or claimed and never both; this server writes no queue entry. One
     claimed in the meantime is no longer pending, and is cancelled as a running one. -/
-private def cancelForClient (id : String) : IO WriteResult := do
+private def cancelForClient (c : ApiClient.ApiClient) (id : String) (body : String) :
+    IO WriteResult := do
+  let reason ← match cancelReason body with
+    | .error e => return .badRequest e
+    | .ok r    => pure r
   let some entry ← Queue.findEntry id | return .notFound
+  let why := match reason with
+    | some r => s!"withdrawn by client {c.name}: {r}"
+    | none   => s!"withdrawn by client {c.name}"
+  let who : Queue.Transition := { actor := s!"client:{c.name}", reason := some why }
   if entry.status == .pending then
-    match ← askDaemon (Json.mkObj [("type", Json.str "withdraw"), ("id", Json.str entry.id)]) with
+    match ← askDaemon (transitionFields who [("type", Json.str "withdraw"), ("id", Json.str entry.id)]) with
     | .ok _ => return .ok (Json.mkObj [("id", Json.str entry.id), ("taskId", Json.null)])
     | .error why =>
       unless (why.splitOn "is no longer pending").length > 1 do return .conflict why
-  cancelEntry id
+  cancelEntry id who
 
 /-- Whether client `c` may act on the entry `id` names: only on one it queued. -/
 private def clientOwns (c : ApiClient.ApiClient) (id : String) : IO Bool := do
@@ -2222,12 +2447,19 @@ PUT /api/v1/listeners/{name}")
   | ["skills", name],               .put    => return some (← writeSkill name body false)
   | ["skills", name],               .delete => return some (← deleteSkill name)
   -- Not a resource: an action on one running entry, which is why it is a `POST` to a verb
-  -- under it rather than a `PUT` to a thing. The body carries nothing — the entry is named by
-  -- the path, and there is no second argument to give.
+  -- under it rather than a `PUT` to a thing. The entry is named by the path; the body carries at
+  -- most a `reason`, recorded in the entry's history beside who cancelled it (`cancelReason`).
   | ["queue", id, "cancel"],        .post   =>
     match principal with
-    | .client _ => return some (← cancelForClient id)
-    | .operator => return some (← cancelEntry id)
+    | .client c => return some (← cancelForClient c id body)
+    | .operator =>
+      let reason ← match cancelReason body with
+        | .error e => return some (.badRequest e)
+        | .ok r    => pure r
+      let why := match reason with
+        | some r => s!"cancelled by the operator: {r}"
+        | none   => "cancelled by the operator, over the API"
+      return some (← cancelEntry id { actor := "operator", reason := some why })
   -- An API client's route alone: the operator queues over the socket, from a shell, and a
   -- request made with the password would have no policy to be held to (`Orchestra.ApiClient`).
   | ["queue"],                      .post   =>
@@ -2852,6 +3084,7 @@ def apiRoutes : Array (String × Array String) :=
     ("queue",                    #["get", "post"]),
     ("queue/{id}",               #["get"]),
     ("queue/{id}/cancel",        #["post"]),
+    ("queue/{id}/log",           #["get"]),
     ("interactive",              #["get", "post"]),
     ("interactive/{id}",         #["get", "delete"]),
     ("interactive/{id}/events",  #["get"]),
@@ -2924,6 +3157,8 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   | ["queue"], .get => if isSse then none else some none
   | ["queue", id], .get => some (some id)
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
+  -- The log of the run its own entry became; polled, like the entry.
+  | ["queue", id, "log"], .get => if isSse then none else some (some id)
   | _, _ => none
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file

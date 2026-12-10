@@ -986,7 +986,8 @@ private def queueCancelHandler (_ : Parsed) : IO UInt32 := do
   if !(← Queue.daemonRunning) then
     IO.eprintln "Queue daemon is not running."
     return 1
-  let req := Lean.Json.mkObj [("type", "cancel")]
+  let req := Lean.Json.mkObj [("type", "cancel"), ("actor", "operator"),
+    ("reason", "orchestra queue cancel (every running task)")]
   let _ ← daemonRequest req
   IO.println "Cancel request sent. The current task will be stopped."
   return 0
@@ -1184,6 +1185,7 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
     -- The same work under the same access and bounds, image included (`Queue.retryEntryFor`).
     let newEntry := Queue.retryEntryFor entry continuesFrom id createdAt
     Queue.saveEntry newEntry
+      { actor := "operator", reason := some s!"orchestra queue retry of entry {entry.id}" }
     IO.println newEntry.id
   return (0 : UInt32)
 
@@ -1348,10 +1350,6 @@ backend's API, so a running daemon picks the change up without a restart."
 where `queue add` and `queue cancel` are the operator's, over the daemon's socket on this host.
 Every request is held to the client file's `queue_policy`. -/
 
-private def entryLine (j : Lean.Json) : String :=
-  let up := match Client.str j "upstream" with | "" => "(no repository)" | u => u
-  s!"{Client.str j "id"}  {Client.str j "status"}  {up}  {Client.str j "model"}"
-
 private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
   let str (flag : String) : Option String := p.flag? flag |>.map (·.as! String)
   let inline := str "prompt"
@@ -1400,35 +1398,74 @@ private def queueEntryHandler (p : Parsed) : IO UInt32 := do
   let id := p.positionalArg! "id" |>.as! String
   withClient p fun cfg =>
     apiCall (Client.get cfg s!"/api/v1/queue/{Client.encodeSegment id}") fun j => do
-      IO.println (entryLine j)
-      if let .ok t := j.getObjValAs? String "taskId" then IO.println s!"  task {t}"
+      if p.hasFlag "json" then IO.println j.pretty
+      else if p.hasFlag "prompt" then IO.println (Client.str j "prompt")
+      else for line in Client.entryDetailLines j do IO.println line
+
+private def queueTaskHandler (p : Parsed) : IO UInt32 := do
+  let id := p.positionalArg! "id" |>.as! String
+  let tail := (p.flag? "tail" |>.map (·.as! Nat)).getD 20
+  withClient p fun cfg => do
+    let path := s!"/api/v1/queue/{Client.encodeSegment id}"
+    match ← Client.get cfg path with
+    | .error e => IO.eprintln e; return 1
+    | .ok entry =>
+      match ← Client.get cfg s!"{path}/log?logLimit={tail}" with
+      | .error e => IO.eprintln e; return 1
+      | .ok log =>
+        if p.hasFlag "json" then
+          IO.println (Lean.Json.mkObj [("entry", entry), ("log", log)]).pretty
+          return 0
+        match entry.getObjVal? "task" with
+        | .ok t@(.obj _) =>
+          IO.println s!"Task {Client.str t "id"} of entry {Client.str entry "id"} \
+({Client.str entry "status"})"
+          for line in (Client.entryDetailLines entry).filter
+              (fun l => l.startsWith "Task" || l.startsWith "           ") do
+            IO.println line
+        | _ => IO.println s!"Entry {Client.str entry "id"} has no task yet ({Client.str entry "status"})."
+        let events := (log.getObjVal? "log" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+        unless events.isEmpty do
+          IO.println s!"\nLast {events.size} of {Client.nat log "logTotal"} log events:"
+          for ev in events do
+            match (Lean.FromJson.fromJson? ev : Except String Orchestra.StreamFormat.Event) with
+            | .ok e => IO.println (Orchestra.StreamFormat.format e)
+            | .error _ => pure ()
+        return 0
 
 private def queueWithdrawHandler (p : Parsed) : IO UInt32 := do
   let id := p.positionalArg! "id" |>.as! String
+  let body := match p.flag? "reason" |>.map (·.as! String) with
+    | some r => (Lean.Json.mkObj [("reason", Lean.Json.str r)]).compress
+    | none   => "{}"
   withClient p fun cfg =>
-    apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" "{}") fun _ =>
+    apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" body) fun _ =>
       IO.println s!"Cancelled {id}."
 
 private def queueMineHandler (p : Parsed) : IO UInt32 := do
   let limit := (p.flag? "limit" |>.map (·.as! Nat)).getD 20
+  let status := match p.flag? "status" |>.map (·.as! String) with
+    | some st => s!"&status={Client.encodeSegment st}"
+    | none    => ""
   withClient p fun cfg =>
-    apiCall (Client.get cfg s!"/api/v1/queue?limit={limit}") fun j => do
+    apiCall (Client.get cfg s!"/api/v1/queue?limit={limit}{status}") fun j => do
+      if p.hasFlag "json" then IO.println j.pretty; return
       let (rows, total) := Client.items j
       if rows.isEmpty then IO.println "Nothing queued."
       else
-        for r in rows do
-          let task := match Client.str r "taskId" with | "" => "" | t => s!"  task {t}"
-          IO.println s!"{entryLine r}{task}"
+        for r in rows do IO.println (Client.entryListLine r)
         if total > rows.size then IO.println s!"\n{rows.size} of {total}; --limit for more."
 
 private def queueMineCmd : Cmd := `[Cli|
   mine VIA queueMineHandler; ["0.1.0"]
-  "List the entries this API client queued, newest first -- for a resident's client, also those the resident queued with queue_task -- with their status and task."
+  "List the entries this API client queued, newest first -- for a resident's client, also those the resident queued with queue_task -- with their status, who queued them, their task and the first line of their prompt."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
     "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
     «limit» : Nat; "How many to show (default: 20)"
+    status : String; "Only entries in this status: pending, running, done, failed, unfinished or cancelled"
+    json; "Print the API's answer as JSON"
 ]
 
 private def queueSubmitCmd : Cmd := `[Cli|
@@ -1452,23 +1489,40 @@ private def queueSubmitCmd : Cmd := `[Cli|
 
 private def queueEntryCmd : Cmd := `[Cli|
   entry VIA queueEntryHandler; ["0.1.0"]
-  "Show one entry queued over the API, by id: its status and, once it runs, its task."
+  "Show one entry queued over the API, by its id or its task's: what it asks for and is granted, who queued it, every status it went through with who changed it and why, and its task."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
     "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    prompt; "Print only the entry's whole prompt"
+    json; "Print the API's answer as JSON"
 
   ARGS:
     id : String; "The queue entry id"
 ]
 
-private def queueWithdrawCmd : Cmd := `[Cli|
-  withdraw VIA queueWithdrawHandler; ["0.1.0"]
-  "Cancel an entry queued over the API: withdrawn while pending, stopped while running."
+private def queueTaskCmd : Cmd := `[Cli|
+  task VIA queueTaskHandler; ["0.1.0"]
+  "Show the task an entry queued over the API became -- its state, spend, end reason and pull requests -- and the tail of its log. Takes the entry's id or the task's."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
     "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    tail : Nat; "How many log events to show (default: 20)"
+    json; "Print the API's answers as JSON"
+
+  ARGS:
+    id : String; "The queue entry id, or its task id"
+]
+
+private def queueWithdrawCmd : Cmd := `[Cli|
+  withdraw VIA queueWithdrawHandler; ["0.1.0"]
+  "Cancel an entry queued over the API: withdrawn while pending, stopped while running. Recorded in its history as withdrawn by this client."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    reason : String; "Why, for the entry's history"
 
   ARGS:
     id : String; "The queue entry id"
@@ -1490,6 +1544,7 @@ private def queueCmd : Cmd := `[Cli|
     queueRetryCmd;
     queueSubmitCmd;
     queueEntryCmd;
+    queueTaskCmd;
     queueWithdrawCmd;
     queueMineCmd
 ]

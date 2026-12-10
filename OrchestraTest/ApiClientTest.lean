@@ -386,8 +386,8 @@ def aContinuationIsFoundAndAPendingEntryWithdrawn : Test := do
       continuesFrom := some "t1" }
     let next ← Queue.continuationOf "t1" (some "reviews")
     let notOthers ← Queue.continuationOf "t1" (some "other")
-    let withdrawn ← Queue.cancelIfStillPending "b"
-    let again ← Queue.cancelIfStillPending "b"
+    let withdrawn ← Queue.cancelIfStillPending "b" { actor := "client:reviews" }
+    let again ← Queue.cancelIfStillPending "b" { actor := "client:reviews" }
     let status := (← Queue.loadEntry "b").map (·.status)
     return (next.map (·.id), notOthers.isNone, withdrawn, again, status)
   let (next, notOthers, withdrawn, again, status) := outcome
@@ -513,7 +513,7 @@ def theDaemonResolvesAForkForTheDashboard : Test := do
 def theDaemonReadsAWithdraw : Test := do
   let j := parseJson "{\"type\": \"withdraw\", \"id\": \"e1\"}"
   match (FromJson.fromJson? j : Except String DaemonRequest.DaemonRequest) with
-  | .ok (.withdraw id) => TestM.assertEqual id "e1"
+  | .ok (.withdraw id _) => TestM.assertEqual id "e1"
   | .ok _ => TestM.fail "a withdraw message read as something else"
   | .error e => TestM.fail s!"a withdraw message should parse: {e}"
 

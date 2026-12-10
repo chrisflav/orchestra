@@ -282,3 +282,47 @@ not set, so it inherits — the planner is read-only and its implementors would 
 why a policy like this one usually sets `"read_only": false` once it has real work to do. Each is
 bound to its issue and claimed on the spot, so the dispatcher does not offer the same issue to
 anyone else on its next tick.
+
+## inspecting what was queued
+
+Every entry keeps a history: each status it passes through — `pending`, `running`, and how it
+ended — with when, who moved it there and why (`queue_entry_event`). An actor is one of:
+
+| actor | who |
+|---|---|
+| `client:<name>` | an API client, over HTTP (`orchestra queue submit`/`withdraw`) |
+| `resident:<name>` | a resident, with `queue_task` |
+| `task:<id>` | a task, with `queue_task` |
+| `listener:<name>`, `concert:<id>` | what dispatched it |
+| `operator` | a person: the CLI on the daemon's host, or the dashboard's password |
+| `daemon` | the queue daemon: a claim, a run ending, a put-back, a restart, a cascade |
+
+The first change is the entry's queueing, so it says who submitted it — including the entries the
+daemon queues *under* a client: a run a restart interrupted is resumed as a new entry carrying the
+same client, and its history says `daemon`, "resumes entry … which a daemon restart interrupted".
+A cancellation says who cancelled and why: a client withdrawing it (with the `reason` its cancel
+carried, if any), the operator (`orchestra queue cancel`, the dashboard, `queue shutdown --force`),
+or the daemon (the task it continued did not finish, its concert did not survive a restart, a
+second termination signal). Entries queued before this was recorded have an empty history.
+
+`GET /api/v1/queue/{id}` serves all of it, beside the entry itself — the whole prompt, the
+upstream, backend and model, the tools, budget, `read_only` and `spawn_policy` it was granted —
+and the run it became, as `task`: the record's status, what its log says it spent and how it
+ended (`success`, `error_max_budget_usd`, …), and the pull requests the log mentions.
+`GET /api/v1/queue/{id}/log` is the tail of that run's log. `GET /api/v1/queue` takes `status`.
+
+From the CLI, as an API client:
+
+```sh
+orchestra queue mine                       # id, status, who queued it, repo, model, task, first line
+orchestra queue mine --status cancelled --json
+orchestra queue entry <id>                 # everything above, history and canceller included
+orchestra queue entry <id> --prompt        # just the prompt
+orchestra queue entry <id> --json
+orchestra queue task <id> --tail 50        # the run: status, spend, end reason, PRs, log tail
+orchestra queue withdraw <id> --reason "superseded"   # recorded as withdrawn by this client
+```
+
+A client sees its own entries and, if it is a resident's client, the entries that resident queued
+with `queue_task` — never another client's, whose prompts are a `404` like any entry it may not
+read. The operator sees every entry.
