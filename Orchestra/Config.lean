@@ -998,6 +998,12 @@ structure IOTask (i o : ResultType) where
       `resources`: where work runs is the operator's decision, and a list of node names is what
       the operator can read off and grant. -/
   nodeSelector : Option Json := none
+  /-- The API client that queued this task (`Queue.QueueEntry.apiClient`), carried from its queue
+      entry. Never read from a task file. What it is used for: a read-only task on a repository the
+      GitHub App is not installed on is checked out with the PAT only when the operator named that
+      repository for it, and a client's `queue_policy.repos` is one place the operator does
+      (`TaskRunner.TaskGitHubAuth.patVouchedFor`). -/
+  apiClient : Option String := none
 deriving Repr, Inhabited
 
 /-- The kind of authentication for an agent backend. -/
