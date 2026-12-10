@@ -273,3 +273,143 @@ def agyCannotWriteTheMcpConfigLaterRunsRead : Test := do
   TestM.assert (!(g.homeRw ++ g.homeRwx).any (fun p => p == ".gemini" || p == ".gemini/config"))
     "never written"
   TestM.assert (g.rw.contains "/dev/ptmx") "run_command needs a pseudo-terminal"
+
+/-! ## Review fixes: the user's MCP config, the prompt argument, terminals, tool states -/
+
+private def mcpServers (home : System.FilePath) : IO Json := do
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (home / ".gemini/config/mcp_config.json")))
+  return j.getObjValD "mcpServers"
+
+private def modeOf (p : System.FilePath) : IO String := do
+  return (← IO.Process.output { cmd := "stat", args := #["-c", "%a", p.toString] }).stdout.trimAscii.toString
+
+@[test]
+def agyPutsTheUsersMcpConfigBackExactly : Test := do
+  let mcp : Exec.McpEndpoint := { host := "127.0.0.1", port := 4711, token := some "secret-token" }
+  let home ← IO.FS.createTempDir
+  let path := home / ".gemini/config/mcp_config.json"
+  -- No file: one is made for the run, readable by its owner only, and removed afterwards.
+  AgentDef.agySetupMcp home mcp
+  TestM.assert ((← mcpServers home).getObjVal? "agent" |>.toOption).isSome "orchestra's server"
+  TestM.assertEqual (← modeOf path) "600" (msg := "a file holding a relay token is private")
+  AgentDef.agyRestoreMcpConfig home
+  TestM.assert (!(← path.pathExists)) "no file before, none after"
+  -- An empty file stays an empty file.
+  IO.FS.writeFile path ""
+  AgentDef.agySetupMcp home mcp
+  AgentDef.agyRestoreMcpConfig home
+  TestM.assert (← path.pathExists) "an empty file is not deleted"
+  TestM.assertEqual (← IO.FS.readFile path) "" (msg := "and is put back empty")
+  -- The user's own, byte for byte, comments and all.
+  let mine := "// mine\n{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}\n"
+  IO.FS.writeFile path mine
+  AgentDef.agySetupMcp home mcp
+  AgentDef.agyRestoreMcpConfig home
+  TestM.assertEqual (← IO.FS.readFile path) mine (msg := "the user's file, unchanged")
+  let left ← (home / ".gemini/config").readDir
+  TestM.assertEqual (left.map (·.fileName)).toList ["mcp_config.json"]
+    (msg := "no backup or marker left behind")
+  IO.FS.removeDirAll home
+
+@[test]
+def agyARunThatNeverCleanedUpIsUndoneByTheNext : Test := do
+  let home ← IO.FS.createTempDir
+  let path := home / ".gemini/config/mcp_config.json"
+  let mine := "{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}"
+  IO.FS.createDirAll (home / ".gemini/config")
+  IO.FS.writeFile path mine
+  -- The first run is killed before `cleanup`; the second starts on top of its file.
+  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 1111, token := some "dead-token" }
+  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 2222 }
+  let during ← IO.FS.readFile path
+  TestM.assert (!AgentDef.containsCI during "1111" && !AgentDef.containsCI during "dead-token")
+    s!"the dead run's server is gone; got {during}"
+  AgentDef.agyRestoreMcpConfig home
+  TestM.assertEqual (← IO.FS.readFile path) mine (msg := "the user's own file, not orchestra's")
+  -- Likewise when there was no file at all: the dead run's is removed by the next setup's
+  -- restore, not saved as the user's.
+  IO.FS.removeFile path
+  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 1111 }
+  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 2222 }
+  AgentDef.agyRestoreMcpConfig home
+  TestM.assert (!(← path.pathExists)) "no file, as before the first run"
+  IO.FS.removeDirAll home
+
+@[test]
+def agyHoldsTheJoinedPromptToOneArgument : Test := do
+  let sp := String.ofList (List.replicate 100000 'S')
+  let prompt := String.ofList (List.replicate 100000 'P')
+  let args := AgentDef.agy.buildArgs "" #[] none none (some sp) none 4.0 prompt
+  match args.findIdx? (· == "--print") with
+  | some i =>
+    let arg := args[i + 1]?.getD ""
+    TestM.assert (arg.utf8ByteSize ≤ Sandbox.maxPromptBytes)
+      s!"under MAX_ARG_STRLEN with room to spare; got {arg.utf8ByteSize} bytes"
+    TestM.assert (arg.endsWith prompt) "the prompt is whole: the system prompt gave way"
+    TestM.assert (AgentDef.containsCI arg "Truncated by orchestra") "and the agent is told"
+  | none => TestM.fail "no --print"
+  -- A prompt that fills the argument alone leaves no room for the system prompt.
+  let full := String.ofList (List.replicate Sandbox.maxPromptBytes 'P')
+  let arg := AgentDef.agyPromptArg (some sp) full
+  TestM.assert (arg.utf8ByteSize ≤ Sandbox.maxPromptBytes) s!"got {arg.utf8ByteSize}"
+  TestM.assertEqual (AgentDef.agyPromptArg (some "a") "b") "a\n\n---\n\nb" (msg := "short ones joined")
+
+@[test]
+def agyInteractiveStartsWithTheSystemPrompt : Test := do
+  let args := AgentDef.agy.buildInteractiveArgs "" #[] none none (some "Be careful.") none 4.0
+  TestM.assert (adjacent args "--prompt-interactive" "Be careful.") s!"got {args}"
+  let resumed := AgentDef.agy.buildInteractiveArgs "" #[] none none (some "Be careful.")
+    (some "c1") 4.0
+  TestM.assert (!resumed.contains "--prompt-interactive") "not again on a resumed conversation"
+
+@[test]
+def agyEmptyConversationIdIsNoSession : Test := do
+  TestM.assert (parse r#"{"event":"init","conversation_id":"","init":{"cwd":"/w"}}"#).isNone
+    "nothing a later run could resume with --conversation \"\""
+
+private def toolStep (state : String) : String :=
+  s!"\{\"event\":\"step_update\",\"step_update\":\{\"conversation_id\":\"c\",\"step_index\":4,\"state\":\"{state}\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":\{\"name\":\"run_command\"}}}"
+
+@[test]
+def agyOnlyATerminalToolStateAnswersTheCall : Test := do
+  for st in ["DONE", "ERROR", "CANCELED"] do
+    match parse (toolStep st) with
+    | some (.toolResult _ _ (some id)) => TestM.assertEqual id "c:4" (msg := st)
+    | _ => TestM.fail s!"{st} answers the call"
+  match parse (toolStep "CANCELED") with
+  | some (.toolResult _ err _) => TestM.assert (!err.isEmpty) "a cancelled call is not a success"
+  | _ => TestM.fail "expected a result"
+  match parse (toolStep "WAITING") with
+  | some (.unknown _) => TestM.assert true
+  | _ => TestM.fail "a state agy did not produce here is unknown, not a result"
+
+@[test]
+def agyIsTheOnlyBackendWithTerminals : Test := do
+  let backends := [("claude", AgentDef.claude), ("pi", AgentDef.pi), ("vibe", AgentDef.vibe),
+                   ("opencode", AgentDef.opencode), ("agy", AgentDef.agy)]
+  for (name, d) in backends do
+    let p := d.sandboxPaths
+    let terminal (path : String) := Exec.Landrun.pathWithin path "/dev/pts" ||
+      Exec.Landrun.normalizeLexical path == "/dev/ptmx"
+    let has := (p.rox ++ p.ro ++ p.rw).any terminal
+    TestM.assertEqual has (name == "agy") (msg := s!"{name}: a /dev/pts or /dev/ptmx grant")
+
+@[test]
+def landrunRefusesTerminalsWhereTiocstiWorks : Test := do
+  let spec (grants : Array Exec.PathGrant) : Exec.RunSpec :=
+    { command := "agy", workdir := "/w", grants }
+  let pts := spec #[{ path := "/dev/pts", access := .rw }]
+  TestM.assert (Exec.Landrun.terminalGrantError? pts true).isSome "refused with TIOCSTI"
+  TestM.assert (Exec.Landrun.terminalGrantError? pts false).isNone "run without it"
+  TestM.assert (Exec.Landrun.terminalGrantError?
+    (spec #[{ path := "/dev", access := .ro }, { path := "/dev/ptmx", access := .rw }]) true).isNone
+    "a read-only /dev and the multiplexer alone reach no terminal"
+
+@[test]
+def agyCannotPlantWhatTheOperatorsAgyRuns : Test := do
+  let g := AgentDef.agy.sandboxPaths
+  let writable := g.homeRw ++ g.homeRwx
+  TestM.assert (!writable.any fun p => p == ".gemini/antigravity-cli" ||
+    p.startsWith ".gemini/antigravity-cli/bin" || p.startsWith ".gemini/antigravity-cli/builtin")
+    "bin is on the PATH of the operator's agy, and builtin holds the skills it reads"
+  TestM.assert (g.homeRox.contains ".gemini/antigravity-cli") "read, and bin/agentapi run"

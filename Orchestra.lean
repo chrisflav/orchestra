@@ -27,6 +27,7 @@ import Orchestra.Utils.Tree
 import Orchestra.Utils.UnixSocket
 import Orchestra.Repo
 import Orchestra.RepoConfig
+import Orchestra.PromptArg
 import Orchestra.Sandbox
 import Orchestra.Spawn
 import Orchestra.ApiClient
