@@ -630,14 +630,114 @@ def ConcertRun.ofRow? (row : Store.ConcertRunRow) : Except String ConcertRun := 
 
 -- Storage
 
-open Db.Query.DSL in
-/-- Write the entry, replacing whatever is under its id.
+/-! ### Who changed an entry, and why
 
-    One statement. Entries are written by the daemon's workers, by its claim loop and by a CLI
-    enqueueing, all at once; the busy timeout on each connection is what orders them, and a
-    transaction around a single write would only make the others wait longer. -/
-def saveEntry (entry : QueueEntry) : IO Unit :=
-  Store.run <| HasModel.save entry.toRow
+Every status an entry passes through is recorded with who moved it there and why
+(`queue_entry_event`): what lets whoever queued it find out why it was cancelled, or who queued an
+entry it did not expect to see. An actor is `kind` or `kind:name`:
+
+  * `client:<name>` — an API client (`Orchestra.ApiClient`), over HTTP;
+  * `resident:<name>` — a resident, with `queue_task`;
+  * `task:<id>` — a task, with `queue_task`;
+  * `listener:<name>`, `concert:<id>` — what dispatched it;
+  * `operator` — a person, through the CLI on the daemon's host or the dashboard's password;
+  * `daemon` — the queue daemon itself: a claim, a run ending, a restart, a cascade. -/
+
+/-- Who changed an entry's status, and why. -/
+structure Transition where
+  actor  : String
+  reason : Option String := none
+deriving Repr, BEq, Inhabited
+
+/-- One recorded change of an entry's status (`queue_entry_event`). -/
+structure QueueEvent where
+  changedAt : String
+  status : String
+  actor  : Option String := none
+  reason : Option String := none
+deriving Repr, BEq, Inhabited
+
+/-- Who put `e` on the queue, as far as the entry itself says: the actor its creation is recorded
+    under when the writer named none. An entry nothing on it attributes is the operator's: the
+    queue's socket is on the daemon's host, and every other way in stamps the entry. -/
+def QueueEntry.submitter (e : QueueEntry) : String :=
+  match e.apiClient with
+  | some c => s!"client:{c}"
+  | none =>
+    match e.spawnedBy with
+    | some s =>
+      -- `resident-<name>@<day>` (`Interactive`), the name being everything before the last `@`.
+      if s.startsWith "resident-" then
+        let rest := (s.drop "resident-".length).toString
+        let parts := rest.splitOn "@"
+        s!"resident:{String.intercalate "@" parts.dropLast}"
+      else s!"task:{s}"
+    | none =>
+      match e.listenerName, e.concertId with
+      | some l, _ => s!"listener:{l}"
+      | none, some c => s!"concert:{c}"
+      | none, none => "operator"
+
+/-- An actor string split into its kind and, where it has one, its name. -/
+def actorParts (actor : String) : String × Option String :=
+  match actor.splitOn ":" with
+  | [kind] => (kind, none)
+  | kind :: rest => (kind, some (String.intercalate ":" rest))
+  | [] => (actor, none)
+
+/-- Who asked for each running entry to be cancelled, keyed by entry id. A running task is
+    stopped through its cancellation token, which carries no more than *that* it was cancelled;
+    whoever pulls it notes here who and why, and the worker that then writes `cancelled` onto the
+    entry takes the note (`takeCancelNote`). In memory, because the token it explains is. -/
+initialize cancelNotes : IO.Ref (Std.HashMap String Transition) ← IO.mkRef {}
+
+/-- Note who is cancelling running entry `id`, before its token is cancelled. -/
+def noteCancel (id : String) (t : Transition) : IO Unit :=
+  cancelNotes.modify (·.insert id t)
+
+/-- The note `noteCancel` left for `id`, removed. -/
+def takeCancelNote (id : String) : IO (Option Transition) :=
+  cancelNotes.modifyGet fun m => (m.get? id, m.erase id)
+
+open Db.Query.DSL in
+/-- Write the entry, replacing whatever is under its id, and record a status change when there is
+    one: the entry's first write (as `who`, or as its `submitter`), or a status other than the one
+    on record (as `who`; with no actor when the writer named none — `who`'s empty default).
+
+    Entries are written by the daemon's workers, by its claim loop and by a CLI enqueueing, all at
+    once; the busy timeout on each connection is what orders them. The read of the status on
+    record and the write are not one transaction: two writers racing to the same new status may
+    both record it, which a history can live with, and a transaction would make every other
+    writer wait on both. -/
+def saveEntry (entry : QueueEntry) (who : Transition := { actor := "" }) : IO Unit := do
+  let now ← TaskStore.currentIso8601
+  Store.run do
+    let prev ← HasModel.fetch <| query% do
+      let e ← from Store.QueueEntryRow
+      guard e.id = entry.id
+      select e
+    HasModel.save entry.toRow
+    let status := Store.enumColumn entry.status
+    let event? : Option Transition := match prev[0]? with
+      | none =>
+        some (if who.actor.isEmpty then { actor := entry.submitter, reason := some "queued" } else who)
+      | some row => if row.status == status then none else some who
+    if let some t := event? then
+      HasModel.insert ({ id := 0, entry_id := entry.id, changed_at := now, status
+                         actor := if t.actor.isEmpty then none else some t.actor
+                         reason := t.reason } : Store.QueueEntryEventRow)
+
+open Db.Query.DSL in
+/-- The recorded status changes of entry `id`, oldest first. Empty for an entry written before
+    they were recorded. -/
+def entryHistory (id : String) : IO (Array QueueEvent) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let ev ← from Store.QueueEntryEventRow
+    guard ev.entry_id = id
+    select ev
+    order_by ev.id
+  return rows.map fun r =>
+    { changedAt := r.changed_at, status := r.status, actor := r.actor, reason := r.reason }
 
 open Db.Query.DSL in
 def loadEntry (id : String) : IO (Option QueueEntry) := do
@@ -676,9 +776,10 @@ def isClientEntry (client : String) (resident : Option String) (e : QueueEntry) 
 /-- A page of client `client`'s entries (`isClientEntry`), newest first, and how many there are.
     Filtered here rather than in the query because a resident's entries are matched by a prefix;
     a client's entries are few next to the whole queue. -/
-def clientEntriesPage (client : String) (resident : Option String) (skip take : Nat) :
-    IO (Array QueueEntry × Nat) := do
-  let mine := (← loadAllEntries).filter (isClientEntry client resident)
+def clientEntriesPage (client : String) (resident : Option String) (skip take : Nat)
+    (status? : Option QueueStatus := none) : IO (Array QueueEntry × Nat) := do
+  let mine := (← loadAllEntries).filter fun e =>
+    isClientEntry client resident e && status?.all (e.status == ·)
   return ((mine.extract skip (skip + take)), mine.size)
 
 /-- Entries in the order the daemon tries them: priority first (higher wins), then oldest.
@@ -1001,15 +1102,25 @@ open Db.Query.DSL in
     `since?` is epoch seconds and keeps the entries created at or after it; `skip` and `take` are
     the window. The total is counted *before* the window, which is the arithmetic the dashboard's
     collection envelope reports and the only thing that makes an offset usable. -/
-def entriesPage (since? : Option Int) (skip take : Nat) :
+def entriesPage (since? : Option Int) (skip take : Nat) (status? : Option QueueStatus := none) :
     IO (Array QueueEntry × Nat) := do
   let bound := Store.sinceBound since?
-  let matching : QuerySet Store.QueueEntryRow := query% do
-    let e ← from Store.QueueEntryRow
-    guard e.created_at ≥ bound
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+  let matching : QuerySet Store.QueueEntryRow := match status? with
+    | none => query% do
+      let e ← from Store.QueueEntryRow
+      guard e.created_at ≥ bound
+      select e
+      order_by_desc e.created_at
+      order_by_desc e.id
+    | some st =>
+      let name := Store.enumColumn st
+      query% do
+        let e ← from Store.QueueEntryRow
+        guard e.created_at ≥ bound
+        guard e.status = name
+        select e
+        order_by_desc e.created_at
+        order_by_desc e.id
   let (rows, total) ← Store.run do
     let rows ← HasModel.fetch (matching.offset skip |>.limit take)
     let total ← HasModel.count matching
@@ -1244,17 +1355,18 @@ def daemonRunning : IO Bool := do
     iterates over a snapshot from `pendingEntries`, and a worker can claim and start any entry in
     that snapshot while the loop is still running; writing the snapshot's version back would
     stamp `cancelled` onto an entry that is at that moment executing. -/
-def cancelIfStillPending (id : String) : IO Bool := do
+def cancelIfStillPending (id : String) (who : Transition) : IO Bool := do
   let some cur ← loadEntry id | return false
   if cur.status != .pending then return false
-  saveEntry { cur with status := .cancelled }
+  saveEntry { cur with status := .cancelled } who
   return true
 
 /-- Cancel all pending entries that have continuesFrom = taskId, then recurse. -/
 partial def cancelDependents (taskId : String) : IO Unit := do
   for entry in ← pendingEntries do
     if entry.continuesFrom == some taskId then
-      if ← cancelIfStillPending entry.id then
+      let why := s!"the task it continues ({taskId}) did not finish, so there is nothing to continue"
+      if ← cancelIfStillPending entry.id { actor := "daemon", reason := some why } then
         -- If this entry already ran and has a taskId, cascade further
         if let some tid := entry.taskId then
           cancelDependents tid
@@ -1334,7 +1446,7 @@ def markStaleRunningAsUnfinished (keep : Array String := #[]) : IO (Array QueueE
   let mut swept := #[]
   for entry in stale do
     let e := { entry with status := .unfinished }
-    saveEntry e
+    saveEntry e { actor := "daemon", reason := some "interrupted: the daemon running it stopped" }
     swept := swept.push e
   return swept
 
@@ -1727,7 +1839,8 @@ def resumeInterrupted (execution : ExecutionConfig) (now : Int)
         sameExecution }
       match resumeEntryFor entry record facts (← TaskStore.generateId) (← TaskStore.currentIso8601) with
       | .ok e =>
-        saveEntry e
+        saveEntry e { actor := "daemon"
+                      reason := some s!"resumes entry {entryId} (task {tid}), which a daemon restart interrupted" }
         queued := queued + 1
         IO.println s!"  Resuming interrupted entry {entryId} (task {tid}) as {e.id}"
       | .error why =>
@@ -1772,6 +1885,7 @@ def cancelStaleConcertEntries : IO Unit := do
   for entry in all do
     if entry.status == .unfinished && entry.concertStepKey.isSome then
       saveEntry { entry with status := .cancelled }
+        { actor := "daemon", reason := some "its concert run did not survive a daemon restart" }
 
 -- Concert run persistence
 

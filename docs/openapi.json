@@ -903,12 +903,13 @@
       "get": {
         "tags": ["queue"],
         "summary": "Queue entries",
-        "description": "Work waiting or running, newest first. Includes entries in terminal states that have not yet been cleared. An API client sees only its own entries (and, for a resident's client, those the resident queued with `queue_task`), and `since` does not apply to it.",
+        "description": "Work waiting or running, newest first. Includes entries in terminal states that have not yet been cleared. An API client sees only its own entries (and, for a resident's client, those the resident queued with `queue_task`), and `since` does not apply to it. For an API client each entry also carries its `history`, `lastChange` and `cancelled` (see `GET /api/v1/queue/{id}`), and `submittedBy` from the record of its queueing.",
         "operationId": "listQueue",
         "parameters": [
           { "$ref": "#/components/parameters/limit" },
           { "$ref": "#/components/parameters/offset" },
-          { "$ref": "#/components/parameters/since" }
+          { "$ref": "#/components/parameters/since" },
+          { "name": "status", "in": "query", "required": false, "description": "Keep only the entries in this status. Anything that is not a queue status is a `400`.", "schema": { "$ref": "#/components/schemas/QueueStatus" } }
         ],
         "responses": {
           "200": {
@@ -994,7 +995,7 @@
       "get": {
         "tags": ["queue"],
         "summary": "One queue entry",
-        "description": "The entry this id names: a queue entry's id, or the id of the run it became, with `continuedBy` \u2014 the entry that carries its run on, when a restart resume or a retry of an interrupted run has queued one (for an API client's entry, only one the client owns). An API client may read only the entries it queued; anyone else's is a `404`, as if it did not exist. Also a stream at `/sse/v1/queue/{id}`, which is how a client follows its work to the end.",
+        "description": "The entry this id names: a queue entry's id, or the id of the run it became, with `continuedBy` \u2014 the entry that carries its run on, when a restart resume or a retry of an interrupted run has queued one (for an API client's entry, only one the client owns). An API client may read only the entries it queued (and, for a resident's client, those the resident queued); anyone else's is a `404`, as if it did not exist. Also a stream at `/sse/v1/queue/{id}`, which is how a client follows its work to the end.\n\nBeside the entry itself \u2014 its whole prompt, what it is granted, who queued it \u2014 it carries its `history`: every status it went through, when, who moved it there and why. Who cancelled an entry is in `cancelled`: a client withdrawing it (`client:<name>`, with the reason its cancel gave), the operator, or the daemon (a cascade from the task it continued, a restart, a second termination signal). `task` is the run it became: the record's status, what its log says it spent and how it ended, and the pull requests it mentions. Entries queued before the history was kept have an empty one.",
         "operationId": "getQueueEntry",
         "parameters": [
           {
@@ -1015,9 +1016,13 @@
                     { "$ref": "#/components/schemas/QueueEntry" },
                     {
                       "type": "object",
-                      "required": ["continuedBy"],
+                      "required": ["continuedBy", "history", "lastChange", "cancelled", "task"],
                       "properties": {
-                        "continuedBy": { "type": ["string", "null"], "description": "The id of the entry that continues this one's run, if any." }
+                        "continuedBy": { "type": ["string", "null"], "description": "The id of the entry that continues this one's run, if any." },
+                        "history": { "type": "array", "items": { "$ref": "#/components/schemas/QueueEvent" }, "description": "Every recorded status change, oldest first. The first is the entry's queueing." },
+                        "lastChange": { "oneOf": [{ "$ref": "#/components/schemas/QueueEvent" }, { "type": "null" }], "description": "The latest status change; null with no history." },
+                        "cancelled": { "oneOf": [{ "$ref": "#/components/schemas/QueueEvent" }, { "type": "null" }], "description": "For a cancelled entry, the change that cancelled it: who, when and why. Null otherwise, and for an entry cancelled before changes were recorded." },
+                        "task": { "oneOf": [{ "$ref": "#/components/schemas/QueueEntryTask" }, { "type": "null" }], "description": "The run this entry became; null before it has one." }
                       }
                     }
                   ]
@@ -1031,11 +1036,55 @@
         }
       }
     },
+    "/api/v1/queue/{id}/log": {
+      "get": {
+        "tags": ["queue"],
+        "summary": "The log of the run one queue entry became",
+        "description": "The tail of the structured log of the run this entry became, as `GET /api/v1/tasks/{id}` serves it. An API client may read it for the entries it may read (`GET /api/v1/queue/{id}`), and no others; anyone else's is a `404`. An entry with no run yet has an empty log.",
+        "operationId": "getQueueEntryLog",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "A queue entry id, or the id of the run it became.",
+            "schema": { "type": "string" }
+          },
+          { "name": "logLimit", "in": "query", "description": "How many trailing log events to return.", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 500 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The log's tail.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "taskId", "status", "log", "logTotal", "logLimit", "logTruncated"],
+                  "properties": {
+                    "id": { "type": "string", "description": "The queue entry the id resolved to." },
+                    "taskId": { "type": ["string", "null"], "description": "The run it became; null before it has one." },
+                    "status": { "$ref": "#/components/schemas/QueueStatus" },
+                    "log": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+                    "logTotal": { "type": "integer" },
+                    "logLimit": { "type": "integer" },
+                    "logTruncated": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/v1/queue/{id}/cancel": {
       "post": {
         "tags": ["queue"],
         "summary": "Cancel one running task",
-        "description": "Asks the queue daemon to stop the task this id names, and only that one. Everything else it is running carries on, the queue is untouched, and the entry lands as `cancelled` \u2014 which `orchestra queue retry` re-enqueues.\n\nThe id may be a queue entry's id or the id of the run it became; both are ids this API hands out for the same piece of work. The request carries no arguments beyond it \u2014 the body is an empty JSON object \u2014 because only the daemon holds the cancellation token, and naming the entry is the whole of what it needs.\n\nAn API client may cancel the entries it queued, and no others; anyone else's is a `404`. For a client, a pending entry is withdrawn (it lands as `cancelled`) rather than refused with a `409`; the daemon does it under the lock its claims take, so an entry is withdrawn or claimed, never both.\n\n`404` if no entry and no run carries the id. `409` if it exists and is not running, naming the status it is in; `409` also if the daemon is not running or did not answer, which is a statement about the daemon rather than about this server. The status the entry ends in is written by the worker that was running it, as it lands, not here.\n\nOne exception, and it is a repair rather than a verdict: a `409` for an entry that is not running also marks the run's own record `unfinished` if that record still says `running`. The two halves can disagree when a worker died without landing its task \u2014 the entry is repaired on the daemon's next sweep, the record was not \u2014 and the reply says so when it has closed that gap.",
+        "description": "Asks the queue daemon to stop the task this id names, and only that one. Everything else it is running carries on, the queue is untouched, and the entry lands as `cancelled` \u2014 which `orchestra queue retry` re-enqueues.\n\nThe id may be a queue entry's id or the id of the run it became; both are ids this API hands out for the same piece of work. The body is a JSON object that may carry a `reason` (at most 500 characters), recorded in the entry's history beside who cancelled it; an empty object is enough, because only the daemon holds the cancellation token, and naming the entry is the whole of what it needs.\n\nAn API client may cancel the entries it queued, and no others; anyone else's is a `404`. For a client, a pending entry is withdrawn (it lands as `cancelled`) rather than refused with a `409`; the daemon does it under the lock its claims take, so an entry is withdrawn or claimed, never both.\n\n`404` if no entry and no run carries the id. `409` if it exists and is not running, naming the status it is in; `409` also if the daemon is not running or did not answer, which is a statement about the daemon rather than about this server. The status the entry ends in is written by the worker that was running it, as it lands, not here.\n\nOne exception, and it is a repair rather than a verdict: a `409` for an entry that is not running also marks the run's own record `unfinished` if that record still says `running`. The two halves can disagree when a worker died without landing its task \u2014 the entry is repaired on the daemon's next sweep, the record was not \u2014 and the reply says so when it has closed that gap.",
         "operationId": "cancelTask",
         "parameters": [
           {
@@ -1050,7 +1099,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "additionalProperties": false }
+              "schema": { "type": "object", "additionalProperties": false, "properties": { "reason": { "type": ["string", "null"], "maxLength": 500, "description": "Why, for the entry's history." } } }
             }
           }
         },
@@ -2095,7 +2144,7 @@
       "QueueEntry": {
         "type": "object",
         "description": "Work waiting or running. Becomes a Task when it is claimed; `taskId` is that run.",
-        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "series", "backend", "model", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
+        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "promptPreview", "goal", "submittedBy", "series", "continuesFrom", "listenerName", "issueNumber", "backend", "model", "tools", "readOnly", "budget", "spawnPolicy", "authSources", "resolvedAuthSource", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
         "properties": {
           "id": { "type": "string" },
           "status": { "$ref": "#/components/schemas/QueueStatus" },
@@ -2103,8 +2152,20 @@
           "priority": { "type": "integer", "description": "Higher runs first." },
           "upstream": { "type": ["string", "null"], "description": "`owner/repo` the work targets. Null for a repository-independent entry, which runs in a scratch workspace with nothing checked out." },
           "fork": { "type": ["string", "null"], "description": "`owner/repo` the agent pushes to. Null for a repository-independent entry." },
-          "prompt": { "type": "string" },
+          "prompt": { "type": "string", "description": "The whole prompt." },
+          "promptPreview": { "type": "string", "description": "The prompt's first line that says anything, without Markdown heading marks, cut to 100 characters." },
+          "goal": { "type": ["string", "null"], "description": "The condition the run is held to, when it has one." },
+          "submittedBy": { "$ref": "#/components/schemas/Actor", "description": "Who put the entry on the queue. In a list for the operator, as the entry's own fields say (`apiClient`, `spawnedBy`, `listenerName`, `concertId`; otherwise the operator); for an API client and in `GET /api/v1/queue/{id}`, from the record of its queueing where there is one, with that record's `reason` and `at` \u2014 which is how an entry the daemon queued under a client (a restart resume) says so." },
           "series": { "type": ["string", "null"] },
+          "continuesFrom": { "type": ["string", "null"], "description": "The task whose run this entry continues, when it is a continuation." },
+          "listenerName": { "type": ["string", "null"], "description": "The listener that queued it, when one did." },
+          "issueNumber": { "type": ["integer", "null"], "description": "The GitHub issue or pull request it was queued for, when one." },
+          "tools": { "type": ["array", "null"], "items": { "type": "string" }, "description": "The optional tools the task is granted; null when they are derived from its mode." },
+          "readOnly": { "type": "boolean", "description": "Whether the task's workspace is read-only." },
+          "budget": { "type": ["number", "null"], "description": "The task's budget in USD; null for the default." },
+          "spawnPolicy": { "oneOf": [{ "$ref": "#/components/schemas/SpawnPolicy" }, { "type": "null" }], "description": "What the task may itself queue; null for nothing." },
+          "authSources": { "type": "array", "items": { "type": "string" }, "description": "The authentication sources the entry asked to run on; empty for the backend's." },
+          "resolvedAuthSource": { "type": ["string", "null"], "description": "The source the daemon ran it on, once claimed." },
           "backend": { "type": ["string", "null"], "description": "Agent backend, e.g. `claude`." },
           "model": { "type": ["string", "null"] },
           "taskId": { "type": ["string", "null"], "description": "The run this entry became, once claimed." },
@@ -2120,6 +2181,44 @@
           "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." },
           "notBefore": { "type": ["string", "null"], "format": "date-time", "description": "For a pending entry put back because a node it may run on is away (unreachable, not ready, cordoned): the earliest time the daemon claims it again, so that the slot goes to other work meanwhile. 5 minutes after the first such put-back in a row, doubling each time, at most an hour. Null for an entry not held: never put back, or put back only because its node was busy or the quota full, which is claimable at once. A time in the past means it is claimable." },
           "putBacks": { "type": "integer", "description": "How many times in a row the entry has been put back to `pending` because its node was away; reset to 0 by a put-back for a busy node or a full quota." }
+        }
+      },
+      "Actor": {
+        "type": "object",
+        "description": "Who changed a queue entry: `client:<name>` (an API client), `resident:<name>`, `task:<id>` (an agent's `queue_task`), `listener:<name>`, `concert:<id>`, `operator` (the CLI on the daemon's host, or the dashboard's password) or `daemon` (a claim, a run ending, a restart, a cascade).",
+        "required": ["actor", "kind", "name"],
+        "properties": {
+          "actor": { "type": "string", "description": "`kind` or `kind:name`." },
+          "kind": { "type": "string" },
+          "name": { "type": ["string", "null"] },
+          "reason": { "type": ["string", "null"], "description": "In `submittedBy`: the reason recorded when it was queued." },
+          "at": { "type": "string", "format": "date-time", "description": "In `submittedBy`: when it was queued, where that was recorded." }
+        }
+      },
+      "QueueEvent": {
+        "type": "object",
+        "description": "One change of a queue entry's status.",
+        "required": ["at", "status", "actor", "reason"],
+        "properties": {
+          "at": { "type": "string", "format": "date-time" },
+          "status": { "$ref": "#/components/schemas/QueueStatus" },
+          "actor": { "oneOf": [{ "$ref": "#/components/schemas/Actor" }, { "type": "null" }], "description": "Who made the change; null when its writer did not say." },
+          "reason": { "type": ["string", "null"], "description": "Why, in a sentence." }
+        }
+      },
+      "QueueEntryTask": {
+        "type": "object",
+        "description": "The run a queue entry became, as far as the task record and its log say.",
+        "required": ["id", "status", "createdAt", "costUsd", "endReason", "numTurns", "pullRequests", "forkUrl"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "oneOf": [{ "$ref": "#/components/schemas/TaskStatus" }, { "type": "null" }], "description": "The task record's status; null when there is no record." },
+          "createdAt": { "type": ["string", "null"], "format": "date-time" },
+          "costUsd": { "type": ["number", "null"], "description": "What the agent reported spending, summed over its attempts; null when its log reports nothing." },
+          "endReason": { "type": ["string", "null"], "description": "How the agent's last attempt ended, as it reported it: `success`, `error_max_budget_usd`, `error_max_turns`, ..." },
+          "numTurns": { "type": ["integer", "null"] },
+          "pullRequests": { "type": "array", "items": { "type": "string" }, "description": "GitHub pull request URLs its log mentions, in the order they first appear." },
+          "forkUrl": { "type": ["string", "null"], "description": "The repository it pushes its branches to." }
         }
       },
       "Task": {

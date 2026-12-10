@@ -189,6 +189,97 @@ def nat (j : Json) (field : String) (dflt : Nat := 0) : Nat :=
 def bool (j : Json) (field : String) (dflt : Bool := false) : Bool :=
   (j.getObjValAs? Bool field).toOption |>.getD dflt
 
+/-! ## Queue entries, as `orchestra queue entry` and `queue mine` print them
+
+Pure, over the payloads `GET /api/v1/queue/{id}` and `GET /api/v1/queue` answer, so what the CLI
+prints can be tested without a server. -/
+
+/-- An actor object (`Dashboard.actorJson`) as one word, `kind:name` or `kind`; `-` for none. -/
+def actorText (j : Json) : String :=
+  match j.getObjValAs? String "actor" with
+  | .ok a => a
+  | .error _ => "-"
+
+/-- A field of `j` that is an object, if it is one. -/
+private def obj? (j : Json) (field : String) : Option Json :=
+  match j.getObjVal? field with
+  | .ok v@(.obj _) => some v
+  | _ => none
+
+/-- A number field of `j` as text, `none` when absent or `null`. -/
+private def numText? (j : Json) (field : String) : Option String :=
+  match j.getObjVal? field with
+  | .ok (.num n) => some n.toString
+  | _ => none
+
+/-- One line per entry for `orchestra queue mine`: id, status, who queued it, repository, model,
+    the task once there is one, and the prompt's first line. -/
+def entryListLine (j : Json) : String :=
+  let up := match str j "upstream" with | "" => "(no repository)" | u => u
+  let who := (obj? j "submittedBy").map actorText |>.getD "-"
+  let model := match str j "model" with | "" => "-" | m => m
+  let task := match str j "taskId" with | "" => "" | t => s!"  task {t}"
+  s!"{str j "id"}  {str j "status"}  by {who}  {up}  {model}{task}\n    {str j "promptPreview"}"
+
+/-- One history event (`Dashboard.queueEventJson`) as a line. -/
+def eventLine (ev : Json) : String :=
+  let actor := (obj? ev "actor").map actorText |>.getD "-"
+  let reason := match str ev "reason" with | "" => "" | r => s!"  {r}"
+  s!"  {str ev "at"}  {str ev "status"}  by {actor}{reason}"
+
+/-- Everything `GET /api/v1/queue/{id}` says about an entry, as `orchestra queue entry` prints
+    it. The prompt is shown by its first line; `--prompt` prints the whole of it. -/
+def entryDetailLines (j : Json) : List String := Id.run do
+  let mut out : Array String := #[]
+  out := out.push s!"Entry      {str j "id"}  {str j "status"}"
+  let submitted := obj? j "submittedBy"
+  let subWho := submitted.map actorText |>.getD "-"
+  let subWhy := match submitted.map (str · "reason") with
+    | some "" | none => ""
+    | some r => s!" ({r})"
+  out := out.push s!"Queued     {str j "createdAt"} by {subWho}{subWhy}"
+  match str j "upstream" with
+  | "" => out := out.push "Repository (none)"
+  | u =>
+    let fork := str j "fork"
+    out := out.push s!"Repository {u}{if fork.isEmpty || fork == u then "" else s!" (fork {fork})"}"
+  let orDash (s : String) := if s.isEmpty then "-" else s
+  out := out.push s!"Backend    {orDash (str j "backend")}  model {orDash (str j "model")}"
+  let tools := match j.getObjValAs? (List String) "tools" with
+    | .ok [] => "none"
+    | .ok ts => String.intercalate ", " ts
+    | .error _ => "(from the mode)"
+  let budget := match numText? j "budget" with | some b => s!"{b} USD" | none => "default"
+  out := out.push s!"Tools      {tools}{if bool j "readOnly" then "  (read-only)" else ""}  budget {budget}"
+  match j.getObjVal? "spawnPolicy" with
+  | .ok .null | .error _ => out := out.push "May queue  nothing (no spawn_policy)"
+  | .ok p => out := out.push s!"May queue  spawn_policy {p.compress}"
+  unless (str j "goal").isEmpty do out := out.push s!"Goal       {str j "goal"}"
+  out := out.push s!"Prompt     {str j "promptPreview"}  (--prompt for all of it)"
+  let history := (j.getObjVal? "history" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+  if history.isEmpty then
+    out := out.push "History    (not recorded: queued before status changes were kept)"
+  else
+    out := out.push "History"
+    for ev in history do out := out.push (eventLine ev)
+  if let some c := obj? j "cancelled" then
+    let who := (obj? c "actor").map actorText |>.getD "-"
+    let why := match str c "reason" with | "" => "" | r => s!": {r}"
+    out := out.push s!"Cancelled  by {who} at {str c "at"}{why}"
+  match obj? j "task" with
+  | none => out := out.push "Task       none yet"
+  | some t =>
+    let st := orDash (str t "status")
+    let cost := match numText? t "costUsd" with | some c => s!"  spent ${c}" | none => ""
+    let ended := match str t "endReason" with | "" => "" | r => s!"  ended {r}"
+    out := out.push s!"Task       {str t "id"}  {st}{cost}{ended}"
+    let prs := (t.getObjValAs? (Array String) "pullRequests").toOption.getD #[]
+    for pr in prs do out := out.push s!"           {pr}"
+    unless (str t "forkUrl").isEmpty do out := out.push s!"           pushes to {str t "forkUrl"}"
+  unless (str j "continuedBy").isEmpty do
+    out := out.push s!"Continued  by entry {str j "continuedBy"}"
+  return out.toList
+
 /-! ## Transcript streams
 
 The one thing this client does that is not a request and a reply. -/

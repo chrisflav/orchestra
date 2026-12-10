@@ -15,6 +15,7 @@ import Orchestra.Store.Migrations.TaskResources
 import Orchestra.Store.Migrations.ResidentSchedules
 import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
+import Orchestra.Store.Migrations.QueueEntryEvents
 
 /-!
 # The shape of orchestra's database
@@ -168,6 +169,24 @@ structure QueueEntryRow where
   /-- How many times in a row the entry has been put back because its node was away; NULL for
       none. -/
   put_backs : Option Int
+  deriving Repr
+
+/-- One change of a queue entry's status: when, to what, who made it and why. Appended by
+    `Queue.saveEntry` whenever the status it writes differs from the one on record (and once when
+    the entry is first written), never rewritten. A table of its own rather than columns on
+    `queue_entry`, for the reason `task_run_state` is one: the entry is saved whole from snapshots,
+    and a history kept on it would be overwritten by the next of them. See
+    `Orchestra.Queue.QueueEvent`. -/
+@[model (dbName := "queue_entry_event") orchestra]
+structure QueueEntryEventRow where
+  id : AutoKey
+  entry_id : String
+  changed_at : String
+  status : String
+  /-- Who made the change, as `kind` or `kind:name` (`client:pm`, `operator`, `daemon`, ...);
+      NULL when the writer did not say. -/
+  actor : Option String
+  reason : Option String
   deriving Repr
 
 /-- Where a running task has got to, for a daemon that picks the task up after a restart instead of
@@ -424,6 +443,8 @@ def target : DatabaseRecipe :=
          { name := "idx_queue_entry_client_external_id",
            keys := [{ column := .api_client }, { column := .external_id }],
            unique := true }])
+    |>.withIndexes "queue_entry_event" (tableIndexes QueueEntryEventRowIndex
+        [{ name := "idx_queue_entry_event_entry_id", keys := [{ column := .entry_id }] }])
     |>.withIndexes "concert_run" (tableIndexes ConcertRunRowIndex
         [{ name := "idx_concert_run_started_at_id",
            keys := [{ column := .started_at, direction := .desc },
@@ -469,6 +490,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0013_task_resources,
    Orchestra.Store.Migrations.migration_0014_resident_schedules,
    Orchestra.Store.Migrations.migration_0015_task_node_selector,
-   Orchestra.Store.Migrations.migration_0016_queue_not_before]
+   Orchestra.Store.Migrations.migration_0016_queue_not_before,
+   Orchestra.Store.Migrations.migration_0017_queue_entry_events]
 
 end Orchestra.Store

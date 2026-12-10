@@ -91,7 +91,7 @@ def handleSocketRequest
     -- Repairs an entry that is `running` with no worker; see `run`. Answers whether it did.
     (reapIfAbandoned  : String → IO Bool)
     -- Withdraws an entry that is still pending, under the claim lock; see `run`.
-    (withdrawPending  : String → IO Bool)
+    (withdrawPending  : String → Queue.Transition → IO Bool)
     (interactive      : Interactive.Manager)
     : IO Unit := do
   let residentReply : Except String Interactive.HumanOutcome → IO DaemonRequest.DaemonResponse
@@ -106,8 +106,8 @@ def handleSocketRequest
         match (Lean.FromJson.fromJson? j : Except String DaemonRequest.DaemonRequest) with
         | .error e => pure (.error s!"invalid request: {e}")
         | .ok msg  => match msg with
-        | .addTask entry =>
-          Queue.saveEntry entry
+        | .addTask entry who? =>
+          Queue.saveEntry entry (who?.getD { actor := "" })
           pure (.withId entry.id)
         | .addConcert wfPath vars cfgPath =>
           let result : Except String String ← try
@@ -146,13 +146,17 @@ def handleSocketRequest
           match result with
           | .ok id   => pure (.withId id)
           | .error e => pure (.error e)
-        | .cancel id =>
+        | .cancel id who? =>
           let actives ← activeTaskTokens.atomically (·.get)
+          -- Who is cancelling, for the entry's history: the sender's say, or the operator, whose
+          -- socket this is.
+          let who := who?.getD { actor := "operator", reason := some "cancelled over the queue socket" }
           match id with
           -- No id: every running task, which is what `orchestra queue cancel` has always meant
           -- and what a second termination signal does.
           | none =>
             for a in actives do
+              Queue.noteCancel a.entryId who
               a.token.cancel .cancel
             pure DaemonRequest.DaemonResponse.ok
           -- One named task. An id that names nothing running is reported rather than passed
@@ -161,6 +165,7 @@ def handleSocketRequest
           | some entryId =>
             match actives.find? (·.entryId == entryId) with
             | some a =>
+              Queue.noteCancel a.entryId who
               a.token.cancel .cancel
               pure (DaemonRequest.DaemonResponse.withId entryId)
             | none =>
@@ -180,6 +185,8 @@ Marked unfinished.")
           if force then
             let actives ← activeTaskTokens.atomically (·.get)
             for a in actives do
+              Queue.noteCancel a.entryId
+                { actor := "operator", reason := some "the daemon was shut down with --force" }
               a.token.cancel .cancel
           -- Only when asked for: a plain `queue shutdown` drains, as it always has.
           if handOff && !force then Exec.requestHandOff
@@ -238,8 +245,9 @@ Marked unfinished.")
           match ← interactive.close id with
           | .ok ()   => pure (.withId id)
           | .error e => pure (.error e)
-        | .withdraw id =>
-          if ← withdrawPending id then pure (.withId id)
+        | .withdraw id who? =>
+          let who := who?.getD { actor := "operator", reason := some "withdrawn over the queue socket" }
+          if ← withdrawPending id who then pure (.withId id)
           else pure (.error s!"entry {id} is no longer pending")
         | .claimIssue pid iid taskId agent series =>
           let now ← TaskStore.currentIso8601
@@ -616,6 +624,7 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
       let some current ← Queue.loadEntry entryId | return false
       unless Queue.shouldReap (live.map (·.entryId)) current do return false
       Queue.saveEntry { current with status := .unfinished }
+        { actor := "daemon", reason := some "no worker was running it; marked unfinished" }
       -- `unfinished` rather than `failed`, matching the startup sweep: nothing here knows
       -- whether the run was going to succeed, and `unfinished` is the status that leaves the
       -- entry retryable instead of passing a verdict the daemon never actually reached.
@@ -627,9 +636,9 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
   -- Withdraw one pending entry, deciding and writing under the lock a claim takes, for the same
   -- reason `reapIfAbandoned` does: an entry claimed between a read and a write would otherwise
   -- run while its row says `cancelled`.
-  let withdrawPending (entryId : String) : IO Bool := do
+  let withdrawPending (entryId : String) (who : Queue.Transition) : IO Bool := do
     claimMutex.lock
-    try Queue.cancelIfStillPending entryId
+    try Queue.cancelIfStillPending entryId who
     finally claimMutex.unlock
   -- Concert manager: handles suspended concert fibers waiting for task results.
   let concertMgr ← ConcertManager.new
@@ -748,6 +757,8 @@ daemon where they can be, finishing the rest before shutting down."
         IO.println "Second termination signal; cancelling in-flight tasks."
         let actives ← activeTaskTokens.atomically (·.get)
         for a in actives do
+          Queue.noteCancel a.entryId
+            { actor := "daemon", reason := some "a second termination signal cancelled the daemon's running tasks" }
           a.token.cancel .cancel
         break
       IO.sleep 200
@@ -873,9 +884,14 @@ its workspace; it will start from a clean checkout."
         -- Record the resolved source on the entry, so `orchestra queue list` and any later
         -- continuation show which account actually ran it. In its own field: `authSource` is the
         -- request, and an entry run again must be resolved afresh, not sent back to this account.
+        let source := claim.authSource.orElse fun _ => e.authSource
+        let onSource := match source with
+          | some l => s!", on auth source {l}"
+          | none   => ""
         Queue.saveEntry { e with
           status := .running, slot := some claim.slot
-          resolvedAuthSource := claim.authSource.orElse fun _ => e.authSource }
+          resolvedAuthSource := source }
+          { actor := "daemon", reason := some s!"claimed into slot {claim.slot}{onSource}" }
         activeSlots.modify (fun m => m.insert e.slotKey (occupied.push claim.slot))
         totalActive.modify (· + 1)
         if !TaskRunner.backendIsParallelSafe e.backend then exclusiveActive.set true
@@ -909,12 +925,19 @@ its workspace; it will start from a clean checkout."
     -- `cancel`, a listener, or a cascade from another worker can rewrite this entry's file
     -- while the task runs, and writing the stale snapshot back would silently revert it.
     let finish (status : Queue.QueueStatus) (taskId : Option String)
-        (outputJson : Option Lean.Json) : IO Unit := do
+        (outputJson : Option Lean.Json) (why : Option String := none) : IO Unit := do
       let cur := (← Queue.loadEntry entry.id).getD entry
+      -- A cancellation is whoever pulled the token (`Queue.noteCancel`); anything else is this
+      -- daemon recording how the run ended.
+      -- Taken whatever the status, so a note for a run that landed before its token was read
+      -- does not outlive it.
+      let note ← Queue.takeCancelNote entry.id
+      let note := if status == .cancelled then note else none
+      let who : Queue.Transition := note.getD { actor := "daemon", reason := why }
       Queue.saveEntry { cur with
         status
         taskId     := taskId.orElse (fun _ => cur.taskId)
-        outputJson := outputJson.orElse (fun _ => cur.outputJson) }
+        outputJson := outputJson.orElse (fun _ => cur.outputJson) } who
     -- Record which task this entry became as soon as the task exists, rather than when it ends.
     -- The entry is the only handle the queue, the concert steps and the overview have on a run,
     -- and everything that wants the run itself — the dashboard's log above all — has to get
@@ -1014,7 +1037,7 @@ its workspace; it will start from a clean checkout."
       -- Check the reason to distinguish the two cases.
       let explicitlyCancelled := (← taskToken.getCancellationReason) == some .cancel
       if explicitlyCancelled then
-        finish .cancelled (some taskId) none
+        finish .cancelled (some taskId) none (some "cancelled")
         IO.println s!"  Task cancelled."
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") outputJson
       else
@@ -1028,7 +1051,13 @@ its workspace; it will start from a clean checkout."
           | .failed     => .failed
           | .cancelled  => .cancelled
           | .running    => .done
-        finish queueStatus (some taskId) outputJson
+        let why := match taskStatus with
+          | .completed  => "the task completed"
+          | .unfinished => "the task stopped before it finished (a usage limit, its budget, or an interruption)"
+          | .failed     => "the task failed"
+          | .cancelled  => "the task was cancelled"
+          | .running    => "the task ended"
+        finish queueStatus (some taskId) outputJson (some why)
         match taskStatus with
         | .unfinished =>
           -- Nothing is cancelled here any more. The source that ran out is now marked in the
@@ -1059,7 +1088,7 @@ its workspace; it will start from a clean checkout."
           podGone ← abandonAdoption appConfig r
       if explicitlyCancelled then
         IO.eprintln s!"  Task cancelled (with error: {e})"
-        try finish .cancelled none none catch _ => pure ()
+        try finish .cancelled none none (some s!"cancelled ({e})") catch _ => pure ()
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
       else if Exec.isNoRoom e then
         -- Nowhere to run it yet, and nothing wrong with it: back in the queue, as if never
@@ -1072,12 +1101,12 @@ its workspace; it will start from a clean checkout."
         -- stopping: then it is put back as it was, for the next start to claim.
         if ← Exec.stopRequested then
           IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
-          try finish .pending none none catch _ => pure ()
+          try finish .pending none none (some s!"put back: the daemon is stopping ({e})") catch _ => pure ()
         else
           try
             let cur := (← Queue.loadEntry entry.id).getD entry
             let back := cur.putBackFor (Exec.isNoRoomAway e) (← Usage.nowEpoch)
-            Queue.saveEntry back
+            Queue.saveEntry back { actor := "daemon", reason := some s!"put back: no room to run it yet ({e})" }
             if back.notBefore.isSome then
               IO.println s!"  Queue entry {entry.id} put back to pending, not claimed again for \
 {Queue.putBackDelaySeconds back.putBacks / 60} min (its node away {back.putBacks} time(s) in a \
@@ -1093,7 +1122,7 @@ row): {e}"
         -- then it is left on the interrupted list for a later start, whose `reclaim` removes the
         -- pod before anything is resumed.
         try
-          finish .unfinished none none
+          finish .unfinished none none (some s!"could not be picked up after a daemon restart: {e}")
           if appConfig.queue.resumeAfterRestart && !slotsHoldTrees then
             if !podGone then
               IO.eprintln s!"  Queue entry {entry.id}: its old pod could not be confirmed gone, so \
@@ -1110,7 +1139,7 @@ it is not resumed now; the next start removes the pod and resumes it"
         catch e2 => IO.eprintln s!"  Could not resume queue entry {entry.id} either: {e2}"
       else
         IO.eprintln s!"Queue entry {entry.id} failed: {e}"
-        try finish .failed none none catch _ => pure ()
+        try finish .failed none none (some s!"failed: {e}") catch _ => pure ()
         try releaseClaimOnError catch _ => pure ()
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
   -- The release wraps the *whole* body, not just the part that runs the task: an exception

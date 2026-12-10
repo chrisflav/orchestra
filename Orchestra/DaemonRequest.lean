@@ -9,8 +9,9 @@ namespace Orchestra.DaemonRequest
 
 /-- All valid messages a client can send to the queue daemon socket. -/
 inductive DaemonRequest where
-  /-- Persist a pre-built queue entry. -/
-  | addTask    (entry : Queue.QueueEntry)
+  /-- Persist a pre-built queue entry. `who?` is who queued it, when the sender says
+      (`actor`/`reason` beside `entry`); otherwise the entry's own `submitter`. -/
+  | addTask    (entry : Queue.QueueEntry) (who? : Option Queue.Transition := none)
   /-- Start a concert from a workflow YAML file. -/
   | addConcert (workflowFile : String)
                (vars         : Option Json   := none)
@@ -21,13 +22,13 @@ inductive DaemonRequest where
       cancels tokens it holds — and because an absent `id` is what the wire format already meant
       before there was one: `orchestra queue cancel` sends `{"type": "cancel"}` and keeps
       working unchanged. -/
-  | cancel     (id : Option String := none)
+  | cancel     (id : Option String := none) (who? : Option Queue.Transition := none)
   /-- Withdraw a *pending* entry: mark it `cancelled` before any worker claims it.
 
       The daemon's because the claim is: done under the lock a claim takes, so an entry is either
       withdrawn or claimed, never claimed and then stamped `cancelled` under its running worker.
       `POST /api/v1/queue/{id}/cancel` sends it for an API client's pending entry. -/
-  | withdraw   (id : String)
+  | withdraw   (id : String) (who? : Option Queue.Transition := none)
   /-- Shut down the daemon, optionally cancelling running tasks first (`force`), or handing them
       over to the next daemon rather than waiting for them (`handOff`, what a termination signal
       does; see `Exec.tryHandOff`). Neither: drain, as it always did. -/
@@ -63,6 +64,12 @@ inductive DaemonRequest where
   | claimIssue (projectId : Taxis.IssueId) (issueId : Taxis.IssueId)
                (taskId : String) (agent : String) (series : Option String := none)
 
+/-- Who a request acts as, from its optional `actor` and `reason` fields: `none` without an
+    `actor`. Whatever sends these is already trusted with the socket, which is the operator's. -/
+def transitionOf (j : Json) : Option Queue.Transition :=
+  (j.getObjValAs? String "actor").toOption.map fun actor =>
+    { actor, reason := (j.getObjValAs? String "reason").toOption }
+
 instance : FromJson DaemonRequest where
   fromJson? j := do
     let ty ← j.getObjValAs? String "type"
@@ -70,7 +77,7 @@ instance : FromJson DaemonRequest where
     | "add_task" =>
       let entryJson ← j.getObjVal? "entry"
       let entry ← (FromJson.fromJson? entryJson : Except String Queue.QueueEntry)
-      return .addTask entry
+      return .addTask entry (transitionOf j)
     | "add_concert" =>
       let wf    ← j.getObjValAs? String "workflow_file"
       let vars    := j.getObjVal?   "vars"        |>.toOption
@@ -78,9 +85,9 @@ instance : FromJson DaemonRequest where
       return .addConcert wf vars cfgPath
     | "cancel"   =>
       let id := j.getObjValAs? String "id" |>.toOption
-      return .cancel id
+      return .cancel id (transitionOf j)
     | "withdraw" =>
-      return .withdraw (← j.getObjValAs? String "id")
+      return .withdraw (← j.getObjValAs? String "id") (transitionOf j)
     | "shutdown" =>
       let force := j.getObjValAs? Bool "force" |>.toOption |>.getD false
       let handOff := j.getObjValAs? Bool "hand_off" |>.toOption |>.getD false

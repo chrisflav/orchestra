@@ -403,7 +403,7 @@ def theHoldIsKeptThroughJsonAndTheStore : Test := do
     "and when it may run"
   TestM.assert ((Queue.retryEntryFor back none "q-9" "2026-12-06T10:00:00Z").notBefore.isNone)
     "a retry is not held"
-  TestM.assertEqual ((Store.migrations.map (·.name)).drop 15) ["0016_queue_not_before"]
+  TestM.assertEqual (((Store.migrations.map (·.name)).drop 15).take 1) ["0016_queue_not_before"]
     (msg := "its migration is the sixteenth")
 
 /-! ## The accounts go with the node -/

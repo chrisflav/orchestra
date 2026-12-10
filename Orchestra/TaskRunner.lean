@@ -60,6 +60,7 @@ def enqueueMergerImpl (appConfig : AppConfig) (pid : Taxis.IssueId) (iid : Taxis
       , issueId := some iid
       , priority := 100 }
     Queue.saveEntry entry
+      { actor := "daemon", reason := some s!"merge of {pr.repo}#{pr.number}, approved on issue {iid.toString}" }
     return .ok id
   catch e =>
     return .error (toString e)
@@ -97,6 +98,7 @@ def enqueueReviewerImpl (project : Project.Project) (iid : Taxis.IssueId)
       , issueNumber := some pr.number
       , priority := 50 }
     Queue.saveEntry entry
+      { actor := "daemon", reason := some s!"review of {pr.repo}#{pr.number}, attached to issue {iid.toString}" }
     return .ok id
   catch e =>
     return .error (toString e)
