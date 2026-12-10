@@ -273,6 +273,15 @@ and `decide_issue approve` reports that the pull request has to be merged by han
 **auto-reviewer** is read-only and pushes nothing, so it works in the pull request's own repository
 and needs no writable fork at all.
 
+**A read-only task needs no installation.** A task queued directly on a repository the App is not
+installed on — a review an API client queues on the reviewed repository itself — would have no
+installation to mint its token from. If the task is `read_only` (and is not a merger or triage
+task), the daemon checks it out with the PAT configured for the repository instead, or anonymously
+when there is none (enough for a public repository), and logs that it did. The PAT goes only to the
+daemon's own `git`, through that process's environment, while the workspace is prepared; the task
+itself runs with no GitHub token, and reaches GitHub only through kleis or orchestra's MCP tools. A
+task that writes is refused as before, with `no installation found for owner '…'`.
+
 `installation_id` is optional; if omitted it is looked up automatically.
 `pat` is a personal access token used to create pull requests to the upstream
 repository. The agent itself never sees this token. When one token cannot see every repository

@@ -44,6 +44,7 @@ import OrchestraTest.ApiClientTest
 import OrchestraTest.QueueInspectTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest
+import OrchestraTest.InstallationFallbackTest
 import OrchestraTest.RepoHardeningTest
 import OrchestraTest.TaskResourcesTest
 import OrchestraTest.TaskNodeSelectorTest
