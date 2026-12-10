@@ -207,10 +207,35 @@ def preflight : IO (Except String Unit) := do
     return .error "landrun is not on PATH. Install it (see the prerequisites in README.md), or \
 select another execution backend with \"execution\": {\"backend\": \"local\"} in config.json."
 
+/-- Why `spec` must not run here, when it grants writing to `/dev/pts` and the kernel lets a
+    process type into a terminal it can write to (`TIOCSTI`); `tiocsti` says whether it does.
+
+    `/dev/pts` is every pseudo-terminal of the daemon's user, the operator's shells and tmux panes
+    among them, and only one backend asks for it: `agy`, whose commands run on a terminal of
+    their own that Landlock cannot grant any narrower (see `AgentDef.agy`). Writing to the
+    others can fake output there; `TIOCSTI` would run commands in them. -/
+def terminalGrantError? (spec : RunSpec) (tiocsti : Bool) : Option String :=
+  let writesTerminals := spec.grants.any fun g =>
+    (g.access == .rw || g.access == .rwx) && pathWithin g.path "/dev/pts"
+  if writesTerminals && tiocsti then
+    some s!"refusing to run {spec.command} under landrun: it needs write access to /dev/pts, which \
+holds every terminal of this user, and this kernel lets a process type into a terminal it can \
+write to (TIOCSTI). Set the sysctl dev.tty.legacy_tiocsti=0, or run this backend with the \
+kubernetes execution backend, where the terminals are the pod's own."
+  else none
+
+/-- Whether this kernel lets a process type into a terminal with `TIOCSTI`. Kernels before 6.2
+    have no switch for it and always do, so a missing `legacy_tiocsti` counts as yes. -/
+def tiocstiAllowed : IO Bool := do
+  try
+    return (← IO.FS.readFile "/proc/sys/dev/tty/legacy_tiocsti").trimAscii.toString != "0"
+  catch _ => return true
+
 /-- Start `spec` under landrun. In a process group of its own unless it is given orchestra's
     terminal, as `Local.start`. -/
 def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : IO Handle := do
   let spec ← usable spec
+  if let some e := terminalGrantError? spec (← tiocstiAllowed) then throw (IO.userError e)
   let args := argv spec
   match spec.stdio with
   | .inherit =>

@@ -53,8 +53,8 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   machine by default, or a Kubernetes cluster, one pod per task, running the repository's hooks and
   validation where the agent works, with the MCP server authenticated per task →
   [kubernetes](docs/kubernetes.md)
-- **Four agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `opencode` and `pi` —
-  plus two built-in agent-less backends: `merger`, which lands an approved pull request, and
+- **Five agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `opencode`, `pi` and
+  `agy` (Google Antigravity) — plus two built-in agent-less backends: `merger`, which lands an approved pull request, and
   `triage`, which applies and removes labels deterministically.
 - **GitHub actions as MCP tools.** Creating pull requests, comments, reviews with inline
   annotations, and reading review threads are tools, not `gh` invocations. Each task is granted a
@@ -110,7 +110,8 @@ automatically when using the provided container image):
   the tool
 - [landrun](https://github.com/Zouuup/landrun) for sandboxing
 - at least one agent CLI, installed and authenticated: `claude` (Claude Code), `vibe`
-  (mistral-vibe), `opencode`, or `pi`
+  (mistral-vibe), `opencode`, `pi`, or `agy` (Google Antigravity; see
+  [the agy backend](#the-agy-backend))
 - `gh` (GitHub CLI) for repository operations
 - [pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter) — **Optional**
   MCP OAuth support for the **Pi agent** specifically (not needed for the other
@@ -118,6 +119,65 @@ automatically when using the provided container image):
   the container with `pi install npm:pi-mcp-adapter`.
 
 In addition, the private key from the GitHub App must be included as a file in the container.
+
+### the agy backend
+
+`agy` is the command-line agent of Google Antigravity. Install it with Google's script
+(`curl -fsSL https://antigravity.google/cli/install.sh | bash`), which puts a single binary at
+`~/.local/bin/agy`, and run it once interactively, as the user the daemon runs as, before the first
+task. That first start creates `~/.gemini/config` (which the sandbox then grants read-only) and is
+where you sign in. orchestra runs it as `agy --print <prompt> --output-format stream-json
+--dangerously-skip-permissions --disable-slash-commands`, plus `--model`, `--agent` and
+`--conversation` when the task names them.
+
+**Signing in: prefer an API key.** Use a Gemini API key: set `"modelProvider": "gemini"` in
+`~/.gemini/antigravity-cli/settings.json` and give the key as an `api_key`
+[authentication source](#authentication-sources) of the `agy` backend, or as `GEMINI_API_KEY` in the
+daemon's environment. orchestra passes it as `GEMINI_API_KEY`, and a source's `base_url` as
+`GOOGLE_GEMINI_BASE_URL`. A key can be scoped, and revoked without touching your Google account.
+
+A Google sign-in works differently, and is riskier. agy keeps it in the OS keyring, or in a file
+when no keyring is reachable. Inside the sandbox no keyring is: the environment carries no D-Bus
+address. So the sign-in has to be in that file. The agent can read the file, and it has open
+network access, so a prompt-injected agent can send your Google sign-in token anywhere. Two things
+here are **unverified**: where the file-backed token lands (agy's changelog and troubleshooting
+docs suggest `~/.gemini/antigravity-cli`), and whether a sign-in made where no keyring is reachable,
+for example over SSH or in the container, is then used inside the sandbox. Nobody has tested a real
+sign-in with orchestra yet.
+
+**State.** agy's settings, conversations and logs live in `~/.gemini/antigravity-cli`. The sandbox
+grants that directory read-only, with write access only where a run stores its own output:
+`brain`, `conversations`, `cache`, `log`, `crashes`, `presence`, `implicit` and
+`conversation_summaries.db`. The rest stays read-only because your own, unsandboxed `agy` trusts it.
+`bin` comes first on the `PATH` of every command agy runs, and `builtin` holds the skills it reads.
+Those directories only exist after agy's first start, so run it once before the first task. The `conversation_id` of a run is its session id, so a follow-up resumes
+it with `--conversation`. MCP servers come from `~/.gemini/config/mcp_config.json` and nowhere else.
+For each run orchestra adds its own server there as `agent`, beside any you configured, and puts
+the file back when the run ends. That shared file is why `agy`, like `pi` and `opencode`, always
+runs exclusively in the queue, never beside another task. orchestra also sets
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`, so the binary does not replace itself under a running daemon.
+orchestra keeps your `mcp_config.json` beside it as `mcp_config.json.orchestra-backup`
+(or `.orchestra-absent` when you had none) until it is back. So a run the daemon never finished,
+because it was killed or crashed, is undone at the start of the next agy run.
+
+**Terminals.** agy runs every command on a pseudo-terminal, so the sandbox has to grant write
+access to `/dev/ptmx` and `/dev/pts`. No other backend gets this. Landlock cannot grant less:
+`/dev/pts` covers every terminal of the daemon's user, including your shells and tmux panes. An
+agent can write to those terminals, and fake output there. Where the kernel still allows
+`TIOCSTI`, it could also type commands into them. So under landrun, orchestra refuses to start an
+agy task when `/proc/sys/dev/tty/legacy_tiocsti` is not `0`. That includes kernels older than 6.2,
+which have no such switch. On such a host, set `sysctl dev.tty.legacy_tiocsti=0`. Even then, the
+safer way to run agy is the [kubernetes execution backend](docs/kubernetes.md), where the agent's
+terminals belong to its own pod.
+
+**What it does not have.** agy has no option for a system prompt, so a task's `system_prompt` is
+put ahead of the prompt itself. Together they are held to the size of one command-line argument,
+and the system prompt gives way first. An interactive session gets the system prompt as its first
+turn (`--prompt-interactive`). It has no spending cap, so `budget` does not apply. Its stream
+carries no thinking text, and no goals (see [goals](#goals)). A quota hit is recognised from the
+error agy reports (`RESOURCE_EXHAUSTED`, "exhausted your quota"). Its reset time is not, so a source
+marked limited waits out the default back-off. orchestra does not poll agy's quota the way it polls
+Claude's.
 
 ## building
 
@@ -288,8 +348,8 @@ front rather than charged to whichever task lands there first.
 the same cap, in one pool they share with each other and with nothing else — their workspaces cost
 a directory each rather than a checkout, and there is nothing to prepare up front.
 
-Two backends always run exclusively regardless of these settings: `pi` and
-`opencode` keep per-run state at a fixed path under `$HOME`, so a second
+Three backends always run exclusively regardless of these settings: `pi`,
+`opencode` and `agy` keep per-run state at a fixed path under `$HOME`, so a second
 concurrent run would read the first one's MCP configuration. They start only
 while the daemon is otherwise idle.
 
@@ -689,7 +749,7 @@ Fields:
   [MCP tools](#mcp-tools)
 - `mode` — legacy shorthand for `tools`, kept for compatibility: `"fork"` grants nothing, `"pr"`
   grants `create_pr`. Ignored when `tools` is present
-- `backend` — `"claude"` (default), `"vibe"`, `"opencode"`, `"pi"`, or one of the agent-less
+- `backend` — `"claude"` (default), `"vibe"`, `"opencode"`, `"pi"`, `"agy"`, or one of the agent-less
   backends `"merger"` / `"triage"`
 - `model` — optional model override passed to the agent
 - `agent` — optional sub-agent name passed to the backend
@@ -1625,7 +1685,7 @@ the other, in either direction: a goal assembled out of a prompt would be unjudg
 prompt cut down to a goal would starve the agent of context.
 
 Only the `claude` backend can enforce a goal (it is what its `/goal` command does). Give a goal to
-`vibe`, `opencode` or `pi` and the run says so once on stderr and proceeds without it, rather than
+`vibe`, `opencode`, `pi` or `agy` and the run says so once on stderr and proceeds without it, rather than
 failing or pretending.
 
 A task file can set `goal` directly, for work that has no issue behind it — see

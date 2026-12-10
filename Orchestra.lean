@@ -2,6 +2,7 @@ import Orchestra.Dirs
 import Orchestra.Migrate
 import Orchestra.AgentDef
 import Orchestra.ConcertManager
+import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
 import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe
@@ -26,6 +27,7 @@ import Orchestra.Utils.Tree
 import Orchestra.Utils.UnixSocket
 import Orchestra.Repo
 import Orchestra.RepoConfig
+import Orchestra.PromptArg
 import Orchestra.Sandbox
 import Orchestra.Spawn
 import Orchestra.ApiClient
