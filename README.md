@@ -276,11 +276,16 @@ and needs no writable fork at all.
 **A read-only task needs no installation.** A task queued directly on a repository the App is not
 installed on — a review an API client queues on the reviewed repository itself — would have no
 installation to mint its token from. If the task is `read_only` (and is not a merger or triage
-task), the daemon checks it out with the PAT configured for the repository instead, or anonymously
-when there is none (enough for a public repository), and logs that it did. The PAT goes only to the
-daemon's own `git`, through that process's environment, while the workspace is prepared; the task
-itself runs with no GitHub token, and reaches GitHub only through kleis or orchestra's MCP tools. A
-task that writes is refused as before, with `no installation found for owner '…'`.
+task), the daemon checks it out anonymously instead, which is enough for a public repository, and
+logs that it did. It uses the PAT configured for the repository instead only where the operator
+named that repository: a `github.pats` entry covers it, or the task was queued by an API client
+whose file names it (`queue_policy.repos`, or its default repository). Otherwise a repository chosen
+by whoever queued the task, such as an agent's `attach_pr`, could make the daemon read anything the
+PAT can. The PAT goes only to the daemon's own `git`, through that process's environment, while the
+workspace is prepared. The task itself is given no GitHub token, and its MCP server no PAT, so
+`comment`, `create_pr`, `merge_pr`, `label_issue` and `get_pr_comments` decline; it reaches GitHub
+only through kleis, if it has a kleis source. A task that writes is refused as before, with
+`no installation found for owner '…'`.
 
 `installation_id` is optional; if omitted it is looked up automatically.
 `pat` is a personal access token used to create pull requests to the upstream

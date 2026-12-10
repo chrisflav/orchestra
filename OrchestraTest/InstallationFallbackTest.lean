@@ -238,4 +238,192 @@ def anInstallationTokenIsHandledAsBefore : Test := do
     "and the agent gets it as GH_TOKEN, as before (without kleis)"
   TestM.assert (!env.any fun (_, v) => mentions v pat) "the PAT is in neither"
 
+/-! ## Which repositories the PAT may read -/
+
+private def mathlib : Repository := { owner := "leanprover-community", name := "mathlib4" }
+
+/-- A config with only the catch-all `github.pat`, and `entries` beside it. -/
+private def cfgWith (entries : Array GitHubAuth := #[]) : AppConfig :=
+  { appId := 0, privateKeyPath := "", pat, patEntries := entries }
+
+/-- An API client whose file names `repos` in its policy and `default` as its default repository. -/
+private def client (repos : List Repository) (default : Option Repository := none) :
+    ApiClient.ApiClient :=
+  { name := "diff-reviewer", token := "t", defaults := { repo := default, readOnly := true }
+    policy := { repos } }
+
+@[test]
+def thePatIsSpentOnlyOnARepositoryTheOperatorNamed : Test := do
+  -- The catch-all `github.pat` names no repository: it is configured for everything.
+  TestM.assert (!TaskGitHubAuth.patVouchedFor (cfgWith) repo none)
+    "github.pat alone vouches for nothing"
+  TestM.assert (TaskGitHubAuth.patVouchedFor
+      (cfgWith #[{ label := "mine", token := pat, repos := ["chrisflav/*"] }]) repo none)
+    "a github.pats entry covering the repository does"
+  TestM.assert (TaskGitHubAuth.patVouchedFor (cfgWith) repo (some (client [repo])))
+    "so does the queuing client's queue_policy.repos"
+  TestM.assert (TaskGitHubAuth.patVouchedFor (cfgWith) repo
+      (some (client [{ owner := "chrisflav", name := "*" }])))
+    "an owner wildcard in it included"
+  TestM.assert (TaskGitHubAuth.patVouchedFor (cfgWith) repo (some (client [] (some repo))))
+    "and the client's default repository"
+  TestM.assert (!TaskGitHubAuth.patVouchedFor (cfgWith) repo (some (client [mathlib])))
+    "a client that names other repositories does not"
+
+@[test]
+def anUnvouchedRepositoryIsFetchedAnonymously : Test := do
+  for vouched in [true, false] do
+    match TaskGitHubAuth.decide (some "chrisflav") false pat none (patVouched := vouched) with
+    | .error e => TestM.fail s!"a read-only task was refused: {e}"
+    | .ok a =>
+      TestM.assertEqual a.fetchToken (if vouched then pat else "")
+        (msg := s!"vouched={vouched}: the PAT only for a named repository")
+      TestM.assertEqual a.appToken ""
+      let note := a.fallback.getD ""
+      TestM.assert (mentions note (if vouched then "with the PAT" else "anonymously"))
+        s!"the log says which: {note}"
+      TestM.assert (!mentions note pat) "and never the token"
+
+/-- The reviewer `attach_pr` queues is on whatever repository the agent named, and carries no API
+    client: it is checked out anonymously, however many repositories the PAT can read. -/
+@[test]
+def aReviewerQueuedByAttachPrIsFetchedAnonymously : Test := do
+  let r ← Orchestra.withTempData "installation-fallback-attach-pr" do
+    let project : Project.Project := { id := ⟨1⟩, name := "p", createdAt := "2026-01-01" }
+    let pr : Project.PRRef := { repo := mathlib, number := 1, branch := "b" }
+    match ← enqueueReviewerImpl project ⟨2⟩ pr { promptTemplate := "review {{repo}}" } with
+    | .error e => throw (.userError e)
+    | .ok id => Queue.loadEntry id
+  let some entry := r | TestM.fail "the reviewer was not queued"
+  TestM.assert entry.readOnly "the reviewer is read-only"
+  TestM.assertEqual entry.apiClient none (msg := "and queued by no API client")
+  let vouched := TaskGitHubAuth.patVouchedFor (cfgWith) mathlib none
+  match TaskGitHubAuth.decide (some mathlib.owner)
+      (TaskGitHubAuth.writes entry.readOnly entry.backend) pat none (patVouched := vouched) with
+  | .error e => TestM.fail s!"refused: {e}"
+  | .ok a => TestM.assertEqual a.fetchToken "" (msg := "so its checkout is anonymous")
+
+/-! ## The MCP server of a fallback task -/
+
+private def serverState (auth : TaskGitHubAuth) : Server.State :=
+  { repo := some { upstream := repo, fork := repo }, issueNumber := some 7
+    allowedTools := ["create_pr", "comment", "merge_pr", "label_issue", "get_pr_comments"]
+    appId := 0, privateKeyPath := "", installationId := auth.installationId
+    pat := auth.serverPat pat, kleis := none }
+
+private def refusal (result : Json) : Option String :=
+  if result.getObjValAs? Bool "isError" |>.toOption |>.getD false then
+    (result.getObjVal? "content" |>.toOption |>.bind (·.getArr? |>.toOption)
+      |>.bind (·[0]?) |>.bind (·.getObjValAs? String "text" |>.toOption))
+  else none
+
+@[test]
+def aFallbackTasksServerHoldsNoPatAndItsToolsDecline : Test := do
+  let some auth := (decide true none pat none).toOption
+    | TestM.fail "a read-only task was refused"
+  let st := serverState auth
+  TestM.assertEqual st.pat "" (msg := "the fallback task's server holds no PAT")
+  let some installed := (decide true none pat (some (42, appToken))).toOption
+    | TestM.fail "an installed owner was refused"
+  TestM.assertEqual (serverState installed).pat pat (msg := "an installed task's server keeps it")
+  -- Each of these would reach GitHub — as the PAT's owner, or as the daemon user's `gh` login —
+  -- if it did not decline first; none of them gets that far here.
+  let calls : List (String × Server.ToolCall) := [
+    ("comment", .comment (.issue "hello")),
+    ("comment review", .comment (.review "looks fine" #[])),
+    ("comment reply", .comment (.replyInline "thanks" 1)),
+    ("create_pr upstream", .createPr "t" "b" "branch" "main" .upstream),
+    ("create_pr fork", .createPr "t" "b" "branch" "main" .fork),
+    ("merge_pr", .mergePr 7 .squash false),
+    ("label_issue", .labelIssue 7 ["x"] []),
+    ("get_pr_comments", .getPrComments 7 false false),
+    ("refresh_token", .refreshToken)]
+  for (name, call) in calls do
+    match refusal (← Server.evalToolCall st call) with
+    | none => TestM.fail s!"{name} was served for a task with no installation"
+    | some text =>
+      TestM.assert (mentions text "no GitHub PAT" || mentions text "no GitHub App installation")
+        s!"{name} declines for want of a credential: {text}"
+
+/-! ## Ambient credentials an anonymous fetch must not pick up -/
+
+/-- An HTTP server on the loopback that answers every request `401` with a Basic challenge and
+    writes every `Authorization` header it is sent to `log`. -/
+private def challengeServer : String := "import http.server, os, sys
+log, portfile = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        a = self.headers.get('Authorization')
+        if a:
+            with open(log, 'a') as f:
+                f.write(a + '\\n')
+        self.send_response(401)
+        self.send_header('WWW-Authenticate', 'Basic realm=\"t\"')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+with open(portfile + '.tmp', 'w') as f:
+    f.write(str(s.server_address[1]))
+os.rename(portfile + '.tmp', portfile)
+s.serve_forever()
+"
+
+/-- `git ls-remote` against the challenge server, run as `Repo.runGit` runs it with `token`, from
+    a daemon whose environment carries a `~/.netrc` and an askpass program that both hold a
+    credential for it. The `Authorization` headers the server was sent. -/
+private def headersSent (token : Option String) : IO (Option (Array String)) := do
+  -- A directory per call: the port file of an earlier server would otherwise name a dead port.
+  let dir := (← Dirs.dataBase) / s!"ambient-{token.isSome}"
+  let home := dir / "home"
+  IO.FS.createDirAll home
+  IO.FS.writeFile (home / ".netrc") "machine 127.0.0.1 login netrcuser password netrcsecret\n"
+  let askpass := dir / "askpass.sh"
+  IO.FS.writeFile askpass "#!/bin/sh\necho askpass-secret\n"
+  let _ ← IO.Process.output { cmd := "chmod", args := #["700", askpass.toString] }
+  let script := dir / "server.py"
+  IO.FS.writeFile script challengeServer
+  let log := dir / "auth.log"
+  let portFile := dir / "port"
+  let args := #["-I", script.toString, log.toString, portFile.toString]
+  let server ← try
+      some <$> IO.Process.spawn
+        { cmd := "python3", args, stdin := .null, stdout := .null, stderr := .null }
+    catch _ => pure none
+  let some server := server | return none
+  try
+    let mut waited := 0
+    while !(← portFile.pathExists) && waited < 10000 do
+      IO.sleep 50
+      waited := waited + 50
+    let port := (← IO.FS.readFile portFile).trimAscii.toString
+    let ambient : Array (String × Option String) :=
+      #[("HOME", some home.toString), ("GIT_ASKPASS", some askpass.toString),
+        ("SSH_ASKPASS", some askpass.toString)]
+    let _ ← IO.Process.output {
+      cmd := "git"
+      args := Repo.hardeningArgs ++ Repo.credentialArgs token ++
+        #["ls-remote", s!"http://127.0.0.1:{port}/r.git"]
+      cwd := dir
+      env := ambient ++ (← Repo.hardeningEnv dir) ++ Repo.tokenEnv token }
+    if ← log.pathExists then
+      return some ((← IO.FS.readFile log).splitOn "\n" |>.filter (· != "") |>.toArray)
+    return some #[]
+  finally
+    server.kill
+
+@[test]
+def anAnonymousFetchIgnoresNetrcAndAskpass : Test := do
+  let r ← Orchestra.withTempData "installation-fallback-ambient" do
+    return (← headersSent (some ""), ← headersSent none)
+  match r with
+  | (none, _) | (_, none) => TestM.skip "python3 is not available to stand in for GitHub"
+  | (some anonymous, some legacy) =>
+    TestM.assertEqual anonymous #[] (msg := "an anonymous fetch sends no credential at all")
+    -- The control: the same git, not anonymous, does find `~/.netrc`, so the fixture would see a
+    -- credential if the anonymous one sent any.
+    TestM.assert (!legacy.isEmpty) "the fixture's ~/.netrc is found by a git that is not anonymous"
+    TestM.assert (!legacy.any (mentions · "askpass")) "though no askpass is ever asked"
+
 end OrchestraTest.InstallationFallback

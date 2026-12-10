@@ -7,6 +7,10 @@ namespace Orchestra.Repo
 
 open Orchestra.Utils (pathKind removeTree writeFileReplacing refuseEscapingSymlinks)
 
+/-- The `HOME` an anonymous `git` runs with: a path that does not exist, so no `~/.netrc` is found
+    there. -/
+def anonymousHome : String := "/nonexistent/orchestra-anonymous-fetch"
+
 /-- Environment carrying a GitHub token for one `git`/`gh` invocation: usually the task's App
     installation token, or the PAT a read-only task is checked out with when the App has no
     installation on its repository's owner (`TaskRunner.TaskGitHubAuth`).
@@ -17,11 +21,19 @@ open Orchestra.Utils (pathKind removeTree writeFileReplacing refuseEscapingSymli
     would silently supply the credentials for every other task's clone, fetch and push.
 
     `some ""` is an anonymous invocation: both variables are removed rather than set, so neither
-    the daemon's own environment nor the credential helper (`credentialArgs`) can supply one. -/
+    the daemon's own environment nor the credential helper (`credentialArgs`) can supply one. And
+    `HOME` points at a directory that does not exist (`anonymousHome`): git's HTTP transport (curl)
+    reads `~/.netrc` and sends whatever it holds for the host, which would make an anonymous fetch
+    one with the daemon user's own credentials. Git itself reads nothing from `HOME` here: global
+    configuration is already `/dev/null` (`hardeningEnv`).
+
+    Not private, so a test can run `git credential fill` exactly as `runGit` would; `runGit` has no
+    standard input to ask it through. -/
 def tokenEnv (token : Option String) : Array (String × Option String) :=
   match token with
   | none    => #[]
-  | some "" => #[("GH_TOKEN", none), ("GITHUB_TOKEN", none)]
+  | some "" => #[("GH_TOKEN", none), ("GITHUB_TOKEN", none), ("HOME", some anonymousHome),
+                 ("XDG_CONFIG_HOME", none)]
   | some t  => #[("GH_TOKEN", some t), ("GITHUB_TOKEN", some t)]
 
 /-- The credential helper used for HTTPS GitHub remotes.
@@ -54,7 +66,9 @@ private def credentialConfigKey : String :=
 
     For an anonymous invocation (`some ""`) only the clearing values: no helper at all, so not the
     one `resetLocalConfig` writes into a clone either, whose `gh auth git-credential` fallback would
-    otherwise present whatever `gh` login the daemon's user has. -/
+    otherwise present whatever `gh` login the daemon's user has.
+
+    Not private, for the reason `tokenEnv` is not. -/
 def credentialArgs (token : Option String) : Array String :=
   match token with
   | none    => #[]
@@ -110,10 +124,11 @@ def hardeningArgs : Array String :=
     `hardeningConfig` through `GIT_CONFIG_COUNT`, no system or global configuration (a global
     `core.hooksPath`, `insteadOf` or filter would otherwise reach in), no system attributes, no
     replacement objects (an agent's `refs/replace/<sha>` would otherwise change what a commit the
-    daemon asks for contains), no prompting, none of the variables that would point git at another
-    repository or work tree — and, when `cwd` is given, no repository discovery above it: an agent
-    that deleted a slot's `.git` would otherwise have the next `git reset --hard` find whatever
-    repository encloses the data directory, the operator's home among them.
+    daemon asks for contains), no prompting or askpass program, none of the variables that would
+    point git at another repository or work tree — and, when `cwd` is given, no repository
+    discovery above it: an agent that deleted a slot's `.git` would otherwise have the next
+    `git reset --hard` find whatever repository encloses the data directory, the operator's home
+    among them.
 
     And an identity of the daemon's own, which overrides any `user.name` and `user.email` in a
     repository's configuration. The daemon commits nothing, but every ref update writes the
@@ -124,6 +139,9 @@ def hardeningEnv (cwd : Option System.FilePath := none) : IO (Array (String × O
     ("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null"),
     ("GIT_ATTR_NOSYSTEM", some "1"), ("GIT_NO_REPLACE_OBJECTS", some "1"),
     ("GIT_TERMINAL_PROMPT", some "0"),
+    -- `core.askPass` is pinned empty above, but either variable beats it: an askpass program in
+    -- the daemon's environment would be asked for a credential a fetch was meant to go without.
+    ("GIT_ASKPASS", none), ("SSH_ASKPASS", none),
     ("GIT_COMMITTER_NAME", some "orchestra"), ("GIT_COMMITTER_EMAIL", some "orchestra@localhost"),
     ("GIT_AUTHOR_NAME", some "orchestra"), ("GIT_AUTHOR_EMAIL", some "orchestra@localhost"),
     ("GIT_DIR", none), ("GIT_WORK_TREE", none), ("GIT_COMMON_DIR", none),

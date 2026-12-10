@@ -907,6 +907,13 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
   -- cannot name.
   let noRepo (tool : String) : Json :=
     toolContent s!"{tool} acts on a repository, and this task runs without one" (isError := true)
+  -- What a tool that spends the PAT answers when the task holds none: none is configured for the
+  -- repository, or the task was checked out without a GitHub App installation
+  -- (`TaskRunner.TaskGitHubAuth.serverPat`) and may not act as the PAT's owner.
+  let noPat (repo : RepoPair) (what : String) : String :=
+    s!"no GitHub PAT for {repo.upstream} in this task (required to {what}): github.pat is unset \
+and no github.pats entry covers it, or the task runs without a GitHub App installation and is \
+given none"
   -- With kleis these are done through the proxy, on the task's own token and under the grants
   -- configured there. Served here they would be a second way to do the same things on the PAT,
   -- past those grants.
@@ -954,8 +961,8 @@ with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isE
       if state.pat.isEmpty then
         log "tool create_pr: error: PAT not configured (target=upstream)"
         return toolContent
-          s!"no GitHub PAT for {repo.upstream}: github.pat is unset and no github.pats entry \
-covers it (required when target=upstream; pass target=\"fork\" to use the App token)"
+          (noPat repo "open a pull request on the upstream; pass target=\"fork\" to use the App \
+token")
           (isError := true)
       log s!"tool create_pr [upstream]: {repo.fork}:{head} -> {repo.upstream} base={base} title={repr title}"
       try
@@ -989,10 +996,7 @@ covers it (required when target=upstream; pass target=\"fork\" to use the App to
     let some repo := state.repo | return noRepo "merge_pr"
     if state.pat.isEmpty then
       log "tool merge_pr: error: PAT not configured"
-      return toolContent
-        s!"no GitHub PAT for {repo.upstream}: github.pat is unset and no github.pats entry covers \
-it (required to merge on the upstream repository)"
-        (isError := true)
+      return toolContent (noPat repo "merge on the upstream repository") (isError := true)
     log s!"tool merge_pr: {repo.upstream}#{prNumber} {method.flag} \
       delete_branch={deleteBranch}"
     try
@@ -1009,10 +1013,7 @@ it (required to merge on the upstream repository)"
     let some repo := state.repo | return noRepo "label_issue"
     if state.pat.isEmpty then
       log "tool label_issue: error: PAT not configured"
-      return toolContent
-        s!"no GitHub PAT for {repo.upstream}: github.pat is unset and no github.pats entry covers \
-it (required to label on the upstream repository)"
-        (isError := true)
+      return toolContent (noPat repo "label on the upstream repository") (isError := true)
     log s!"tool label_issue: {repo.upstream}#{issueNumber} \
       add=[{String.intercalate ", " add}] remove=[{String.intercalate ", " remove}]"
     try
@@ -1085,6 +1086,10 @@ created in; there is no other destination this tool will use)"
     log s!"tool get_pr_comments: pr={prNumber} unresolved_only={unresolvedOnly} \
       exclude_outdated={excludeOutdated}"
     let some repo := state.repo | return noRepo "get_pr_comments"
+    -- Without a PAT `gh` would fall back to whatever login the daemon's user has.
+    if state.pat.isEmpty then
+      log "tool get_pr_comments: error: PAT not configured"
+      return toolContent (noPat repo "read review threads") (isError := true)
     try
       let response ← GitHub.getPrReviewThreads repo.upstream prNumber state.pat
       let text := GitHub.formatPrReviewThreads response unresolvedOnly excludeOutdated
@@ -1098,6 +1103,10 @@ created in; there is no other destination this tool will use)"
       log "tool comment: denied (not in allowed tools)"
       return toolContent "comment tool is not enabled for this task" (isError := true)
     let some repo := state.repo | return noRepo "comment"
+    -- Without a PAT `gh` would fall back to whatever login the daemon's user has.
+    if state.pat.isEmpty then
+      log "tool comment: error: PAT not configured"
+      return toolContent (noPat repo "comment on the upstream repository") (isError := true)
     match state.issueNumber with
     | none =>
       log "tool comment: no issue number configured"

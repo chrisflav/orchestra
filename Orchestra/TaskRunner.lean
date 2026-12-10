@@ -1,5 +1,6 @@
 import Orchestra.Config
 import Orchestra.AgentDef
+import Orchestra.ApiClient
 import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
 import Orchestra.Agents.Opencode
@@ -644,10 +645,25 @@ structure TaskGitHubAuth where
 def TaskGitHubAuth.writes (readOnly : Bool) (backend : Option String) : Bool :=
   !readOnly || backend == some "merger" || backend == some "triage"
 
+/-- Whether the operator named `upstream` as a repository the PAT may be spent reading for a task
+    with no App installation behind it: a `github.pats` entry covers it (`AppConfig.patSourceFor`;
+    the catch-all `github.pat` does not count), or the task was queued by an API client whose file
+    names it — in `queue_policy.repos`, or as the repository its requests default to.
+
+    Without this, the repository a read-only task is checked out from would be anyone's choice who
+    can queue one: an agent's `attach_pr` queues a reviewer on whatever repository it names, and the
+    daemon would read any private repository the PAT's owner can. Such a task is fetched
+    anonymously instead, which still works for a public repository. -/
+def TaskGitHubAuth.patVouchedFor (cfg : AppConfig) (upstream : Repository)
+    (client : Option ApiClient.ApiClient) : Bool :=
+  (cfg.patSourceFor upstream).isSome ||
+    client.any fun c => c.policy.repos.any (·.covers upstream) || c.defaults.repo == some upstream
+
 /-- Decide a task's GitHub credentials from what was found: `installation`, the App's installation
     for it with a token minted from it, if there is one; `repoOwner`, the owner the installation
     was looked up on, when the task has a repository; `pat`, the PAT configured for the repository
-    (`AppConfig.patFor`), `""` when there is none.
+    (`AppConfig.patFor`), `""` when there is none; `patVouched`, whether the operator named the
+    repository as one the PAT may read for such a task (`patVouchedFor`).
 
     * An installation: its token for everything, exactly as before.
     * No installation and no repository: no token, as before — a repository-independent task
@@ -655,10 +671,11 @@ def TaskGitHubAuth.writes (readOnly : Bool) (backend : Option String) : Bool :=
     * No installation on a repository's owner, for a task that `writes`: the error it always got.
       It must not go on to act as the PAT's owner.
     * No installation on a repository's owner, for a read-only task: the run gets no token, and the
-      daemon fetches the workspace with the PAT, or anonymously without one — enough for a public
-      repository, and the PAT reaches the private ones its owner can read. -/
+      daemon fetches the workspace with the PAT when the repository is vouched for, and anonymously
+      otherwise — enough for a public repository. -/
 def TaskGitHubAuth.decide (repoOwner : Option String) (writes : Bool) (pat : String)
-    (installation : Option (Nat × String)) : Except String TaskGitHubAuth :=
+    (installation : Option (Nat × String)) (patVouched : Bool := true) :
+    Except String TaskGitHubAuth :=
   match installation, repoOwner with
   | some (id, token), _ =>
     .ok { installationId := some id, appToken := token, fetchToken := token }
@@ -667,10 +684,22 @@ def TaskGitHubAuth.decide (repoOwner : Option String) (writes : Bool) (pat : Str
     if writes then
       .error s!"no installation found for owner '{owner}'"
     else
-      let how := if pat.isEmpty then "anonymously (no github.pat is configured)" else "with the PAT"
-      .ok { fetchToken := pat
+      let fetchToken := if patVouched then pat else ""
+      let how :=
+        if pat.isEmpty then "anonymously (no github.pat is configured)"
+        else if !patVouched then "anonymously (no github.pats entry or API client names the \
+repository, so the PAT is not used for it)"
+        else "with the PAT"
+      .ok { fetchToken
             fallback := some s!"the App is not installed on {owner}; this read-only task is \
 checked out {how}, and runs with no GitHub token of its own" }
+
+/-- The PAT the task's MCP server holds: the configured one, except in the fallback. A task checked
+    out without an installation gets none, so every tool that would spend it — `comment`,
+    `create_pr target=upstream`, `merge_pr`, `label_issue`, `get_pr_comments` — declines rather
+    than acting as the PAT's owner on a repository nobody installed the App on. -/
+def TaskGitHubAuth.serverPat (auth : TaskGitHubAuth) (configured : String) : String :=
+  if auth.fallback.isSome then "" else configured
 
 /-- Run a single IOTask: clone repo, start MCP server, run validation loop.
     Returns the task ID, the status the run ended in, and the typed output.
@@ -845,7 +874,17 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
       | none    => pure none
     let writes := TaskGitHubAuth.writes ioTask.readOnly ioTask.backend
     let pat := (ioTask.repo.map fun r => appConfig.patFor r.upstream).getD ""
-    match TaskGitHubAuth.decide (ioTask.repo.map (·.fork.owner)) writes pat installation with
+    -- Asked only when there is no installation: it is what decides whether the fallback may spend
+    -- the PAT on this repository. A client file that cannot be read vouches for nothing.
+    let patVouched ← match installation, ioTask.repo with
+      | none, some r => do
+        let client ← match ioTask.apiClient with
+          | some name => (try ApiClient.loadClient name catch _ => pure none)
+          | none => pure none
+        pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
+      | _, _ => pure false
+    match TaskGitHubAuth.decide (ioTask.repo.map (·.fork.owner)) writes pat installation
+        (patVouched := patVouched) with
     | .ok auth => pure auth
     | .error e => throw (.userError e)
   let auth ← if reattach.isNone then mint else do
@@ -1267,7 +1306,10 @@ of its own.")
       -- Resolved once, here, because the server serves one task and the task one repository. A
       -- repository-independent task falls back to `github.pat`, which no tool it is granted can
       -- spend: `withoutRepoScopedTools` above has already withheld every one that takes a PAT.
-      pat := ioTask.repo.map (fun r => appConfig.patFor r.upstream) |>.getD appConfig.pat
+      --
+      -- And none at all for a task checked out without an App installation (`serverPat`).
+      pat := auth.serverPat (ioTask.repo.map (fun r => appConfig.patFor r.upstream)
+        |>.getD appConfig.pat)
       inputType := i
       outputType := o
       inputJson

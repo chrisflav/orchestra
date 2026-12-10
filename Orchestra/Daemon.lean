@@ -998,6 +998,7 @@ its workspace; it will start from a clean checkout."
         checkout           := entry.checkout
         resources          := entry.resources
         nodeSelector       := entry.nodeSelector
+        apiClient          := entry.apiClient
       }
     }
     -- If this entry holds a pre-claimed issue, release it back to open on any
