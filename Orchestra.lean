@@ -2,6 +2,7 @@ import Orchestra.Dirs
 import Orchestra.Migrate
 import Orchestra.AgentDef
 import Orchestra.ConcertManager
+import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
 import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe

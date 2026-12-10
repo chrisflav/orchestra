@@ -856,7 +856,7 @@ structure IOTask (i o : ResultType) where
   agent : Option String := none
   systemPrompt : Option String := none
   prependPrompt : Option String := none
-  /-- Agent backend to use: "claude" (default) or "vibe". -/
+  /-- Agent backend to use: "claude" (default), "vibe", "opencode", "pi" or "agy". -/
   backend : Option String := none
   /-- Model override passed to the agent (e.g. "sonnet", "devstral-small"). -/
   model : Option String := none

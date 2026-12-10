@@ -10,6 +10,7 @@ import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest
 import OrchestraTest.LabelIssueTest
 import OrchestraTest.StreamFormatTest
+import OrchestraTest.AgyTest
 import OrchestraTest.StreamArgsTest
 import OrchestraTest.InteractiveWireTest
 import OrchestraTest.InteractiveStoreTest

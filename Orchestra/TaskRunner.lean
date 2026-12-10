@@ -1,5 +1,6 @@
 import Orchestra.Config
 import Orchestra.AgentDef
+import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
 import Orchestra.Agents.Opencode
 import Orchestra.Agents.Pi
@@ -367,6 +368,7 @@ def agentDefOfBackend (backend : Option String) : AgentDef :=
   | some "pi"       => AgentDef.pi
   | some "vibe"     => AgentDef.vibe
   | some "opencode" => AgentDef.opencode
+  | some "agy"      => AgentDef.agy
   | _               => AgentDef.claude
 
 /-- Whether a queue entry's backend tolerates another task running beside it.
