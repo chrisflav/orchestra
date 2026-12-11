@@ -1,0 +1,453 @@
+# Effects: capability typeclasses instead of `IO`
+
+Tracking issue: chrisflav/orchestra#88. This document covers phase 1: a survey of where
+orchestra's effects happen, the design of the classes that replace `IO`, the rules for new code,
+and a phased migration plan. It also records what the first slice (`Orchestra.Usage`) showed.
+Verification and `Lawful` classes are out of scope here; the last section says where they would
+attach.
+
+**Contents**
+
+1. [Why](#1-why)
+2. [Survey: where the effects are](#2-survey-where-the-effects-are)
+3. [The design](#3-the-design)
+4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
+5. [The first slice: usage-limit tracking](#5-the-first-slice-usage-limit-tracking)
+6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
+7. [Migration plan](#7-migration-plan)
+8. [Rules for new code](#8-rules-for-new-code)
+9. [What stays in `IO` on purpose](#9-what-stays-in-io-on-purpose)
+10. [Later: `Lawful` classes](#10-later-lawful-classes)
+
+## 1. Why
+
+Nearly every function in `Orchestra/` returns `IO α`. The type then says nothing about what the
+function does. `Usage.markOk` reads a clock and writes one database row, but its type allows it
+to spawn processes, delete the data directory, or create a pull request with the PAT. Two things
+follow from that:
+
+- **Tests can only use the real world.** A test of `Usage.refresh` would need a real OAuth token,
+  a reachable `api.anthropic.com`, and minutes of real time for a backoff to pass, so no such test
+  existed. About a hundred of the existing tests (`withTempData`) need a real PostgreSQL server for
+  the same reason. The rest of the test seams are global `IO.Ref` overrides
+  (`Dirs.dataBaseOverride`, `Store.setUrlOverride`, `skillsDirOverride`,
+  `identitiesDirOverride`, `clientsDirOverride`, `Taxis.configRef`) or function arguments added
+  for one test (`GitHub.resolveForkWith`, `Queue.claimDecision`'s callbacks, `Exec.reclaim`'s
+  `isLeftover`).
+- **The type does not show authority.** "This function can use the GitHub PAT" is a fact a
+  reviewer has to find by reading the body.
+
+With a capability class per effect family, a function's constraints list what it may do:
+
+```lean
+def markOk [Monad m] [MonadClock m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) (model : Option String := none) : m Unit
+```
+
+At `m := IO` this behaves exactly as before. At `m := Fake.M` it runs against a world the test
+controls.
+
+## 2. Survey: where the effects are
+
+`Orchestra/` is about 44k lines in 98 modules on master (`Main.lean` and `Orchestrad.lean` add another 2.7k).
+The counts below come from grepping each module for the primitive of each family, and they are
+approximate.
+
+### Effect families
+
+| Family | Primitive today | Where (main users) | Notes |
+|---|---|---|---|
+| **Wall clock** | `Std.Time.Timestamp.now` through `Usage.nowEpoch`; `TaskStore.currentIso8601` | ~60 call sites in Daemon, Interactive, Dashboard, Resident/*, Main | `Usage.nowEpoch` became the de facto clock of the whole code base |
+| **Monotonic clock, sleep** | `IO.monoNanosNow`, `IO.monoMsNow`, `IO.sleep` | Daemon, Server, Interactive, Exec/Kubernetes, Repo, GitHub (retries), Sandbox | used to time and pace loops, not for decisions |
+| **Logging / console** | `IO.eprintln` / `IO.println`, about 470 sites; a private `log` in Server | Daemon (~100), Project/Cli (~85, user output), TaskRunner (~75), Server (~65), Kubernetes (~45) | two different things: operator diagnostics (stderr, the daemon log) and **user output** of CLI commands |
+| **Config** | `loadAppConfig` (file plus env) | Main, Daemon (reload), Dashboard, Queue, Project/*, Concert/Evaluation | after loading, `AppConfig` is passed **as a value** almost everywhere. That is already the right shape (§3.4) |
+| **Record stores (PostgreSQL)** | `Store.run` / `Store.transaction` | Queue (21), TaskStore (12), Interactive/Store (11), Resident/Inbox (9), Resident/Schedule, Resident/Watch, Listener, RunState, Usage | one family per table group: queue, tasks, run state, listener state, interactive sessions, resident data, usage |
+| **File stores** | `IO.FS.*` under `Dirs.dataBase` / `Dirs.configBase` | Identity, ApiClient, Skill, Project/Role, Queue (pid, interrupted, socket), Secret, Resident/EnvFile | small JSON or line files, each with a global override `IO.Ref` for tests |
+| **GitHub: App** | `createJWT`, `getInstallationId`, `createInstallationToken`, `forkRepo`, `createRepoInOrg`, `probeWriteAccess` | TaskRunner, Interactive, Listener, Daemon, Server, Config | curl/`gh` subprocesses (`GitHub.lean`, 27 process sites) |
+| **GitHub: PAT** | `createPullRequest`, `mergePullRequest`, comments, labels, reviews, `getPrReviewThreads` | Server (the MCP tools), Listener, Dashboard | the PAT is passed as a `String` argument |
+| **taxis** | `Orchestra.Taxis` client (the `Taxis` package over HTTP) | Project/*, Queue, Listener, Spawn, TaskRunner, Daemon, Dashboard | config held in a global `Taxis.configRef` |
+| **kleis** | `Kleis.mint`, revoke, spec handling (curl) | TaskRunner, Interactive, Spawn, Listener, Identity, Resident/Zulip | mints a credential per task |
+| **Model provider** | `Utils.Http.postBearerFull` | Usage (the poll), Oidc, Resident/Zulip, Client/ApiClient | each call carries a different credential |
+| **Process spawning, sandbox** | `IO.Process.spawn` / `output` | Exec/{Local,Landrun,Kubernetes,Backend,Spec}, Sandbox, Repo (git), TaskRunner, Daemon, Secret, Utils/{Files,Tree} | the boundary to the outside world, see §9 |
+| **Filesystem (general)** | `IO.FS.*` | Repo (28), Exec/Kubernetes (22), Store/Import, Agents/*, Migrate | worktrees, logs, agent config files |
+| **Randomness, ids** | `/dev/urandom` (Interactive session UUIDs); `Config.uniqueToken` (monotonic clock plus counter) | Agents/Claude, TaskStore, Interactive | |
+| **Environment variables** | `IO.getEnv` | Dirs, Config, Store/Connection, Kleis, Oidc, Client, Agents/*, TimeZone | mostly read once at startup |
+| **Sockets, daemon IPC** | `Std.Internal.IO` TCP, `UnixSocket` FFI, `Signals` FFI | Server, Dashboard, Daemon, Sandbox, Project/Cli, Utils/UnixSocket | event loops |
+| **Concurrency** | `IO.asTask`, `Std.Mutex`/`BaseMutex`, `IO.Promise`, `IO.CancelToken`, global `IO.Ref`s | Daemon (19 task sites, 14 refs), Interactive (39 refs), Server, Sandbox, Exec/Backend, Repo, ConcertManager | the skeleton the logic runs inside |
+
+### Hot spots
+
+The big modules, with what they mix:
+
+| Module | Lines | Effects |
+|---|---:|---|
+| `Dashboard` | 3348 | HTTP handlers. Reads every store, writes some; config; logging |
+| `Exec/Kubernetes` | 2832 | `kubectl` processes, files, sleeps. A sandbox backend (§9) |
+| `Interactive` | 2214 | sessions: store, processes, refs/mutexes, clock, kleis, usage |
+| `Listener` | 2026 | GitHub/taxis polling, listener store, config, dispatch into the queue |
+| `Queue` | 1943 | queue store, pid/socket files, cancel notes (global ref) |
+| `Config` | 1900 | parsing (pure) plus `loadAppConfig`/`uniqueToken` |
+| `Daemon` | 1745 | the worker pool: tasks, mutexes, sleeps; calls Queue, Usage, TaskRunner, Listener, Resident |
+| `Usage` | 1690 | clock, usage store, provider probe, logging. **Converted in this phase** |
+| `TaskRunner` | 1650 | clone/checkout (Repo), kleis, GitHub App, sandbox launch, task store, usage marks |
+| `Server` | 1451 | MCP JSON-RPC over TCP; tool handlers call GitHub (PAT/App), queue, taxis |
+| `Repo` | 1392 | git processes and the filesystem |
+| `Project/*` | ~4000 | taxis client; mostly CLI output |
+
+Usually only a small part of each hot spot is decision logic that would profit from a fake world:
+the claim decision, the put-back schedule, the PR-creation rules, a listener's dispatch rule. Much
+of that is already factored out as pure functions (`Queue.claimDecision`, `Usage.chooseFrom`,
+`Listener.rateLimitHit?`). What is untested is the thin layer that loads state, calls the pure
+function, and writes the result back. Most of the value of this refactor is in that layer.
+
+## 3. The design
+
+### 3.1 One class per authority, not per transport
+
+A class names **what may be touched**, not how it is reached:
+
+- per table group for the stores: `MonadUsageStore`, later `MonadQueueStore`,
+  `MonadTaskStore`, …;
+- per credential for remote services: `MonadUsageProbe` (an agent source's OAuth token against
+  the provider), later `MonadGitHubPat`, `MonadGitHubApp`, `MonadKleis`, `MonadTaxis`.
+
+There is deliberately no `MonadHttp` and no `MonadDatabase`. If there were, a function allowed to
+poll a subscription would also be allowed to merge a pull request, and the class would
+document nothing. Transport-level helpers (`Utils.Http`, `Store.run`) remain, as the
+implementation of the `IO` instances.
+
+### 3.2 Granularity and naming
+
+- A class has the **few operations one subsystem needs**, at the level where the subsystem's
+  logic begins. For a store, that means **rows rather than domain records**: converting a row,
+  and deciding what to do with one that does not convert, stays in the generic code, so the fake
+  runs that logic instead of replacing it (`MonadUsageStore` has
+  `usageSourceRow`/`saveUsageSourceRow`, not `loadState`/`saveState`).
+- An operation is **one statement or one transaction** of the `IO` implementation. A class does
+  not promise atomicity across two operations when the database version never had it. When a
+  caller needs a multi-step write to be atomic, that write becomes a single operation
+  (`writeUsageWindowRows drop change add`).
+- **Read and write stay together by default.** Split them (`MonadQueueRead` ⊂ `MonadQueueStore`)
+  only where a consumer really is read-only and that matters for review. The dashboard and the
+  CLI listings against the queue and task stores are the expected cases.
+- **Names.** `Monad<Thing>` for the class, with operations named after the thing
+  (`usageSourceRow`, `postProbe`), exported so call sites read naturally. Avoid names Lean already
+  uses in modules that `open Lean`: hence `MonadLogger`, not `MonadLog`, and a future
+  `MonadEnvVars`, not `MonadEnv`.
+
+### 3.3 Composition: explicit constraints, no bundles (yet)
+
+Each declaration lists the classes it uses:
+
+```lean
+def refresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+    [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
+    (cfg : AppConfig) (backend label : String) (running : Option Nat := none)
+    : m (Except String Bool)
+```
+
+The alternative is a bundled class per subsystem
+(`class MonadUsage m extends MonadClock m, MonadUsageStore m, …` with a blanket instance). That
+is shorter at each definition, but:
+
+- the constraint no longer says what *this* function does, which defeats the point;
+- typeclass resolution has to unfold the bundle at every call site, and diamonds between two
+  bundles that share `MonadClock` make instance resolution and error messages worse;
+- a `variable [MonadClock m] [MonadUsageStore m] …` section header gives most of the brevity
+  without either cost. Instance-implicit section variables are included only in the declarations
+  that use their type, though, so each declaration still carries the whole list.
+
+Revisit this if a module's constraint lists grow past about six classes. That would also suggest
+the module mixes too much.
+
+### 3.4 Configuration is a value, not a class
+
+The issue lists "read configuration" as an interface. The survey shows that `AppConfig` is
+already loaded once at the edge (`loadAppConfig` in `Main`, the daemon's reload) and **passed
+as an argument** everywhere else (`refresh (cfg : AppConfig) …`). That is better than a class: it
+is pure, a test builds one with a structure literal (`cfgWith` in `UsageEffectsTest`), and there
+is no question of when it is re-read. So:
+
+- keep passing `AppConfig` (or the narrower sub-structure a function needs) explicitly;
+- a `MonadConfig` class is added only for **reloading**. That concerns the daemon picking up an
+  edited config file, and phase 6 covers it;
+- a `ReaderT AppConfig` layer is allowed for deep call chains, and the lift instances
+  (§4.1) make every capability class work through it.
+
+### 3.5 `IO` instances
+
+Each class's `IO` instance is in the class's own module. It is **moved, not rewritten**: the code
+that used to sit inline at the call site becomes the instance body, unchanged, so behaviour is
+preserved by construction. For the slice:
+
+| Class | Module | `IO` instance = the former inline code |
+|---|---|---|
+| `MonadClock` | `Orchestra/Effects/Clock.lean` | `Std.Time.Timestamp.now` (seconds and nanoseconds) |
+| `MonadLogger` | `Orchestra/Effects/Logger.lean` | `IO.eprintln` |
+| `MonadUsageStore` | `Orchestra/Effects/UsageStore.lean` | the `query%` / `HasModel` statements formerly in `Usage.lean` |
+| `MonadUsageProbe` | `Orchestra/Effects/UsageProbe.lean` | `Utils.Http.postBearerFull` |
+
+### 3.6 Test instances: a fake world
+
+`OrchestraTest/Fake.lean` defines one `Fake.World` structure with a section per family, and
+`Fake.M := EStateM IO.Error Fake.World` with an instance of every class:
+
+- **clock**: a field (`epoch`), moved with `Fake.advance secs`;
+- **logger**: lines appended to `log`;
+- **stores**: arrays of rows, and ids assigned on insert as the database does;
+- **remote calls**: a **script** of answers consumed in order (`probeAnswers`), and a **record**
+  of every request (`probeCalls`). This is the "PR stack" the issue asks for. The GitHub phase adds
+  `prsCreated : Array PrRequest` and the like in the same way;
+- **fault injection**: a field per failure a test needs (`failWindowWrites`).
+
+`EStateM` rather than `StateT World (Except IO.Error)`: in `EStateM` a thrown error keeps the
+state it was thrown in. That matches `IO`, where a write made before a later failure stays made,
+and a test can check that a caught failure was logged.
+
+The fake is pure, so a test built on it needs no database, no network and no waiting, and it
+cannot flake on timing. The fifteen new tests in `UsageEffectsTest` run in milliseconds in
+total. A single `withTempData` test costs at least 0.3 s for schema creation and migrations.
+
+The fake is meant to be simple: it implements what the class documents and nothing more. If a
+test passes against the fake and the same scenario fails against PostgreSQL, the class's contract
+has a gap, and the doc comment is what needs fixing. The `withTempData` tests that run the `IO`
+instances against PostgreSQL stay. They test the instance, and the fake tests the logic.
+
+## 4. Interaction with what is already there
+
+### 4.1 Monad stacks and `ReaderT`
+
+Orchestra has very few transformer stacks: `TestM := ReaderT AppConfig (StateT TestState IO)`,
+`Workflow`'s `StateT … Concert`, and the database's `PostgreSQL.M`. Every class gets a
+low-priority lifting instance, the same pattern Lean core uses for `MonadEnv` and `MonadLog`:
+
+```lean
+instance (priority := low) (m n) [MonadLift m n] [MonadClock m] : MonadClock n where
+  epochSecs := liftM (epochSecs : m Int)
+```
+
+A generic function therefore runs in `IO`, in any `ReaderT`/`StateT`/`ExceptT` over `IO`, in
+`TestM`, and in any stack over `Fake.M`, with no change at the call site. The direct `IO`
+instance has normal priority and is found first. The lift is tried only when nothing more direct
+exists.
+
+### 4.2 Exceptions
+
+- A generic function that only **propagates** failures needs no constraint. Whatever the
+  operations throw passes through `m` unchanged.
+- A function that **catches** asks for `[MonadExcept IO.Error m]`, the exception type `IO` already
+  uses. `try … catch e => …` then elaborates the same way at `m := IO`. Both `Fake.M` and every
+  stack over `IO` provide it.
+- No new error types are introduced by this refactor. Where a function returns
+  `Except String α` today it keeps doing so. Changing error types is a separate decision, and
+  mixing it in would make "behaviour unchanged" impossible to review.
+- `EIO ε`/`BaseIO` code (`toBaseIO` conversions, `IO.asTask` results) stays at the `IO` level.
+
+### 4.3 Concurrency: what must stay `IO`
+
+`IO.asTask`, `IO.wait`, `IO.Promise`, `IO.CancelToken`, `Std.Mutex`/`BaseMutex`, `IO.Ref`s and
+`initialize`d globals belong to the **skeleton**: the daemon's worker pool, the server's accept
+loop, the interactive session manager, the sandbox's stream readers. They stay in `IO`, for three
+reasons:
+
+1. there is no meaningful fake: a "fake mutex" in a single-threaded test monad tests nothing;
+2. `IO.asTask` needs an `IO` (or `BaseIO`) action anyway; a generic action would be instantiated
+   at `IO` before it is forked;
+3. the decisions made inside the skeleton are what is worth testing, not the skeleton.
+
+The rule is that **generic code is single-threaded logic**. The skeleton calls it at `m := IO`:
+`Daemon` forks a fiber that runs `Usage.refreshAll appConfig backend` with `m := IO`, unchanged.
+If a decision needs to know about concurrency, for example "how many agents are running on this
+source", the skeleton computes it and passes it in as a value (`running : String → Nat`), as
+the code already does. A cancellation token is likewise passed as a value only within the `IO`
+layer.
+
+### 4.4 Global `IO.Ref` overrides
+
+The `*Override` refs exist only so that tests can redirect a store. Each store that gets a class
+no longer needs its override for the tests that move to the fake world. Removing the refs is the
+last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
+instances still use them.
+
+## 5. The first slice: usage-limit tracking
+
+### 5.1 Why `Usage`
+
+The candidates were (a) the queue store plus the GitHub PR-creation path, and (b) usage-limit
+tracking (`Orchestra/Usage.lean`). The slice is (b):
+
+- **Self-contained.** One module whose effects are exactly four narrow families: clock, two
+  tables, one remote call, log lines. It has no mutexes, no tasks and no subprocesses. (a) means
+  `Queue` (1.9k lines, claim mutex, transactions shared with taxis) plus `Server`'s MCP handlers
+  plus both GitHub credentials, which is a far larger diff before the first test exists.
+- **Covers every design question anyway.** A store at row level, a remote call with a
+  credential, recording and scripting it, a clock, `try`/`catch` (`MonadExcept IO.Error`),
+  logging, and about 60 call sites across Daemon, Interactive, Dashboard, Main and Resident that
+  must keep compiling unchanged in `IO`.
+- **Highest test value per line.** The pure core (`chooseFrom`, `availabilityOf`,
+  `recordWindows`) was already well tested. The layer around it, `refresh`, the backoff gate in
+  `ensureFresh`, `refreshAll`'s error isolation, `markLimited` borrowing a polled reset,
+  `markUsed`'s tick, had no tests. That layer is where the incidents described in the module's
+  own comments happened: the 2026-09-27 queue stall, and the 429 that blinded every caller for
+  five minutes.
+
+### 5.2 What changed
+
+- `Orchestra/Effects/{Clock,Logger,UsageStore,UsageProbe}.lean` define the classes, their `IO`
+  instances and the lift instances. `Orchestra/Effects.lean` imports them all.
+- `Orchestra/Usage.lean`: `nowEpoch`, `nowDispatchTick`, `loadState`, `saveState`, `loadHistory`,
+  `saveHistory`, `recordPoll`, `selectSource`, `markUsed`, `markLimited`, `markOk`,
+  `fetchUtilization`, `refresh`, `refreshAll`, `ensureFresh` and `resolveLabel` are generic. Their
+  bodies are unchanged except that `IO.eprintln` became `logLine` and the inline SQL became class
+  operations. `legacyUsageDir` stays `IO`: it belongs to the one-off file import.
+- `Store.keepConvertible` is generic in its logger, because `loadHistory` uses it. Its other
+  callers are in `IO` and unchanged.
+- No caller changed. `Usage.nowEpoch` is now `[MonadClock m] → m Int`, and every existing
+  `(← Usage.nowEpoch)` in `IO` elaborates with `m := IO`.
+- `OrchestraTest/Fake.lean` is the fake world, and `OrchestraTest/UsageEffectsTest.lean` has
+  fifteen new tests: the probe request's shape and token; a quiet poll retiring the account-wide
+  block but not a model-scoped one; a 429 holding polls off for exactly `retry-after` and then
+  polling again; the short backoff after a transport failure; a failed history write leaving the
+  poll stored and logged; `refreshAll` isolating one source's failure from the next; no probe spent
+  when polling is off or the source is an API key; `markLimited` borrowing the polled reset, or
+  falling back to the default or the agent's hint; `markOk` through the store; an unreadable row
+  reported and read as blank; `resolveLabel` failing over, refusing, and recovering when the
+  blocks lift; polling a stale source first; and `distribute` round-robining through the real
+  `markUsed` tick within one wall-clock second.
+
+As a check that the new tests test something, removing the backoff gate from `ensureFresh` (polling a
+stale source even while `pollAfter` is in the future) fails
+`ensureFresh_a429HoldsOffForRetryAfterAndThenPollsAgain`. Every one of the other 1254 tests
+still passes with that change.
+
+## 6. Cost: build time and specialisation
+
+Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
+numbers of whole builds move by ±20% from run to run on this machine, so the isolated per-module
+compile times are the reliable comparison.
+
+| | master | this branch |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 165 s | 139 s |
+| `lean -c Orchestra/Usage.lean` alone (best of 3) | 4.3 s | 3.2 s |
+| new `Effects.UsageStore` + `Effects.Clock` (the other two are under 1 s each) | — | 2.0 s + 1.0 s |
+| `Orchestra/Daemon.lean` alone (best of 3) | 43.0 s | 41.3 s |
+| `Orchestra/Dashboard.lean` alone (best of 3) | 6.3 s | 6.1 s |
+| `Orchestra/Store/Convert.lean` alone (best of 3) | 1.8 s | 1.9 s |
+| `orchestrad` binary | 136,529,904 B | 136,647,800 B (+0.09%) |
+| `orchestra` binary | 131,693,984 B | 131,783,408 B (+0.07%) |
+| generated C of Usage, Daemon, TaskRunner, Interactive, Dashboard, Main | 13.27 MB | 13.75 MB (+3.6%) |
+
+**Elaboration cost is neutral.** The `query%` statements moved from `Usage` to
+`Effects.UsageStore`, so `Usage` got faster and the total is about one second more, spread over
+modules that build in parallel. The downstream modules (`Daemon`, `Dashboard`) are unchanged
+within noise. Typeclass resolution for five small classes is not measurable next to the rest
+of an orchestra module.
+
+**Specialisation duplicates code.** Lean's compiler specialises a function on its
+instance arguments by default (`SpecParamInfo.fixedInst` in LCNF). So a generic function is
+not called through dictionaries at `IO`: each calling module gets its own copy specialised at
+`IO`, for example `Usage.refreshAll___at___Orchestra.Daemon.run_spec…` in `Daemon.c`. The
+runtime cost is nil, but the code is duplicated per calling module. Most of the 3.6% is
+`TaskRunner.c` (1.45 MB → 1.91 MB, +32%), which now holds its own copy of the
+`resolveLabel → ensureFresh → refresh → recordPoll` chain. `Usage.c` itself shrank from 1.26 MB to
+1.11 MB. Its compile time did not move (10 s both), and the binaries grow by under 0.1%.
+
+What this means for the large modules:
+
+- converting the stores and services that big modules *call* costs little, as here;
+- making the big modules themselves (`Daemon`, `Interactive`, `Dashboard`) polymorphic repeats the
+  duplication once per caller. Those modules are mostly skeleton (§4.3) with few callers, and
+  only their decision functions should become generic;
+- if duplication matters later, the remedy is a monomorphic entry point (`def resolveLabelIO :=
+  resolveLabel (m := IO)` in the defining module, called from the skeleton) or
+  `@[nospecialize]` on the instance binder. Neither is worth it at +0.1%. Measure each phase again
+  against these numbers.
+
+## 7. Migration plan
+
+PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
+instances moved out of the code, the `Fake.World` sections and instances, and tests that use
+them. Each phase must leave the full suite green with no behaviour change.
+
+| Phase | Scope | New classes | Tests it enables |
+|---|---|---|---|
+| **1** (this PR) | design; usage-limit tracking | `MonadClock`, `MonadLogger`, `MonadUsageStore`, `MonadUsageProbe` | polling, backoff, block recording and resolution end to end |
+| **2** | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons, installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
+| **3** | the queue store and claiming: `Queue`'s load/save/claim/put-back/cancel cascade | `MonadQueueRead`, `MonadQueueStore` | claim ordering, put-back delays, `cancelDependents`, reattach/stale-running reaping without PostgreSQL, against a fake clock |
+| **4** | tasks, run state, listener state; the listener's dispatch | `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore`, `MonadTaxis` | a listener seeing scripted GitHub/taxis events and dispatching, deduplication across restarts, rate limits |
+| **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen` | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files |
+| **6** | the daemon's decisions (`resolve`, claim, finish, put back), config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
+| **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
+
+Ordering rationale: phase 2 is next because the PR path is the main example in the issue
+and its fakes, the "PR stack", are the most reusable. It also settles the credential-carrying design
+(§7.1) before the bigger phases depend on it. The queue (3) comes before tasks and listeners (4)
+because the listener writes into the queue. `TaskRunner` and `Daemon` come late (5, 6): they are
+the most concurrent modules, and their decision logic should only move once the stores it calls
+are already generic.
+
+### 7.1 Open question for phase 2: where the credential lives
+
+Today the PAT is a `String` parameter. There are two options:
+
+1. **Operations take the token as an argument**
+   (`createPullRequest (pat : String) …` → `class MonadGitHub` with
+   `createPullRequest (pat) …`). This is testable, but it does not restrict authority: anything
+   holding a `MonadGitHub` instance and a string can act.
+2. **The credential is in the instance.** `class MonadGitHubPat m` has no token parameter. Its
+   `IO`-side instance is on `ReaderT GitHubPat IO` (a `PatT` transformer), and code that has the
+   PAT runs `withPat pat do …`. A function without `[MonadGitHubPat m]` provably cannot use the
+   PAT. This is the split by credential that the issue asks for.
+
+The recommendation is (2), decided when phase 2 is implemented. The App credential is in the
+configuration (`appId`, key path) and fits the same shape, as `AppT` or an instance reading
+`AppConfig`.
+
+## 8. Rules for new code
+
+1. **Don't add `IO` where a class exists.** A new function that touches a store or service that
+   already has a class is written against the class. `IO` is for the skeleton (§4.3) and for
+   families not yet migrated.
+2. **Ask for what you use.** List exactly the classes the body needs. Don't add a constraint
+   "for later".
+3. **One class per authority** (table group, credential), never per transport (§3.1).
+4. **Move, don't rewrite.** When code becomes an `IO` instance, its body moves verbatim. Behaviour
+   changes go in a separate PR.
+5. **Every class ships with a fake.** The same PR adds its `Fake.World` section, its `Fake.M`
+   instance, and at least one test that the fake made possible.
+6. **Every class gets a low-priority lift instance** (§4.1).
+7. **Catching needs `[MonadExcept IO.Error m]`**; propagating needs nothing (§4.2).
+8. **No concurrency primitives in generic code** (§4.3). Compute concurrent facts in the skeleton
+   and pass them in as values.
+9. **Keep configuration a value** (§3.4).
+10. **Don't shadow Lean's names** (`MonadLog`, `MonadEnv`, `MonadOptions`, …).
+
+## 9. What stays in `IO` on purpose
+
+- **Entry points**: `Main.lean`, `Orchestrad.lean`, `MigrateSqlite.lean`, `TestDriver.lean`. These
+  choose `m := IO`.
+- **FFI**: `Utils/UnixSocket`, `Utils/Signals`.
+- **The sandbox and process layer**: `Exec/{Local,Landrun,Kubernetes,Backend,Spec}`, `Sandbox`,
+  the `curl`/`gh`/`git` process helpers. Their job is to be the real world, and a fake of
+  `kubectl` would test the fake. The decisions *around* them (which backend, which node, what to
+  do with an exit code) move out as pure functions or generic code. The spawning itself does not.
+- **Socket and event loops**: `Server`'s accept loop, `Dashboard`'s HTTP server, the daemon's
+  worker pool and signal handling. Their **handlers** become generic.
+- **The transport helpers** that implement the `IO` instances: `Store.Connection`,
+  `Utils.Http`, the `GitHub` curl wrappers.
+- **One-off migrations**: `Store.Import`, `Migrate`, `MigrateSqlite`.
+
+## 10. Later: `Lawful` classes
+
+Out of scope for #88, but the design leaves room for them. Each store class has obvious laws, for
+example:
+
+```lean
+saveUsageSourceRow r *> usageSourceRow r.backend r.label = saveUsageSourceRow r *> pure (some r)
+```
+
+A `LawfulMonadUsageStore` would state them. `Fake.M`'s instance should satisfy them by
+construction, and proving that would be a useful first exercise. Properties of `Usage`, such as
+"`markOk` never removes a block that does not apply to the model", can then be proved against any
+lawful instance. That is why row-level operations (§3.2) are preferable: the laws stay small.

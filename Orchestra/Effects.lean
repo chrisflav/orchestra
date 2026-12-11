@@ -1,0 +1,13 @@
+import Orchestra.Effects.Clock
+import Orchestra.Effects.Logger
+import Orchestra.Effects.UsageProbe
+import Orchestra.Effects.UsageStore
+
+/-!
+# Capability classes
+
+The effects orchestra's functions need, each as a small typeclass with an `IO` instance that
+behaves exactly as the code it was extracted from. Code written against these runs in `IO` in
+production and in a fake world in the tests. The design, the families still to come and the
+migration plan are in `docs/effects.md`.
+-/
