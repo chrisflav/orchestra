@@ -1485,6 +1485,7 @@ handed to the next daemon"
         (interactiveAgent := interactiveAgent) (goal := ioTask.goal) (session := session)
         (mcpToken := mcpToken) (kleis := kleisLaunch)
         (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
+        (attribution := appConfig.attribution.render backendName ioTask.model taskId)
         (runId := some (stepRunId "agent" (some attempt)))
         -- Written while the run is still `running`, as soon as the agent names its conversation.
         -- The save after the loop is the one that normally lands it, but a task whose daemon is

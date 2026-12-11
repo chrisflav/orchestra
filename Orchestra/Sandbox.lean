@@ -237,6 +237,37 @@ def thinkingArgsFor (agentDef : AgentDef) (display : Option String) : IO (Array 
 thinking display; running with its default."
     return #[]
 
+/-- Fold every `--settings <json object>` pair in `args` into one, at the place of the first.
+
+    The goal (`AgentDef.goalArgs`) and the attribution (`AgentDef.attributionArgs`) are both
+    Claude Code settings, and each arrives as its own `--settings`. The CLI keeps only one of
+    them, so passed as they are the attribution would quietly cost the run its goal. The merge is
+    shallow — the two never set the same key, and if they did the later one wins. A value that is
+    not a JSON object is left where it is, untouched. -/
+def mergeSettingsArgs (args : Array String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut fields : Array (String × Lean.Json) := #[]
+  let mut firstAt : Option Nat := none
+  let mut skip := false
+  for i in [:args.size] do
+    if skip then
+      skip := false
+      continue
+    let a := args[i]!
+    if a == "--settings" then
+      if let some v := args[i+1]? then
+        if let .ok (.obj kvs) := Lean.Json.parse v then
+          if firstAt.isNone then firstAt := some out.size
+          fields := fields ++ kvs.toList.toArray
+          skip := true
+          continue
+    out := out.push a
+  match firstAt with
+  | none => return out
+  | some n =>
+    let merged := (Lean.Json.mkObj fields.toList).compress
+    return (out.extract 0 n).push "--settings" |>.push merged |>.append (out.extract n out.size)
+
 /--
 Launch the coding agent in `session` — the environment the configured execution backend opened for
 this task — and supervise the run.
@@ -275,6 +306,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     -- How the model's thinking is shown in the trace, from the backend's config — see
     -- `AgentDef.thinkingDisplayArgs`. `none` leaves it to the CLI's default.
     (thinkingDisplay : Option String := none)
+    -- The banner the agent puts on the pull requests and commits it writes, already templated
+    -- for this run — see `AgentDef.attributionArgs`. `none` leaves the backend's own.
+    (attribution : Option Attribution := none)
     -- The environment the agent runs in, opened for the whole task by whichever execution backend
     -- is configured. Defaults to this machine under landrun, which is what a caller that has not
     -- read `execution.backend` from the config should get.
@@ -337,6 +371,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     -- Ahead of the built args for the same reason as the goal. Not for an interactive session,
     -- which is a person at the TUI with their own settings for it.
     let thinkingArgs ← if interactiveAgent then pure #[] else thinkingArgsFor agentDef thinkingDisplay
+    -- Ahead of the built args too. A backend with no attribution setting runs without a banner;
+    -- that is said in the README rather than on every run, since nothing about the run is wrong.
+    let attributionArgs := (attribution.bind agentDef.attributionArgs).getD #[]
     let agentArgs :=
       if interactiveAgent then
         agentDef.buildInteractiveArgs mcpContext allPluginDirs subAgent model systemPrompt resume budget
@@ -345,7 +382,7 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     let spec : RunSpec :=
       { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
           extraPorts additionalPaths kleis tmpDir with
-        args  := goalArgs ++ thinkingArgs ++ agentArgs
+        args  := mergeSettingsArgs (goalArgs ++ thinkingArgs ++ attributionArgs) ++ agentArgs
         stdio := if interactiveAgent then .inherit else .piped
         runId }
     if debug then
