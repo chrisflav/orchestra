@@ -182,6 +182,37 @@ def parseUpdateIssueTreatsNullAsAbsent : Test := do
   | other => TestM.fail s!"unexpected parse: {repr other}"
 
 @[test]
+def parseProposeComplete : Test := do
+  let args := Json.mkObj [("issue_id", Json.num 57), ("justification", "landed with #12")]
+  match tryParseToolCall "propose_complete" args with
+  | some (.ok (.proposeComplete iid j)) =>
+    TestM.assertEqual iid.val (57 : Int64) (msg := "issue id")
+    TestM.assertEqual j "landed with #12" (msg := "justification")
+  | other => TestM.fail s!"unexpected parse: {repr other}"
+  match tryParseToolCall "propose_complete" (Json.mkObj [("issue_id", Json.num 57)]) with
+  | some (.error _) => pure ()
+  | other => TestM.fail s!"a proposal without a justification must not parse: {repr other}"
+
+@[test]
+def parseCompleteProject : Test := do
+  let args := Json.mkObj [("project_id", Json.num 42), ("summary", "all shipped")]
+  match tryParseToolCall "complete_project" args with
+  | some (.ok (.completeProject pid summary)) =>
+    TestM.assertEqual pid.val (42 : Int64) (msg := "project id")
+    TestM.assertEqual summary "all shipped" (msg := "summary")
+  | other => TestM.fail s!"unexpected parse: {repr other}"
+
+/-- Each new tool is offered to the group whose agents need it, and only to that one. -/
+@[test]
+def completionToolsBelongToTheirGroups : Test := do
+  let names (perm : String) : List String :=
+    toolDefs.filterMap fun (p, name, _) => if p == perm then some name else none
+  TestM.assert ((names workIssuesPerm).contains "propose_complete") "workers may propose"
+  TestM.assert (!(names reviewIssuesPerm).contains "propose_complete") "reviewers decide instead"
+  TestM.assert ((names manageIssuesPerm).contains "complete_project") "planners complete projects"
+  TestM.assert (!(names workIssuesPerm).contains "complete_project") "workers do not"
+
+@[test]
 def parseUnknownToolReturnsNone : Test := do
   match tryParseToolCall "totally_made_up" (Json.mkObj []) with
   | none => TestM.assert true "unknown tool falls through"
@@ -287,6 +318,68 @@ def decideRejectClearsClaim : Test := do
   cleanup project #[issue]
   TestM.assert (jsonContains r "rejected") "decide_issue reject should report rejection"
   TestM.assertEqual (updated.map (·.status)) (some .open) (msg := "rejected issue returns to open")
+
+/-- The worker's side and the reviewer's side of a proposal, end to end: proposing releases the
+    claim and puts the issue in review, and a rejection withdraws the proposal. -/
+@[test]
+def proposeCompleteThenReject : Test := do
+  unless ← ensureTestTaxisConfigured do
+    TestM.skip "ORCHESTRA_TEST_TAXIS_URL/TOKEN not set"; return
+  let project ← setupProject
+  let issue ← addOpenIssue project.id
+  let mgr ← ClaimManager.new
+  let env := baseEnv [workIssuesPerm, reviewIssuesPerm] (mgr := some mgr) (taskId := "T1")
+  let _ ← evalProjectTool env (.claimIssue issue.id)
+  let r ← evalProjectTool env (.proposeComplete issue.id "landed with #12")
+  let proposed ← loadIssue project.id issue.id
+  let inReview ← evalProjectTool env (.listIssuesInReview project.id)
+  let approve ← evalProjectTool env (.decideIssue issue.id .approve "lgtm")
+  let _ ← evalProjectTool env (.decideIssue issue.id .reject "not yet: the docs are missing")
+  let rejected ← loadIssue project.id issue.id
+  cleanup project #[issue]
+  TestM.assert (jsonContains r "awaiting review") "propose_complete should say it awaits review"
+  TestM.assertEqual (proposed.map (·.status)) (some .open) (msg := "the claim is released")
+  TestM.assertEqual (proposed.map (·.proposedComplete)) (some true) (msg := "and it is proposed")
+  TestM.assert (jsonContains inReview "[proposed complete]") "a reviewer is shown the proposal"
+  TestM.assert (jsonContains approve "proposed complete") "approve explains there is nothing to merge"
+  TestM.assertEqual (rejected.map (·.proposedComplete)) (some false)
+    (msg := "a rejection withdraws the proposal")
+
+@[test]
+def proposeCompleteRequiresOwnership : Test := do
+  unless ← ensureTestTaxisConfigured do
+    TestM.skip "ORCHESTRA_TEST_TAXIS_URL/TOKEN not set"; return
+  let project ← setupProject
+  let issue ← addOpenIssue project.id
+  let mgr ← ClaimManager.new
+  let _ ← evalProjectTool (baseEnv [workIssuesPerm] (mgr := some mgr) (taskId := "T1"))
+            (.claimIssue issue.id)
+  let r ← evalProjectTool (baseEnv [workIssuesPerm] (mgr := some mgr) (taskId := "T2"))
+            (.proposeComplete issue.id "done elsewhere")
+  let after ← loadIssue project.id issue.id
+  cleanup project #[issue]
+  TestM.assert (jsonContains r "held by task T1") "a non-holder must not propose"
+  TestM.assertEqual (after.map (·.proposedComplete)) (some false) (msg := "and nothing is marked")
+
+/-- `complete_project` is refused while work is open, and once the work is done it finishes the
+    project — which is what the dispatcher reads. -/
+@[test]
+def completeProjectOnlyOnceNothingIsOpen : Test := do
+  unless ← ensureTestTaxisConfigured do
+    TestM.skip "ORCHESTRA_TEST_TAXIS_URL/TOKEN not set"; return
+  let project ← setupProject
+  let issue ← addOpenIssue project.id
+  let env := { baseEnv [manageIssuesPerm] with projectId := some project.id }
+  let early ← evalProjectTool env (.completeProject project.id "done")
+  let stillOpen ← loadProject project.id
+  saveIssue { issue with status := .completed }
+  let r ← evalProjectTool env (.completeProject project.id "done")
+  let finished ← loadProject project.id
+  cleanup project #[issue]
+  TestM.assert (jsonContains early "still open or claimed") "refused while an issue is open"
+  TestM.assertEqual (stillOpen.map (·.isFinished)) (some false) (msg := "and nothing changed")
+  TestM.assert (jsonContains r "completed") "completed once the work is done"
+  TestM.assertEqual (finished.map (·.isFinished)) (some true) (msg := "the project reads finished")
 
 @[test]
 def decideApproveCallsHook : Test := do
