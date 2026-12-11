@@ -187,7 +187,7 @@ private def parseTaskSpec (node : Node) : Except String TaskSpec := do
   let fork          := (← optStr pairs "fork").bind (Repository.parse · |>.toOption)
   let systemPrompt  ← optStr pairs "system-prompt"
   let prependPrompt ← optStr pairs "prepend-prompt"
-  let backend       ← optStr pairs "backend"
+  let backend       ← checkBackend? (← optStr pairs "backend")
   let identity      ← optStr pairs "identity"
   -- Strict, unlike the fields above: each decides what the step's kleis token reaches, and a
   -- dropped one would run the step under whatever the next level names.

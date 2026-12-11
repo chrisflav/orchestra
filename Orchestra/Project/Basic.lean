@@ -114,7 +114,7 @@ instance : ToJson ReviewerTemplate where
 instance : FromJson ReviewerTemplate where
   fromJson? j := do
     let promptTemplate ← j.getObjValAs? String "prompt_template"
-    let backend := j.getObjValAs? String "backend" |>.toOption
+    let backend ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     return { backend, promptTemplate }
 
 structure Project where

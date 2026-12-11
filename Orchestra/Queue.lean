@@ -1887,6 +1887,20 @@ def cancelStaleConcertEntries : IO Unit := do
       saveEntry { entry with status := .cancelled }
         { actor := "daemon", reason := some "its concert run did not survive a daemon restart" }
 
+/-- On daemon startup, fail every entry still waiting to run on a backend orchestra no longer has
+    (`removedBackendError?`), with the reason on its history. Such an entry was queued before the
+    backend was removed; nothing can queue one now, since every reader of a backend name refuses
+    it. Left alone it would run on claude, where an unknown backend name falls. Returns each
+    entry failed, with why. -/
+def failRemovedBackendEntries : IO (Array (String × String)) := do
+  let mut failed := #[]
+  for entry in ← loadAllEntries do
+    if entry.status == .pending || entry.status == .unfinished then
+      if let some e := entry.backend.bind removedBackendError? then
+        saveEntry { entry with status := .failed } { actor := "daemon", reason := some e }
+        failed := failed.push (entry.id, e)
+  return failed
+
 -- Concert run persistence
 
 open Db.Query.DSL in

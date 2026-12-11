@@ -395,7 +395,7 @@ instance : FromJson ActionConfig where
     let mode           ← parseTaskMode? j
     let promptTemplate ← j.getObjValAs? String "prompt_template"
     let series       := j.getObjValAs? String "series"        |>.toOption
-    let backend      := j.getObjValAs? String "backend"       |>.toOption
+    let backend      ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     let model        := j.getObjValAs? String "model"         |>.toOption
     let agent        := j.getObjValAs? String "agent"         |>.toOption
     let systemPrompt := j.getObjValAs? String "system_prompt" |>.toOption

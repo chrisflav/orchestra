@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Orchestra.Backend
 import Orchestra.Dirs
 import Orchestra.Exec.Spec
 import Orchestra.Taxis
@@ -483,7 +484,7 @@ instance : FromJson SpawnPolicy where
       match j.getObjVal? key with
       | .error _ => .ok []
       | .ok v    => FromJson.fromJson? v
-    let backends ← listOr "backends"
+    let backends ← (← listOr "backends").mapM checkBackend
     let models   ← listOr "models"
     let tools    ← listOr "tools"
     let images   ← listOr "images"
@@ -1132,13 +1133,6 @@ structure Task where
   ioTask : IOTask i o
 deriving Repr, Inhabited
 
-/-- The error for a backend orchestra used to have and no longer does, or `none` for any other
-    name. A config naming one is refused at load with this message, rather than run on claude,
-    which is where an unknown name otherwise falls (`TaskRunner.agentDefOfBackend`). -/
-def removedBackendError? : String → Option String
-  | "opencode" => some "the opencode backend was removed; use claude, vibe, pi or agy"
-  | _          => none
-
 instance : FromJson Task where
   fromJson? j := do
     let i          := j.getObjValAs? ResultType "input_type"  |>.toOption |>.getD .unit
@@ -1150,8 +1144,7 @@ instance : FromJson Task where
     let agent      := j.getObjValAs? String "agent"          |>.toOption
     let systemPrompt := j.getObjValAs? String "system_prompt" |>.toOption
     let prependPrompt := j.getObjValAs? String "prepend_prompt" |>.toOption
-    let backend    := j.getObjValAs? String "backend"        |>.toOption
-    if let some e := backend.bind removedBackendError? then throw e
+    let backend    ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     let model      := j.getObjValAs? String "model"          |>.toOption
     let budget     := j.getObjValAs? Float "budget"          |>.toOption
     let memory     := j.getObjValAs? MemoryMode "memory"     |>.toOption |>.getD .both

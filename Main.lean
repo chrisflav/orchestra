@@ -2235,7 +2235,7 @@ private def interactiveHandler (p : Parsed) : IO UInt32 := do
   let forkStr     := p.flag? "fork"     |>.map (·.as! String)
   let toolsStr    := p.flag? "tools"    |>.map (·.as! String)
   let backend     := p.flag? "backend"  |>.map (·.as! String)
-  if let some e := backend.bind removedBackendError? then
+  if let .error e := checkBackend? backend then
     IO.eprintln s!"--backend: {e}"
     return 1
   let model       := p.flag? "model"    |>.map (·.as! String)
