@@ -1033,9 +1033,8 @@ its workspace; it will start from a clean checkout."
         (preresolvedAuth := authSource)
         (onStart := announce) (reattach := reattach)
         (handOverable := Queue.handOverable entry (sameExecutionAs entryCfg appConfig))
-      -- The sandbox always cancels taskToken with `.custom "done"` on normal exit, so
-      -- `isCancelled` is true for both normal completion and watcher-triggered cancellation.
-      -- Check the reason to distinguish the two cases.
+      -- Only a cancel request signals taskToken (never a run that ended, #68); the reason is
+      -- checked all the same, so that nothing else signalling it could read as a cancel.
       let explicitlyCancelled := (← taskToken.getCancellationReason) == some .cancel
       if explicitlyCancelled then
         finish .cancelled (some taskId) none (some "cancelled")

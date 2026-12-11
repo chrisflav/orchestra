@@ -148,13 +148,14 @@ Returns `(false, output)` if the script exits non-zero, where `output` is the
 combined stdout and stderr of the script. Does not throw.
 -/
 def runValidation (session : Exec.Session) (repoPath : System.FilePath)
-    (configRoot : Option System.FilePath) (runId : Option String := none) :
+    (configRoot : Option System.FilePath) (runId : Option String := none)
+    (cancel : Option Std.CancellationToken := none) :
     IO (Bool × String) := do
   let some dir ← orchestraDir configRoot | return (true, "")
   let hookPath := dir / "validation.sh"
   if !(← hookPath.pathExists) then return (true, "")
   let result ← session.runScript {
-    path := hookPath.toString, workdir := repoPath, stdio := .piped, runId }
+    path := hookPath.toString, workdir := repoPath, stdio := .piped, runId, cancel }
   return (result.exitCode == 0, result.output)
 
 end Orchestra.RepoConfig

@@ -1440,17 +1440,27 @@ handed to the next daemon"
     let mut wasCancelled := false
     let mut lastValidationOutput : String := ""
     let mut lastResultSubtype : Option StreamFormat.ResultSubtype := none
+    -- Asked between the steps of the loop below, as well as by the runs themselves: a cancel that
+    -- lands while nothing is running — between validation and the next attempt — has nothing to
+    -- kill, and must still keep the next attempt from starting.
+    let cancelRequested : IO Bool := match cancelToken with
+      | some t => return (← t.getCancellationReason) == some .cancel
+      | none   => pure false
     -- A task picked up at a retry needs the validation output that retry's prompt quotes. It is in
     -- the pod, in the run of the attempt before (`validate-<k>`), which this replays.
     if firstAttempt > 0 && (← RepoConfig.hasValidationScript configRoot) then
       let (_, out) ← RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some (firstAttempt - 1))))
+        (runId := some (stepRunId "validate" (some (firstAttempt - 1)))) (cancel := cancelToken)
       lastValidationOutput := out
     let mut lastAttempt := firstAttempt
     for attempt in List.range maxAttempts do
       -- Attempts a picked-up task had already finished are not replayed: what they decided is
       -- that there was a next attempt, and the output that one needs is read above.
       if attempt < firstAttempt then continue
+      if ← cancelRequested then
+        IO.println "  Task was cancelled; not starting another attempt."
+        wasCancelled := true
+        break
       lastAttempt := attempt
       recordStep .attempt attempt
       RepoConfig.runHook session repoPath configRoot "before.sh"
@@ -1519,7 +1529,12 @@ handed to the next daemon"
       IO.println "  Running validation script..."
       let (valid, validationOutput) ←
         RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some attempt)))
+        (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+      -- Cancelled while it ran, the script was killed, and what it said is no verdict.
+      if ← cancelRequested then
+        IO.println "  Task was cancelled during validation."
+        wasCancelled := true
+        break
       lastValidationOutput := validationOutput
       if !validationOutput.isEmpty then
         IO.println s!"  Validation output:\n{validationOutput}"
