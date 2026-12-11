@@ -7,7 +7,7 @@ import Orchestra.Effects
 `Orchestra.Effects`. A function generic in its monad runs here exactly as it runs in `IO`, except
 that the clock is a field, the store is two arrays, the probe answers from a script and records
 what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
-for instead of making them, and a logged line is kept rather than printed. Nothing here touches the
+for instead of making them, the queue is three arrays and a list, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -131,6 +131,16 @@ structure World where
   tokensMinted : Array Nat := #[]
   /-- Every repository created, oldest first. -/
   reposCreated : Array CreatedRepo := #[]
+  /-- The `queue_entry` table, in insertion order. -/
+  queueEntries : Array Store.QueueEntryRow := #[]
+  /-- The `queue_entry_event` table, in id order. -/
+  queueEvents : Array Store.QueueEntryEventRow := #[]
+  /-- The `concert_run` table, in insertion order. -/
+  concertRuns : Array Store.ConcertRunRow := #[]
+  /-- The list of interrupted entries; `none` when there is no list. -/
+  interrupted : Option (Array String) := none
+  /-- When set, every write of the interrupted list fails with this message and changes nothing. -/
+  failInterruptedWrites : Option String := none
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -278,5 +288,78 @@ instance : MonadUsageStore M where
     failIfAsked
     modify fun w => { w with usageWindows := w.usageWindows.filter (!ofSource backend label ·) }
     insertWindows rows
+
+/-! ### The queue store -/
+
+/-- Whether `q` selects `r`, as its statement's `WHERE` clause does. -/
+def _root_.Orchestra.QueueEntryQuery.selects : QueueEntryQuery → Store.QueueEntryRow → Bool
+  | .all, _ => true
+  | .byId i, r => r.id == i
+  | .status s _, r => r.status == s
+  | .statusEither a b, r => r.status == a || r.status == b
+  | .task t, r => r.task_id == some t
+  | .idOrTask i, r => r.id == i || r.task_id == some i
+  | .spawnedBy t, r => r.spawned_by == some t
+  | .external c x, r => r.api_client == some c && r.external_id == some x
+  | .continuing t, r => r.continues_from == some t
+  | .clientStatusEither c a b, r => r.api_client == some c && (r.status == a || r.status == b)
+  | .concert c, r => r.concert_id == some c
+  | .since bound s?, r => decide (bound ≤ r.created_at) && s?.all (r.status == ·)
+
+/-- Newest first: `created_at`, then `id`, descending. Every query answers in this order, which
+    is also one of the orders a query "in no particular order" may answer in. -/
+private def newestFirst (key : ρ → String × String) (rows : Array ρ) : Array ρ :=
+  rows.qsort fun a b =>
+    let (ca, ia) := key a
+    let (cb, ib) := key b
+    cb < ca || (ca == cb && ib < ia)
+
+private def entriesSelected (q : QueueEntryQuery) (w : World) : Array Store.QueueEntryRow :=
+  newestFirst (fun r => (r.created_at, r.id)) (w.queueEntries.filter q.selects)
+
+private def runsNewestFirst (rows : Array Store.ConcertRunRow) : Array Store.ConcertRunRow :=
+  newestFirst (fun r => (r.started_at, r.id)) rows
+
+private def failInterruptedIfAsked : M Unit := do
+  if let some msg := (← get).failInterruptedWrites then throw (IO.userError msg)
+
+instance : MonadQueueStore M where
+  queueEntryRows q := return entriesSelected q (← get)
+  countQueueEntries qs := do
+    let w ← get
+    return qs.map fun q => (entriesSelected q w).size
+  queueEntryPage q skip take := do
+    let all := entriesSelected q (← get)
+    return (all.extract skip (skip + take), all.size)
+  queueEntryEventRows entryId := return (← get).queueEvents.filter (·.entry_id == entryId)
+  concertRunRowsWithId id := return (← get).concertRuns.filter (·.id == id)
+  concertRunRows := return runsNewestFirst (← get).concertRuns
+  concertRunPage bound skip take := do
+    let all := runsNewestFirst ((← get).concertRuns.filter fun r => decide (bound ≤ r.started_at))
+    return (all.extract skip (skip + take), all.size)
+  interruptedEntryIds := return (← get).interrupted.getD #[]
+  saveQueueEntryRow row change := modify fun w =>
+    let prev := w.queueEntries.find? (·.id == row.id)
+    let entries := match w.queueEntries.findIdx? (·.id == row.id) with
+      | some i => w.queueEntries.set! i row
+      | none   => w.queueEntries.push row
+    let events := match change (prev.map (·.status)) with
+      | none => w.queueEvents
+      | some t => w.queueEvents.push
+          { id := (w.queueEvents.size + 1 : Int), entry_id := row.id
+            changed_at := Time.secsToIso8601 w.epoch, status := row.status
+            actor := t.actor, reason := t.reason }
+    { w with queueEntries := entries, queueEvents := events }
+  saveConcertRunRow row := modify fun w =>
+    match w.concertRuns.findIdx? (·.id == row.id) with
+    | some i => { w with concertRuns := w.concertRuns.set! i row }
+    | none   => { w with concertRuns := w.concertRuns.push row }
+  appendInterruptedEntryIds ids := do
+    failInterruptedIfAsked
+    modify fun w => { w with interrupted := some (w.interrupted.getD #[] ++ ids) }
+  writeInterruptedEntryIds ids := do
+    failInterruptedIfAsked
+    modify fun w => { w with interrupted := some ids }
+  clearInterruptedEntryIds := modify fun w => { w with interrupted := none }
 
 end Orchestra.Fake

@@ -4,6 +4,8 @@ import Orchestra.Store
 import Orchestra.TaskStore
 import Orchestra.RunState
 import Orchestra.Utils.Time
+import Orchestra.Effects.Logger
+import Orchestra.Effects.QueueStore
 
 /-!
 # The queue
@@ -25,6 +27,8 @@ as such.
 open Lean (Json FromJson ToJson)
 
 namespace Orchestra.Queue
+
+variable {m : Type → Type}
 
 -- Types
 
@@ -422,11 +426,8 @@ instance : FromJson QueueEntry where
 
 -- Directories and paths
 
-/-- `<data>/queue`, which no longer holds the entries — those are rows in the `queue_entry`
-    table. What is still here is the daemon's own furniture: its pid file, its socket and its
-    log, none of which is a record. -/
-def queueDir : IO System.FilePath :=
-  return (← Dirs.dataBase) / "queue"
+-- `queueDir` and `interruptedFile` are in `Orchestra.Effects.QueueStore`, whose `IO` instance
+-- reads and writes the latter.
 
 def pidFile : IO System.FilePath :=
   return (← queueDir) / "daemon.pid"
@@ -699,7 +700,6 @@ def noteCancel (id : String) (t : Transition) : IO Unit :=
 def takeCancelNote (id : String) : IO (Option Transition) :=
   cancelNotes.modifyGet fun m => (m.get? id, m.erase id)
 
-open Db.Query.DSL in
 /-- Write the entry, replacing whatever is under its id, and record a status change when there is
     one: the entry's first write (as `who`, or as its `submitter`), or a status other than the one
     on record (as `who`; with no actor when the writer named none — `who`'s empty default).
@@ -709,54 +709,34 @@ open Db.Query.DSL in
     record and the write are not one transaction: two writers racing to the same new status may
     both record it, which a history can live with, and a transaction would make every other
     writer wait on both. -/
-def saveEntry (entry : QueueEntry) (who : Transition := { actor := "" }) : IO Unit := do
-  let now ← TaskStore.currentIso8601
-  Store.run do
-    let prev ← HasModel.fetch <| query% do
-      let e ← from Store.QueueEntryRow
-      guard e.id = entry.id
-      select e
-    HasModel.save entry.toRow
+def saveEntry [MonadQueueStore m] (entry : QueueEntry) (who : Transition := { actor := "" }) :
+    m Unit :=
+  saveQueueEntryRow entry.toRow fun prev =>
     let status := Store.enumColumn entry.status
-    let event? : Option Transition := match prev[0]? with
+    let event? : Option Transition := match prev with
       | none =>
         some (if who.actor.isEmpty then { actor := entry.submitter, reason := some "queued" } else who)
-      | some row => if row.status == status then none else some who
-    if let some t := event? then
-      HasModel.insert ({ id := 0, entry_id := entry.id, changed_at := now, status
-                         actor := if t.actor.isEmpty then none else some t.actor
-                         reason := t.reason } : Store.QueueEntryEventRow)
+      | some prevStatus => if prevStatus == status then none else some who
+    event?.map fun t =>
+      { actor := if t.actor.isEmpty then none else some t.actor, reason := t.reason }
 
-open Db.Query.DSL in
 /-- The recorded status changes of entry `id`, oldest first. Empty for an entry written before
     they were recorded. -/
-def entryHistory (id : String) : IO (Array QueueEvent) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let ev ← from Store.QueueEntryEventRow
-    guard ev.entry_id = id
-    select ev
-    order_by ev.id
+def entryHistory [Monad m] [MonadQueueRead m] (id : String) : m (Array QueueEvent) := do
+  let rows ← queueEntryEventRows id
   return rows.map fun r =>
     { changedAt := r.changed_at, status := r.status, actor := r.actor, reason := r.reason }
 
-open Db.Query.DSL in
-def loadEntry (id : String) : IO (Option QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.id = id
-    select e
+def loadEntry [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
+    m (Option QueueEntry) := do
+  let rows ← queueEntryRows (.byId id)
   return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- Load all queue entries, newest first.
 
     By `created_at` rather than id, for the reason `TaskStore.loadAllTasks` gives. -/
-def loadAllEntries : IO (Array QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def loadAllEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array QueueEntry) := do
+  let rows ← queueEntryRows .all
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
 /-- Whether entry `e` is API client `client`'s: queued through it, or -- for a client that is a
@@ -776,8 +756,9 @@ def isClientEntry (client : String) (resident : Option String) (e : QueueEntry) 
 /-- A page of client `client`'s entries (`isClientEntry`), newest first, and how many there are.
     Filtered here rather than in the query because a resident's entries are matched by a prefix;
     a client's entries are few next to the whole queue. -/
-def clientEntriesPage (client : String) (resident : Option String) (skip take : Nat)
-    (status? : Option QueueStatus := none) : IO (Array QueueEntry × Nat) := do
+def clientEntriesPage [Monad m] [MonadLogger m] [MonadQueueRead m] (client : String)
+    (resident : Option String) (skip take : Nat) (status? : Option QueueStatus := none) :
+    m (Array QueueEntry × Nat) := do
   let mine := (← loadAllEntries).filter fun e =>
     isClientEntry client resident e && status?.all (e.status == ·)
   return ((mine.extract skip (skip + take)), mine.size)
@@ -871,45 +852,29 @@ inside one `Store.run`.
 They sit here rather than up with `saveEntry` because the first of them hands its rows back in
 `claimOrder`, the pure ordering just above. -/
 
-open Db.Query.DSL in
 /-- Every pending entry, in the order the daemon should try them.
 
     The order is `claimOrder`'s and is computed here rather than asked of the database: it turns
     on `Time.ageKey`, which decides what an unparseable timestamp is worth, and a record store
     that ordered one way in SQL and another way in memory would be two orders to keep in step.
     The query's business is the filter, which is what used to cost a pass over every entry. -/
-def pendingEntries : IO (Array QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.status = Store.enumColumn QueueStatus.pending
-    select e
+def pendingEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array QueueEntry) := do
+  let rows ← queueEntryRows (.status (Store.enumColumn QueueStatus.pending) (newestFirst := false))
   return claimOrder (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)
 
-open Db.Query.DSL in
 /-- Every entry that is pending or running, newest first.
 
     "Active" in the sense every caller of it means: work the daemon either holds or still owes.
     The listener caps, `orchestra status` and the project health check all count over exactly
     this set. -/
-def activeEntries : IO (Array QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.status = Store.enumColumn QueueStatus.pending
-       ∨ e.status = Store.enumColumn QueueStatus.running
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def activeEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array QueueEntry) := do
+  let rows ← queueEntryRows
+    (.statusEither (Store.enumColumn QueueStatus.pending) (Store.enumColumn QueueStatus.running))
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
-open Db.Query.DSL in
 /-- Every entry the queue calls `running`, newest first. What the task reaper sweeps. -/
-def runningEntries : IO (Array QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.status = Store.enumColumn QueueStatus.running
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def runningEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array QueueEntry) := do
+  let rows ← queueEntryRows (.status (Store.enumColumn QueueStatus.running) (newestFirst := true))
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
 /-- How many running entries each authentication source has, as a lookup.
@@ -918,14 +883,13 @@ def runningEntries : IO (Array QueueEntry) := do
     `running`, with the source it resolved, before it releases the claim mutex, so the next
     resolution under that mutex already counts it. Not keyed by backend, because labels are what
     a pool names and two backends sharing a label would be sharing an account. -/
-def runningPerAuthSource : IO (String → Nat) := do
+def runningPerAuthSource [Monad m] [MonadLogger m] [MonadQueueRead m] : m (String → Nat) := do
   let mut counts : Std.HashMap String Nat := {}
   for e in ← runningEntries do
     if let some l := e.resolvedAuthSource.orElse (fun _ => e.authSource) then
       counts := counts.insert l (counts.getD l 0 + 1)
   return fun l => counts.getD l 0
 
-open Db.Query.DSL in
 /-- The entry whose run became task `taskId`, if there is one.
 
     A task and the entry it came from are numbered separately, so this is how a continuation
@@ -934,13 +898,9 @@ open Db.Query.DSL in
 
     Ordered, like `findEntry`, so that the one it answers with is the newest of however many
     entries name that task rather than whichever the database happened to hand back first. -/
-def entryForTask (taskId : String) : IO (Option QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.task_id = some taskId
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def entryForTask [Monad m] [MonadLogger m] [MonadQueueRead m] (taskId : String) :
+    m (Option QueueEntry) := do
+  let rows ← queueEntryRows (.task taskId)
   return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
 
 /-- What a continuation built from a task record takes from the entry that ran the task, since the
@@ -980,152 +940,96 @@ def Carried.of (e : QueueEntry) : Carried :=
     them, not the one a run happened to land on (`resolvedAuthSource`). A continuation pinned to a
     node's owner's machine but run on the default account would spend somebody else's
     subscription on that owner's work. -/
-def carriedForContinuation (taskId : String) : IO Carried := do
+def carriedForContinuation [Monad m] [MonadLogger m] [MonadQueueRead m] (taskId : String) :
+    m Carried := do
   match ← entryForTask taskId with
   | some e => return Carried.of e
   | none =>
-    IO.eprintln s!"  note: no queue entry ran task {taskId}, so there is no execution_image, \
+    logLine s!"  note: no queue entry ran task {taskId}, so there is no execution_image, \
 checkout, resources, node_selector or auth sources to carry; the continuation runs in whatever \
 image its repository and the configuration choose, on the default branch, with the configured \
 resources, on whichever node the configuration allows, on the backend's default account"
     return {}
 
-open Db.Query.DSL in
 /-- The entry addressed by either of the two ids it answers to: its own, or the task its run
     became.
 
     The dashboard's task detail and its cancel button are both reached from a link that may carry
     either id, and neither knows which it has. One query over both columns rather than a load of
     the whole queue and a `find?` over it. -/
-def findEntry (id : String) : IO (Option QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.id = id ∨ e.task_id = some id
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def findEntry [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
+    m (Option QueueEntry) := do
+  let rows ← queueEntryRows (.idOrTask id)
   let entries ← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
   -- The entry's own id wins: an entry can carry a task id that is some *other* entry's id only
   -- by accident, and a caller that named an entry meant that entry.
   return entries.find? (·.id == id) |>.orElse fun _ => entries[0]?
 
-open Db.Query.DSL in
 /-- How many entries task `taskId` has put on the queue.
 
     Counted by the database. Terminal entries count too: the spawn policy's ceiling is on how
     much work a task may create, not on how much of it is still running. -/
-def countSpawnedBy (taskId : String) : IO Nat := do
-  let n ← Store.run <| HasModel.count <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.spawned_by = some taskId
-    select e
-  return n.toNat
+def countSpawnedBy [Monad m] [MonadQueueRead m] (taskId : String) : m Nat := do
+  return (← countQueueEntries #[.spawnedBy taskId])[0]?.getD 0
 
-open Db.Query.DSL in
 /-- The entry `client` queued under `externalId`, if it has queued one. At most one exists: the
     pair is unique (`idx_queue_entry_client_external_id`). -/
-def findByExternalId (client externalId : String) : IO (Option QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.api_client = some client
-    guard e.external_id = some externalId
-    select e
+def findByExternalId [Monad m] [MonadLogger m] [MonadQueueRead m] (client externalId : String) :
+    m (Option QueueEntry) := do
+  let rows ← queueEntryRows (.external client externalId)
   return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- The entry that continues the run `taskId`, if one has been queued: a restart resume, or a
     retry of an interrupted run. Newest first, since a run can be retried more than once. With
     `client`, only an entry that client queued: an operator's `--continues` of a client's run is
     not the client's, and would point it at an entry it cannot read. -/
-def continuationOf (taskId : String) (client : Option String := none) :
-    IO (Option QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.continues_from = some taskId
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def continuationOf [Monad m] [MonadLogger m] [MonadQueueRead m] (taskId : String)
+    (client : Option String := none) : m (Option QueueEntry) := do
+  let rows ← queueEntryRows (.continuing taskId)
   let entries ← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
   return match client with
     | some c => entries.find? (·.apiClient == some c)
     | none   => entries[0]?
 
-open Db.Query.DSL in
 /-- How many of `client`'s entries are pending or running: what `ApiClient.maxActive` bounds. -/
-def countActiveOfClient (client : String) : IO Nat := do
-  let n ← Store.run <| HasModel.count <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.api_client = some client
-    guard e.status = Store.enumColumn QueueStatus.pending
-       ∨ e.status = Store.enumColumn QueueStatus.running
-    select e
-  return n.toNat
+def countActiveOfClient [Monad m] [MonadQueueRead m] (client : String) : m Nat := do
+  let q := .clientStatusEither client (Store.enumColumn QueueStatus.pending)
+    (Store.enumColumn QueueStatus.running)
+  return (← countQueueEntries #[q])[0]?.getD 0
 
-open Db.Query.DSL in
 /-- The steps of one concert run, newest first. -/
-def entriesOfConcert (concertId : String) : IO (Array QueueEntry) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let e ← from Store.QueueEntryRow
-    guard e.concert_id = some concertId
-    select e
-    order_by_desc e.created_at
-    order_by_desc e.id
+def entriesOfConcert [Monad m] [MonadLogger m] [MonadQueueRead m] (concertId : String) :
+    m (Array QueueEntry) := do
+  let rows ← queueEntryRows (.concert concertId)
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
 /-- Every status the queue has, which is what `countByStatus` counts over. -/
 def allStatuses : List QueueStatus :=
   [.pending, .running, .done, .failed, .unfinished, .cancelled]
 
-open Db.Query.DSL in
 /-- How many entries are in each status.
 
     Six counts on one connection, which is what the overview needs and all it needs: it prints
     three of them and a total, and used to read every entry in the queue to get them. Returned as
     a function rather than a record so that a status added later is a case here and nowhere
     else. -/
-def countByStatus : IO (QueueStatus → Nat) := do
-  let counts ← Store.run do
-    let mut acc : Std.HashMap String Nat := {}
-    for status in allStatuses do
-      let name := Store.enumColumn status
-      let n ← HasModel.count <| query% do
-        let e ← from Store.QueueEntryRow
-        guard e.status = name
-        select e
-      acc := acc.insert name n.toNat
-    pure acc
+def countByStatus [Monad m] [MonadQueueRead m] : m (QueueStatus → Nat) := do
+  let names := allStatuses.toArray.map Store.enumColumn
+  let ns ← countQueueEntries (names.map (.status · (newestFirst := false)))
+  let counts : Std.HashMap String Nat := (names.zip ns).foldl (init := {}) fun acc (name, n) =>
+    acc.insert name n
   return fun status => counts.getD (Store.enumColumn status) 0
 
-open Db.Query.DSL in
 /-- One page of the queue, newest first, and how many entries the filter matched.
 
     `since?` is epoch seconds and keeps the entries created at or after it; `skip` and `take` are
     the window. The total is counted *before* the window, which is the arithmetic the dashboard's
     collection envelope reports and the only thing that makes an offset usable. -/
-def entriesPage (since? : Option Int) (skip take : Nat) (status? : Option QueueStatus := none) :
-    IO (Array QueueEntry × Nat) := do
+def entriesPage [Monad m] [MonadLogger m] [MonadQueueRead m] (since? : Option Int)
+    (skip take : Nat) (status? : Option QueueStatus := none) : m (Array QueueEntry × Nat) := do
   let bound := Store.sinceBound since?
-  let matching : QuerySet Store.QueueEntryRow := match status? with
-    | none => query% do
-      let e ← from Store.QueueEntryRow
-      guard e.created_at ≥ bound
-      select e
-      order_by_desc e.created_at
-      order_by_desc e.id
-    | some st =>
-      let name := Store.enumColumn st
-      query% do
-        let e ← from Store.QueueEntryRow
-        guard e.created_at ≥ bound
-        guard e.status = name
-        select e
-        order_by_desc e.created_at
-        order_by_desc e.id
-  let (rows, total) ← Store.run do
-    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-    let total ← HasModel.count matching
-    pure (rows, total)
-  return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows, total.toNat)
+  let (rows, total) ← queueEntryPage (.since bound (status?.map Store.enumColumn)) skip take
+  return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows, total)
 
 /-- Choose the per-repo clone slot a freshly claimed entry should run in.
 
@@ -1290,7 +1194,8 @@ def claimDecision (ctx : ClaimContext) (pending : Array QueueEntry)
   return none
 
 /-- Return true if any entry created by `name` is currently pending or running. -/
-def hasActiveEntryForListener (name : String) : IO Bool := do
+def hasActiveEntryForListener [Monad m] [MonadLogger m] [MonadQueueRead m] (name : String) :
+    m Bool := do
   return (← activeEntries).any (·.listenerName == some name)
 
 -- PID file management
@@ -1355,14 +1260,16 @@ def daemonRunning : IO Bool := do
     iterates over a snapshot from `pendingEntries`, and a worker can claim and start any entry in
     that snapshot while the loop is still running; writing the snapshot's version back would
     stamp `cancelled` onto an entry that is at that moment executing. -/
-def cancelIfStillPending (id : String) (who : Transition) : IO Bool := do
+def cancelIfStillPending [Monad m] [MonadLogger m] [MonadQueueStore m] (id : String)
+    (who : Transition) : m Bool := do
   let some cur ← loadEntry id | return false
   if cur.status != .pending then return false
   saveEntry { cur with status := .cancelled } who
   return true
 
 /-- Cancel all pending entries that have continuesFrom = taskId, then recurse. -/
-partial def cancelDependents (taskId : String) : IO Unit := do
+partial def cancelDependents [Monad m] [MonadLogger m] [MonadQueueStore m] (taskId : String) :
+    m Unit := do
   for entry in ← pendingEntries do
     if entry.continuesFrom == some taskId then
       let why := s!"the task it continues ({taskId}) did not finish, so there is nothing to continue"
@@ -1398,35 +1305,20 @@ def markTaskUnfinished (taskId : String) : IO Bool := do
 def shouldReap (liveEntryIds : Array String) (entry : QueueEntry) : Bool :=
   entry.status == .running && !liveEntryIds.contains entry.id
 
-/-- Where the ids of the entries a startup sweep interrupted are kept until the daemon has decided
-    whether to resume them (`resumeInterrupted`). One id per line.
-
-    A file beside the pid file rather than anything in the entry: an entry swept here and an entry
-    a usage limit or an exhausted budget left `unfinished` look exactly alike in the database —
-    both `unfinished`, both with a session id — and only the first may be resumed, since resuming
-    the second would spend the budget it ran out of again. Written before the entries are, so a
-    daemon that dies between the sweep and the resume still leaves the next one the list. -/
-def interruptedFile : IO System.FilePath :=
-  return (← queueDir) / "interrupted"
+-- The list of interrupted entries is `interruptedFile` (`Orchestra.Effects.QueueStore`).
 
 /-- The entry ids `markStaleRunningAsUnfinished` has recorded and nobody has dealt with yet. -/
-def loadInterrupted : IO (Array String) := do
-  let f ← interruptedFile
-  unless ← f.pathExists do return #[]
-  let lines := (← IO.FS.readFile f).splitOn "\n" |>.map (·.trimAscii.toString)
-  return (lines.filter (!·.isEmpty)).toArray
+def loadInterrupted [MonadQueueRead m] : m (Array String) :=
+  interruptedEntryIds
 
 /-- Forget the recorded ids, once every one of them has been decided. -/
-def clearInterrupted : IO Unit := do
-  try IO.FS.removeFile (← interruptedFile) catch _ => pure ()
+def clearInterrupted [MonadQueueStore m] : m Unit :=
+  clearInterruptedEntryIds
 
 /-- Add `ids` to `interruptedFile`, for `resumeInterrupted`. Throws when it cannot be written. -/
-def recordInterrupted (ids : Array String) : IO Unit := do
+def recordInterrupted [Monad m] [MonadQueueStore m] (ids : Array String) : m Unit := do
   if ids.isEmpty then return
-  IO.FS.createDirAll (← queueDir)
-  let h ← IO.FS.Handle.mk (← interruptedFile) .append
-  for id in ids do h.putStrLn id
-  h.flush
+  appendInterruptedEntryIds ids
 
 /-- On daemon startup, mark any entries stuck in 'running' state as unfinished, and answer them
     (as now written). These are left over from a previous daemon that was killed mid-task. Their
@@ -1435,14 +1327,15 @@ def recordInterrupted (ids : Array String) : IO Unit := do
 
     `keep` are the entries this daemon is picking up where the last one left them
     (`adoptionDecision`): still running, and not interrupted at all. -/
-def markStaleRunningAsUnfinished (keep : Array String := #[]) : IO (Array QueueEntry) := do
+def markStaleRunningAsUnfinished [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadQueueStore m] (keep : Array String := #[]) : m (Array QueueEntry) := do
   let stale := (← runningEntries).filter (!keep.contains ·.id)
   -- Never at the cost of the sweep or the start: a list that could not be written means these
   -- runs are not resumed automatically, which is what every daemon before this did anyway.
   unless stale.isEmpty do
     try recordInterrupted (stale.map (·.id))
-    catch e =>
-      IO.eprintln s!"Could not record the interrupted entries; they will not be resumed: {e}"
+    catch e : IO.Error =>
+      logLine s!"Could not record the interrupted entries; they will not be resumed: {e}"
   let mut swept := #[]
   for entry in stale do
     let e := { entry with status := .unfinished }
@@ -1853,7 +1746,7 @@ def resumeInterrupted (execution : ExecutionConfig) (now : Int)
       IO.eprintln s!"  Left unfinished, undecided: {String.intercalate ", " undecided.toList}"
   else if undecided.isEmpty then clearInterrupted
   else
-    try IO.FS.writeFile (← interruptedFile) (String.intercalate "\n" undecided.toList ++ "\n")
+    try writeInterruptedEntryIds undecided
     catch e => IO.eprintln s!"  Could not rewrite the list of interrupted entries: {e}"
   return queued
 
@@ -1880,7 +1773,7 @@ def reconcileStaleTaskRecords : IO Nat := do
 
 /-- On daemon startup, cancel any unfinished concert-linked entries.
     Their concert fibers died with the previous daemon and can never be resumed. -/
-def cancelStaleConcertEntries : IO Unit := do
+def cancelStaleConcertEntries [Monad m] [MonadLogger m] [MonadQueueStore m] : m Unit := do
   let all ← loadAllEntries
   for entry in all do
     if entry.status == .unfinished && entry.concertStepKey.isSome then
@@ -1889,52 +1782,32 @@ def cancelStaleConcertEntries : IO Unit := do
 
 -- Concert run persistence
 
-open Db.Query.DSL in
-def saveConcertRun (run : ConcertRun) : IO Unit :=
-  Store.run <| HasModel.save run.toRow
+def saveConcertRun [MonadQueueStore m] (run : ConcertRun) : m Unit :=
+  saveConcertRunRow run.toRow
 
-open Db.Query.DSL in
-def loadConcertRun (id : String) : IO (Option ConcertRun) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let c ← from Store.ConcertRunRow
-    guard c.id = id
-    select c
+def loadConcertRun [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
+    m (Option ConcertRun) := do
+  let rows ← concertRunRowsWithId id
   return (← Store.keepConvertible "concert run" (·.id) ConcertRun.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- Load all concert runs, newest first.
 
     By `started_at` rather than id, for the reason `TaskStore.loadAllTasks` gives. -/
-def loadAllConcertRuns : IO (Array ConcertRun) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let c ← from Store.ConcertRunRow
-    select c
-    order_by_desc c.started_at
-    order_by_desc c.id
+def loadAllConcertRuns [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array ConcertRun) := do
+  let rows ← concertRunRows
   Store.keepConvertible "concert run" (·.id) ConcertRun.ofRow? rows
 
-open Db.Query.DSL in
 /-- One page of the concert history, newest first, and how many runs the filter matched.
 
     As `entriesPage`, over `started_at` — which is the column a concert run is ordered by and the
     one the dashboard's `since` is meant to compare against. -/
-def concertRunsPage (since? : Option Int) (skip take : Nat) :
-    IO (Array ConcertRun × Nat) := do
-  let bound := Store.sinceBound since?
-  let matching : QuerySet Store.ConcertRunRow := query% do
-    let c ← from Store.ConcertRunRow
-    guard c.started_at ≥ bound
-    select c
-    order_by_desc c.started_at
-    order_by_desc c.id
-  let (rows, total) ← Store.run do
-    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-    let total ← HasModel.count matching
-    pure (rows, total)
-  return (← Store.keepConvertible "concert run" (·.id) ConcertRun.ofRow? rows, total.toNat)
+def concertRunsPage [Monad m] [MonadLogger m] [MonadQueueRead m] (since? : Option Int)
+    (skip take : Nat) : m (Array ConcertRun × Nat) := do
+  let (rows, total) ← concertRunPage (Store.sinceBound since?) skip take
+  return (← Store.keepConvertible "concert run" (·.id) ConcertRun.ofRow? rows, total)
 
 /-- On daemon startup, mark any running concert runs as cancelled (the fibers died). -/
-def cancelStaleRunningConcerts : IO Unit := do
+def cancelStaleRunningConcerts [Monad m] [MonadLogger m] [MonadQueueStore m] : m Unit := do
   let all ← loadAllConcertRuns
   for run in all do
     if run.status == .running then
