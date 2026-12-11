@@ -856,7 +856,7 @@ structure IOTask (i o : ResultType) where
   agent : Option String := none
   systemPrompt : Option String := none
   prependPrompt : Option String := none
-  /-- Agent backend to use: "claude" (default), "vibe", "opencode", "pi" or "agy". -/
+  /-- Agent backend to use: "claude" (default), "vibe", "pi" or "agy". -/
   backend : Option String := none
   /-- Model override passed to the agent (e.g. "sonnet", "devstral-small"). -/
   model : Option String := none
@@ -1132,6 +1132,13 @@ structure Task where
   ioTask : IOTask i o
 deriving Repr, Inhabited
 
+/-- The error for a backend orchestra used to have and no longer does, or `none` for any other
+    name. A config naming one is refused at load with this message, rather than run on claude,
+    which is where an unknown name otherwise falls (`TaskRunner.agentDefOfBackend`). -/
+def removedBackendError? : String → Option String
+  | "opencode" => some "the opencode backend was removed; use claude, vibe, pi or agy"
+  | _          => none
+
 instance : FromJson Task where
   fromJson? j := do
     let i          := j.getObjValAs? ResultType "input_type"  |>.toOption |>.getD .unit
@@ -1144,6 +1151,7 @@ instance : FromJson Task where
     let systemPrompt := j.getObjValAs? String "system_prompt" |>.toOption
     let prependPrompt := j.getObjValAs? String "prepend_prompt" |>.toOption
     let backend    := j.getObjValAs? String "backend"        |>.toOption
+    if let some e := backend.bind removedBackendError? then throw e
     let model      := j.getObjValAs? String "model"          |>.toOption
     let budget     := j.getObjValAs? Float "budget"          |>.toOption
     let memory     := j.getObjValAs? MemoryMode "memory"     |>.toOption |>.getD .both

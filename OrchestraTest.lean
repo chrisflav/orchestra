@@ -61,3 +61,4 @@ import OrchestraTest.ResidentFeedTest
 import OrchestraTest.ResidentTokenTest
 import OrchestraTest.ResidentReviewTest
 import OrchestraTest.ResidentScheduleTest
+import OrchestraTest.RemovedBackendTest

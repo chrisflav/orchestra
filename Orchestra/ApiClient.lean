@@ -137,6 +137,7 @@ carry {String.intercalate ", " knownKeys}"
     .error s!"{what}: the secret '{key}' is shorter than 32 characters; generate one with \
 `openssl rand -hex 32`"
   let backend ← optString j "backend" what
+  if let some e := backend.bind removedBackendError? then .error s!"{what}: {e}"
   let model   ← optString j "model" what
   let tools ← match j.getObjVal? "tools" with
     | .error _ | .ok .null => pure []

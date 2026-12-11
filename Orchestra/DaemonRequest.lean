@@ -103,9 +103,11 @@ instance : FromJson DaemonRequest where
         | .ok v => some <$> FromJson.fromJson? v
       let upstream ← repo "upstream"
       let fork     ← repo "fork"
+      let backend := specJson.getObjValAs? String "backend" |>.toOption
+      if let some e := backend.bind removedBackendError? then throw e
       return .interactiveStart {
         upstream, fork
-        backend      := specJson.getObjValAs? String "backend"       |>.toOption
+        backend
         model        := specJson.getObjValAs? String "model"         |>.toOption
         budget       := specJson.getObjValAs? Float  "budget"        |>.toOption
         tools        := (specJson.getObjValAs? (List String) "tools" |>.toOption)

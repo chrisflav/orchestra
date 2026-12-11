@@ -71,7 +71,7 @@ FROM debian:bookworm-slim AS runtime
 # build the Lean projects they are working on, so the toolchain has to be present at *runtime*,
 # not just at build time.
 # netcat-openbsd provides `nc`, which is the MCP transport, not a debugging convenience: every
-# agent backend points Claude/opencode/pi at the built-in MCP server with `nc 127.0.0.1 <port>`
+# agent backend points Claude/pi at the built-in MCP server with `nc 127.0.0.1 <port>`
 # (see each `setupMcp` in Orchestra/Agents/). Without it the agent reports the "agent" MCP server
 # as perpetually connecting and gets no orchestra tools at all.
 # zlib1g-dev, like build-essential above, is here for what agent *tasks* compile rather than for

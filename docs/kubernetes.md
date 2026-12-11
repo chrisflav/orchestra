@@ -80,7 +80,7 @@ if not, rather than dispatching into a cluster that will refuse it. The daemon i
 (`docker/Dockerfile`) carries one at `/usr/local/bin/kubectl`; what it needs from you is the
 credential, as a kubeconfig named by `KUBECONFIG`.
 
-**In the image:** the agent CLI (`claude`, `vibe`, `opencode`, `pi` or `agy`), `sh`, `bash` (the
+**In the image:** the agent CLI (`claude`, `vibe`, `pi` or `agy`), `sh`, `bash` (the
 repository's scripts are run with it, and the agent's MCP relay needs version 4.3 or later with `/dev/tcp`, which
 every distribution builds in), `tar`, `nc`, `git`, and `setsid`, `mkfifo`, `tail`, `head` and `wc` for the run
 helper (coreutils, util-linux and busybox all have them; without `setsid` a cancellation reaches the
@@ -166,7 +166,7 @@ the shared read-only cache below.
 JDK, no browser, no system libraries beyond the base. A repository that needs those names its own
 image, or has one pinned for it; see
 [what is installed, when repositories disagree](#what-is-installed-when-repositories-disagree).
-The other four agent CLIs (`vibe`, `opencode`, `pi`, `agy`) are not in it either — a deployment that runs
+The other three agent CLIs (`vibe`, `pi`, `agy`) are not in it either — a deployment that runs
 those builds its own, and `docker/agent.Dockerfile` is a reasonable thing to copy.
 
 To build it yourself — a private registry, a different CLI version, extra tooling:

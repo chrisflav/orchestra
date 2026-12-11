@@ -201,7 +201,7 @@ def seed(base: Path) -> None:
             "mode": "fork",
             "prompt": PROMPTS[(i + 3) % len(PROMPTS)],
             "status": status,
-            "backend": rng.choice(["claude", "claude", "vibe", "opencode"]),
+            "backend": rng.choice(["claude", "claude", "vibe", "pi"]),
             "model": rng.choice(["claude-opus-4-8", "claude-sonnet-5"]),
             "session_id": f"sess_{i:08x}",
             "budget": round(rng.uniform(1.0, 8.0), 2),
