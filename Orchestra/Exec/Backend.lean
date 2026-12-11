@@ -221,6 +221,10 @@ structure ScriptSpec where
       `after` — so that a daemon coming back to the task attaches to the script the last one
       started rather than running it twice. `none` picks a fresh one. -/
   runId : Option String := none
+  /-- The task's cancel token: the script is killed if the task is cancelled (`.cancel`) while it
+      runs, as the agent is (`killOnCancel`). `none` for a script that has to run to the end
+      whatever happens, which is what `after.sh` is. -/
+  cancel : Option Std.CancellationToken := none
 
 /-- What a script did. -/
 structure ScriptResult where
@@ -745,6 +749,24 @@ def killAll (g : ProcessGroups) : IO Unit := do
 
 end ProcessGroups
 
+/-- Run `kill` if and when `cancel` is cancelled for `.cancel`, until the action handed back is
+    called, which says the run is over.
+
+    The task's token is shared by every run the task makes — each agent attempt, each
+    `validation.sh` — so a run must never signal it to say it is done: a `CancellationToken` is
+    signalled once, and a token a finished run had used up could not be cancelled again for the
+    rest of the task (#68). Each run waits on a `done` token of its own instead, and its watcher
+    leaves when either fires. A token already cancelled when the run starts kills it at once. -/
+def killOnCancel (cancel : Option Std.CancellationToken) (kill : IO Unit) : IO (IO Unit) := do
+  let some ct := cancel | return pure ()
+  let done ← Std.CancellationToken.new
+  let cancelled ← ct.wait
+  let finished ← done.wait
+  let _ ← IO.asTask (prio := .dedicated) do
+    let _ ← IO.waitAny [cancelled, finished]
+    if (← ct.getCancellationReason) == some .cancel && !(← done.isCancelled) then kill
+  return done.cancel
+
 /-- The variables a repository script run on this machine keeps from the daemon's environment
     (`hostRunScript`): what a build needs to find its tools, its locale and the network. Nothing
     else — the daemon's environment can hold its GitHub token, the agents' tokens and its database
@@ -775,27 +797,37 @@ def hostScriptEnvArgs : IO (Array String) := do
     copy of the default branch's (`RepoConfig`), never the checkout's. -/
 def hostRunScript (spec : ScriptSpec) : IO ScriptResult := do
   let envArgs ← hostScriptEnvArgs
+  -- A script that can be cancelled gets a process group of its own, so that the build it started
+  -- goes with it and lets go of the pipes read below.
+  let setsid := spec.cancel.isSome
+  let watch (pid : UInt32) := killOnCancel spec.cancel do
+    Handle.killGroup pid
+    Handle.killPid pid
   match spec.stdio with
   | .inherit =>
     let child ← IO.Process.spawn {
       cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
-      stdout := .inherit, stderr := .inherit }
-    return { exitCode := ← child.wait }
+      stdout := .inherit, stderr := .inherit, setsid }
+    let retire ← watch child.pid
+    try return { exitCode := ← child.wait } finally retire
   -- `.stream` never reaches here — a repository's script is run, not conversed with — and is
   -- captured like any other output rather than being a case nobody can hit.
   | .piped | .stream =>
     let child ← IO.Process.spawn {
       cmd := "env", args := envArgs ++ #["bash", spec.path], cwd := spec.workdir
-      stdout := .piped, stderr := .piped }
-    -- Both pipes drained at once: a build writing more than a pipe buffer to stderr would
-    -- otherwise block there while stdout is read to the end, and never finish.
-    let stderrTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
-    let stdout ← child.stdout.readToEnd
-    let stderr ← match ← IO.wait stderrTask with
-      | .ok s => pure s
-      | .error e => throw e
-    let exitCode ← child.wait
-    return { exitCode, output := (stdout ++ stderr).trimAscii.toString }
+      stdout := .piped, stderr := .piped, setsid }
+    let retire ← watch child.pid
+    try
+      -- Both pipes drained at once: a build writing more than a pipe buffer to stderr would
+      -- otherwise block there while stdout is read to the end, and never finish.
+      let stderrTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
+      let stdout ← child.stdout.readToEnd
+      let stderr ← match ← IO.wait stderrTask with
+        | .ok s => pure s
+        | .error e => throw e
+      let exitCode ← child.wait
+      return { exitCode, output := (stdout ++ stderr).trimAscii.toString }
+    finally retire
 
 /-- How a backend is built from the `execution.options` object in `config.json`.
 

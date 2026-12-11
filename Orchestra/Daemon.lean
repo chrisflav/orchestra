@@ -466,6 +466,26 @@ checked; matching ignores case). A misspelt key pins nothing."
   catch e => IO.eprintln s!"Could not check execution.options.images against the configured \
 repositories: {e}"
 
+/-- What a queue entry records once its run has returned: the queue status and the reason, read
+    from the status `TaskRunner.runTask` returned and nothing else.
+
+    The queue entry records exactly what the task record says. These used to be computed
+    separately, and a run that exhausted its budget ended up `unfinished` in the task store and
+    `done` in the queue — so `queue retry`, which reads queue status, could never pick it up.
+
+    In particular a cancel is a cancel only if the run says so (`TaskRunner.attemptLoop`). The
+    task's cancel token stays live until the entry is released, through `after.sh`, the closing of
+    the environment and the writing of the record; a cancel that lands there finds the work done,
+    and reading the token here would file a completed task as `cancelled` — which `queue retry`
+    would run again. -/
+def entryOutcome : TaskStore.TaskStatus → Queue.QueueStatus × String
+  | .completed  => (.done, "the task completed")
+  | .unfinished => (.unfinished,
+      "the task stopped before it finished (a usage limit, its budget, or an interruption)")
+  | .failed     => (.failed, "the task failed")
+  | .cancelled  => (.cancelled, "cancelled")
+  | .running    => (.done, "the task ended")
+
 /-- Run the queue daemon in the foreground until it is asked to stop, and exit the process.
 
     Does not return: a graceful shutdown ends in `IO.Process.exit 0` once the last in-flight task
@@ -1033,31 +1053,12 @@ its workspace; it will start from a clean checkout."
         (preresolvedAuth := authSource)
         (onStart := announce) (reattach := reattach)
         (handOverable := Queue.handOverable entry (sameExecutionAs entryCfg appConfig))
-      -- The sandbox always cancels taskToken with `.custom "done"` on normal exit, so
-      -- `isCancelled` is true for both normal completion and watcher-triggered cancellation.
-      -- Check the reason to distinguish the two cases.
-      let explicitlyCancelled := (← taskToken.getCancellationReason) == some .cancel
-      if explicitlyCancelled then
-        finish .cancelled (some taskId) none (some "cancelled")
+      let (queueStatus, why) := entryOutcome taskStatus
+      if queueStatus == .cancelled then
+        finish .cancelled (some taskId) none (some why)
         IO.println s!"  Task cancelled."
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") outputJson
       else
-        -- The queue entry now records exactly what the task record says. These used to be
-        -- computed separately, and a run that exhausted its budget ended up `unfinished` in the
-        -- task store and `done` in the queue — so `queue retry`, which reads queue status, could
-        -- never pick it up.
-        let queueStatus : Queue.QueueStatus := match taskStatus with
-          | .completed  => .done
-          | .unfinished => .unfinished
-          | .failed     => .failed
-          | .cancelled  => .cancelled
-          | .running    => .done
-        let why := match taskStatus with
-          | .completed  => "the task completed"
-          | .unfinished => "the task stopped before it finished (a usage limit, its budget, or an interruption)"
-          | .failed     => "the task failed"
-          | .cancelled  => "the task was cancelled"
-          | .running    => "the task ended"
         finish queueStatus (some taskId) outputJson (some why)
         match taskStatus with
         | .unfinished =>
@@ -1073,6 +1074,8 @@ its workspace; it will start from a clean checkout."
           if let some key := entry.concertStepKey then
             ConcertManager.signal concertMgr key outputJson
     catch e =>
+      -- With no status to go by, the token is all there is: a run that threw after a cancel
+      -- was most likely brought down by it.
       let explicitlyCancelled := (← taskToken.getCancellationReason) == some .cancel
       -- A task picked up from the previous daemon that failed before it was a running task again
       -- (`TaskRunner.Reattach.started`): whatever the error, its agent may still be working in a

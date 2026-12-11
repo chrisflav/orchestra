@@ -701,6 +701,94 @@ checked out {how}, and runs with no GitHub token of its own" }
 def TaskGitHubAuth.serverPat (auth : TaskGitHubAuth) (configured : String) : String :=
   if auth.fallback.isSome then "" else configured
 
+/-- How a task's attempt loop ended (`attemptLoop`): all its verdict is made from. -/
+structure LoopOutcome where
+  /-- The agent's conversation, as the last attempt that named one left it. -/
+  sessionId         : Option String
+  /-- The last attempt that was started (or the one a picked-up task resumed at, if none was). -/
+  lastAttempt       : Nat
+  wasCancelled      : Bool := false
+  usageLimitHit     : Bool := false
+  lastResultSubtype : Option StreamFormat.ResultSubtype := none
+  deriving Repr
+
+/-- The status a task ends in, from how its loop ended.
+
+    A usage limit is checked before the result subtype, not after: the CLI reports the limit
+    *as* an error result, so consulting the subtype first would classify every limited run as
+    `failed` — permanently, when the truth is "unfinished, retry after the reset". -/
+def LoopOutcome.status (r : LoopOutcome) : TaskStore.TaskStatus :=
+  if r.wasCancelled then .cancelled
+  else if r.usageLimitHit then .unfinished
+  else match r.lastResultSubtype with
+    | some .success           => .completed
+    | some .errorMaxBudgetUsd => .unfinished
+    | some (.error _)         => .failed
+    | _                       => .completed
+
+/-- A task's validation loop: `before.sh` and an agent attempt (`runAttempt`), then `validation.sh`
+    (`validate`, `none` when the repository has none), retried until validation passes or
+    `maxAttempts` is spent.
+
+    `runAttempt attempt lastValidationOutput sessionId` runs one attempt; `validationOutput` is what
+    the attempt before a picked-up task's first one (`firstAttempt`) said.
+
+    A cancel (`cancelRequested`) is a verdict only where it stops work: an attempt killed by it, a
+    next attempt it keeps from starting, or a validation it cut short. A validation that passed ran
+    to its end, so a cancel that lands after it — however soon — finds the task done, and the task
+    is completed rather than cancelled. -/
+def attemptLoop (maxAttempts firstAttempt : Nat) (sessionId : Option String)
+    (validationOutput : String) (cancelRequested : IO Bool)
+    (runAttempt : Nat → String → Option String → IO Sandbox.LaunchResult)
+    (validate : Nat → IO (Option (Bool × String)))
+    (interactiveAgent : Bool := false)
+    (onUsageLimit : Sandbox.LaunchResult → IO Unit := fun _ => pure ()) : IO LoopOutcome := do
+  let mut out : LoopOutcome := { sessionId, lastAttempt := firstAttempt }
+  let mut lastValidationOutput := validationOutput
+  for attempt in List.range maxAttempts do
+    -- Attempts a picked-up task had already finished are not replayed: what they decided is
+    -- that there was a next attempt, and the output that one needs is passed in.
+    if attempt < firstAttempt then continue
+    -- Between the steps nothing is running, so a cancel that lands there — between validation and
+    -- the next attempt — has nothing to kill, and must still keep the next attempt from starting.
+    if ← cancelRequested then
+      IO.println "  Task was cancelled; not starting another attempt."
+      return { out with wasCancelled := true }
+    out := { out with lastAttempt := attempt }
+    let result ← runAttempt attempt lastValidationOutput out.sessionId
+    IO.println s!"  Agent exited with code {result.exitCode}"
+    out := { out with
+      sessionId := result.sessionId.orElse fun _ => out.sessionId
+      lastResultSubtype := result.resultSubtype }
+    if interactiveAgent then
+      return out
+    if result.wasCancelled then
+      IO.println "  Agent was cancelled."
+      return { out with wasCancelled := true }
+    if result.usageLimitHit then
+      IO.println "  Agent hit usage limit."
+      onUsageLimit result
+      return { out with usageLimitHit := true }
+    let some (valid, validationOutput) ← validate attempt
+      | IO.println "  No validation script found, skipping validation."
+        return out
+    -- Cancelled while it ran, the script was killed, and what it said is no verdict. One that
+    -- passed is: it ran to the end, whenever the cancel came.
+    if !valid && (← cancelRequested) then
+      IO.println "  Task was cancelled during validation."
+      return { out with wasCancelled := true }
+    lastValidationOutput := validationOutput
+    if !validationOutput.isEmpty then
+      IO.println s!"  Validation output:\n{validationOutput}"
+    if valid then
+      IO.println "  Validation passed."
+      return out
+    if attempt + 1 < maxAttempts then
+      IO.println s!"  Validation failed, retrying ({attempt + 1}/{maxAttempts - 1})..."
+    else
+      IO.eprintln s!"  Validation still failing after {maxAttempts - 1} retries"
+  return out
+
 /-- Run a single IOTask: clone repo, start MCP server, run validation loop.
     Returns the task ID, the status the run ended in, and the typed output.
 
@@ -1435,23 +1523,23 @@ handed to the next daemon"
       | some pp => pp ++ "\n\n" ++ ioTask.prompt
     -- A picked-up task's conversation is the one its record names: a retry that has not started
     -- yet resumes it.
-    let mut sessionId : Option String := initialRecord.sessionId.filter fun _ => reattach.isSome
-    let mut usageLimitHit := false
-    let mut wasCancelled := false
-    let mut lastValidationOutput : String := ""
-    let mut lastResultSubtype : Option StreamFormat.ResultSubtype := none
+    let initialSession : Option String := initialRecord.sessionId.filter fun _ => reattach.isSome
+    -- Asked between the steps of the loop, as well as by the runs themselves (`attemptLoop`).
+    let cancelRequested : IO Bool := match cancelToken with
+      | some t => return (← t.getCancellationReason) == some .cancel
+      | none   => pure false
     -- A task picked up at a retry needs the validation output that retry's prompt quotes. It is in
     -- the pod, in the run of the attempt before (`validate-<k>`), which this replays.
+    let mut replayedValidationOutput : String := ""
     if firstAttempt > 0 && (← RepoConfig.hasValidationScript configRoot) then
       let (_, out) ← RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some (firstAttempt - 1))))
-      lastValidationOutput := out
-    let mut lastAttempt := firstAttempt
-    for attempt in List.range maxAttempts do
-      -- Attempts a picked-up task had already finished are not replayed: what they decided is
-      -- that there was a next attempt, and the output that one needs is read above.
-      if attempt < firstAttempt then continue
-      lastAttempt := attempt
+        (runId := some (stepRunId "validate" (some (firstAttempt - 1)))) (cancel := cancelToken)
+      replayedValidationOutput := out
+    let agentDef := agentDefOfBackend ioTask.backend
+    let backendName := ioTask.backend.getD "claude"
+    let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+    let runAttempt (attempt : Nat) (lastValidationOutput : String) (sessionId : Option String) :
+        IO Sandbox.LaunchResult := do
       recordStep .attempt attempt
       RepoConfig.runHook session repoPath configRoot "before.sh"
         (runId := some (stepRunId "before" (some attempt)))
@@ -1460,10 +1548,7 @@ handed to the next daemon"
         else repoConfig.validation.retryPrompt.replace "{{validation_output}}" lastValidationOutput
       let resume := if attempt == 0 then initialResume else sessionId
       IO.println s!"  Launching agent (attempt {attempt + 1}/{maxAttempts})..."
-      let agentDef := agentDefOfBackend ioTask.backend
-      let backendName := ioTask.backend.getD "claude"
       let apiKeyEnv ← resolveAuthEnv appConfig agentDef backendName authLabel
-      let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
       let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
       let debugLogFile : Option System.FilePath ←
         if debug then
@@ -1473,7 +1558,7 @@ handed to the next daemon"
       let taskLogFile : Option System.FilePath ← do
         let suffix := if attempt == 0 then "" else s!".retry{attempt}"
         pure (some ((← Dirs.dataBase) / "logs" / repoLogDir ioTask.repo / s!"{taskId}{suffix}.log"))
-      let result ← Sandbox.launchAgent agentDef repoPath prompt port token
+      Sandbox.launchAgent agentDef repoPath prompt port token
         (debug := debug) (pluginDirs := pluginDirs) (memoryDirs := memoryDirs)
         (subAgent := ioTask.agent) (model := ioTask.model) (systemPrompt := systemPrompt)
         (resume := resume) (budget := ioTask.budget.getD 4.0) (cancelToken := cancelToken)
@@ -1495,42 +1580,22 @@ handed to the next daemon"
         -- knows the verdict, and the startup sweep turns a stranded `running` into `unfinished`.
         (onSessionId := fun sid =>
           TaskStore.saveTask { initialRecord with sessionId := some sid, status := .running })
-      IO.println s!"  Agent exited with code {result.exitCode}"
-      sessionId := result.sessionId.orElse fun _ => sessionId
-      lastResultSubtype := result.resultSubtype
-      if interactiveAgent then
-        break
-      if result.wasCancelled then
-        IO.println "  Agent was cancelled."
-        wasCancelled := true
-        break
-      if result.usageLimitHit then
-        IO.println "  Agent hit usage limit."
-        usageLimitHit := true
+    let validate (attempt : Nat) : IO (Option (Bool × String)) := do
+      if !(← RepoConfig.hasValidationScript configRoot) then return none
+      IO.println "  Running validation script..."
+      some <$> RepoConfig.runValidation session repoPath configRoot
+        (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+    let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
+      cancelRequested runAttempt validate (interactiveAgent := interactiveAgent)
+      (onUsageLimit := fun result => do
         -- Record against the source that actually ran, before anything else can be dispatched to
         -- it. The reset time comes from the agent's own `rate_limit_event` when it emitted one;
         -- otherwise `markLimited` falls back to the last poll, then to a default backoff.
         if let some label := authLabel then
           Usage.markLimited backendName label ioTask.model "agent reported a usage limit"
-            (resetHint := result.rateLimitReset)
-        break
-      if !(← RepoConfig.hasValidationScript configRoot) then
-        IO.println "  No validation script found, skipping validation."
-        break
-      IO.println "  Running validation script..."
-      let (valid, validationOutput) ←
-        RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some attempt)))
-      lastValidationOutput := validationOutput
-      if !validationOutput.isEmpty then
-        IO.println s!"  Validation output:\n{validationOutput}"
-      if valid then
-        IO.println "  Validation passed."
-        break
-      if attempt + 1 < maxAttempts then
-        IO.println s!"  Validation failed, retrying ({attempt + 1}/{repoConfig.validation.maxRetries})..."
-      else
-        IO.eprintln s!"  Validation still failing after {repoConfig.validation.maxRetries} retries"
+            (resetHint := result.rateLimitReset))
+    let sessionId := outcome.sessionId
+    let lastAttempt := outcome.lastAttempt
     -- 7. Run after hook and shut down MCP server
     recordStep .after lastAttempt
     RepoConfig.runHook session repoPath configRoot "after.sh" (runId := some (stepRunId "after"))
@@ -1548,19 +1613,10 @@ handed to the next daemon"
     -- way.
     try closeOnce catch e =>
       IO.eprintln s!"  Warning: closing the task's environment failed: {e}"
-    -- 8. Persist final task state
-    --
-    -- A usage limit is checked before the result subtype, not after: the CLI reports the limit
-    -- *as* an error result, so consulting the subtype first would classify every limited run as
-    -- `failed` — permanently, when the truth is "unfinished, retry after the reset".
-    let finalStatus : TaskStore.TaskStatus :=
-      if wasCancelled then .cancelled
-      else if usageLimitHit then .unfinished
-      else match lastResultSubtype with
-        | some .success           => .completed
-        | some .errorMaxBudgetUsd => .unfinished
-        | some (.error _)         => .failed
-        | _                       => .completed
+    -- 8. Persist final task state. Decided by the loop alone: a cancel that arrives from here on,
+    -- while `after.sh` runs or the environment closes, finds the work already done and changes
+    -- nothing (`LoopOutcome.status`).
+    let finalStatus := outcome.status
     -- A run that got all the way through is proof the source is usable *for the model it ran*,
     -- which retires the blocks that covered that model and leaves the rest standing.
     if finalStatus matches .completed then
