@@ -100,6 +100,12 @@ structure AgentDef where
 
       `none` for a backend with no such option; the caller says so and runs without it. -/
   thinkingDisplayArgs : String → Option (Array String) := fun _ => none
+  /-- Extra command-line args that set the attribution the agent appends to the pull requests
+      and commits it writes (`AttributionConfig`) — for Claude Code, its `attribution` setting
+      through `--settings`.
+
+      `none` for a backend whose CLI has no such setting; that run then carries no banner. -/
+  attributionArgs : Attribution → Option (Array String) := fun _ => none
   /-- Parse one line of the agent's stdout stream output into the events it carries.
 
       An array because one line is not one event: an assistant message carries a list of content

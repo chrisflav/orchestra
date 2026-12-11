@@ -52,6 +52,7 @@ import Orchestra.Store.Import
 import Orchestra.TaskStore
 import Orchestra.RunState
 import Orchestra.Usage
+import Orchestra.Effects
 import Orchestra.Workflow
 import Orchestra.WorkflowParser
 import Orchestra.Secret

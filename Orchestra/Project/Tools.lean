@@ -61,6 +61,9 @@ inductive ProjectTool where
   | listLabels
   /-- The actors the tracker knows, so an issue can be handed to a named human. -/
   | listActors
+  /-- Declare the project done: its anchor issue is marked completed and the dispatcher stops
+      spawning roles for it — the `idle` planner above all. -/
+  | completeProject  (projectId : Taxis.IssueId) (summary : String)
   -- work_issues
   | listOpenIssues   (projectId : Taxis.IssueId) (targetRepo : Option Repository)
   | claimIssue       (issueId : Taxis.IssueId)
@@ -69,6 +72,9 @@ inductive ProjectTool where
   /-- Worker-driven decomposition: replace the held parent issue with a set of
       sub-issues and release the claim on the parent. -/
   | splitIssue       (parentId : Taxis.IssueId) (children : Array NewSubissueSpec) (reason : String)
+  /-- Propose the held issue as complete without a pull request — it was done elsewhere, or it
+      duplicates another. Releases the claim and puts it in front of a reviewer, who decides. -/
+  | proposeComplete  (issueId : Taxis.IssueId) (justification : String)
   /-- Read an issue's comment thread. Available to worker and reviewer roles alike: a reviewer
       writes the verdict there, and the next worker to pick the issue up reads why. -/
   | listIssueComments  (issueId : Taxis.IssueId)
@@ -268,6 +274,19 @@ def toolDefs : List (String × String × Json) :=
             "will accept — it creates none — so check here before routing an issue with one. " ++
             "Not GitHub labels: use label_issue for those.")
         , ("inputSchema", obj [] []) ])
+  , (manageIssuesPerm, "complete_project",
+      Json.mkObj
+        [ ("name", "complete_project")
+        , ("description",
+            "Declare a project done: there is nothing left to plan or work. Marks the " ++
+            "project's anchor issue completed, records the summary as a comment on it, and " ++
+            "stops the dispatcher from spawning any role for the project — planners " ++
+            "included. Refused while any issue in the project is still open or claimed. " ++
+            "Reopening the anchor issue in taxis undoes it.")
+        , ("inputSchema", obj
+            [ ("project_id", intProp "Project ID")
+            , ("summary", strProp "Why the project is complete: what was delivered, and why nothing is left to plan") ]
+            ["project_id", "summary"]) ])
   , (manageIssuesPerm, "list_actors",
       Json.mkObj
         [ ("name", "list_actors")
@@ -337,6 +356,21 @@ def toolDefs : List (String × String × Json) :=
             , ("number", intProp "PR number")
             , ("branch", strProp "PR head branch") ]
             ["issue_id", "repo", "number", "branch"]) ])
+  , (workIssuesPerm, "propose_complete",
+      Json.mkObj
+        [ ("name", "propose_complete")
+        , ("description",
+            "Propose the issue this task holds as complete without a pull request — the work " ++
+            "was already done elsewhere (say, by a PR made for another issue), or the issue " ++
+            "duplicates another. Records the justification as a comment, releases the claim, " ++
+            "and puts the issue in front of a reviewer, who completes it or sends it back " ++
+            "exactly as for a pull request. Caller MUST hold the claim on `issue_id`.")
+        , ("inputSchema", obj
+            [ ("issue_id", intProp "ID of the issue this task currently holds")
+            , ("justification", strProp
+                ("Why nothing remains to be done: where the work landed (PR, commit) or which " ++
+                 "issue this duplicates. The reviewer decides on this alone.")) ]
+            ["issue_id", "justification"]) ])
   , (workIssuesPerm, "list_issue_comments", commentsToolDef)
   , (reviewIssuesPerm, "list_issue_comments", commentsToolDef)
   , (manageIssuesPerm, "list_issue_comments", commentsToolDef)
@@ -355,7 +389,10 @@ def toolDefs : List (String × String × Json) :=
   , (reviewIssuesPerm, "list_issues_in_review",
       Json.mkObj
         [ ("name", "list_issues_in_review")
-        , ("description", "List issues awaiting review: open, with at least one attached pull request.")
+        , ("description",
+            "List issues awaiting review: open, with at least one attached pull request or " ++
+            "proposed complete without one (marked [proposed complete]; read the issue's " ++
+            "comments for the worker's justification).")
         , ("inputSchema", obj
             [ ("project_id", intProp "Project ID") ]
             ["project_id"]) ])
@@ -366,8 +403,9 @@ def toolDefs : List (String × String × Json) :=
             "Decide on an issue under review. `approve` enqueues a merger for the latest " ++
             "attached PR — the PR lands but the issue stays open, since one PR is not " ++
             "necessarily the whole issue. `complete` marks the issue finished without merging " ++
-            "anything. `reject` returns it to open. All three record your notes as a review " ++
-            "comment on the issue.")
+            "anything — also how a proposal to complete it without a PR is accepted. `reject` " ++
+            "returns it to open and withdraws any such proposal. All three record your notes " ++
+            "as a review comment on the issue.")
         , ("inputSchema", obj
             [ ("issue_id", intProp "Issue ID")
             , ("decision", strProp "approve | complete | reject")
@@ -572,6 +610,11 @@ def tryParseToolCall (name : String) (args : Json) : Option (Except String Proje
         labelsAdd labelsRemove assigneesAdd assigneesRemove
   | "list_labels" => some (.ok .listLabels)
   | "list_actors" => some (.ok .listActors)
+  | "complete_project" =>
+    some <| do
+      let pid ← args.getObjValAs? Taxis.IssueId "project_id"
+      let summary ← args.getObjValAs? String "summary"
+      return .completeProject pid summary
   | "list_open_issues" =>
     some <| do
       let pid ← args.getObjValAs? Taxis.IssueId "project_id"
@@ -611,6 +654,11 @@ def tryParseToolCall (name : String) (args : Json) : Option (Except String Proje
           let target ← parseTarget? item
           (Except.ok { title, description := descr, target } : Except String NewSubissueSpec)
         return .splitIssue parentId children reason
+  | "propose_complete" =>
+    some <| do
+      let iid ← args.getObjValAs? Taxis.IssueId "issue_id"
+      let justification ← args.getObjValAs? String "justification"
+      return .proposeComplete iid justification
   | "list_issue_comments" =>
     some <| do
       let iid ← args.getObjValAs? Taxis.IssueId "issue_id"
@@ -1008,6 +1056,28 @@ def evalProjectTool (env : Env) (call : ProjectTool) : IO Json := do
     if actors.isEmpty then return content "The tracker knows no actors."
     return content (joinLines (actors.map fun (name, email, bot) =>
       s!"  - {email}  ({name}){if bot then "  [bot]" else ""}"))
+  | .completeProject pid summary =>
+    if !has env manageIssuesPerm then return content (deny manageIssuesPerm) (isError := true)
+    let some project ← loadProject pid
+      | return content s!"project {pid.toString} not found" (isError := true)
+    if let some msg ← refuseOutsideScope env pid "complete that project" then
+      return content msg (isError := true)
+    if project.isFinished then
+      return content s!"project {pid.toString} is already completed or closed"
+    -- A project with work still in it is not done, whatever the planner thinks: completing it
+    -- would strand that work, since nothing is dispatched for a finished project.
+    let pending := (← loadIssues pid).filter fun i => i.status == .open || i.status == .claimed
+    if !pending.isEmpty then
+      return content s!"cannot complete project {pid.toString}: {pending.size} issue(s) are \
+        still open or claimed ({String.intercalate ", " (pending.toList.map (·.id.toString))}). \
+        Finish, abandon or reassign them first." (isError := true)
+    IO.println s!"  [mcp] complete_project: {pid.toString} \"{project.name}\" — {summary}"
+    -- The summary is recorded first and its failure tolerated, as `decide_issue` does: the
+    -- completion is what stops the dispatcher, and the comment only explains it.
+    try addComment pid summary (asToken := writeToken env)
+    catch e => IO.eprintln s!"  [mcp] complete_project: could not record the summary: {e}"
+    completeProject pid (asToken := writeToken env)
+    return content s!"project {pid.toString} completed; no more roles will be dispatched for it"
   -- ---------------- work_issues ----------------
   | .listOpenIssues pid targetRepo? =>
     if !has env workIssuesPerm then return content (deny workIssuesPerm) (isError := true)
@@ -1108,6 +1178,43 @@ def evalProjectTool (env : Env) (call : ProjectTool) : IO Json := do
             | _, _ => pure ""
           return content
             s!"attached {repo}#{number} to {iid.toString}; it is now awaiting review{reviewerNote}"
+  | .proposeComplete iid justification =>
+    if !has env workIssuesPerm then return content (deny workIssuesPerm) (isError := true)
+    let some mgr := env.claimManager
+      | return content "claim manager not available in this context" (isError := true)
+    let some taskId := env.taskId
+      | return content "no task id in context (cannot verify claim ownership)" (isError := true)
+    if justification.trimAscii.isEmpty then
+      return content "a proposal needs a justification: it is all the reviewer decides on"
+        (isError := true)
+    match ← findIssue iid with
+    | none => return content s!"issue {iid.toString} not found" (isError := true)
+    | some (project, i) =>
+      -- Held to the claim like `attach_pr`: a worker proposes the issue it is working on, not
+      -- one some other task holds.
+      match ← loadClaim iid with
+      | none =>
+        return content s!"cannot propose {iid.toString} complete: issue is not claimed"
+          (isError := true)
+      | some claim =>
+        if claim.taskId != taskId then
+          return content
+            s!"cannot propose {iid.toString} complete: held by task {claim.taskId}, not this task"
+            (isError := true)
+        IO.println s!"  [mcp] propose_complete: {iid.toString} \"{i.title}\" — {justification}"
+        -- The justification goes on the thread, where the reviewer reads it. Unlike a review
+        -- verdict it is the whole proposal, so a failure to record it fails the call.
+        try
+          addComment iid s!"Proposed as complete without a pull request:\n\n{justification}"
+            (asToken := writeToken env)
+        catch e =>
+          return content s!"failed to record the proposal on {iid.toString}: {e}" (isError := true)
+        -- Label before releasing: the release reopens the issue, and an open issue without the
+        -- label is an implementor's — a dispatcher tick in between would hand it straight back.
+        setProposedComplete iid true
+        let _ ← release mgr project.id iid .open now
+        return content s!"proposed {iid.toString} as complete and released the claim; it is now \
+          awaiting review"
   | .splitIssue parentId children reason =>
     if !has env workIssuesPerm then return content (deny workIssuesPerm) (isError := true)
     let some mgr := env.claimManager
@@ -1202,15 +1309,17 @@ def evalProjectTool (env : Env) (call : ProjectTool) : IO Json := do
     if !has env reviewIssuesPerm then return content (deny reviewIssuesPerm) (isError := true)
     let some _ ← loadProject pid
       | return content s!"project {pid.toString} not found" (isError := true)
-    -- Derived, not a status: open issues carrying at least one attached PR. `loadIssues` leaves
-    -- attachedPRs empty for speed, so each open issue is re-fetched; and merge state is not
-    -- consulted here, so a PR merged by hand still shows until the issue is completed.
+    -- Derived, not a status: open issues carrying at least one attached PR or a proposal to
+    -- complete them without one (`Issue.awaitsReviewer`). `loadIssues` leaves attachedPRs empty
+    -- for speed, so each open issue is re-fetched; and merge state is not consulted here, so a
+    -- PR merged by hand still shows until the issue is completed.
     let mut issues : Array Issue := #[]
     for i in (← loadIssues pid).filter (·.status == .open) do
       if let some full ← loadIssue pid i.id then
-        if !full.attachedPRs.isEmpty then issues := issues.push full
+        if full.awaitsReviewer then issues := issues.push full
     if issues.isEmpty then return content "No issues awaiting review."
-    return content (joinLines (issues.map issueLine))
+    return content (joinLines (issues.map fun i =>
+      if i.proposedComplete then issueLine i ++ "  [proposed complete]" else issueLine i))
   | .decideIssue iid decision notes =>
     if !has env reviewIssuesPerm then return content (deny reviewIssuesPerm) (isError := true)
     match ← findIssue iid with
@@ -1232,6 +1341,9 @@ def evalProjectTool (env : Env) (call : ProjectTool) : IO Json := do
           let _ ← release mgr project.id iid .open now
         else
           saveIssue { i with status := .open, updatedAt := now } (asToken := writeToken env)
+        -- A rejected proposal is withdrawn, which is what hands the issue back to an implementor.
+        -- Completing clears it by itself (`saveIssue` drops it from a finished issue).
+        if i.proposedComplete then setProposedComplete iid false
         IO.println s!"  [mcp] decide_issue: {iid.toString} moved to open"
         return content s!"rejected {iid.toString}: {notes}"
       | .complete =>
@@ -1245,7 +1357,12 @@ def evalProjectTool (env : Env) (call : ProjectTool) : IO Json := do
         return content s!"completed {iid.toString}: {notes}"
       | .approve =>
         match i.attachedPRs.toList.reverse with
-        | [] => return content "no attached PRs to merge" (isError := true)
+        | [] =>
+          if i.proposedComplete then
+            return content s!"no attached PRs to merge: {iid.toString} was proposed complete \
+              without one — decide 'complete' to accept the proposal or 'reject' to send it back"
+              (isError := true)
+          return content "no attached PRs to merge" (isError := true)
         | pr :: _ =>
           match env.enqueueMerger with
           | none =>

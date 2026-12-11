@@ -127,7 +127,18 @@ structure Project where
   defaultTarget : Option RepoTarget  := none
   /-- Optional reviewer template (F1). Set to enable auto-review on attach_pr. -/
   reviewer      : Option ReviewerTemplate := none
+  /-- The anchor issue's own state: `completed` once a planner has declared the project done
+      (`complete_project`), `abandoned` once someone closed it. Either one is finished, and a
+      finished project is dispatched nothing (`isFinished`). Never `claimed`: nothing claims an
+      anchor. -/
+  status        : IssueStatus := .open
 deriving Repr, Inhabited
+
+/-- Whether the project is done, one way or the other. The project-dispatcher spawns nothing for
+    a finished project: without this, an `idle` planner was queued for a project with nothing
+    left to plan on every tick, forever. -/
+def Project.isFinished (p : Project) : Bool :=
+  p.status == .completed || p.status == .abandoned
 
 /-! ## Issue record
 
@@ -153,9 +164,19 @@ structure Issue where
   /-- Issues that must be completed before this one can be dispatched. Native taxis dependency
       graph — no separate plumbing needed. -/
   dependencies : Array Taxis.IssueId   := #[]
+  /-- A worker has proposed this issue as complete without a pull request (`propose_complete`),
+      and a reviewer has not decided yet. Read from the `o-proposed-complete` label. -/
+  proposedComplete : Bool := false
   createdAt    : String
   updatedAt    : String
 deriving Repr, Inhabited
+
+/-- Whether an issue is in front of a reviewer: open, and carrying either a pull request or a
+    worker's proposal that it is complete without one. The single test behind the reviewer sweep
+    (`Listener.classifyReview`, `issuesWithLabel`) and `list_issues_in_review`, so a proposal is
+    reviewed through exactly the path a pull request is. -/
+def Issue.awaitsReviewer (i : Issue) : Bool :=
+  i.status == .open && (!i.attachedPRs.isEmpty || i.proposedComplete)
 
 /-! ## taxis backing
 
@@ -223,9 +244,22 @@ def decodeMeta (raw : String) : String × Json :=
 
 /-! ## Status ↔ (state, label) mapping -/
 
+/-- The label a worker's `propose_complete` puts on an issue: "I believe this is done without a
+    pull request, a reviewer please decide". Cleared when the issue is completed or abandoned, and
+    by a `decide_issue reject`. -/
+def proposedCompleteLabel : String := "o-proposed-complete"
+
+/-- The `IssueStatus` an anchor issue's taxis `state` represents. An anchor carries no claim
+    label, so the state alone decides it. -/
+def projectStatusOf : Orchestra.Taxis.IssueState → IssueStatus
+  | .completed => .completed
+  | .closed    => .abandoned
+  | .open      => .open
+
 private structure StatusLabelIds where
   claimed  : Orchestra.Taxis.LabelId
   project  : Orchestra.Taxis.LabelId
+  proposed : Orchestra.Taxis.LabelId
 
 private initialize statusLabelIdsRef : IO.Ref (Option StatusLabelIds) ← IO.mkRef none
 
@@ -243,7 +277,8 @@ private def statusLabelIds : IO StatusLabelIds := do
       | .error e => throw (.userError s!"taxis: failed to ensure label '{name}': {e}")
     let ids : StatusLabelIds :=
       { claimed  := ← ensure "o-claimed"
-        project  := ← ensure "t-project" }
+        project  := ← ensure "t-project"
+        proposed := ← ensure proposedCompleteLabel }
     statusLabelIdsRef.set (some ids)
     return ids
 
@@ -279,14 +314,18 @@ private def stateOf : IssueStatus → Orchestra.Taxis.IssueState
   | _ => .open
 
 /-- Rewrite `current`'s status labels (clearing all three and re-adding the one for `status`, if
-    any) — always exactly zero or one of the three is present afterward. -/
+    any) — always exactly zero or one of the three is present afterward.
+
+    A finished issue also loses `o-proposed-complete`: the proposal has been decided one way or
+    the other, and left in place it would put a reopened issue straight back before a reviewer. -/
 private def labelsFor (ids : StatusLabelIds) (current : Array Orchestra.Taxis.LabelId) (status : IssueStatus) :
     Array Orchestra.Taxis.LabelId :=
   let statusIds := #[ids.claimed]
   let cleared := current.filter (fun l => !statusIds.contains l)
   match status with
   | .claimed => cleared.push ids.claimed
-  | .open | .completed | .abandoned => cleared
+  | .open => cleared
+  | .completed | .abandoned => cleared.filter (· != ids.proposed)
 
 /-! ## Conversions -/
 
@@ -299,7 +338,8 @@ private def toProject (raw : Orchestra.Taxis.Issue) : IO Project := do
     description := if human.isEmpty then none else some human
     createdAt
     defaultTarget := metaFields.getObjValAs? RepoTarget "target" |>.toOption
-    reviewer := metaFields.getObjValAs? ReviewerTemplate "reviewer" |>.toOption }
+    reviewer := metaFields.getObjValAs? ReviewerTemplate "reviewer" |>.toOption
+    status := projectStatusOf raw.state }
 
 /-- `raw.id`'s parent, reinterpreted in Orchestra's terms: `none` if it points at the project
     itself (the implicit root, not a "parent issue" from Orchestra's point of view) or is absent,
@@ -327,6 +367,7 @@ private def toIssue (ids : StatusLabelIds) (projectId : Taxis.IssueId) (raw : Or
     target := metaFields.getObjValAs? RepoTarget "target" |>.toOption
     attachedPRs
     dependencies := raw.dependencies
+    proposedComplete := raw.labels.contains ids.proposed
     createdAt
     updatedAt }
 
@@ -365,6 +406,12 @@ def saveProject (p : Project) : IO Unit := do
     (p.reviewer.map fun r => [("reviewer", ToJson.toJson r)] : Option _).getD []
   let desc := encodeMeta (p.description.getD "") metaFields
   let _ ← unwrap (← Orchestra.Taxis.updateIssue cfg p.id { title := some p.name, description := some desc })
+
+/-- Mark a project's anchor issue completed: the project is done and the dispatcher stops
+    spawning roles for it (`Project.isFinished`). Reopening the anchor in taxis undoes it. -/
+def completeProject (pid : Taxis.IssueId) (asToken : Option String := none) : IO Unit := do
+  let cfg ← Orchestra.Taxis.getConfigAs asToken
+  let _ ← unwrap (← Orchestra.Taxis.updateIssue cfg pid { state := some .completed })
 
 def loadProject (pid : Taxis.IssueId) : IO (Option Project) := do
   let cfg ← Orchestra.Taxis.getConfig
@@ -477,6 +524,19 @@ def clearClaimedLabel (iid : Taxis.IssueId) : IO Unit := do
   let _ ← unwrap (← Orchestra.Taxis.updateIssue cfg iid
     { labels := some (raw.labels.filter (· != ids.claimed)) })
 
+/-- Put `o-proposed-complete` on `iid` or take it off, leaving every other label alone. On
+    orchestra's own token like `clearClaimedLabel`: it is orchestra's bookkeeping, and the label
+    is reserved (`reservedLabels`), so an agent reaches it only through `propose_complete` and
+    `decide_issue`. A no-op when the label is already as asked. -/
+def setProposedComplete (iid : Taxis.IssueId) (proposed : Bool) : IO Unit := do
+  let cfg ← Orchestra.Taxis.getConfig
+  let ids ← statusLabelIds
+  let raw ← unwrap (← Orchestra.Taxis.getIssue cfg iid)
+  if raw.labels.contains ids.proposed == proposed then return
+  let labels := if proposed then raw.labels.push ids.proposed
+                else raw.labels.filter (· != ids.proposed)
+  let _ ← unwrap (← Orchestra.Taxis.updateIssue cfg iid { labels := some labels })
+
 /-! ## Labels and assignees, as an agent sets them
 
 Two taxis fields orchestra derives nothing from and so never wrote: the labels on an issue and
@@ -496,8 +556,9 @@ a label. The delta is turned into a set here, against the issue as it is at that
     (`statusOf`, `anchorsProject`): both are derived state with entry points of their own, and an
     agent setting them by hand would put the tracker and orchestra's reading of it out of step
     silently — an issue labelled claimed that no task holds is invisible to the dispatcher, the
-    reviewer sweep and `list_issues_in_review` alike. -/
-def reservedLabels : List String := ["o-claimed", "t-project"]
+    reviewer sweep and `list_issues_in_review` alike. `o-proposed-complete` is a worker's
+    proposal and is set with `propose_complete`, which also records why and releases the claim. -/
+def reservedLabels : List String := ["o-claimed", "t-project", proposedCompleteLabel]
 
 /-- What a relabelling request comes down to, and the label set to write for it — or why it
     cannot be served. `known` is every label the tracker defines, `current` the ids on the issue.
@@ -1043,7 +1104,7 @@ def issuesWithLabel (labelName : String) (excludeRoots : Bool := false) :
       -- same limitation `loadIssues` already documents.
       if let some issue ← loadIssue at'.repoOwner raw.id then
         if workIds.contains raw.id.val then work := work.push (issue, at'.target)
-        if !issue.attachedPRs.isEmpty then reviewable := reviewable.push (issue, at'.target)
+        if issue.awaitsReviewer then reviewable := reviewable.push (issue, at'.target)
         if raw.labels.contains label.id then roots := roots.push (issue, at'.target)
   return some
     { work, reviewable, gaps, roots

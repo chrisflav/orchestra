@@ -21,6 +21,7 @@ import OrchestraTest.ProjectFieldsTest
 import OrchestraTest.ProjectMetaTest
 import OrchestraTest.ExamplesTest
 import OrchestraTest.ExecTest
+import OrchestraTest.CancelTest
 import OrchestraTest.KubernetesTest
 import OrchestraTest.ReattachTest
 import OrchestraTest.KubernetesLiveTest
@@ -33,9 +34,11 @@ import OrchestraTest.ParallelQueueTest
 import OrchestraTest.GitHubErrorTest
 import OrchestraTest.ForkResolveTest
 import OrchestraTest.UsageLimitTest
+import OrchestraTest.UsageEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest
+import OrchestraTest.AttributionTest
 import OrchestraTest.ConfigApiTest
 import OrchestraTest.ClaudeAuthEnvTest
 import OrchestraTest.RepolessTaskTest

@@ -64,6 +64,20 @@ issue looking unstarted and nobody will review it.
 
 You must hold the claim on the issue to attach to it.
 
+## When there is nothing left to do
+
+Sometimes the issue's work has already landed — a PR for another issue covered it — or it
+duplicates another issue. Do not open an empty PR to close it. Propose it complete instead:
+
+```
+propose_complete(issue_id: 57, justification: "Done by owner/name#120, which added ...")
+```
+
+The justification is posted as a comment, your claim is released, and the issue goes in front of a
+reviewer like one with a PR attached. The reviewer completes it or rejects it back to open. Point at
+the evidence (the PR, commit or duplicate issue): the reviewer decides on it alone. You must hold
+the claim on the issue.
+
 ## When an issue is too big
 
 ```
@@ -213,6 +227,10 @@ decide_issue(issue_id: 57, decision: "approve" | "complete" | "reject", notes: "
 | `complete` | Marks the issue finished. Merges nothing. |
 | `reject` | Returns the issue to open, with your notes recorded as a request-changes review. |
 
+An issue listed with `[proposed complete]` has no PR to judge. A worker proposed it complete with
+`propose_complete`, and its comment thread says why. Check that claim, then `complete` it or
+`reject` it with what is still missing. `approve` does not apply, since there is nothing to merge.
+
 Approving is a verdict on the *pull request*, not on the issue: one PR is rarely the whole issue,
 and an issue may collect several. So approve when the code should land, and `complete` separately
 once the issue's actual goal is met — which may be after several approved PRs, or immediately
@@ -226,13 +244,26 @@ worker can read. Put the actual reasoning in `notes` — "rejected" on its
 own tells them nothing. Use `comment_issue` for anything beyond the verdict, such as replying to a
 worker's question or leaving guidance without deciding yet.
 
+## Completing a project
+
+When a project's goal is met and nothing is left worth planning, a planner says so:
+
+```
+complete_project(project_id: 42, summary: "What was delivered, and why nothing is left")
+```
+
+This marks the project's anchor issue completed and posts the summary on it. From then on the
+dispatcher spawns no role for the project, planners included. It is refused while any issue in the
+project is still open or claimed. Reopening the anchor issue in taxis undoes it.
+
 ## Which tools you have
 
 Tools are gated per task by permission group:
 
 - `manage_issues` — `list_projects`, `list_issues`, `get_issue`, `create_issue`, `update_issue`,
-  `list_labels`, `list_actors`
-- `work_issues` — `list_open_issues`, `claim_issue`, `release_claim`, `attach_pr`, `split_issue`
+  `list_labels`, `list_actors`, `complete_project`
+- `work_issues` — `list_open_issues`, `claim_issue`, `release_claim`, `attach_pr`, `split_issue`,
+  `propose_complete`
 - `review_issues` — `list_issues_in_review`, `decide_issue`
 
 `list_issue_comments` comes with any of the three, and `comment_issue` with `work_issues` or

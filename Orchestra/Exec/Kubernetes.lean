@@ -2364,24 +2364,28 @@ from the start ({n} bytes read before)"
       let argv := #["/bin/sh", "-c", runnerScript envFile (toPod script.workdir.toString),
         "orchestra", "bash", toPod script.path]
       discard <| startRun cfg podName runId argv
-      match script.stdio with
-      -- A hook's output belongs in the daemon log as it happens: the followers write straight
-      -- into it.
-      | .inherit =>
-        let follow (stream : String) := IO.Process.spawn {
-          cmd := "/bin/sh"
-          args := Runner.followArgs cfg.kubectl cfg.ns podName runnerPath runId stream
-          stdin := .null, stdout := .inherit, stderr := .inherit }
-        let out ← follow "out"
-        let err ← follow "err"
-        let exitCode ← confirmExit cfg podName runId (← out.wait)
-        discard err.wait
-        return { exitCode }
-      -- A repository's script is run, not conversed with; `.stream` is captured like `.piped`.
-      | .piped | .stream =>
-        let some (exitCode, stdout, stderr) ← collectRun cfg podName runId
-          | throw (IO.userError s!"kubernetes: lost {runId} in pod {podName}")
-        return { exitCode, output := (stdout ++ stderr).trimAscii.toString }
+      -- Cancelled, the run is killed in the pod as an agent's is; the followers then see it end.
+      let retire ← killOnCancel script.cancel (runControl cfg podName #["kill", runId, "5"])
+      try
+        match script.stdio with
+        -- A hook's output belongs in the daemon log as it happens: the followers write straight
+        -- into it.
+        | .inherit =>
+          let follow (stream : String) := IO.Process.spawn {
+            cmd := "/bin/sh"
+            args := Runner.followArgs cfg.kubectl cfg.ns podName runnerPath runId stream
+            stdin := .null, stdout := .inherit, stderr := .inherit }
+          let out ← follow "out"
+          let err ← follow "err"
+          let exitCode ← confirmExit cfg podName runId (← out.wait)
+          discard err.wait
+          return { exitCode }
+        -- A repository's script is run, not conversed with; `.stream` is captured like `.piped`.
+        | .piped | .stream =>
+          let some (exitCode, stdout, stderr) ← collectRun cfg podName runId
+            | throw (IO.userError s!"kubernetes: lost {runId} in pod {podName}")
+          return { exitCode, output := (stdout ++ stderr).trimAscii.toString }
+      finally retire
     close := do
       -- A pod that is already gone is the interesting case: it means something outside this daemon
       -- ended the task's environment — `deadline_seconds` expiring, an eviction, a node going
