@@ -310,6 +310,34 @@ def aWorkflowPathNamesOnlyTheRepositories : Test := do
       [("fork", "{{title}}"), ("title", "x")] workflowPathVars)
     "/wf/{{title}}/{{title}}"
 
+/-- A relative `workflow_path` is looked up in `<config>/concerts/`, then in `<config>` itself;
+    an absolute one is taken as it is; a missing one points into `concerts/`. -/
+@[test]
+def aRelativeWorkflowPathResolvesUnderTheConfigDirectory : Test := do
+  let dir ← IO.FS.createTempDir
+  try
+    IO.FS.createDirAll (dir / "concerts" / "sub")
+    IO.FS.writeFile (dir / "concerts" / "review.yaml") ""
+    IO.FS.writeFile (dir / "concerts" / "sub" / "nested.yaml") ""
+    IO.FS.writeFile (dir / "top.yaml") ""
+    -- Both exist: `concerts/` wins.
+    IO.FS.writeFile (dir / "review.yaml") ""
+    TestM.assertEqual (← resolveWorkflowPath dir "review.yaml") (dir / "concerts" / "review.yaml")
+    TestM.assertEqual (← resolveWorkflowPath dir "sub/nested.yaml")
+      (dir / "concerts" / "sub" / "nested.yaml")
+    TestM.assertEqual (← resolveWorkflowPath dir "top.yaml") (dir / "top.yaml")
+    TestM.assertEqual (← resolveWorkflowPath dir "concerts/review.yaml")
+      (dir / "concerts" / "review.yaml")
+    -- Absolute: as written, whether or not it exists.
+    let abs := dir / "elsewhere" / "wf.yaml"
+    TestM.assertEqual (← resolveWorkflowPath dir abs.toString) abs
+    -- Missing: the `concerts/` candidate, which reading then fails on.
+    let missing ← resolveWorkflowPath dir "missing.yaml"
+    TestM.assertEqual missing (dir / "concerts" / "missing.yaml")
+    TestM.assert (!(← missing.pathExists)) "the missing workflow should not exist"
+  finally
+    IO.FS.removeDirAll dir
+
 /-- A single-task listener's `series` may name the numbers and the repositories: a series built
     from an issue title would let whoever wrote it choose which series the task joins. -/
 @[test]

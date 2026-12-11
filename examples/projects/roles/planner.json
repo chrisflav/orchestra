@@ -6,7 +6,7 @@
   "system_prompt": "plan-agent",
   "read_only": true,
   "priority": 20,
-  "prompt_template": "Plan more work for project {{project_name}} (id: {{project_id}}).\n\nNothing is currently in flight. Inspect the project's existing issues with list_issues, then create new sub-issues with create_issue or add structure with parent_id.\n\n{{instructions}}",
+  "prompt_template": "Plan more work for project {{project_name}} (id: {{project_id}}).\n\nNothing is currently in flight. Inspect the project's existing issues with list_issues, then create new sub-issues with create_issue or add structure with parent_id.\n\nIf the project's goal is met and there is nothing left worth planning, call complete_project with a summary of what was delivered instead. That marks the project complete, and no more planners are dispatched for it.\n\n{{instructions}}",
   "dispatch": {
     "trigger": "idle",
     "max": 0

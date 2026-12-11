@@ -385,6 +385,20 @@ def renderRestricted (template : String) (vars : List (String × String))
     (allowed : List String) : String :=
   Orchestra.renderPlaceholders template (vars.filter (allowed.contains ·.1))
 
+/-- Where a rendered `workflow_path` points. An absolute path is taken as it is. A relative one is
+    looked up in `<configDir>/concerts/` first and then in `<configDir>` itself, so
+    `"review.yaml"` names `<configDir>/concerts/review.yaml` and `"concerts/review.yaml"` names
+    the same file. When neither exists the `concerts/` candidate is returned, so that reading it
+    fails with the path the operator most likely meant. -/
+def resolveWorkflowPath (configDir : System.FilePath) (path : String) : IO System.FilePath := do
+  let p := System.FilePath.mk path
+  if p.isAbsolute then return p
+  let inConcerts := configDir / "concerts" / p
+  if ← inConcerts.pathExists then return inConcerts
+  let inConfig := configDir / p
+  if ← inConfig.pathExists then return inConfig
+  return inConcerts
+
 instance : FromJson ActionConfig where
   fromJson? j := do
     let upstream       := j.getObjValAs? String "upstream" |>.toOption |>.getD ""
@@ -1122,6 +1136,9 @@ structure DispatcherInput where
   /-- Roles available for this project (project files override globals).
       Roles without a `dispatch` policy are skipped. -/
   roles        : Array Project.Role
+  /-- The project's anchor issue is completed or closed (`Project.isFinished`): nothing is
+      dispatched for it, whatever the trigger. -/
+  projectFinished : Bool := false
 
 /-- A single role to spawn this tick. `issueId` is set when the role's
     trigger is `hasOpenIssues` and we picked a specific issue to bind to. -/
@@ -1151,6 +1168,8 @@ inductive DispatchOutcome where
   | nothingToReview
   /-- Trigger is `idle`, but there is still work or review outstanding. -/
   | notIdle (workable reviewable : Nat)
+  /-- The project is completed or closed, so no role is dispatched for it. -/
+  | projectFinished
 deriving Repr, Inhabited
 
 structure RoleDecision where
@@ -1180,6 +1199,7 @@ def renderDecision (d : RoleDecision) : String :=
     | .nothingToReview  => "skip: nothing awaiting review"
     | .notIdle workable reviewable =>
         s!"skip: not idle ({workable} workable, {reviewable} awaiting review)"
+    | .projectFinished  => "skip: the project is completed or closed"
   s!"  role '{d.roleName}'{trig}: {verdict}"
 
 /-- Pure decision logic, reporting a verdict for every role the listener names. Spawns at most one
@@ -1197,6 +1217,8 @@ def dispatcherDecisions (input : DispatcherInput) : Array RoleDecision := Id.run
     let some role := role? | decisions := decisions.push (record .roleMissing); continue
     let some dispatch := role.dispatch
       | decisions := decisions.push (record .noDispatchPolicy); continue
+    if input.projectFinished then
+      decisions := decisions.push (record .projectFinished); continue
     let active := input.activeByRole.getD roleName 0
     if active >= cap then
       decisions := decisions.push (record (.atCap active cap)); continue
@@ -1373,6 +1395,10 @@ inductive ReviewDisposition where
       Leaving it out of both sets is what let a merged issue fall back to an implementor and be
       worked a second time. -/
   | merged
+  /-- A worker proposed the issue complete without a pull request (`propose_complete`): a
+      reviewer decides, as for a pull request. Takes precedence over any pull request on the
+      issue, since the proposal is the newer claim about it. -/
+  | proposedComplete
 deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- The disposition implied by the two facts that cost a network call to establish. Pure, so the
@@ -1395,8 +1421,9 @@ def latestReviewRequestsChanges (iid : Taxis.IssueId) : IO Bool := do
   catch _ => return false
 
 /-- Classify those of `issues` (whose `attachedPRs` must already be populated) that carry a pull
-    request. Issues without one are absent from the result: nothing about review applies to them,
-    and they are an implementor's on the structural test alone.
+    request or a proposal to complete them without one (`Project.Issue.awaitsReviewer`). Other
+    issues are absent from the result: nothing about review applies to them, and they are an
+    implementor's on the structural test alone. A proposal costs no network call.
 
     Costs a GitHub call per pull request and a taxis call per issue per tick, which is why this
     lives here rather than in the pure selection. `isPrMerged` answers `false` when it cannot
@@ -1406,7 +1433,9 @@ def classifyReview (patFor : Repository → String) (issues : Array Project.Issu
     IO (Array (Project.Issue × ReviewDisposition)) := do
   let mut out : Array (Project.Issue × ReviewDisposition) := #[]
   for i in issues do
-    if i.status != .open || i.attachedPRs.isEmpty then continue
+    if !i.awaitsReviewer then continue
+    if i.proposedComplete then
+      out := out.push (i, .proposedComplete); continue
     let mut anyUnmerged := false
     for pr in i.attachedPRs do
       unless anyUnmerged do
@@ -1429,8 +1458,8 @@ def splitForDispatch (structuralWorkable : Array Project.Issue)
     Array Project.Issue × Array Project.Issue :=
   let reviewable := classified.filterMap fun (i, d) =>
     match d with
-    | .awaitingReview | .merged => some i
-    | .changesRequested         => none
+    | .awaitingReview | .merged | .proposedComplete => some i
+    | .changesRequested                            => none
   let reviewableIds := reviewable.map (·.id.val)
   let workable := structuralWorkable.filter (fun i => !reviewableIds.contains i.id.val)
   (workable, reviewable)
@@ -1742,8 +1771,16 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     return (#[("", [("output", trimmed)])], none)
 
   | .projectDispatcher pid caps => do
-    let some _project ← Project.loadProject pid
+    let some project ← Project.loadProject pid
       | IO.eprintln s!"[dispatcher] project {pid.toString} not found; skipping"; return (#[], none)
+    -- Settled before the issues are read: a finished project needs neither the taxis reads nor
+    -- the GitHub calls below, and each role still gets its line saying why it was skipped.
+    if project.isFinished then
+      let roles ← Project.loadAllRoles pid
+      IO.println s!"[dispatcher] project {pid.toString}: completed or closed; dispatching nothing"
+      for d in dispatcherDecisions { issues := #[], caps, roles, projectFinished := true } do
+        IO.println s!"[dispatcher] {renderDecision d}"
+      return (#[], none)
     let issues ← Project.loadIssues pid
     let roles  ← Project.loadAllRoles pid
     -- Count active per-role queue entries scoped to this project.

@@ -37,6 +37,7 @@ import OrchestraTest.UsageEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest
+import OrchestraTest.AttributionTest
 import OrchestraTest.ConfigApiTest
 import OrchestraTest.ClaudeAuthEnvTest
 import OrchestraTest.RepolessTaskTest

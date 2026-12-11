@@ -57,6 +57,9 @@ structure TaskSpec where
   tools         : Option (List String) := none
   prompt        : String
   readOnly      : Bool            := false
+  /-- Queue priority of this step's task (`priority`); higher runs first. The same natural
+      number and the same default as a task file's `priority` (`Config.IOTask.priority`). -/
+  priority      : Nat             := 10
   input         : List VarRef     := []
   output        : List OutputSpec := []
   context       : Option String   := none
@@ -339,6 +342,7 @@ private def execTask (prog : WorkflowProgram) (stepName : String) (spec : TaskSp
       agent := spec.agent, model := spec.model, budget := spec.budget
       tools := spec.tools
       readOnly := spec.readOnly
+      priority := spec.priority
       systemPrompt := spec.systemPrompt, prependPrompt := spec.prependPrompt
       backend := spec.backend
       issueNumber := spec.issueNumber
@@ -360,6 +364,7 @@ private def execTask (prog : WorkflowProgram) (stepName : String) (spec : TaskSp
       agent := spec.agent, model := spec.model, budget := spec.budget
       tools := spec.tools
       readOnly := spec.readOnly
+      priority := spec.priority
       systemPrompt := spec.systemPrompt, prependPrompt := spec.prependPrompt
       backend := spec.backend
       issueNumber := spec.issueNumber

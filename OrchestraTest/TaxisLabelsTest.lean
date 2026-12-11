@@ -56,6 +56,14 @@ def labels_refuseOrchestrasOwn : Test := do
   | .ok _ => TestM.fail "expected o-claimed to be refused"
   | .error e => TestM.assert (e.contains "o-claimed") "the refusal names the label"
 
+/-- A proposal is set through `propose_complete`, which also records why and releases the claim;
+    the bare label would put an issue in review with no justification for the reviewer. -/
+@[test]
+def labels_refuseTheProposalLabel : Test := do
+  match planTaxisLabels known (ids []) ["o-proposed-complete"] [] with
+  | .ok _ => TestM.fail "expected o-proposed-complete to be refused"
+  | .error e => TestM.assert (e.contains "o-proposed-complete") "the refusal names the label"
+
 @[test]
 def labels_refuseRemovingOrchestrasOwn : Test := do
   match planTaxisLabels known (ids [4]) [] ["o-claimed"] with
