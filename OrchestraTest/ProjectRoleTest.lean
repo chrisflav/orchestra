@@ -439,6 +439,39 @@ def reviewerComesFromReviewableNotIssues : Test := do
     , caps := [("reviewer", 1)], roles := #[reviewer] }
   TestM.assert withoutIt.isEmpty "no reviewable set means no reviewer, never a worker issue"
 
+/-- A completed or closed project is dispatched nothing, whatever the trigger. The `idle` planner
+    is the case that matters: with no issues and nothing in review it is otherwise always due, so
+    a finished project kept getting a planner every tick. -/
+@[test]
+def finishedProjectDispatchesNothing : Test := do
+  let planner : Role :=
+    { name := "planner", permissions := [], promptTemplate := "p"
+    , dispatch := some { trigger := .idle, max := 1 } }
+  let maintainer : Role :=
+    { name := "maintainer", permissions := [], promptTemplate := "m"
+    , dispatch := some { trigger := .always, max := 1 } }
+  let input : DispatcherInput :=
+    { issues := #[], caps := [("planner", 1), ("maintainer", 1)], roles := #[planner, maintainer] }
+  TestM.assertEqual (dispatcherTick input).size 2
+    (msg := "an open project with nothing in flight gets its planner and its maintainer")
+  let finished := { input with projectFinished := true }
+  TestM.assert (dispatcherTick finished).isEmpty "a finished project gets neither"
+  let ds := dispatcherDecisions finished
+  TestM.assert (ds.all fun d => match d.outcome with | .projectFinished => true | _ => false)
+    "every role says why it was skipped"
+  TestM.assert (ds.all fun d => (renderDecision d).contains "completed or closed")
+    "and the log line names the reason"
+
+@[test]
+def projectIsFinishedWhenItsAnchorIsCompletedOrClosed : Test := do
+  TestM.assertEqual (projectStatusOf .open) .open (msg := "an open anchor is an open project")
+  TestM.assertEqual (projectStatusOf .completed) .completed (msg := "completed reads as completed")
+  TestM.assertEqual (projectStatusOf .closed) .abandoned (msg := "closed reads as abandoned")
+  let p := fixtureProject
+  TestM.assert (!p.isFinished) "a project is open by default"
+  TestM.assert { p with status := .completed }.isFinished "a completed project is finished"
+  TestM.assert { p with status := .abandoned }.isFinished "so is a closed one"
+
 /-! ## Review routing
 
 `dispositionOf` and `splitForDispatch` are the pure halves of the reviewer/implementor split;
@@ -479,6 +512,27 @@ def splitForDispatchKeepsTheSetsDisjoint : Test := do
     (msg := "a reviewer gets the unreviewed and the landed one")
   let overlap := workable.filter (fun w => (reviewable.map (·.id.val)).contains w.id.val)
   TestM.assert overlap.isEmpty "the two sets must never share an issue"
+
+/-- A proposal to complete an issue without a PR puts it in front of a reviewer exactly as a PR
+    does — and only while it is open, as for a PR: a claimed issue is still someone's work. -/
+@[test]
+def aProposalAwaitsAReviewer : Test := do
+  let p := fixtureProject
+  let plain := fixtureIssue 301 p .open
+  let proposed := { fixtureIssue 302 p .open with proposedComplete := true }
+  let withPr := { fixtureIssue 303 p .open with
+    attachedPRs := #[{ repo := { owner := "o", name := "r" }, number := 1, branch := "b" }] }
+  let claimed := { fixtureIssue 304 p .claimed with proposedComplete := true }
+  TestM.assert (!plain.awaitsReviewer) "an issue with neither is an implementor's"
+  TestM.assert proposed.awaitsReviewer "a proposal without a PR is a reviewer's"
+  TestM.assert withPr.awaitsReviewer "as is an unmerged PR"
+  TestM.assert (!claimed.awaitsReviewer) "but not while the issue is claimed"
+  let (workable, reviewable) := Listener.splitForDispatch #[plain, proposed]
+    #[(proposed, .proposedComplete)]
+  TestM.assertEqual (workable.map (·.id.toString)).toList ["301"]
+    (msg := "the proposed issue is taken away from the implementor")
+  TestM.assertEqual (reviewable.map (·.id.toString)).toList ["302"]
+    (msg := "and handed to the reviewer")
 
 @[test]
 def splitForDispatchLeavesStructuralExclusionsAlone : Test := do

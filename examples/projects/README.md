@@ -58,9 +58,10 @@ so `orchestra issue show <project-id>` also works, showing it like any other iss
 
 Tool permission groups (set via the task config's `tools` list):
 
-- `manage_issues` — plan agents: list / create / update issues + sub-issues, and set an issue's
-  labels and assignees.
-- `work_issues` — worker agents: list open issues, claim, attach PR, release, split into sub-issues.
+- `manage_issues` — plan agents: list / create / update issues + sub-issues, set an issue's
+  labels and assignees, and declare the project complete (`complete_project`).
+- `work_issues` — worker agents: list open issues, claim, attach PR, release, split into sub-issues,
+  and propose an issue complete without a PR (`propose_complete`).
 - `review_issues` — reviewer agents: list issues awaiting review, approve / complete / reject.
 
 ### Routing work by label
@@ -75,7 +76,7 @@ worker, so the same mechanism can choose the model a piece of work gets.
 define is refused, listing what exists, rather than created. A typo would otherwise mint a label
 that dispatches nothing while looking exactly like one that does.
 
-`o-claimed` and `t-project` are refused outright — orchestra keeps an issue's claim and its
+`o-claimed`, `t-project` and `o-proposed-complete` are refused outright — orchestra keeps an issue's claim and its
 project marker in that same label array (`statusOf`, `anchorsProject`), and an agent setting
 either by hand puts the tracker and orchestra's reading of it out of step silently.
 
@@ -91,6 +92,23 @@ A reviewer is queued for **any open issue with an unmerged pull request attached
 with children — a container can have a PR of its own. Merge state comes from GitHub, so an issue
 whose PR was merged by hand stops being queued too. `approve` lands the PR and leaves the issue
 open; `complete` is the separate decision that the issue's work is done.
+
+A worker that finds nothing left to do (the work landed with another issue's PR, or the issue is a
+duplicate) calls `propose_complete` with its justification instead of opening a PR. The
+justification is posted as a comment, the claim is released, and the issue gets the
+`o-proposed-complete` label. That puts it in front of the reviewer sweep exactly like an issue with
+an unmerged PR (`list_issues_in_review` marks it `[proposed complete]`). The reviewer then decides:
+`complete` accepts the proposal, and `reject` withdraws it and hands the issue back to an
+implementor.
+
+### Completing a project
+
+A project is complete when its anchor issue is completed (or closed) in taxis. The
+project-dispatcher then dispatches nothing for it and logs `skip: the project is completed or
+closed` for every role. Without that, the `idle` trigger would queue a planner on every tick for
+a project with nothing left to plan. The planner marks it: once the project's goal is met, it
+calls `complete_project` with a summary, which is refused while any issue is still open or
+claimed. `roles/planner.json`'s prompt tells it to. Reopening the anchor issue resumes dispatch.
 
 Reviews are recorded on the taxis issue's comment thread: `decide_issue` posts its `notes` there
 automatically as a native review comment carrying the approve / request-changes verdict, and `comment_issue` / `list_issue_comments` cover the rest. Reading is available to
