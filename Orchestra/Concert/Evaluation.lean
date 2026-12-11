@@ -36,6 +36,48 @@ mutual
         eval appConfig debug cancelToken (k ())
 end
 
+/-- The queue entry `evalQueued` submits for one step: what the step's `IOTask` says, keyed to the
+    step. Its own definition so that what reaches the queue — the priority the daemon orders by,
+    among the rest — can be checked without a daemon. -/
+def stepQueueEntry (spec : IOTask i o) (stepKey createdAt : String)
+    (concertId : Option String) : Queue.QueueEntry := {
+    id            := stepKey
+    createdAt
+    status        := .pending
+    repo          := spec.repo
+    mode          := spec.mode
+    prompt        := spec.prompt
+    agent         := spec.agent
+    systemPrompt  := spec.systemPrompt
+    prependPrompt := spec.prependPrompt
+    backend       := spec.backend
+    model         := spec.model
+    budget        := spec.budget
+    memory        := spec.memory
+    identity      := spec.identity
+    kleisToken    := spec.kleisToken
+    kleisSpec     := spec.kleisSpec
+    kleisRoleSpec := spec.kleisRoleSpec
+    kleisNarrow   := spec.kleisNarrow
+    authSource    := spec.authSource
+    tools         := spec.tools
+    readOnly      := spec.readOnly
+    priority      := spec.priority
+    issueNumber   := spec.issueNumber
+    triageAddLabels    := spec.triageAddLabels
+    triageRemoveLabels := spec.triageRemoveLabels
+    -- Or the same step would carry a spawn policy when the concert runs in process and
+    -- lose it when the daemon runs it.
+    spawnPolicy   := spec.spawnPolicy
+    -- Likewise the step's image, which decides what tools it has.
+    executionImage := spec.executionImage
+    concertStepKey := some stepKey
+    concertId
+    inputType     := ResultType.unit
+    outputType    := o
+    inputJson     := none
+  }
+
 mutual
   private partial def evalQueuedWhile (mgr : ConcertManager) (appConfig : Orchestra.AppConfig)
       (debug : Bool) (cancelToken : Option Std.CancellationToken) (concertId : Option String)
@@ -56,43 +98,7 @@ mutual
         let stepKey    ← TaskStore.generateId
         let promise    ← ConcertManager.register mgr stepKey
         let createdAt  ← TaskStore.currentIso8601
-        let entry : Queue.QueueEntry := {
-          id            := stepKey
-          createdAt
-          status        := .pending
-          repo          := spec.repo
-          mode          := spec.mode
-          prompt        := spec.prompt
-          agent         := spec.agent
-          systemPrompt  := spec.systemPrompt
-          prependPrompt := spec.prependPrompt
-          backend       := spec.backend
-          model         := spec.model
-          budget        := spec.budget
-          memory        := spec.memory
-          identity      := spec.identity
-          kleisToken    := spec.kleisToken
-          kleisSpec     := spec.kleisSpec
-          kleisRoleSpec := spec.kleisRoleSpec
-          kleisNarrow   := spec.kleisNarrow
-          authSource    := spec.authSource
-          tools         := spec.tools
-          readOnly      := spec.readOnly
-          priority      := spec.priority
-          issueNumber   := spec.issueNumber
-          triageAddLabels    := spec.triageAddLabels
-          triageRemoveLabels := spec.triageRemoveLabels
-          -- Or the same step would carry a spawn policy when the concert runs in process and
-          -- lose it when the daemon runs it.
-          spawnPolicy   := spec.spawnPolicy
-          -- Likewise the step's image, which decides what tools it has.
-          executionImage := spec.executionImage
-          concertStepKey := some stepKey
-          concertId
-          inputType     := ResultType.unit
-          outputType    := o
-          inputJson     := none
-        }
+        let entry := stepQueueEntry spec stepKey createdAt concertId
         Queue.saveEntry entry
         -- Block until the queue worker signals completion (always resolved, safe to use result!)
         let resultJson ← IO.wait promise.result!
