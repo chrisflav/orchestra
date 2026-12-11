@@ -89,7 +89,6 @@ def backendsWithoutAStreamingModeSaySoRatherThanSubstitute : Test := do
   -- that fell back to the one-shot args would give the caller a process that answers the first
   -- turn and exits, which looks like a session that ended on its own.
   TestM.assert (AgentDef.vibe.buildStreamArgs o).isNone (msg := "vibe has no streaming input")
-  TestM.assert (AgentDef.opencode.buildStreamArgs o).isNone (msg := "opencode has none")
   TestM.assert (AgentDef.pi.buildStreamArgs o).isNone (msg := "pi has none")
   TestM.assert (AgentDef.claude.buildStreamArgs o).isSome (msg := "claude does")
 
@@ -103,7 +102,7 @@ def thinkingDisplayIsOnlyAskedForWhenConfigured : Test := do
   TestM.assert (!headless.contains "--thinking-display") (msg := "nor does a headless run")
   TestM.assertEqual (AgentDef.claude.thinkingDisplayArgs "summarized")
     (some #["--thinking-display", "summarized"]) (msg := "configured, claude asks for it")
-  TestM.assert (AgentDef.opencode.thinkingDisplayArgs "summarized").isNone
+  TestM.assert (AgentDef.vibe.thinkingDisplayArgs "summarized").isNone
     (msg := "a backend without the option says so")
 
 @[test]

@@ -1887,6 +1887,35 @@ def cancelStaleConcertEntries : IO Unit := do
       saveEntry { entry with status := .cancelled }
         { actor := "daemon", reason := some "its concert run did not survive a daemon restart" }
 
+/-- On daemon startup, fail every entry still waiting to run on a backend orchestra no longer has
+    (`removedBackendError?`), with the reason on its history. Such an entry was queued before the
+    backend was removed; nothing can queue one now, since every reader of a backend name refuses
+    it. Left alone it would run on claude, where an unknown backend name falls. Returns each
+    entry failed, with why. -/
+def failRemovedBackendEntries : IO (Array (String × String)) := do
+  let mut failed := #[]
+  for entry in ← loadAllEntries do
+    if entry.status == .pending || entry.status == .unfinished then
+      if let some e := entry.backend.bind removedBackendError? then
+        saveEntry { entry with status := .failed } { actor := "daemon", reason := some e }
+        failed := failed.push (entry.id, e)
+  return failed
+
+/-- Why `entry` cannot be retried, or `none` when it can: it names a backend orchestra no longer
+    has. The startup sweep leaves finished entries alone, so a cancelled one can still carry such a
+    name, and a retry copies it (`retryEntryFor`). Refused at the retry, so the operator hears it
+    then rather than from a failed entry later. -/
+def retryRefusal? (entry : QueueEntry) : Option String :=
+  entry.backend.bind removedBackendError? |>.map fun e => s!"cannot retry entry {entry.id}: {e}"
+
+/-- The backend a continuation of `prev` runs on: the one `prev` ran on, refused when orchestra no
+    longer has it. Task records are history and are read unchecked, so `orchestra resume`,
+    `queue add --resume` and `issue continue`, which copy it, check it here. -/
+def continuationBackend (prev : TaskStore.TaskRecord) : Except String (Option String) :=
+  match checkBackend? prev.backend with
+  | .ok b    => .ok b
+  | .error e => .error s!"cannot continue task {prev.id}: {e}"
+
 -- Concert run persistence
 
 open Db.Query.DSL in

@@ -46,7 +46,7 @@ instance {i o : ResultType} : FromJson (IOTask i o) where
     let prompt       ← j.getObjValAs? String "prompt"
     let agent        := j.getObjValAs? String "agent" |>.toOption
     let systemPrompt := j.getObjValAs? String "system_prompt" |>.toOption
-    let backend      := j.getObjValAs? String "backend" |>.toOption
+    let backend      ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     let model        := j.getObjValAs? String "model" |>.toOption
     let budget       := j.getObjValAs? Float "budget" |>.toOption
     let memory       := j.getObjValAs? MemoryMode "memory" |>.toOption |>.getD .both

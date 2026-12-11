@@ -6,8 +6,8 @@ import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
 import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe
-import Orchestra.Agents.Opencode
 import Orchestra.Concert
+import Orchestra.Backend
 import Orchestra.Config
 import Orchestra.Exec
 import Orchestra.GitHub

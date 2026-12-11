@@ -235,7 +235,7 @@ def closingALocalSessionEndsWhatItsRunsLeftBehind : Test := do
 
 @[test]
 def claudeConnectsToTheEndpointItIsGiven : Test := do
-  -- Claude stands in for the five backends: `pi`, `opencode` and `agy` write their MCP
+  -- Claude stands in for the four backends: `pi` and `agy` write their MCP
   -- configuration to a fixed path under `$HOME` — the very thing that makes them
   -- `parallelSafe := false` — and
   -- `vibe` injects its entry into the user's own `~/.vibe/config.toml`, so exercising any of
@@ -316,7 +316,7 @@ private def reaches (g : PathGrant) (dir : String) : Bool :=
 @[test]
 def noAgentBackendAsksForOrchestrasDirectories : Test := do
   for (name, agent) in [("claude", AgentDef.claude), ("vibe", AgentDef.vibe), ("pi", AgentDef.pi),
-                         ("opencode", AgentDef.opencode), ("agy", AgentDef.agy)] do
+                         ("agy", AgentDef.agy)] do
     let (_, refused) := Landrun.withoutGuarded (resolvedFor agent) #[dataDir, configDir]
     TestM.assertEqual (refused.map (·.path)) #[]
       (msg := s!"{name}: nothing it declares reaches the data or configuration directory")
@@ -341,7 +341,7 @@ def theAgentStillGetsWhatItRuns : Test := do
 @[test]
 def noAgentWritesGitsConfigOrReadsGhs : Test := do
   for (name, agent) in [("claude", AgentDef.claude), ("vibe", AgentDef.vibe), ("pi", AgentDef.pi),
-                         ("opencode", AgentDef.opencode), ("agy", AgentDef.agy)] do
+                         ("agy", AgentDef.agy)] do
     let gs := resolvedFor agent
     TestM.assert (!gs.any fun g => g.path.startsWith "/home/u/.config/gh")
       s!"{name}: the operator's gh login is not granted"

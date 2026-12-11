@@ -53,7 +53,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   machine by default, or a Kubernetes cluster, one pod per task, running the repository's hooks and
   validation where the agent works, with the MCP server authenticated per task →
   [kubernetes](docs/kubernetes.md)
-- **Five agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `opencode`, `pi` and
+- **Four agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `pi` and
   `agy` (Google Antigravity) — plus two built-in agent-less backends: `merger`, which lands an approved pull request, and
   `triage`, which applies and removes labels deterministically.
 - **GitHub actions as MCP tools.** Creating pull requests, comments, reviews with inline
@@ -110,7 +110,7 @@ automatically when using the provided container image):
   the tool
 - [landrun](https://github.com/Zouuup/landrun) for sandboxing
 - at least one agent CLI, installed and authenticated: `claude` (Claude Code), `vibe`
-  (mistral-vibe), `opencode`, `pi`, or `agy` (Google Antigravity; see
+  (mistral-vibe), `pi`, or `agy` (Google Antigravity; see
   [the agy backend](#the-agy-backend))
 - `gh` (GitHub CLI) for repository operations
 - [pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter) — **Optional**
@@ -153,7 +153,7 @@ grants that directory read-only, with write access only where a run stores its o
 Those directories only exist after agy's first start, so run it once before the first task. The `conversation_id` of a run is its session id, so a follow-up resumes
 it with `--conversation`. MCP servers come from `~/.gemini/config/mcp_config.json` and nowhere else.
 For each run orchestra adds its own server there as `agent`, beside any you configured, and puts
-the file back when the run ends. That shared file is why `agy`, like `pi` and `opencode`, always
+the file back when the run ends. That shared file is why `agy`, like `pi`, always
 runs exclusively in the queue, never beside another task. orchestra also sets
 `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so the binary does not replace itself under a running daemon.
 orchestra keeps your `mcp_config.json` beside it as `mcp_config.json.orchestra-backup`
@@ -339,7 +339,7 @@ on by default:
 `{backend}`, `{model}` (`default model` when the task names none) and `{task_id}` are filled in
 per task. `commit` is unset by default, which keeps the CLI's own `Co-Authored-By` trailer;
 `"enabled": false` leaves both to the CLI. The banner is set for queued tasks, not for
-interactive or resident sessions. vibe, opencode, pi and agy have no comparable setting in their
+interactive or resident sessions. vibe, pi and agy have no comparable setting in their
 CLIs, so their pull requests carry no orchestra banner.
 
 The `execution` block chooses what runs the agent — `landrun` (the default), `local`, which does
@@ -384,8 +384,8 @@ front rather than charged to whichever task lands there first.
 the same cap, in one pool they share with each other and with nothing else — their workspaces cost
 a directory each rather than a checkout, and there is nothing to prepare up front.
 
-Three backends always run exclusively regardless of these settings: `pi`,
-`opencode` and `agy` keep per-run state at a fixed path under `$HOME`, so a second
+Two backends always run exclusively regardless of these settings: `pi`
+and `agy` keep per-run state at a fixed path under `$HOME`, so a second
 concurrent run would read the first one's MCP configuration. They start only
 while the daemon is otherwise idle.
 
@@ -785,8 +785,9 @@ Fields:
   [MCP tools](#mcp-tools)
 - `mode` — legacy shorthand for `tools`, kept for compatibility: `"fork"` grants nothing, `"pr"`
   grants `create_pr`. Ignored when `tools` is present
-- `backend` — `"claude"` (default), `"vibe"`, `"opencode"`, `"pi"`, `"agy"`, or one of the agent-less
-  backends `"merger"` / `"triage"`
+- `backend` — `"claude"` (default), `"vibe"`, `"pi"`, `"agy"`, or one of the agent-less
+  backends `"merger"` / `"triage"`. `"opencode"` was removed, and a task file that still names
+  it is refused when it is loaded
 - `model` — optional model override passed to the agent
 - `agent` — optional sub-agent name passed to the backend
 - `auth_source` — label of the authentication source to use
@@ -1723,7 +1724,7 @@ the other, in either direction: a goal assembled out of a prompt would be unjudg
 prompt cut down to a goal would starve the agent of context.
 
 Only the `claude` backend can enforce a goal (it is what its `/goal` command does). Give a goal to
-`vibe`, `opencode`, `pi` or `agy` and the run says so once on stderr and proceeds without it, rather than
+`vibe`, `pi` or `agy` and the run says so once on stderr and proceeds without it, rather than
 failing or pretending.
 
 A task file can set `goal` directly, for work that has no issue behind it — see
