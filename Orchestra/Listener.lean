@@ -385,6 +385,20 @@ def renderRestricted (template : String) (vars : List (String × String))
     (allowed : List String) : String :=
   Orchestra.renderPlaceholders template (vars.filter (allowed.contains ·.1))
 
+/-- Where a rendered `workflow_path` points. An absolute path is taken as it is. A relative one is
+    looked up in `<configDir>/concerts/` first and then in `<configDir>` itself, so
+    `"review.yaml"` names `<configDir>/concerts/review.yaml` and `"concerts/review.yaml"` names
+    the same file. When neither exists the `concerts/` candidate is returned, so that reading it
+    fails with the path the operator most likely meant. -/
+def resolveWorkflowPath (configDir : System.FilePath) (path : String) : IO System.FilePath := do
+  let p := System.FilePath.mk path
+  if p.isAbsolute then return p
+  let inConcerts := configDir / "concerts" / p
+  if ← inConcerts.pathExists then return inConcerts
+  let inConfig := configDir / p
+  if ← inConfig.pathExists then return inConfig
+  return inConcerts
+
 instance : FromJson ActionConfig where
   fromJson? j := do
     let upstream       := j.getObjValAs? String "upstream" |>.toOption |>.getD ""

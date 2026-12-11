@@ -176,6 +176,13 @@ private def parseTaskSpec (node : Node) : Except String TaskSpec := do
   let budget   := (← optStr pairs "budget").bind parseBudget
   let context  ← optStr pairs "context"
   let readOnly := (← optStr pairs "read-only").map (· == "true") |>.getD false
+  -- Strict: a dropped priority is a step that silently waits behind everything else.
+  let priority ← match ← optStr pairs "priority" with
+    | none     => pure 10
+    | some raw =>
+      match (strTrim raw).toNat? with
+      | some n => pure n
+      | none   => .error s!"priority must be a natural number, got '{strTrim raw}'"
   let upstream      := (← optStr pairs "upstream").bind (Repository.parse · |>.toOption)
   let fork          := (← optStr pairs "fork").bind (Repository.parse · |>.toOption)
   let systemPrompt  ← optStr pairs "system-prompt"
@@ -274,7 +281,7 @@ private def parseTaskSpec (node : Node) : Except String TaskSpec := do
         outPairs.toList.mapM fun (k, v) => do
           let name ← nodeAsString k
           parseOutputSpec name v
-  return { agent, model, budget, tools, prompt, readOnly, input, output, context, upstream, fork,
+  return { agent, model, budget, tools, prompt, readOnly, priority, input, output, context, upstream, fork,
            systemPrompt, prependPrompt, backend, issueNumber, triageAddLabels, triageRemoveLabels,
            identity, kleisToken, kleisSpec, kleisNarrow, issueNumberVar, executionImage }
 

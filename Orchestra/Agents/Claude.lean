@@ -122,6 +122,15 @@ def claude : AgentDef where
     let matcher := Json.mkObj [("matcher", .str ""), ("hooks", Json.arr #[stopHook])]
     let settings := Json.mkObj [("hooks", Json.mkObj [("Stop", Json.arr #[matcher])])]
     some #["--settings", settings.compress]
+  -- The `attribution` setting replaces the CLI's own "Generated with Claude Code" line and, when
+  -- given, its `Co-Authored-By` trailer. A key left out keeps the CLI's default for it, so a
+  -- commit text that is not configured stays exactly what it was.
+  --
+  -- Another `--settings`, like the goal's: `Sandbox.mergeSettingsArgs` folds the two into one
+  -- before launch.
+  attributionArgs a :=
+    let fields := [("pr", Json.str a.pr)] ++ (a.commit.map fun c => [("commit", Json.str c)]).getD []
+    some #["--settings", (Json.mkObj [("attribution", Json.mkObj fields)]).compress]
   -- `--thinking-display summarized` is what puts the reasoning into the trace at all. Left to
   -- itself, a headless CLI does not set a display, and for the models it runs today the API's
   -- default is `omitted`: every thinking block arrives as an empty string and a signature, and
