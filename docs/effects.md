@@ -1,8 +1,9 @@
 # Effects: capability typeclasses instead of `IO`
 
-Tracking issue: chrisflav/orchestra#88. This document covers phase 1: a survey of where
-orchestra's effects happen, the design of the classes that replace `IO`, the rules for new code,
-and a phased migration plan. It also records what the first slice (`Orchestra.Usage`) showed.
+Tracking issue: chrisflav/orchestra#88. This document has a survey of where orchestra's effects
+happen, the design of the classes that replace `IO`, the rules for new code, and a phased
+migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
+#253) and the GitHub PR path (phase 2).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -12,7 +13,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The first slice: usage-limit tracking](#5-the-first-slice-usage-limit-tracking)
+5. [The slices: usage tracking, the PR path](#5-the-slices-usage-tracking-the-pr-path)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -64,7 +65,7 @@ approximate.
 | **Record stores (PostgreSQL)** | `Store.run` / `Store.transaction` | Queue (21), TaskStore (12), Interactive/Store (11), Resident/Inbox (9), Resident/Schedule, Resident/Watch, Listener, RunState, Usage | one family per table group: queue, tasks, run state, listener state, interactive sessions, resident data, usage |
 | **File stores** | `IO.FS.*` under `Dirs.dataBase` / `Dirs.configBase` | Identity, ApiClient, Skill, Project/Role, Queue (pid, interrupted, socket), Secret, Resident/EnvFile | small JSON or line files, each with a global override `IO.Ref` for tests |
 | **GitHub: App** | `createJWT`, `getInstallationId`, `createInstallationToken`, `forkRepo`, `createRepoInOrg`, `probeWriteAccess` | TaskRunner, Interactive, Listener, Daemon, Server, Config | curl/`gh` subprocesses (`GitHub.lean`, 27 process sites) |
-| **GitHub: PAT** | `createPullRequest`, `mergePullRequest`, comments, labels, reviews, `getPrReviewThreads` | Server (the MCP tools), Listener, Dashboard | the PAT is passed as a `String` argument |
+| **GitHub: PAT** | `createPullRequest`, `mergePullRequest`, comments, labels, reviews, `getPrReviewThreads` | Server (the MCP tools), Listener, Dashboard | the PAT was passed as a `String` argument; the MCP tools now hold it in `PatT` (phase 2) |
 | **taxis** | `Orchestra.Taxis` client (the `Taxis` package over HTTP) | Project/*, Queue, Listener, Spawn, TaskRunner, Daemon, Dashboard | config held in a global `Taxis.configRef` |
 | **kleis** | `Kleis.mint`, revoke, spec handling (curl) | TaskRunner, Interactive, Spawn, Listener, Identity, Resident/Zulip | mints a credential per task |
 | **Model provider** | `Utils.Http.postBearerFull` | Usage (the poll), Oidc, Resident/Zulip, Client/ApiClient | each call carries a different credential |
@@ -88,7 +89,7 @@ The big modules, with what they mix:
 | `Queue` | 1943 | queue store, pid/socket files, cancel notes (global ref) |
 | `Config` | 1900 | parsing (pure) plus `loadAppConfig`/`uniqueToken` |
 | `Daemon` | 1745 | the worker pool: tasks, mutexes, sleeps; calls Queue, Usage, TaskRunner, Listener, Resident |
-| `Usage` | 1690 | clock, usage store, provider probe, logging. **Converted in this phase** |
+| `Usage` | 1690 | clock, usage store, provider probe, logging. **Converted in phase 1** |
 | `TaskRunner` | 1650 | clone/checkout (Repo), kleis, GitHub App, sandbox launch, task store, usage marks |
 | `Server` | 1451 | MCP JSON-RPC over TCP; tool handlers call GitHub (PAT/App), queue, taxis |
 | `Repo` | 1392 | git processes and the filesystem |
@@ -140,7 +141,7 @@ implementation of the `IO` instances.
 Each declaration lists the classes it uses:
 
 ```lean
-def refresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+def refresh {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
     (cfg : AppConfig) (backend label : String) (running : Option Nat := none)
     : m (Except String Bool)
@@ -186,6 +187,8 @@ preserved by construction. For the slice:
 | `MonadLogger` | `Orchestra/Effects/Logger.lean` | `IO.eprintln` |
 | `MonadUsageStore` | `Orchestra/Effects/UsageStore.lean` | the `query%` / `HasModel` statements formerly in `Usage.lean` |
 | `MonadUsageProbe` | `Orchestra/Effects/UsageProbe.lean` | `Utils.Http.postBearerFull` |
+| `MonadGitHubPat` | `Orchestra/Effects/GitHubPat.lean` | the `GitHub` `gh` helpers, called with the PAT from `PatT`'s reader |
+| `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, with the App id and key path from `AppT`'s reader |
 
 ### 3.6 Test instances: a fake world
 
@@ -196,9 +199,11 @@ preserved by construction. For the slice:
 - **logger**: lines appended to `log`;
 - **stores**: arrays of rows, and ids assigned on insert as the database does;
 - **remote calls**: a **script** of answers consumed in order (`probeAnswers`), and a **record**
-  of every request (`probeCalls`). This is the "PR stack" the issue asks for. The GitHub phase adds
-  `prsCreated : Array PrRequest` and the like in the same way;
-- **fault injection**: a field per failure a test needs (`failWindowWrites`).
+  of every request (`probeCalls`). This is the "PR stack" the issue asks for. Phase 2 added
+  GitHub in the same way: `prsOpened`, `merges`, `comments`, `tokensMinted`, `reposCreated` record
+  what was asked for, `prViews`, `repoLabels`, `issueLabels`, `reviewCommentPrs` are what GitHub
+  answers with;
+- **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`).
 
 `EStateM` rather than `StateT World (Except IO.Error)`: in `EStateM` a thrown error keeps the
 state it was thrown in. That matches `IO`, where a write made before a later failure stays made,
@@ -235,9 +240,17 @@ exists.
 
 - A generic function that only **propagates** failures needs no constraint. Whatever the
   operations throw passes through `m` unchanged.
-- A function that **catches** asks for `[MonadExcept IO.Error m]`, the exception type `IO` already
-  uses. `try … catch e => …` then elaborates the same way at `m := IO`. Both `Fake.M` and every
-  stack over `IO` provide it.
+- A function that **catches** or **throws** asks for `[MonadExceptOf IO.Error m]`, with the
+  exception type `IO` already uses, and names that type where it catches or throws:
+  `try … catch e : IO.Error => …` (which elaborates to `tryCatchThe IO.Error`) and
+  `throwThe IO.Error …`. At `m := IO` that is exactly what `try … catch e => …` and `throw` were.
+- Not `[MonadExcept IO.Error m]`. `MonadExcept` makes the error type an `outParam`, one per monad,
+  so `ExceptT String IO` has `MonadExcept String` and no `MonadExcept IO.Error`: a generic function
+  with that constraint cannot be used in such a stack at all. `MonadExceptOf` is indexed by the
+  error type, and every layer passes `MonadExceptOf IO.Error` through from `IO` or `Fake.M`
+  underneath. `GitHubEffectsTest` has `example`s that use `Usage.refresh` and `evalGitHubTool` in
+  `ExceptT String IO`, and a test that catches a refused merge as an `IO.Error` inside
+  `ExceptT String Fake.M`. (Phase 1 used `MonadExcept`; phase 2 switched it.)
 - No new error types are introduced by this refactor. Where a function returns
   `Except String α` today it keeps doing so. Changing error types is a separate decision, and
   mixing it in would make "behaviour unchanged" impossible to review.
@@ -269,7 +282,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The first slice: usage-limit tracking
+## 5. The slices: usage tracking, the PR path
 
 ### 5.1 Why `Usage`
 
@@ -281,7 +294,7 @@ tracking (`Orchestra/Usage.lean`). The slice is (b):
   `Queue` (1.9k lines, claim mutex, transactions shared with taxis) plus `Server`'s MCP handlers
   plus both GitHub credentials, which is a far larger diff before the first test exists.
 - **Covers every design question anyway.** A store at row level, a remote call with a
-  credential, recording and scripting it, a clock, `try`/`catch` (`MonadExcept IO.Error`),
+  credential, recording and scripting it, a clock, `try`/`catch` (`MonadExceptOf IO.Error`),
   logging, and about 60 call sites across Daemon, Interactive, Dashboard, Main and Resident that
   must keep compiling unchanged in `IO`.
 - **Highest test value per line.** The pure core (`chooseFrom`, `availabilityOf`,
@@ -291,7 +304,7 @@ tracking (`Orchestra/Usage.lean`). The slice is (b):
   own comments happened: the 2026-09-27 queue stall, and the 429 that blinded every caller for
   five minutes.
 
-### 5.2 What changed
+### 5.2 What changed in phase 1
 
 - `Orchestra/Effects/{Clock,Logger,UsageStore,UsageProbe}.lean` define the classes, their `IO`
   instances and the lift instances. `Orchestra/Effects.lean` imports them all.
@@ -320,13 +333,65 @@ stale source even while `pollAfter` is in the future) fails
 `ensureFresh_a429HoldsOffForRetryAfterAndThenPollsAgain`. Every one of the other 1254 tests
 still passes with that change.
 
+### 5.3 Phase 2: the GitHub PR path
+
+- **Classes.** `MonadGitHubPat` (open a pull request on the upstream, read its merge state,
+  merge, read and write labels, read review threads, post comments, reviews and replies) and
+  `MonadGitHubApp` (mint an installation token, open a pull request on the fork as the App, create
+  a repository in the organisation). No operation takes a token: the credential is in the
+  instance, on `PatT` and `AppT` (§7.1).
+- **Operations are single requests.** `GitHub.mergePullRequest` read the pull request's state,
+  decided with `mergeBlockedReason`, and then merged. `GitHub.setIssueLabels` read two label lists,
+  planned with `planLabelChange`, and then wrote. Each became generic code in
+  `Effects/GitHubPat.lean` over two to four class operations (`pullRequestMergeState`,
+  `requestMerge`, `repoLabels`, …), so the fake runs the decision instead of replacing it (§3.2).
+  The `IO` halves are the two `gh` commands, now `GitHub.pullRequestMergeState` and
+  `GitHub.requestMerge`, unchanged. `GitHub.setIssueLabels`'s `IO` version had no other caller and
+  is gone. Opening a pull request stays one operation: `ensureLabels` and `gh pr create` are what
+  the `IO` helper does, and the fake creates missing labels the same way.
+- **`Server`.** The seven GitHub tool arms of `evalToolCall` (`refresh_token`, `create_pr`,
+  `merge_pr`, `label_issue`, `create_repository`, `get_pr_comments`, `comment`) moved verbatim into
+  `evalGitHubTool`, generic over `MonadLogger`, `MonadGitHubPat`, `MonadGitHubApp` and
+  `MonadExceptOf IO.Error`. Its arguments are a `GitHubToolScope` (repository, granted tools,
+  installation id, issue number, PR labels, organisation), which holds no credential.
+  `evalToolCall` keeps the kleis gate and the non-GitHub tools, and runs the GitHub ones with
+  `withApp state.appId state.privateKeyPath <| withPat state.pat <| evalGitHubTool …` at
+  `PatT (AppT IO)`. The `state.pat.isEmpty` checks became `hasPat`, which `PatT` answers from the
+  same string. The existing `IO` tests of the refusals (`MergePrTest`, `LabelIssueTest`,
+  `CreateRepositoryTest`, `KleisTest`, `InstallationFallbackTest`, …) still go through
+  `evalToolCall` and are unchanged.
+- **One difference in the log line, not in behaviour.** The server's private `log` wrote
+  `[mcp] …` with `putStrLn` and then `flush`; `evalGitHubTool` writes the same line through
+  `logLine`, which is `IO.eprintln` without the explicit `flush`. Standard error is unbuffered in
+  C, and `Utils.Streams` makes it auto-flushing when it is redirected to a file, so the flush did
+  nothing.
+- **Tests.** `GitHubEffectsTest` has nineteen tests in `Fake.M`: an upstream PR opened with the
+  PAT, headed at the fork's branch and carrying the configured labels (created first); a fork PR
+  opened as the installation with no PAT at all; no PAT, no grant or no installation opening and
+  minting nothing; a GitHub failure turned into the tool's error and logged; a clean merge with
+  the method asked for; conflicting, behind, draft and already-merged PRs refused with their
+  reason and not merged, and an `UNSTABLE` one left to GitHub; relabelling that writes only what
+  changes, and an unknown label refused before anything is written; issue comments, reviews with
+  inline comments and new inline comments posted where they belong; a reply to another PR's
+  comment refused; `refresh_token` and `create_repository` minting from the right installation
+  without logging the token; and the `MonadExceptOf` stacks of §4.2.
+- **Left for later.** Fork resolution and the checkout's installation fallback
+  (`GitHub.resolveFork`/`resolveForkWith`, `forkRepo`, `probeWriteAccess`,
+  `InstallationFallbackTest`) use the App credential too, but they are `TaskRunner`'s preparation
+  of a task, not the PR tools, and move with it in phase 5. So do `TaskRunner`'s own label writes
+  and the listener's `isPrMerged` (phase 4).
+
+As a check, removing the `mergeBlockedReason` refusal from the generic `GitHub.mergePullRequest`
+fails `mergePr_aBlockedPrIsRefusedWithTheReasonAndNotMerged` and
+`mergePullRequest_throwsIOErrorThroughAnExceptTOfItsOwn`, and nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
 numbers of whole builds move by ±20% from run to run on this machine, so the isolated per-module
 compile times are the reliable comparison.
 
-| | master | this branch |
+| | master | phase 1 |
 |---|---:|---:|
 | `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 165 s | 139 s |
 | `lean -c Orchestra/Usage.lean` alone (best of 3) | 4.3 s | 3.2 s |
@@ -364,6 +429,30 @@ What this means for the large modules:
   `@[nospecialize]` on the instance binder. Neither is worth it at +0.1%. Measure each phase again
   against these numbers.
 
+### 6.1 Phase 2
+
+Measured the same way on a different sandbox (6 cores, Lean v4.31.0), master and this branch
+built side by side, so only the two columns of this table compare with each other.
+
+| | master | phase 2 |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 225 s | 258 s |
+| `lean -c Orchestra/Server.lean` alone (best of 3) | 7.0 s | 6.5 s |
+| `Orchestra/GitHub.lean` alone (best of 3) | 4.5 s | 4.3 s |
+| `Orchestra/Usage.lean` alone (best of 3) | 6.1 s | 6.2 s |
+| new `Effects.GitHubPat` + `Effects.GitHubApp` | — | 2.3 s + 1.9 s |
+| generated C of `Server` | 1.24 MB | 1.52 MB (+22%) |
+| generated C of all of `Orchestra/` | 43.12 MB | 43.50 MB (+0.9%) |
+| `orchestrad` binary | 136,720,048 B | 136,735,648 B (+0.01%) |
+| `orchestra` binary | 131,860,456 B | 131,866,504 B (+0.005%) |
+
+The pattern of phase 1 again. Elaboration is neutral: `Server` got slightly faster, and the new
+modules add about four seconds spread over parallel jobs. The whole-build wall times differ by
+15%, inside this machine's ±20% (§6). The C growth is in `Server.c`, which now holds
+`evalGitHubTool` specialised at `PatT (AppT IO)` next to its generic version. `Usage.c` is
+byte-identical: `MonadExceptOf IO.Error` at `IO` compiles to the same code as `MonadExcept
+IO.Error` did. The binaries grow by 16 KB at most.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -372,11 +461,11 @@ them. Each phase must leave the full suite green with no behaviour change.
 
 | Phase | Scope | New classes | Tests it enables |
 |---|---|---|---|
-| **1** (this PR) | design; usage-limit tracking | `MonadClock`, `MonadLogger`, `MonadUsageStore`, `MonadUsageProbe` | polling, backoff, block recording and resolution end to end |
-| **2** | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons, installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
+| **1** (done, #253) | design; usage-limit tracking | `MonadClock`, `MonadLogger`, `MonadUsageStore`, `MonadUsageProbe` | polling, backoff, block recording and resolution end to end |
+| **2** (done, this PR) | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label/`refresh_token`/`create_repository` tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons (§5.3) |
 | **3** | the queue store and claiming: `Queue`'s load/save/claim/put-back/cancel cascade | `MonadQueueRead`, `MonadQueueStore` | claim ordering, put-back delays, `cancelDependents`, reattach/stale-running reaping without PostgreSQL, against a fake clock |
 | **4** | tasks, run state, listener state; the listener's dispatch | `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore`, `MonadTaxis` | a listener seeing scripted GitHub/taxis events and dispatching, deduplication across restarts, rate limits |
-| **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen` | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files |
+| **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including fork resolution and the installation fallback | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen`; `MonadGitHubApp` grows the fork/probe operations | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
 | **6** | the daemon's decisions (`resolve`, claim, finish, put back), config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
@@ -387,7 +476,7 @@ because the listener writes into the queue. `TaskRunner` and `Daemon` come late 
 the most concurrent modules, and their decision logic should only move once the stores it calls
 are already generic.
 
-### 7.1 Open question for phase 2: where the credential lives
+### 7.1 Where the credential lives (decided in phase 2)
 
 Today the PAT is a `String` parameter. There are two options:
 
@@ -400,9 +489,25 @@ Today the PAT is a `String` parameter. There are two options:
    PAT runs `withPat pat do …`. A function without `[MonadGitHubPat m]` provably cannot use the
    PAT. This is the split by credential that the issue asks for.
 
-The recommendation is (2), decided when phase 2 is implemented. The App credential is in the
-configuration (`appId`, key path) and fits the same shape, as `AppT` or an instance reading
-`AppConfig`.
+**Decision: (2).** `PatT := ReaderT GitHubPat` and `AppT := ReaderT GitHubApp` (App id and key
+path), with `withPat`/`withApp` to enter them. The `IO` instances are on `PatT m` and `AppT m` for
+any `m` that `IO` lifts into, so the server's `PatT (AppT IO)` finds both, and there is **no**
+`MonadGitHubPat IO` instance: plain `IO` code cannot reach the PAT through the class.
+`AppT` rather than an instance reading `AppConfig`, for the same reason: the MCP server has the
+App id and key path as values, not a config, and reading `AppConfig` would hand the key to every
+function that has the config.
+
+What it costs and what it does not settle:
+
+- "Is a PAT configured?" is a question for the credential's holder, so it is an operation,
+  `hasPat`, rather than the generic code looking at the string. An empty PAT is the existing
+  convention for "none", and `PatT` keeps it.
+- Which App installation to mint from is an argument (`installationToken id`), not part of the
+  credential: it is a choice the caller makes, and the server makes it per call.
+- Tokens the App mints and hands on (`refresh_token`'s answer, `create_repository`'s push token)
+  are plain strings once minted, as before. Using them is the agent's business, not orchestra's.
+- `TaskRunner` still calls the `GitHub` helpers with a token argument in `IO`. Its calls move in
+  phases 4 and 5.
 
 ## 8. Rules for new code
 
@@ -417,7 +522,8 @@ configuration (`appId`, key path) and fits the same shape, as `AppT` or an insta
 5. **Every class ships with a fake.** The same PR adds its `Fake.World` section, its `Fake.M`
    instance, and at least one test that the fake made possible.
 6. **Every class gets a low-priority lift instance** (§4.1).
-7. **Catching needs `[MonadExcept IO.Error m]`**; propagating needs nothing (§4.2).
+7. **Catching or throwing needs `[MonadExceptOf IO.Error m]`**, with `catch e : IO.Error` and
+   `throwThe IO.Error`; propagating needs nothing (§4.2). Never `[MonadExcept IO.Error m]`.
 8. **No concurrency primitives in generic code** (§4.3). Compute concurrent facts in the skeleton
    and pass them in as values.
 9. **Keep configuration a value** (§3.4).

@@ -6,7 +6,8 @@ import Orchestra.Effects
 `Fake.M` is a pure monad — `EStateM` over a `Fake.World` — with an instance of every class in
 `Orchestra.Effects`. A function generic in its monad runs here exactly as it runs in `IO`, except
 that the clock is a field, the store is two arrays, the probe answers from a script and records
-what it was sent, and a logged line is kept rather than printed. Nothing here touches the
+what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
+for instead of making them, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -19,6 +20,8 @@ The fake is deliberately dumb. It implements what the class documents and nothin
 so a test that passes here and fails against PostgreSQL points at a gap in the class's contract,
 which is the thing to fix.
 -/
+
+open Lean (Json)
 
 namespace Orchestra.Fake
 
@@ -35,6 +38,51 @@ structure ProbeCall where
   token : String
   body : String
   extraHeaders : Array String
+
+/-- Which credential a fake GitHub request was made with. -/
+inductive Credential where
+  /-- The PAT (`MonadGitHubPat`). -/
+  | pat
+  /-- A token of this App installation (`MonadGitHubApp`). -/
+  | installation (id : Nat)
+deriving BEq, Repr
+
+/-- One pull request the fake GitHub was asked to open. -/
+structure PullRequest where
+  repo : Repository
+  head : String
+  base : String
+  title : String
+  body : String
+  labels : List String
+  credential : Credential
+deriving BEq, Repr
+
+/-- One merge the fake GitHub was asked to perform. -/
+structure Merge where
+  repo : Repository
+  number : Nat
+  method : GitHub.MergeMethod
+  deleteBranch : Bool
+deriving BEq, Repr
+
+/-- One comment or review the fake GitHub was asked to post, all with the PAT. -/
+inductive Comment where
+  | issue (repo : Repository) (number : Nat) (body : String)
+  | review (repo : Repository) (number : Nat) (body : String)
+      (inline : List (String × Nat × String × String))
+  | reply (repo : Repository) (number commentId : Nat) (body : String)
+  | inline (repo : Repository) (number : Nat) (body path : String) (line : Nat) (side : String)
+deriving BEq, Repr
+
+/-- One repository the fake GitHub was asked to create. -/
+structure CreatedRepo where
+  org : String
+  name : String
+  description : String
+  isPrivate : Bool
+  autoInit : Bool
+deriving BEq, Repr
 
 /-- Everything the effects can see or change. -/
 structure World where
@@ -57,6 +105,32 @@ structure World where
   probeAnswers : List ProbeAnswer := []
   /-- Every probe request made, oldest first. -/
   probeCalls : Array ProbeCall := #[]
+  /-- Whether a PAT is configured. The fake GitHub acts on its behalf either way, as `gh`
+      would act on an empty token's; asking first is the caller's job. -/
+  hasPat : Bool := true
+  /-- When set, every GitHub request, PAT or App, fails with this message and records nothing. -/
+  gitHubFailure : Option String := none
+  /-- Every pull request opened, oldest first. One opened is number `prsOpened.size` (from 1). -/
+  prsOpened : Array PullRequest := #[]
+  /-- `gh pr view`'s JSON for a pull request number. Viewing one not listed throws, as `gh` does. -/
+  prViews : List (Nat × String) := []
+  /-- Every merge requested, oldest first. -/
+  merges : Array Merge := #[]
+  /-- The labels the repository defines. Opening a pull request with labels adds the missing
+      ones, as `GitHub.ensureLabels` does. The fake has one repository's worth of labels. -/
+  repoLabels : List String := []
+  /-- The labels on each issue or pull request, by number. -/
+  issueLabels : List (Nat × List String) := []
+  /-- The GraphQL response `prReviewThreads` answers with. -/
+  reviewThreads : Json := Json.null
+  /-- The pull request each review comment id belongs to. Asking about another id throws. -/
+  reviewCommentPrs : List (Nat × Nat) := []
+  /-- Every comment and review posted, oldest first. -/
+  comments : Array Comment := #[]
+  /-- The installation of every token minted, oldest first; one per `installationToken`. -/
+  tokensMinted : Array Nat := #[]
+  /-- Every repository created, oldest first. -/
+  reposCreated : Array CreatedRepo := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -89,6 +163,79 @@ instance : MonadUsageProbe M where
       match a with
       | .respond status headers body => return (status, headers, body)
       | .fail msg                    => throw (IO.userError msg)
+
+private def gitHubRequest : M Unit := do
+  if let some msg := (← get).gitHubFailure then throw (IO.userError msg)
+
+/-- The labels of `number` in `w`. -/
+def labelsOf (w : World) (number : Nat) : List String :=
+  (w.issueLabels.lookup number).getD []
+
+private def setLabels (number : Nat) (labels : List String) : M Unit :=
+  modify fun w =>
+    { w with issueLabels := (number, labels) :: w.issueLabels.filter (·.1 != number) }
+
+private def openPr (pr : PullRequest) : M String := do
+  gitHubRequest
+  modify fun w => { w with
+    prsOpened := w.prsOpened.push pr
+    repoLabels := w.repoLabels ++ pr.labels.filter (!w.repoLabels.contains ·) }
+  return s!"https://github.com/{pr.repo}/pull/{(← get).prsOpened.size}"
+
+private def post (c : Comment) : M String := do
+  gitHubRequest
+  modify fun w => { w with comments := w.comments.push c }
+  return s!"\{\"id\":{(← get).comments.size}}"
+
+instance : MonadGitHubPat M where
+  hasPat := return (← get).hasPat
+  openPullRequest repo head base title body labels :=
+    openPr { repo, head, base, title, body, labels, credential := .pat }
+  pullRequestMergeState repo number := do
+    gitHubRequest
+    match (← get).prViews.lookup number with
+    | some view => return view
+    | none => throw (IO.userError s!"fake gh: no pull request {repo}#{number}")
+  requestMerge repo number method deleteBranch := do
+    gitHubRequest
+    modify fun w => { w with merges := w.merges.push { repo, number, method, deleteBranch } }
+    return s!"merged {repo}#{number}"
+  repoLabels _ := do gitHubRequest; return (← get).repoLabels
+  issueLabels _ number := do gitHubRequest; return labelsOf (← get) number
+  addIssueLabels _ number labels := do
+    unless labels.isEmpty do
+      gitHubRequest
+      setLabels number (labelsOf (← get) number ++ labels)
+  removeIssueLabel _ number label := do
+    gitHubRequest
+    setLabels number ((labelsOf (← get) number).filter (· != label))
+  prReviewThreads _ _ := do gitHubRequest; return (← get).reviewThreads
+  postIssueComment repo number body := post (.issue repo number body)
+  postPrReview repo number body inline :=
+    post (.review repo number body (inline.toList.map fun c => (c.path, c.line, c.body, c.side)))
+  reviewCommentPr repo commentId := do
+    gitHubRequest
+    match (← get).reviewCommentPrs.lookup commentId with
+    | some pr => return pr
+    | none => throw (IO.userError s!"fake gh: no review comment {commentId} on {repo}")
+  replyToReviewComment repo number commentId body := post (.reply repo number commentId body)
+  postReviewComment repo number body path line side :=
+    post (.inline repo number body path line side)
+
+instance : MonadGitHubApp M where
+  installationToken installationId := do
+    gitHubRequest
+    modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
+    return s!"ghs-fake-{installationId}-{(← get).tokensMinted.size}"
+  openPullRequestAsApp installationId repo head base title body labels := do
+    gitHubRequest
+    modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
+    openPr { repo, head, base, title, body, labels, credential := .installation installationId }
+  createRepository org name description isPrivate autoInit := do
+    gitHubRequest
+    modify fun w => { w with
+      reposCreated := w.reposCreated.push { org, name, description, isPrivate, autoInit } }
+    return ({ owner := org, name }, .ok s!"ghs-push-{name}")
 
 private def windowId (r : Store.UsageWindowRow) : Int := r.id
 
