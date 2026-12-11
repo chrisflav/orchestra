@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Orchestra.Config
+import Orchestra.Effects.Logger
 import Orchestra.Store.Schema
 import Orchestra.Utils.Time
 
@@ -128,13 +129,13 @@ def sinceBound (since? : Option Int) : String :=
     A row this build cannot read is one record missing from a listing, which is what a file that
     did not parse has always been. Refusing the whole listing instead would mean one row written
     by a newer orchestra hiding every other task in the history. -/
-def keepConvertible {ρ α : Type} (what : String) (rowId : ρ → String)
-    (conv : ρ → Except String α) (rows : Array ρ) : IO (Array α) := do
+def keepConvertible {m : Type → Type} [Monad m] [MonadLogger m] {ρ α : Type} (what : String)
+    (rowId : ρ → String) (conv : ρ → Except String α) (rows : Array ρ) : m (Array α) := do
   let mut out : Array α := #[]
   for row in rows do
     match conv row with
     | .ok x    => out := out.push x
-    | .error e => IO.eprintln s!"[orchestra] skipping {what} '{rowId row}': {e}"
+    | .error e => logLine s!"[orchestra] skipping {what} '{rowId row}': {e}"
   return out
 
 end Orchestra.Store
