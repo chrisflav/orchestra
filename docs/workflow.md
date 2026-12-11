@@ -480,7 +480,11 @@ When `workflow_path` is set the listener:
    `{{upstream_escaped}}` and `{{fork_escaped}}`, which come from the listener's own
    configuration, and nothing else: any other placeholder is refused when the listener is
    loaded. An event that chose which file runs could point it at a workflow somebody else put on
-   this disk, and a clone's checkout is one.
+   this disk, and a clone's checkout is one. An absolute path is read as it is. A relative one
+   is looked up in the config directory's `concerts/` first and then in the config directory
+   itself (`~/.config/orchestra/`, or `$XDG_CONFIG_HOME/orchestra/`): `"review.yaml"` reads
+   `<config>/concerts/review.yaml`, and `"concerts/review.yaml"` names the same file. When
+   neither exists, the listener reports that it could not read `<config>/concerts/<path>`.
 2. Parses it, and only then fills in what the event supplies (see below).
 3. Substitutes `upstream` and `fork` from the event into the parsed program, where the event
    has them. A listener with neither leaves the workflow's own values in place.
