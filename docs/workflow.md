@@ -59,6 +59,7 @@ steps:
       model: sonnet        # optional model override
       budget: 25           # optional max spend in USD (default: 4.0)
       read-only: true      # mount repo read-only (default: false)
+      priority: 20         # queue priority, higher runs first (default: 10, as for tasks)
       identity: maintainer # optional identity to run this step under
       # Optional image to run this step in, on the kubernetes backend (default: the listener
       # action's execution_image, then the repository's): docs/kubernetes.md
@@ -479,7 +480,11 @@ When `workflow_path` is set the listener:
    `{{upstream_escaped}}` and `{{fork_escaped}}`, which come from the listener's own
    configuration, and nothing else: any other placeholder is refused when the listener is
    loaded. An event that chose which file runs could point it at a workflow somebody else put on
-   this disk, and a clone's checkout is one.
+   this disk, and a clone's checkout is one. An absolute path is read as it is. A relative one
+   is looked up in the config directory's `concerts/` first and then in the config directory
+   itself (`~/.config/orchestra/`, or `$XDG_CONFIG_HOME/orchestra/`): `"review.yaml"` reads
+   `<config>/concerts/review.yaml`, and `"concerts/review.yaml"` names the same file. When
+   neither exists, the listener reports that it could not read `<config>/concerts/<path>`.
 2. Parses it, and only then fills in what the event supplies (see below).
 3. Substitutes `upstream` and `fork` from the event into the parsed program, where the event
    has them. A listener with neither leaves the workflow's own values in place.
@@ -506,7 +511,7 @@ workflow, and they reach them after the YAML has been parsed:
   Anything else is refused and the workflow is not started.
 
 Nothing else is a template, and a `{{` anywhere else — `tools`, `read-only`, `kleis-spec`,
-`backend`, `model`, `budget`, `upstream`/`fork`, `execution-image`, `system-prompt`,
+`backend`, `model`, `budget`, `priority`, `upstream`/`fork`, `execution-image`, `system-prompt`,
 `prepend-prompt`, `context`, `triage-add`/`triage-remove`, the description — is refused when the
 workflow is loaded, naming the field. So is an unquoted `{{x}}` in a field that wants a string,
 which YAML reads as a mapping. Those fields decide what a step may do and where, and that is the

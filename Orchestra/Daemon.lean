@@ -1434,7 +1434,10 @@ holding the rest of this tick until the window moves"
               -- clone's checkout is one. And the event's variables go into the parsed program,
               -- never into the YAML text (`WorkflowProgram.instantiate`): rendered into the text,
               -- an issue title could write any field of a step — its tools, its access.
-              let resolvedPath := Listener.renderRestricted wfPath vars Listener.workflowPathVars
+              -- A relative path is looked up under the config directory's `concerts/`, then
+              -- the config directory itself (`Listener.resolveWorkflowPath`).
+              let resolvedPath := (← Listener.resolveWorkflowPath (← Dirs.configBase)
+                (Listener.renderRestricted wfPath vars Listener.workflowPathVars)).toString
               try
                 let rawYaml ← IO.FS.readFile resolvedPath
                 match Workflow.WorkflowProgram.parseYamlFor rawYaml vars with

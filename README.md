@@ -1570,7 +1570,9 @@ Fields:
   `{{upstream_escaped}}` and `{{fork_escaped}}`, which come from the listener's own configuration;
   any other placeholder is refused when the listener is loaded, since a path an event chose could
   run a workflow somebody else put on this disk. The event fills in only the steps' prompts and
-  `issue-number` → [what an event fills in](docs/workflow.md#what-an-event-fills-in)
+  `issue-number` → [what an event fills in](docs/workflow.md#what-an-event-fills-in). A relative
+  path is looked up in `<config>/concerts/` first, then in `<config>` itself (`"review.yaml"` →
+  `~/.config/orchestra/concerts/review.yaml`); an absolute path is read as it is
 - `action.auth_sources` / `action.auth_mode` — candidate authentication sources for the tasks this
   listener queues, and how to pick among them. A listener that fires repeatedly is the case
   several accounts exist for: it keeps producing runnable work after one account's weekly window
