@@ -804,26 +804,22 @@ def mergeBlockedReason (state mergeable mergeStateStatus : String) : Option Stri
       to date with; update the branch and push before merging"
     | _         => none
 
-/-- Merge a pull request on `repo` using a PAT, returning `gh`'s own confirmation.
-
-    The pull request's state is read first so a refusal can say what is wrong with it rather than
-    only that it was refused — see `mergeBlockedReason`. That check is advisory: anything it does
-    not cover is left to GitHub, which is asked to merge and remains the authority on whether it
-    may. -/
-def mergePullRequest (pat : String) (repo : Repository) (number : Nat)
-    (method : MergeMethod) (deleteBranch : Bool) : IO String := do
+/-- The `state`, `mergeable` and `mergeStateStatus` of a pull request on `repo`, as the JSON
+    object `gh pr view` prints. Read before a merge so a refusal can say what is wrong; see
+    `mergeBlockedReason` and the generic `GitHub.mergePullRequest` in `Orchestra.Effects.GitHubPat`. -/
+def pullRequestMergeState (pat : String) (repo : Repository) (number : Nat) : IO String := do
   let env := if pat.isEmpty then #[] else #[("GH_TOKEN", some pat)]
-  let view ← runCmd "gh" #[
+  runCmd "gh" #[
     "pr", "view", toString number,
     "--repo", repo.toString,
     "--json", "state,mergeable,mergeStateStatus"
   ] (env := env)
-  let viewJson := Json.parse view |>.toOption |>.getD Json.null
-  let field (name : String) : String :=
-    viewJson.getObjValAs? String name |>.toOption |>.getD ""
-  if let some why := mergeBlockedReason (field "state") (field "mergeable")
-      (field "mergeStateStatus") then
-    throw (.userError s!"{repo}#{number} was not merged: {why}")
+
+/-- Ask GitHub to merge a pull request on `repo` using a PAT, returning `gh`'s own confirmation.
+    GitHub remains the authority on whether it may. -/
+def requestMerge (pat : String) (repo : Repository) (number : Nat)
+    (method : MergeMethod) (deleteBranch : Bool) : IO String := do
+  let env := if pat.isEmpty then #[] else #[("GH_TOKEN", some pat)]
   let deleteArgs : Array String := if deleteBranch then #["--delete-branch"] else #[]
   runCmd "gh" (#[
     "pr", "merge", toString number,
@@ -919,27 +915,9 @@ def listIssueLabels (pat : String) (repo : Repository) (issueNumber : Nat) : IO 
 
 /-! Relabelling is decided before it is performed, and by rules the taxis side needs verbatim — so
 `LabelChange` and `planLabelChange` live in `Orchestra.Utils.Labels`, re-exported here where every
-existing caller (and `setIssueLabels` below) still finds them. -/
+existing caller (and `setIssueLabels` in `Orchestra.Effects.GitHubPat`) still finds them. -/
 
 export Orchestra.Utils.Labels (LabelChange planLabelChange)
-
-/-- Add and remove labels on an issue or pull request of `repo`, reporting what changed.
-
-    Both label sets are resolved against the repository's own labels and against the ones the
-    issue already carries before anything is written — see `planLabelChange`. A removal the
-    issue does not need is skipped rather than sent, since GitHub answers a `DELETE` for an
-    absent label with a 404 that would fail the whole call over a label that is already gone. -/
-def setIssueLabels (pat : String) (repo : Repository) (issueNumber : Nat)
-    (add remove : List String) : IO LabelChange := do
-  let known ← listRepoLabels pat repo
-  let current ← listIssueLabels pat repo issueNumber
-  match planLabelChange known current add remove with
-  | .error why => throw (.userError s!"{repo}#{issueNumber} was not relabelled: {why}")
-  | .ok change =>
-    addIssueLabels pat repo issueNumber change.add
-    for label in change.remove do
-      removeIssueLabel pat repo issueNumber label
-    return change
 
 /-- Post a comment on an issue or pull request. -/
 def createIssueComment (pat : String) (upstream : Repository) (issueNumber : Nat) (body : String) : IO String := do

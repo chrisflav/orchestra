@@ -2,6 +2,9 @@ import Lean.Data.Json
 import Std.Internal.UV.TCP
 import Std.Net
 import Orchestra.Config
+import Orchestra.Effects.GitHubApp
+import Orchestra.Effects.GitHubPat
+import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.Identity
 import Orchestra.Project.Tools
@@ -893,13 +896,34 @@ def parseRequest (msg : Json) : Option Request :=
 
 -- Evaluation
 
-/-- Evaluate a parsed tool call against the server's state.
+/-- What the GitHub tools need to know about the task besides its credentials. The credentials
+    themselves are not here: the PAT is in `MonadGitHubPat`'s instance and the App key in
+    `MonadGitHubApp`'s, so `evalGitHubTool` can use them only through those classes
+    (`docs/effects.md`, §7.1). -/
+structure GitHubToolScope where
+  repo : Option RepoPair
+  allowedTools : List String
+  installationId : Option Nat
+  issueNumber : Option Nat
+  prLabels : List String
+  defaultOrganization : Option String
 
-    Not private: the permission gates live here, and a call the task was not granted is refused
-    before anything reaches GitHub — which makes the refusals the one part of this worth testing
-    without a network. `tools/list` already hides an ungranted tool, but an agent naming it
-    anyway must be turned away rather than served. -/
-def evalToolCall (state : State) (call : ToolCall) : IO Json := do
+/-- The part of `State` the GitHub tools read. -/
+def State.gitHubScope (state : State) : GitHubToolScope :=
+  { repo := state.repo, allowedTools := state.allowedTools, installationId := state.installationId
+    issueNumber := state.issueNumber, prLabels := state.prLabels
+    defaultOrganization := state.defaultOrganization }
+
+/-- Evaluate one of the tools that act on GitHub — `refresh_token`, `create_pr`, `merge_pr`,
+    `label_issue`, `create_repository`, `get_pr_comments`, `comment` — once `evalToolCall` has
+    established that the task reaches GitHub through this server rather than through kleis.
+
+    Generic in its monad: in production `evalToolCall` runs it under `withApp` and `withPat`, so
+    it acts on GitHub exactly as before; a test runs it in a fake world that records the pull
+    requests and comments instead of creating them. Any other call is refused. -/
+def evalGitHubTool {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadGitHubPat m] [MonadGitHubApp m] (scope : GitHubToolScope) (call : ToolCall) : m Json := do
+  let log (msg : String) : m Unit := logLine s!"[mcp] {msg}"
   -- The refusal a repository-scoped tool gets when the task has no repository. Reaching it
   -- means a task file granted the tool by name: `TaskRunner` drops these from a
   -- repository-independent task's tool list, and `toolsList` hides whatever survives that. It
@@ -914,33 +938,13 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
     s!"no GitHub PAT for {repo.upstream} in this task (required to {what}): github.pat is unset \
 and no github.pats entry covers it, or the task runs without a GitHub App installation and is \
 given none"
-  -- With kleis these are done through the proxy, on the task's own token and under the grants
-  -- configured there. Served here they would be a second way to do the same things on the PAT,
-  -- past those grants.
-  let replacedByKleis : Option String := match call with
-    | .refreshToken => some "refresh_token"
-    | .createPr .. => some "create_pr"
-    | .mergePr .. => some "merge_pr"
-    | .labelIssue .. => some "label_issue"
-    | .getPrComments .. => some "get_pr_comments"
-    | .comment _ => some "comment"
-    | .createRepository .. => some "create_repository"
-    | _ => none
-  if let (some _, some tool) := (state.kleis, replacedByKleis) then
-    log s!"tool {tool}: denied (GitHub is reached through kleis)"
-    return toolContent s!"{tool} is not offered here: this task reaches GitHub through a proxy, \
-with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isError := true)
   match call with
-  | .health =>
-    log "tool health"
-    return toolContent "ok"
   | .refreshToken =>
     log "tool refresh_token: creating new installation token"
-    let some installationId := state.installationId
+    let some installationId := scope.installationId
       | return toolContent "no GitHub App installation is configured for this task" (isError := true)
     try
-      let jwt ← GitHub.createJWT state.appId state.privateKeyPath
-      let token ← GitHub.createInstallationToken jwt installationId
+      let token ← installationToken installationId
       -- Returned to the calling agent only, never written to `~/.config/gh/hosts.yml`.
       -- This tool is reachable from inside any task's sandbox at any moment, so a global
       -- `gh auth login` here would swap the credentials out from under every other task
@@ -948,17 +952,17 @@ with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isE
       -- which is also how the sandbox supplied its original token.
       log "tool refresh_token: ok"
       return toolContent token
-    catch e =>
+    catch e : IO.Error =>
       log s!"tool refresh_token: error: {e}"
       return toolContent (toString e) (isError := true)
   | .createPr title body head base target =>
-    if !state.allowedTools.contains "create_pr" then
+    if !scope.allowedTools.contains "create_pr" then
       log "tool create_pr: denied (not in allowed tools)"
       return toolContent "PR creation is not enabled for this task" (isError := true)
-    let some repo := state.repo | return noRepo "create_pr"
+    let some repo := scope.repo | return noRepo "create_pr"
     match target with
     | .upstream =>
-      if state.pat.isEmpty then
+      if !(← hasPat) then
         log "tool create_pr: error: PAT not configured (target=upstream)"
         return toolContent
           (noPat repo "open a pull request on the upstream; pass target=\"fork\" to use the App \
@@ -966,69 +970,67 @@ token")
           (isError := true)
       log s!"tool create_pr [upstream]: {repo.fork}:{head} -> {repo.upstream} base={base} title={repr title}"
       try
-        let result ← GitHub.createPullRequest state.pat repo.upstream
-          s!"{repo.fork.owner}:{head}" base title body state.prLabels
+        let result ← openPullRequest repo.upstream
+          s!"{repo.fork.owner}:{head}" base title body scope.prLabels
         log s!"tool create_pr: ok: {result.trimAscii}"
         return toolContent result
-      catch e =>
+      catch e : IO.Error =>
         log s!"tool create_pr: error: {e}"
         return toolContent (toString e) (isError := true)
     | .fork =>
       log s!"tool create_pr [fork]: {repo.fork}:{head} base={base} title={repr title}"
-      let some installationId := state.installationId
+      let some installationId := scope.installationId
         | return toolContent "no GitHub App installation is configured for this task" (isError := true)
       try
-        -- Mint a fresh installation token so the PR is attributed to the
+        -- Opened with a freshly minted installation token, so the PR is attributed to the
         -- GitHub App, not the PAT owner.
-        let jwt ← GitHub.createJWT state.appId state.privateKeyPath
-        let token ← GitHub.createInstallationToken jwt installationId
-        let result ← GitHub.createPullRequestOnRepo token repo.fork
-          head base title body state.prLabels
+        let result ← openPullRequestAsApp installationId repo.fork
+          head base title body scope.prLabels
         log s!"tool create_pr: ok: {result.trimAscii}"
         return toolContent result
-      catch e =>
+      catch e : IO.Error =>
         log s!"tool create_pr: error: {e}"
         return toolContent (toString e) (isError := true)
   | .mergePr prNumber method deleteBranch =>
-    if !state.allowedTools.contains "merge_pr" then
+    if !scope.allowedTools.contains "merge_pr" then
       log "tool merge_pr: denied (not in allowed tools)"
       return toolContent "merging pull requests is not enabled for this task" (isError := true)
-    let some repo := state.repo | return noRepo "merge_pr"
-    if state.pat.isEmpty then
+    let some repo := scope.repo | return noRepo "merge_pr"
+    if !(← hasPat) then
       log "tool merge_pr: error: PAT not configured"
       return toolContent (noPat repo "merge on the upstream repository") (isError := true)
     log s!"tool merge_pr: {repo.upstream}#{prNumber} {method.flag} \
       delete_branch={deleteBranch}"
     try
-      let result ← GitHub.mergePullRequest state.pat repo.upstream prNumber method deleteBranch
+      let result ← GitHub.mergePullRequest repo.upstream prNumber method deleteBranch
       log s!"tool merge_pr: ok: {result.trimAscii}"
       return toolContent result
-    catch e =>
+    catch e : IO.Error =>
       log s!"tool merge_pr: error: {e}"
       return toolContent (toString e) (isError := true)
   | .labelIssue issueNumber add remove =>
-    if !state.allowedTools.contains "label_issue" then
+    if !scope.allowedTools.contains "label_issue" then
       log "tool label_issue: denied (not in allowed tools)"
       return toolContent "labelling issues is not enabled for this task" (isError := true)
-    let some repo := state.repo | return noRepo "label_issue"
-    if state.pat.isEmpty then
+    let some repo := scope.repo | return noRepo "label_issue"
+    if !(← hasPat) then
       log "tool label_issue: error: PAT not configured"
       return toolContent (noPat repo "label on the upstream repository") (isError := true)
     log s!"tool label_issue: {repo.upstream}#{issueNumber} \
       add=[{String.intercalate ", " add}] remove=[{String.intercalate ", " remove}]"
     try
-      let change ← GitHub.setIssueLabels state.pat repo.upstream issueNumber add remove
+      let change ← GitHub.setIssueLabels repo.upstream issueNumber add remove
       let summary := change.summary s!"{repo.upstream}#{issueNumber}"
       log s!"tool label_issue: ok: {summary}"
       return toolContent summary
-    catch e =>
+    catch e : IO.Error =>
       log s!"tool label_issue: error: {e}"
       return toolContent (toString e) (isError := true)
   | .createRepository name description isPrivate autoInit =>
-    if !state.allowedTools.contains "create_repository" then
+    if !scope.allowedTools.contains "create_repository" then
       log "tool create_repository: denied (not in allowed tools)"
       return toolContent "creating repositories is not enabled for this task" (isError := true)
-    match state.defaultOrganization with
+    match scope.defaultOrganization with
     | none =>
       log "tool create_repository: no default_organization configured"
       return toolContent
@@ -1042,7 +1044,7 @@ created in; there is no other destination this tool will use)"
         -- repositories it was launched against, and the one handed back below is narrowed to the
         -- new repository. Neither is ever logged — the log line names the repository, not the
         -- credential.
-        let (repo, pushToken) ← GitHub.createRepoInOrg state.appId state.privateKeyPath org
+        let (repo, pushToken) ← createRepository org
           name description isPrivate autoInit
         let visibility := if isPrivate then "private" else "public"
         let contents := if autoInit then "initialised with a README commit" else "empty"
@@ -1057,7 +1059,7 @@ created in; there is no other destination this tool will use)"
         -- task has no clone for it to authenticate — and, where no installation was resolved,
         -- no `GH_TOKEN` at all — so it is described by what it is rather than by a repository
         -- the task never named.
-        let ownCredentials := match state.repo with
+        let ownCredentials := match scope.repo with
           | some r => s!"your work on {r.fork}"
           | none   => "this task's own GitHub access"
         -- The token goes in the URL rather than into `GH_TOKEN`. Exporting `GH_TOKEN` is how the
@@ -1079,35 +1081,35 @@ created in; there is no other destination this tool will use)"
               which reaches it only if that installation covers {org}."
         return toolContent s!"created {repo} ({visibility}, {contents})\n\
           https://github.com/{repo}\n{credential}"
-      catch e =>
+      catch e : IO.Error =>
         log s!"tool create_repository: error: {e}"
         return toolContent (toString e) (isError := true)
   | .getPrComments prNumber unresolvedOnly excludeOutdated =>
     log s!"tool get_pr_comments: pr={prNumber} unresolved_only={unresolvedOnly} \
       exclude_outdated={excludeOutdated}"
-    let some repo := state.repo | return noRepo "get_pr_comments"
+    let some repo := scope.repo | return noRepo "get_pr_comments"
     -- Without a PAT `gh` would fall back to whatever login the daemon's user has.
-    if state.pat.isEmpty then
+    if !(← hasPat) then
       log "tool get_pr_comments: error: PAT not configured"
       return toolContent (noPat repo "read review threads") (isError := true)
     try
-      let response ← GitHub.getPrReviewThreads repo.upstream prNumber state.pat
+      let response ← prReviewThreads repo.upstream prNumber
       let text := GitHub.formatPrReviewThreads response unresolvedOnly excludeOutdated
       log "tool get_pr_comments: ok"
       return toolContent text
-    catch e =>
+    catch e : IO.Error =>
       log s!"tool get_pr_comments: error: {e}"
       return toolContent (toString e) (isError := true)
   | .comment action =>
-    if !state.allowedTools.contains "comment" then
+    if !scope.allowedTools.contains "comment" then
       log "tool comment: denied (not in allowed tools)"
       return toolContent "comment tool is not enabled for this task" (isError := true)
-    let some repo := state.repo | return noRepo "comment"
+    let some repo := scope.repo | return noRepo "comment"
     -- Without a PAT `gh` would fall back to whatever login the daemon's user has.
-    if state.pat.isEmpty then
+    if !(← hasPat) then
       log "tool comment: error: PAT not configured"
       return toolContent (noPat repo "comment on the upstream repository") (isError := true)
-    match state.issueNumber with
+    match scope.issueNumber with
     | none =>
       log "tool comment: no issue number configured"
       return toolContent "no issue_number configured for this task" (isError := true)
@@ -1116,46 +1118,80 @@ created in; there is no other destination this tool will use)"
       | .issue body =>
         log s!"tool comment: posting to {repo.upstream}#{n}"
         try
-          let result ← GitHub.createIssueComment state.pat repo.upstream n body
+          let result ← postIssueComment repo.upstream n body
           log "tool comment: ok"
           return toolContent result
-        catch e =>
+        catch e : IO.Error =>
           log s!"tool comment: error: {e}"
           return toolContent (toString e) (isError := true)
       | .review body inlineComments =>
         log s!"tool comment: posting review to {repo.upstream}#{n} \
           ({inlineComments.size} inline comments)"
         try
-          let result ← GitHub.createPrReview state.pat repo.upstream n body inlineComments
+          let result ← postPrReview repo.upstream n body inlineComments
           log "tool comment: ok"
           return toolContent result
-        catch e =>
+        catch e : IO.Error =>
           log s!"tool comment: error: {e}"
           return toolContent (toString e) (isError := true)
       | .replyInline body cid =>
         log s!"tool comment: replying to inline comment {cid} on {repo.upstream}#{n}"
         try
-          let cidPr ← GitHub.getPrReviewCommentPrNumber state.pat repo.upstream cid
+          let cidPr ← reviewCommentPr repo.upstream cid
           if cidPr ≠ n then
             log s!"tool comment: comment {cid} belongs to PR #{cidPr}, not #{n}"
             return toolContent s!"comment {cid} does not belong to issue #{n}" (isError := true)
-          let result ← GitHub.replyToPrReviewComment state.pat repo.upstream n cid body
+          let result ← replyToReviewComment repo.upstream n cid body
           log "tool comment: ok"
           return toolContent result
-        catch e =>
+        catch e : IO.Error =>
           log s!"tool comment: error: {e}"
           return toolContent (toString e) (isError := true)
       | .newInline comment =>
         log s!"tool comment: new inline comment on {repo.upstream}#{n} \
           {comment.path}:{comment.line} ({comment.side})"
         try
-          let result ← GitHub.createPrReviewComment state.pat repo.upstream n
+          let result ← postReviewComment repo.upstream n
             comment.body comment.path comment.line comment.side
           log "tool comment: ok"
           return toolContent result
-        catch e =>
+        catch e : IO.Error =>
           log s!"tool comment: error: {e}"
           return toolContent (toString e) (isError := true)
+  | _ =>
+    return toolContent "not a GitHub tool" (isError := true)
+
+/-- Evaluate a parsed tool call against the server's state.
+
+    Not private: the permission gates live here and in `evalGitHubTool`, and a call the task was
+    not granted is refused before anything reaches GitHub — which makes the refusals worth testing
+    without a network. `tools/list` already hides an ungranted tool, but an agent naming it
+    anyway must be turned away rather than served. -/
+def evalToolCall (state : State) (call : ToolCall) : IO Json := do
+  -- With kleis these are done through the proxy, on the task's own token and under the grants
+  -- configured there. Served here they would be a second way to do the same things on the PAT,
+  -- past those grants.
+  let replacedByKleis : Option String := match call with
+    | .refreshToken => some "refresh_token"
+    | .createPr .. => some "create_pr"
+    | .mergePr .. => some "merge_pr"
+    | .labelIssue .. => some "label_issue"
+    | .getPrComments .. => some "get_pr_comments"
+    | .comment _ => some "comment"
+    | .createRepository .. => some "create_repository"
+    | _ => none
+  if let (some _, some tool) := (state.kleis, replacedByKleis) then
+    log s!"tool {tool}: denied (GitHub is reached through kleis)"
+    return toolContent s!"{tool} is not offered here: this task reaches GitHub through a proxy, \
+with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isError := true)
+  match call with
+  | .health =>
+    log "tool health"
+    return toolContent "ok"
+  | .refreshToken | .createPr .. | .mergePr .. | .labelIssue .. | .createRepository ..
+  | .getPrComments .. | .comment _ =>
+    withApp state.appId state.privateKeyPath <| withPat state.pat <|
+      evalGitHubTool state.gitHubScope call
   | .getTaskInput =>
     log "tool get_task_input"
     match state.inputJson with

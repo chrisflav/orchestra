@@ -1,4 +1,6 @@
 import Orchestra.Effects.Clock
+import Orchestra.Effects.GitHubApp
+import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.Logger
 import Orchestra.Effects.UsageProbe
 import Orchestra.Effects.UsageStore
