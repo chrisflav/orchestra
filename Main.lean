@@ -332,6 +332,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
     | throw (.userError s!"series '{seriesName}' not found")
   let some prevRecord ← TaskStore.loadTask prevId
     | throw (.userError s!"task '{prevId}' not found in store")
+  let backend ← IO.ofExcept (Queue.continuationBackend prevRecord)
   -- The record keeps none of the image, the checkout, the pod's resources and node selector and
   -- the accounts; the entry that ran it does.
   let carried ← Queue.carriedForContinuation prevId
@@ -342,7 +343,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
       mode          := prevRecord.mode
       prompt
       goal          := prevRecord.goal
-      backend       := prevRecord.backend
+      backend
       model         := prevRecord.model
       agent         := prevRecord.agent
       systemPrompt  := prevRecord.systemPrompt
@@ -414,6 +415,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       | throw (.userError s!"series '{seriesName}' not found")
     let some prevRecord ← TaskStore.loadTask prevId
       | throw (.userError s!"task '{prevId}' not found in store")
+    let backend ← IO.ofExcept (Queue.continuationBackend prevRecord)
     let carried ← Queue.carriedForContinuation prevId
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
@@ -426,7 +428,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       continuesFrom := some prevId
       series        := some seriesName
       configPath
-      backend       := prevRecord.backend
+      backend
       model         := prevRecord.model
       agent         := prevRecord.agent
       systemPrompt  := prevRecord.systemPrompt
@@ -1161,7 +1163,12 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
   if retryable.isEmpty then
     IO.println "No unfinished or cancelled entries to retry."
     return (0 : UInt32)
+  let mut refused := false
   for entry in retryable do
+    if let some why := Queue.retryRefusal? entry then
+      IO.eprintln why
+      refused := true
+      continue
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
     -- Unfinished tasks: continue from their partial session (taskId).
@@ -1187,7 +1194,7 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
     Queue.saveEntry newEntry
       { actor := "operator", reason := some s!"orchestra queue retry of entry {entry.id}" }
     IO.println newEntry.id
-  return (0 : UInt32)
+  return (if refused then 1 else 0 : UInt32)
 
 private def queueRetryCmd : Cmd := `[Cli|
   retry VIA queueRetryHandler; ["0.1.0"]

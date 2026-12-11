@@ -141,4 +141,73 @@ def aPersistedEntryOnOpencodeIsFailedAtStartup : Test := do
   TestM.assertEqual (history.back?.map (·.reason)) (some (some removedMessage))
     (msg := "the entry's history says why")
 
+@[test]
+def aListenerActionOnOpencodeIsRefused : Test := do
+  let action (b : String) := Json.mkObj [("prompt_template", "x"), ("backend", Json.str b)]
+  assertRefused "a listener action"
+    (FromJson.fromJson? (action "opencode") : Except String Listener.ActionConfig)
+  match (FromJson.fromJson? (action "vibe") : Except String Listener.ActionConfig) with
+  | .error e => TestM.fail s!"an action on vibe: {e}"
+  | .ok a    => TestM.assertEqual a.backend (some "vibe")
+
+@[test]
+def aConcertStepTaskOnOpencodeIsRefused : Test := do
+  let step (b : String) := Json.mkObj [("prompt", "x"), ("backend", Json.str b)]
+  assertRefused "a concert step's task"
+    (FromJson.fromJson? (step "opencode") : Except String (IOTask .unit .unit))
+  match (FromJson.fromJson? (step "agy") : Except String (IOTask .unit .unit)) with
+  | .error e => TestM.fail s!"a step on agy: {e}"
+  | .ok t    => TestM.assertEqual t.backend (some "agy")
+
+@[test]
+def aDaemonAddTaskOnOpencodeIsRefused : Test := do
+  let entry (b : String) : Queue.QueueEntry :=
+    { id := "q", createdAt := "2026-12-11T10:00:00Z", repo := none, prompt := "x", backend := some b }
+  let request (b : String) := Json.mkObj [("type", "add_task"), ("entry", ToJson.toJson (entry b))]
+  assertRefused "an add_task request"
+    (FromJson.fromJson? (request "opencode") : Except String DaemonRequest)
+  match (FromJson.fromJson? (request "pi") : Except String DaemonRequest) with
+  | .ok (.addTask e _) => TestM.assertEqual e.backend (some "pi")
+  | .ok _              => TestM.fail "an add_task request read as something else"
+  | .error e           => TestM.fail s!"an add_task on pi: {e}"
+
+@[test]
+def aCancelledEntryOnOpencodeIsNotRetried : Test := do
+  let entry (b : String) : Queue.QueueEntry :=
+    { id := "c", createdAt := "2026-12-11T10:00:00Z", repo := none, prompt := "x", backend := some b,
+      status := .cancelled }
+  -- The startup sweep leaves a cancelled entry alone, so it is still a retry candidate.
+  TestM.assertEqual ((Queue.retryCandidates #[entry "opencode"]).map (·.id)) #["c"]
+  match Queue.retryRefusal? (entry "opencode") with
+  | none   => TestM.fail "a cancelled opencode entry was let through to a retry"
+  | some e => TestM.assert ((e.splitOn removedMessage).length > 1) s!"the refusal names the removal: {e}"
+  TestM.assert (Queue.retryRefusal? (entry "claude")).isNone "a cancelled claude entry is retried"
+
+@[test]
+def aContinuationOfAnOpencodeTaskIsRefused : Test := do
+  let record (b : Option String) : TaskStore.TaskRecord :=
+    { id := "t-1", createdAt := "2026-12-11T10:00:00Z", repo := none, prompt := "x", backend := b }
+  assertRefused "a continuation" (Queue.continuationBackend (record (some "opencode")))
+  match Queue.continuationBackend (record (some "vibe")) with
+  | .error e => TestM.fail s!"a continuation on vibe: {e}"
+  | .ok b    => TestM.assertEqual b (some "vibe")
+  match Queue.continuationBackend (record none) with
+  | .error e => TestM.fail s!"a continuation on the default backend: {e}"
+  | .ok b    => TestM.assertEqual b none
+
+/-- The last line of defence: whatever path carries a removed backend name to a run, the run is
+    refused before anything is recorded, rather than going ahead on claude. -/
+@[test]
+def aRunOnOpencodeIsRefused : Test := do
+  let cfg : AppConfig := { appId := 0, privateKeyPath := "" }
+  let task : Task := { i := .unit, o := .unit, ioTask := { repo := none, prompt := "x", backend := some "opencode" } }
+  let (outcome, tasks) ← Orchestra.withTempData "removed-backend-run" do
+    let r ← try
+        let _ ← TaskRunner.runTask cfg task 0 false (interactive := false)
+        pure (Except.ok ())
+      catch e => pure (Except.error (toString e))
+    return (r, ← TaskStore.loadAllTasks)
+  assertRefused "a run" outcome
+  TestM.assertEqual tasks.size 0 (msg := "a refused run records no task")
+
 end OrchestraTest.RemovedBackend

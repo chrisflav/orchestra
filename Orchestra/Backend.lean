@@ -6,6 +6,11 @@ requests, project roles and reviewers, workflow steps, listeners, spawn policies
 `queue_task` tool. Every one of those readers passes the name through `checkBackend?`, so a name
 orchestra no longer runs is refused where it is read, instead of falling through to claude, which
 is where an unknown name otherwise lands (`TaskRunner.agentDefOfBackend`).
+
+A name also comes back from stored records, which are read unchecked: a queue entry a retry copies
+(`Queue.retryRefusal?`), a task record a continuation copies (`Queue.continuationBackend`). Those
+copies are checked too, and whatever path still reaches a run, `TaskRunner.runIOTask` refuses it
+before anything starts.
 -/
 
 namespace Orchestra

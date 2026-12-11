@@ -1901,6 +1901,21 @@ def failRemovedBackendEntries : IO (Array (String × String)) := do
         failed := failed.push (entry.id, e)
   return failed
 
+/-- Why `entry` cannot be retried, or `none` when it can: it names a backend orchestra no longer
+    has. The startup sweep leaves finished entries alone, so a cancelled one can still carry such a
+    name, and a retry copies it (`retryEntryFor`). Refused at the retry, so the operator hears it
+    then rather than from a failed entry later. -/
+def retryRefusal? (entry : QueueEntry) : Option String :=
+  entry.backend.bind removedBackendError? |>.map fun e => s!"cannot retry entry {entry.id}: {e}"
+
+/-- The backend a continuation of `prev` runs on: the one `prev` ran on, refused when orchestra no
+    longer has it. Task records are history and are read unchecked, so `orchestra resume`,
+    `queue add --resume` and `issue continue`, which copy it, check it here. -/
+def continuationBackend (prev : TaskStore.TaskRecord) : Except String (Option String) :=
+  match checkBackend? prev.backend with
+  | .ok b    => .ok b
+  | .error e => .error s!"cannot continue task {prev.id}: {e}"
+
 -- Concert run persistence
 
 open Db.Query.DSL in

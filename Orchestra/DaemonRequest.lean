@@ -77,6 +77,9 @@ instance : FromJson DaemonRequest where
     | "add_task" =>
       let entryJson ← j.getObjVal? "entry"
       let entry ← (FromJson.fromJson? entryJson : Except String Queue.QueueEntry)
+      -- A queue entry is read unchecked (it is also how stored entries are read back), so a new
+      -- one is checked here, before it is queued.
+      let _ ← checkBackend? entry.backend
       return .addTask entry (transitionOf j)
     | "add_concert" =>
       let wf    ← j.getObjValAs? String "workflow_file"
