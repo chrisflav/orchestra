@@ -177,7 +177,7 @@ def aCancelledEntryOnOpencodeIsNotRetried : Test := do
     { id := "c", createdAt := "2026-12-11T10:00:00Z", repo := none, prompt := "x", backend := some b,
       status := .cancelled }
   -- The startup sweep leaves a cancelled entry alone, so it is still a retry candidate.
-  TestM.assertEqual ((Queue.retryCandidates #[entry "opencode"]).map (·.id)) #["c"]
+  TestM.assertEqual ((Queue.retryCandidates #[entry "opencode"]).map (·.id)) ["c"]
   match Queue.retryRefusal? (entry "opencode") with
   | none   => TestM.fail "a cancelled opencode entry was let through to a retry"
   | some e => TestM.assert ((e.splitOn removedMessage).length > 1) s!"the refusal names the removal: {e}"

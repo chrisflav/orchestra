@@ -339,7 +339,7 @@ on by default:
 `{backend}`, `{model}` (`default model` when the task names none) and `{task_id}` are filled in
 per task. `commit` is unset by default, which keeps the CLI's own `Co-Authored-By` trailer;
 `"enabled": false` leaves both to the CLI. The banner is set for queued tasks, not for
-interactive or resident sessions. vibe, opencode, pi and agy have no comparable setting in their
+interactive or resident sessions. vibe, pi and agy have no comparable setting in their
 CLIs, so their pull requests carry no orchestra banner.
 
 The `execution` block chooses what runs the agent — `landrun` (the default), `local`, which does
