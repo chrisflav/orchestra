@@ -59,6 +59,7 @@ steps:
       model: sonnet        # optional model override
       budget: 25           # optional max spend in USD (default: 4.0)
       read-only: true      # mount repo read-only (default: false)
+      priority: 20         # queue priority, higher runs first (default: 10, as for tasks)
       identity: maintainer # optional identity to run this step under
       # Optional image to run this step in, on the kubernetes backend (default: the listener
       # action's execution_image, then the repository's): docs/kubernetes.md
@@ -510,7 +511,7 @@ workflow, and they reach them after the YAML has been parsed:
   Anything else is refused and the workflow is not started.
 
 Nothing else is a template, and a `{{` anywhere else — `tools`, `read-only`, `kleis-spec`,
-`backend`, `model`, `budget`, `upstream`/`fork`, `execution-image`, `system-prompt`,
+`backend`, `model`, `budget`, `priority`, `upstream`/`fork`, `execution-image`, `system-prompt`,
 `prepend-prompt`, `context`, `triage-add`/`triage-remove`, the description — is refused when the
 workflow is loaded, naming the field. So is an unquoted `{{x}}` in a field that wants a string,
 which YAML reads as a mapping. Those fields decide what a step may do and where, and that is the

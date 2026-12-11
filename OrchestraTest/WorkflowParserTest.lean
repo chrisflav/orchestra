@@ -1,6 +1,7 @@
 import OrchestraTest.TestM
 import Orchestra.Project.Role
 import Orchestra.WorkflowParser
+import Orchestra.Concert.Evaluation
 
 open Orchestra
 open Orchestra.Workflow
@@ -73,6 +74,85 @@ steps:
       | .task spec => spec.budget
       | _          => none
     TestM.assert (budgets == [some 100.0, some 2.5, none, none]) s!"budgets: got {budgets}"
+
+/-- `priority` on a step reaches the `TaskSpec`, as a task file's does: a natural number, 10 when
+    unset. One that is not a number fails the workflow rather than leaving the step at 10. -/
+@[test]
+def priorityYamlParse : Test := do
+  let yaml := "name: priorities
+upstream: acme/widgets
+fork: acme/widgets
+
+steps:
+  urgent:
+    task:
+      prompt: \"a\"
+      priority: 50
+  unset:
+    task:
+      prompt: \"b\"
+"
+  match WorkflowProgram.parseYaml yaml with
+  | .error e => TestM.fail s!"parse failed: {e}"
+  | .ok prog =>
+    let priorities := prog.steps.filterMap fun step =>
+      match step.action with
+      | .task spec => some spec.priority
+      | _          => none
+    TestM.assertEqual priorities [50, 10] "priorities"
+  for bad in ["high", "-1", "2.5"] do
+    let yaml := s!"name: bad
+upstream: acme/widgets
+fork: acme/widgets
+
+steps:
+  s:
+    task:
+      prompt: \"a\"
+      priority: {bad}
+"
+    match WorkflowProgram.parseYaml yaml with
+    | .ok _    => TestM.fail s!"priority '{bad}' should be refused"
+    | .error e => TestM.assert ((e.splitOn "priority").length > 1) s!"error names the field: {e}"
+
+/-- The queue entry a concert's next step submits, as `evalQueued` builds it, and the rest of the
+    concert after it. -/
+private def nextStep (stepKey createdAt : String) :
+    Concert.Concert Unit → Option (Queue.QueueEntry × Concert.Concert Unit)
+  | .op (.run _ t input) k =>
+    some (Concert.stepQueueEntry (t.toIOTask input) stepKey createdAt none, k default)
+  | _ => none
+
+/-- A step's `priority` reaches the queue entry the concert submits, so the daemon claims a
+    higher-priority step ahead of an older one at the default priority (chrisflav/orchestra#125:
+    every step used to be queued at 10). -/
+@[test]
+def higherPriorityStepIsClaimedFirst : Test := do
+  let yaml := "name: priorities
+upstream: acme/widgets
+fork: acme/widgets
+
+steps:
+  routine:
+    task:
+      prompt: \"routine\"
+  urgent:
+    task:
+      prompt: \"urgent\"
+      priority: 50
+"
+  match WorkflowProgram.parseYaml yaml with
+  | .error e => TestM.fail s!"parse failed: {e}"
+  | .ok prog =>
+    -- The routine step is queued first, so it is the older entry.
+    let some (routine, rest) := nextStep "routine" "2026-12-01T00:00:00Z" (WorkflowProgram.toConcert prog)
+      | TestM.fail "expected the routine step first"
+    let some (urgent, _) := nextStep "urgent" "2026-12-01T00:05:00Z" rest
+      | TestM.fail "expected the urgent step second"
+    TestM.assertEqual routine.priority 10 "routine step: default priority"
+    TestM.assertEqual urgent.priority 50 "urgent step: its own priority"
+    let order := (Queue.claimOrder #[routine, urgent]).toList.map (·.id)
+    TestM.assertEqual order ["urgent", "routine"] "claim order"
 
 /-- `tools` on a step reaches the `TaskSpec`. A step that names none stays `none`, which is what
     sends `resolveTools` back to `mode` — always `fork` in a concert, so no tools. -/
