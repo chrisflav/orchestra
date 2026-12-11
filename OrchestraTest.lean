@@ -21,6 +21,7 @@ import OrchestraTest.ProjectFieldsTest
 import OrchestraTest.ProjectMetaTest
 import OrchestraTest.ExamplesTest
 import OrchestraTest.ExecTest
+import OrchestraTest.CancelTest
 import OrchestraTest.KubernetesTest
 import OrchestraTest.ReattachTest
 import OrchestraTest.KubernetesLiveTest

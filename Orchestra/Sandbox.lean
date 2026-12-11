@@ -194,30 +194,6 @@ def specFor (agentDef : AgentDef) (repoPath : System.FilePath) (mcp : McpEndpoin
 
 /-! ## Supervising a run -/
 
-/-- Kill `handle` if and when `cancelToken` is cancelled.
-
-    Blocks (without polling) on the token in a task of its own. When the run finishes normally the
-    caller signals the token with a custom `"done"` reason, which wakes this task and lets it
-    exit, breaking the reference cycle that would otherwise keep the handle alive. -/
-private def killOnCancel (handle : Handle) (cancelToken : Option Std.CancellationToken)
-    : IO Unit := do
-  let some ct := cancelToken | return ()
-  let _killTask ← IO.asTask (prio := .dedicated) do
-    let asyncTask ← ct.wait
-    match ← IO.wait asyncTask with
-    | .error _ => pure ()             -- token dropped unexpectedly
-    | .ok () =>
-      match ← ct.getCancellationReason with
-      | some .cancel => handle.kill   -- user-requested cancellation
-      | _            => pure ()       -- "done" or other reason: the run already ended
-  return ()
-
-/-- Signal a still-live cancel token that the run is over, so `killOnCancel` can retire. -/
-private def signalDone (cancelToken : Option Std.CancellationToken) : IO Unit := do
-  if let some ct := cancelToken then
-    if !(← ct.isCancelled) then
-      ct.cancel (.custom "done")
-
 /-- Whether the run ended because someone cancelled it, as opposed to any other reason the token
     may have been signalled for. -/
 private def endedCancelled (cancelToken : Option Std.CancellationToken) : IO Bool := do
@@ -335,6 +311,11 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
   -- agent's config file.
   let mcp ← session.mcpEndpoint { host := "127.0.0.1", port := serverPort, token := mcpToken }
   let (mcpContext, agentEnv, mcpFiles) ← agentDef.setupMcp mcp model systemPrompt
+  -- Retires the run's cancel watcher (`Exec.killOnCancel`) once there is one. Called as soon as the
+  -- run has exited, and again in the `finally`: a launch that throws while streaming would otherwise
+  -- leave the watcher waiting on the task's token, to kill a handle — or a reused PID — long after
+  -- the run is gone. Retiring twice is harmless.
+  let retireKiller ← IO.mkRef (pure () : IO Unit)
   -- Everything after `setupMcp` runs under `finally`, so that its config is put back however the
   -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
   try
@@ -388,12 +369,14 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     if debug then
       IO.eprintln (← session.describe spec)
     let handle ← session.start spec
-    killOnCancel handle cancelToken
+    -- Never signal `cancelToken` itself to say the run is over: the task's later attempts and
+    -- its validation are cancelled through the same token (`Exec.killOnCancel`, #68).
+    retireKiller.set (← Exec.killOnCancel cancelToken handle.kill)
     if interactiveAgent then
       -- Interactive mode: the run has orchestra's own terminal, and the user is looking at the
       -- agent's TUI. Nothing to parse; just wait for it to exit.
       let exitCode ← handle.wait
-      signalDone cancelToken
+      (← retireKiller.get)
       let wasCancelled ← endedCancelled cancelToken
       let sessionId ← agentDef.extractSessionId mcpContext
       return { exitCode, sessionId, usageLimitHit := false, wasCancelled }
@@ -492,8 +475,8 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     if let some t := outTask then let _ ← IO.wait t
     if let some t := errTask then let _ ← IO.wait t
     let exitCode ← handle.wait
-    -- Signal the kill task to clean up (breaks reference cycle; no-op if already cancelled)
-    signalDone cancelToken
+    -- The run is over: its kill task can go, and with it its hold on the handle
+    (← retireKiller.get)
     -- If the stream didn't yield a session ID, ask the backend (e.g. read from log files)
     let sessionId ← match ← sessionIdRef.get with
       | some sid => pure (some sid)
@@ -521,6 +504,7 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     return { exitCode, sessionId, usageLimitHit, wasCancelled, resultSubtype, resultText,
              rateLimitReset }
   finally
+    (← retireKiller.get)
     agentDef.cleanup mcpContext
 
 /-! ## Streaming mode
