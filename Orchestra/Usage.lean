@@ -42,10 +42,19 @@ State lives in the database — a row of `usage_source` per `(backend, label)`, 
 `usage_window` per window of recorded history — because the processes that need to agree about it
 are genuinely separate: `orchestra run` in a terminal and the queue daemon are different OS
 processes, and a limit one of them discovers has to stop the other.
+
+Every function here that touches the outside world is generic in its monad and asks only for the
+capabilities it uses — the clock (`MonadClock`), the two usage tables (`MonadUsageStore`), the
+probe request (`MonadUsageProbe`), diagnostic lines (`MonadLogger`), and `MonadExcept IO.Error`
+where it survives a failure. In `IO` each is the code that used to be written inline here; in the
+tests they are a fake world (`OrchestraTest.Fake`), which is what lets a poll, a backoff and a
+recorded limit be exercised end to end without a database, a network or a wait. See
+`docs/effects.md`.
 -/
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Dirs
+import Orchestra.Effects
 import Orchestra.Store
 import Orchestra.Utils.Files
 import Orchestra.Utils.Http
@@ -71,8 +80,8 @@ export Orchestra.Time (parseIso8601 secsToIso8601)
     Wall-clock, not `IO.monoNanosNow`: every reset time this is compared against is wall-clock.
     Deliberately not a `date` subprocess — a daemon whose sources are all limited re-evaluates
     every pending entry once a second, and a process spawn per evaluation adds up fast. -/
-def nowEpoch : IO Int := do
-  return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+def nowEpoch {m : Type → Type} [MonadClock m] : m Int :=
+  epochSecs
 
 /-- Current time in epoch nanoseconds, used only to order dispatches against each other.
 
@@ -81,8 +90,8 @@ def nowEpoch : IO Int := do
     of claims can share a timestamp at second *or* millisecond resolution; every source then
     ties, and `distribute` collapses onto whichever sorts first, which is the one thing it
     exists to avoid. At nanosecond resolution two claims cannot collide. -/
-def nowDispatchTick : IO Int := do
-  return (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
+def nowDispatchTick {m : Type → Type} [MonadClock m] : m Int :=
+  epochNanos
 
 /-- A human-readable "in 2h 5m", for log lines and `orchestra usage`.
 
@@ -437,31 +446,27 @@ def SourceState.ofRow? (row : Store.UsageSourceRow) : Except String SourceState 
            lastError    := row.last_error
            pollAfter    := row.poll_after }
 
-open Db.Query.DSL in
 /-- What is known about one source, or a blank state for one nothing has polled yet.
 
     A source with no row and a source whose row this build cannot read come back the same way,
     which is what the file store did with a missing and an unparseable file: this is a cache of
     what the provider last said, the next poll refills it, and a daemon that refused to dispatch
     because a cache entry was unreadable would have its priorities backwards. -/
-def loadState (backend label : String) : IO SourceState := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.UsageSourceRow
-    guard s.backend = backend
-    guard s.label = label
-    select s
-  match rows[0]? with
+def loadState {m : Type → Type} [Monad m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) : m SourceState := do
+  match ← usageSourceRow backend label with
   | none     => return { backend, label }
   | some row => match SourceState.ofRow? row with
     | .ok s    => return s
     | .error e =>
-      IO.eprintln s!"[usage] {backend}/{label}: state row unreadable ({e}); starting again"
+      logLine s!"[usage] {backend}/{label}: state row unreadable ({e}); starting again"
       return { backend, label }
 
-def saveState (s : SourceState) : IO Unit :=
-  Store.run <| HasModel.save s.toRow
+def saveState {m : Type → Type} [MonadUsageStore m] (s : SourceState) : m Unit :=
+  saveUsageSourceRow s.toRow
 
-private def modifyState (backend label : String) (f : SourceState → SourceState) : IO Unit := do
+private def modifyState {m : Type → Type} [Monad m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) (f : SourceState → SourceState) : m Unit := do
   saveState (f (← loadState backend label))
 
 /-! ## History
@@ -705,7 +710,6 @@ def planHistoryWrite (old folded : Array Window) (kept : Array Nat) : HistoryWri
     else plan := { plan with add := plan.add.push folded[i]! }
   return plan
 
-open Db.Query.DSL in
 /-- The recorded windows for one source, oldest first.
 
     Oldest first is `ORDER BY id`, the order they were inserted in, which `saveHistory` writes
@@ -716,13 +720,9 @@ open Db.Query.DSL in
     was: history is a record of the past, nothing about the present depends on it, and a monitor
     that refused to run because one row of a graph was unreadable would have its priorities
     backwards. -/
-def loadHistory (backend label : String) : IO (Array Window) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let w ← from Store.UsageWindowRow
-    guard w.backend = backend
-    guard w.label = label
-    select w
-    order_by w.id
+def loadHistory {m : Type → Type} [Monad m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) : m (Array Window) := do
+  let rows ← usageWindowRows backend label
   Store.keepConvertible "usage window" (fun r => s!"{r.backend}/{r.label}#{r.id}")
     Window.ofRow? rows
 
@@ -731,15 +731,10 @@ def loadHistory (backend label : String) : IO (Array Window) := do
     For seeding a history wholesale, which is what the tests use it for. A poll does not come
     through here. `recordPoll` writes only the rows the poll touched, because rewriting a few hundred rows
     on every poll was what made each poll take minutes in a slow process. -/
-def saveHistory (backend label : String) (windows : Array Window) : IO Unit :=
-  Store.transaction do
-    let _ ← HasModel.delete (α := Store.UsageWindowRow)
-      (.and (.eq (.var Store.UsageWindowRowIndex.backend .text) (.text backend))
-            (.eq (.var Store.UsageWindowRowIndex.label .text) (.text label)))
-    for w in windows do
-      HasModel.insert (w.toRow backend label)
+def saveHistory {m : Type → Type} [MonadUsageStore m] (backend label : String)
+    (windows : Array Window) : m Unit :=
+  replaceUsageWindowRows backend label (windows.map (·.toRow backend label))
 
-open Db.Query.DSL in
 /-- Fold one poll's limits into the stored history. Called on every successful poll, and by
     nothing else.
 
@@ -761,13 +756,9 @@ open Db.Query.DSL in
     poll's delete could not see the first poll's fresh inserts, so it re-added the whole history
     on top of them. A lock on a table three processes reach would cost more than either. One
     transaction, so a reader never sees a poll half written. -/
-def recordPoll (backend label : String) (limits : Array Limit) (now : Int) : IO Unit := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let w ← from Store.UsageWindowRow
-    guard w.backend = backend
-    guard w.label = label
-    select w
-    order_by w.id
+def recordPoll {m : Type → Type} [Monad m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) (limits : Array Limit) (now : Int) : m Unit := do
+  let rows ← usageWindowRows backend label
   let mut ids : Array Int := #[]
   let mut old : Array Window := #[]
   let mut unreadable : Array Int := #[]
@@ -775,30 +766,15 @@ def recordPoll (backend label : String) (limits : Array Limit) (now : Int) : IO 
     match Window.ofRow? row with
     | .ok w    => ids := ids.push row.id; old := old.push w
     | .error e =>
-      IO.eprintln s!"[usage] {backend}/{label}: dropping unreadable history row #{row.id}: {e}"
+      logLine s!"[usage] {backend}/{label}: dropping unreadable history row #{row.id}: {e}"
       unreadable := unreadable.push row.id
   let folded := recordWindows old limits now
   let plan := planHistoryWrite old folded (pruneKept folded now)
   let dropIds := unreadable ++ plan.drop.map (ids[·]!)
   if dropIds.isEmpty && plan.change.isEmpty && plan.add.isEmpty then return
-  Store.transaction do
-    unless dropIds.isEmpty do
-      let _ ← HasModel.delete (α := Store.UsageWindowRow)
-        (.inList (.var Store.UsageWindowRowIndex.id .int) dropIds.toList)
-    for (i, w) in plan.change do
-      let _ ← HasModel.update (α := Store.UsageWindowRow)
-        { value
-            | .reset_epoch  => some (match w.resetEpoch with
-                                     | some r => .int r
-                                     | none   => .null .int)
-            | .last_epoch   => some (.int w.lastEpoch)
-            | .peak_percent => some (.int (Store.natColumn w.peakPercent))
-            | .last_percent => some (.int (Store.natColumn w.lastPercent))
-            | .samples      => some (.int (Store.natColumn w.samples))
-            | _             => none
-          condition := .eq (.var Store.UsageWindowRowIndex.id .int) (.int ids[i]!) }
-    for w in plan.add do
-      HasModel.insert (w.toRow backend label)
+  writeUsageWindowRows dropIds
+    (plan.change.map fun (i, w) => { w.toRow backend label with id := ids[i]! })
+    (plan.add.map (·.toRow backend label))
 
 /-! ## Availability
 
@@ -1217,8 +1193,9 @@ def chooseFrom (mode : AuthMode) (candidates : Array Candidate) (now : Int := 0)
 
     `running label` is how many agents are on `label` right now. Callers that cannot know pass
     nothing, and every source then looks idle — which is how selection behaved before it counted. -/
-def selectSource (backend : String) (labels : List String) (mode : AuthMode) (model : Option String)
-    (running : String → Nat := fun _ => 0) : IO (Except String String) := do
+def selectSource {m : Type → Type} [Monad m] [MonadClock m] [MonadUsageStore m] [MonadLogger m]
+    (backend : String) (labels : List String) (mode : AuthMode) (model : Option String)
+    (running : String → Nat := fun _ => 0) : m (Except String String) := do
   let now ← nowEpoch
   let mut candidates : Array Candidate := #[]
   for (label, i) in labels.zipIdx do
@@ -1249,7 +1226,8 @@ race and not a benign one, and it wants fixing before anything here is trusted t
 def defaultBackoffSecs : Int := 3600
 
 /-- Note that a source was just dispatched to. Only used to break ties under `distribute`. -/
-def markUsed (backend label : String) : IO Unit := do
+def markUsed {m : Type → Type} [Monad m] [MonadClock m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) : m Unit := do
   let tick ← nowDispatchTick
   modifyState backend label fun s => { s with lastUsedTick := some tick }
 
@@ -1258,8 +1236,9 @@ def markUsed (backend label : String) : IO Unit := do
     `resetHint` is a reset time recovered from the agent's own output when it offered one.
     Otherwise the block borrows the reset time of whichever polled limit is already binding, and
     failing that falls back to `defaultBackoffSecs`. -/
-def markLimited (backend label : String) (model : Option String) (reason : String)
-    (resetHint : Option String := none) : IO Unit := do
+def markLimited {m : Type → Type} [Monad m] [MonadClock m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) (model : Option String) (reason : String)
+    (resetHint : Option String := none) : m Unit := do
   let now ← nowEpoch
   let st ← loadState backend label
   let fromPoll : Option Int :=
@@ -1297,7 +1276,8 @@ def markLimited (backend label : String) (model : Option String) (reason : Strin
     rediscovered that limit the only way left to it: by walking into it, a clone and a token mint
     and a whole run to learn something already known. What survives is exactly what the run did
     not exercise. -/
-def markOk (backend label : String) (model : Option String := none) : IO Unit := do
+def markOk {m : Type → Type} [Monad m] [MonadClock m] [MonadUsageStore m] [MonadLogger m]
+    (backend label : String) (model : Option String := none) : m Unit := do
   let now ← nowEpoch
   let st ← loadState backend label
   let kept := st.blocks.filter fun b => blockIsLive b now && !blockApplies b model
@@ -1455,15 +1435,15 @@ def parseUnifiedHeaders (headers : Array (String × String)) : Array Limit := Id
     still carries the headers, so a subscription block reports itself with its reset time rather
     than as an opaque failure. The OAuth beta header is required for the bearer token to be
     accepted on `/v1/messages`. -/
-def fetchUtilization (token : String) (baseUrl : String := defaultBaseUrl)
-    : IO (Except FetchError (Array Limit)) := do
+def fetchUtilization {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadUsageProbe m]
+    (token : String) (baseUrl : String := defaultBaseUrl) : m (Except FetchError (Array Limit)) := do
   let reqBody := "{\"model\":\"" ++ probeModel ++
     "\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
   try
-    let (status, headers, body) ← Utils.Http.postBearerFull s!"{baseUrl}/v1/messages" token
-      reqBody (extraHeaders := #["anthropic-version: 2023-06-01",
-                                 "anthropic-beta: oauth-2025-04-20",
-                                 "Content-Type: application/json"])
+    let (status, headers, body) ← postProbe s!"{baseUrl}/v1/messages" token reqBody
+      #["anthropic-version: 2023-06-01",
+        "anthropic-beta: oauth-2025-04-20",
+        "Content-Type: application/json"]
     let limits := parseUnifiedHeaders headers
     if !limits.isEmpty then
       return .ok limits
@@ -1495,8 +1475,10 @@ def oauthTokenOf (cfg : AppConfig) (backend label : String) : Option String := d
     `running` is how many agents are on the source as the poll is made, and only the daemon's
     poller knows it; a poll made with it teaches the source's `Estimate`. Every other caller polls
     without, and leaves the estimate as it was. -/
-def refresh (cfg : AppConfig) (backend label : String) (running : Option Nat := none)
-    : IO (Except String Bool) := do
+def refresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+    [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
+    (cfg : AppConfig) (backend label : String) (running : Option Nat := none)
+    : m (Except String Bool) := do
   match oauthTokenOf cfg backend label with
   | none => return .ok false
   | some token =>
@@ -1535,7 +1517,7 @@ def refresh (cfg : AppConfig) (backend label : String) (running : Option Nat := 
       try
         recordPoll backend label limits now
       catch e =>
-        IO.eprintln s!"[usage] {backend}/{label}: could not record history: {e}"
+        logLine s!"[usage] {backend}/{label}: could not record history: {e}"
       return .ok true
 
 /-- Every label configured for `backend`. -/
@@ -1557,8 +1539,9 @@ def pollingEnabled (cfg : AppConfig) (backend : String) : Bool :=
     is disabled for the backend.
 
     `running`, when given, is how many agents each source has on it; see `refresh`. -/
-def refreshAll (cfg : AppConfig) (backend : String) (running : Option (String → Nat) := none)
-    : IO Unit := do
+def refreshAll {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+    [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
+    (cfg : AppConfig) (backend : String) (running : Option (String → Nat) := none) : m Unit := do
   unless pollingEnabled cfg backend do return
   let now ← nowEpoch
   for label in configuredLabels cfg backend do
@@ -1567,9 +1550,9 @@ def refreshAll (cfg : AppConfig) (backend : String) (running : Option (String �
       let backingOff : Bool := match st.pollAfter with | some p => decide (p > now) | none => false
       unless backingOff do
         match ← refresh cfg backend label (running.map (· label)) with
-        | .error e => IO.eprintln s!"[usage] {backend}/{label}: {e}"
+        | .error e => logLine s!"[usage] {backend}/{label}: {e}"
         | .ok _    => pure ()
-    catch e => IO.eprintln s!"[usage] {backend}/{label}: {e}"
+    catch e => logLine s!"[usage] {backend}/{label}: {e}"
 
 /-- Poll only if the last successful poll is older than `ttlSecs`.
 
@@ -1586,8 +1569,9 @@ def refreshAll (cfg : AppConfig) (backend : String) (running : Option (String �
     refreshes at all (see `resolveLabel`'s `refresh`).
 
     A no-op when polling is disabled for the backend. -/
-def ensureFresh (cfg : AppConfig) (backend label : String)
-    (ttlSecs : Int := pollIntervalSecs) : IO Unit := do
+def ensureFresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+    [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
+    (cfg : AppConfig) (backend label : String) (ttlSecs : Int := pollIntervalSecs) : m Unit := do
   unless pollingEnabled cfg backend do return
   let st ← loadState backend label
   let now ← nowEpoch
@@ -1674,10 +1658,12 @@ def resolutionFor (cfg : AppConfig) (backend : String) (authSources : List Strin
     the same position a backend with polling disabled is always in.
 
     `running label` is how many agents are on `label` right now; see `selectSource`. -/
-def resolveLabel (cfg : AppConfig) (backend : String) (authSources : List String)
+def resolveLabel {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+    [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
+    (cfg : AppConfig) (backend : String) (authSources : List String)
     (authSource : Option String) (mode : Option AuthMode) (model : Option String)
     (refresh : Bool := true) (running : String → Nat := fun _ => 0)
-    : IO (Except String (Option String)) := do
+    : m (Except String (Option String)) := do
   let (candidates, mode) := resolutionFor cfg backend authSources authSource mode
   if candidates.isEmpty then return .ok none
   if refresh then
