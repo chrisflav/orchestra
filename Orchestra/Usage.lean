@@ -45,7 +45,7 @@ processes, and a limit one of them discovers has to stop the other.
 
 Every function here that touches the outside world is generic in its monad and asks only for the
 capabilities it uses — the clock (`MonadClock`), the two usage tables (`MonadUsageStore`), the
-probe request (`MonadUsageProbe`), diagnostic lines (`MonadLogger`), and `MonadExcept IO.Error`
+probe request (`MonadUsageProbe`), diagnostic lines (`MonadLogger`), and `MonadExceptOf IO.Error`
 where it survives a failure. In `IO` each is the code that used to be written inline here; in the
 tests they are a fake world (`OrchestraTest.Fake`), which is what lets a poll, a backoff and a
 recorded limit be exercised end to end without a database, a network or a wait. See
@@ -1435,7 +1435,7 @@ def parseUnifiedHeaders (headers : Array (String × String)) : Array Limit := Id
     still carries the headers, so a subscription block reports itself with its reset time rather
     than as an opaque failure. The OAuth beta header is required for the bearer token to be
     accepted on `/v1/messages`. -/
-def fetchUtilization {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadUsageProbe m]
+def fetchUtilization {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadUsageProbe m]
     (token : String) (baseUrl : String := defaultBaseUrl) : m (Except FetchError (Array Limit)) := do
   let reqBody := "{\"model\":\"" ++ probeModel ++
     "\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
@@ -1454,7 +1454,7 @@ def fetchUtilization {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [Mon
     match statusError status body with
     | some err => return .error err
     | none     => return .error (.other "no usage headers in a 200 inference response")
-  catch e =>
+  catch e : IO.Error =>
     return .error (.other (toString e))
 
 /-- The OAuth token for a configured source, if it has one.
@@ -1475,7 +1475,7 @@ def oauthTokenOf (cfg : AppConfig) (backend label : String) : Option String := d
     `running` is how many agents are on the source as the poll is made, and only the daemon's
     poller knows it; a poll made with it teaches the source's `Estimate`. Every other caller polls
     without, and leaves the estimate as it was. -/
-def refresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+def refresh {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
     (cfg : AppConfig) (backend label : String) (running : Option Nat := none)
     : m (Except String Bool) := do
@@ -1516,7 +1516,7 @@ def refresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m
       -- reports itself and leaves the poll — which has already been stored — successful.
       try
         recordPoll backend label limits now
-      catch e =>
+      catch e : IO.Error =>
         logLine s!"[usage] {backend}/{label}: could not record history: {e}"
       return .ok true
 
@@ -1539,7 +1539,7 @@ def pollingEnabled (cfg : AppConfig) (backend : String) : Bool :=
     is disabled for the backend.
 
     `running`, when given, is how many agents each source has on it; see `refresh`. -/
-def refreshAll {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+def refreshAll {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
     (cfg : AppConfig) (backend : String) (running : Option (String → Nat) := none) : m Unit := do
   unless pollingEnabled cfg backend do return
@@ -1552,7 +1552,7 @@ def refreshAll {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadCloc
         match ← refresh cfg backend label (running.map (· label)) with
         | .error e => logLine s!"[usage] {backend}/{label}: {e}"
         | .ok _    => pure ()
-    catch e => logLine s!"[usage] {backend}/{label}: {e}"
+    catch e : IO.Error => logLine s!"[usage] {backend}/{label}: {e}"
 
 /-- Poll only if the last successful poll is older than `ttlSecs`.
 
@@ -1569,7 +1569,7 @@ def refreshAll {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadCloc
     refreshes at all (see `resolveLabel`'s `refresh`).
 
     A no-op when polling is disabled for the backend. -/
-def ensureFresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+def ensureFresh {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
     (cfg : AppConfig) (backend label : String) (ttlSecs : Int := pollIntervalSecs) : m Unit := do
   unless pollingEnabled cfg backend do return
@@ -1585,7 +1585,7 @@ def ensureFresh {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClo
   if stale && !backingOff then
     try
       let _ ← refresh cfg backend label
-    catch _ => pure ()
+    catch _ : IO.Error => pure ()
 
 /-! ## Resolution
 
@@ -1658,7 +1658,7 @@ def resolutionFor (cfg : AppConfig) (backend : String) (authSources : List Strin
     the same position a backend with polling disabled is always in.
 
     `running label` is how many agents are on `label` right now; see `selectSource`. -/
-def resolveLabel {m : Type → Type} [Monad m] [MonadExcept IO.Error m] [MonadClock m]
+def resolveLabel {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     [MonadUsageStore m] [MonadUsageProbe m] [MonadLogger m]
     (cfg : AppConfig) (backend : String) (authSources : List String)
     (authSource : Option String) (mode : Option AuthMode) (model : Option String)

@@ -35,6 +35,7 @@ import OrchestraTest.GitHubErrorTest
 import OrchestraTest.ForkResolveTest
 import OrchestraTest.UsageLimitTest
 import OrchestraTest.UsageEffectsTest
+import OrchestraTest.GitHubEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest
