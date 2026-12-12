@@ -81,12 +81,14 @@ and is rethrown, and a path whose migration threw is not marked as initialised, 
 tries again.
 
 **Migrations, not `autoUpdate`.** The schema is a list of declared migrations, applied at
-startup. The first and so far only one is `0001_initial`, in
-`Orchestra/Store/Migrations/Initial.lean` — generated with `Db.Migration.planSteps`/`render` and
+startup, one module per migration under `Orchestra/Store/Migrations/`. The first is
+`0001_initial`, in `Orchestra/Store/Migrations/Initial.lean` — generated with `Db.Migration.planSteps`/`render` and
 committed as source, so the schema a deployment gets is a function of the code rather than of the
 database the code happens to find. `OrchestraTest.StoreTest` asserts that
 `Db.Migration.planSteps migrations target` is empty, so a model change without a migration fails
-the suite rather than the deployment.
+the suite rather than the deployment. `0018_drop_project_fields` drops the columns the removed
+projects subsystem kept on `task` and `queue_entry` (`project_id`, `issue_id`, `role`,
+`scope_root`) with their indexes; rows that carried values load as plain tasks.
 
 ## the modules
 
@@ -316,7 +318,7 @@ which the import then picks up.
 
 ## build and deployment
 
-The library is Lean plus `leansqlite`, which orchestra already builds through taxis, so
+The library is Lean plus `leansqlite`, which orchestra then built through taxis, so
 `docker/Dockerfile` and `container/configuration.nix` need no new packages. The PostgreSQL option
 stays off.
 
@@ -348,7 +350,7 @@ and they are on its `orchestra-support` branch:
 4. **`HasModel.save (x : α)`** — insert-or-replace on the table's primary key, setting every
    non-key column. That is the "write this record" every store here does, and it fails with a
    clear message for a model that declares no key.
-5. **`leansqlite` pinned to `v4.31.0`** (`0be4df9`), the revision orchestra already gets through
+5. **`leansqlite` pinned to `v4.31.0`** (`0be4df9`), the revision orchestra then got through
    taxis, so a dependent does not see two.
 
 Two further commits on that branch stop the query DSL reserving the words it borrows: `guard`,

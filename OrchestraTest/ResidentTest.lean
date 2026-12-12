@@ -101,7 +101,7 @@ def aResidentBlockMayCarryASpawnPolicy : Test := do
     | some p =>
       TestM.assertEqual (p.repos.map (·.toString)) ["acme/widgets"]
       TestM.assertEqual p.maxTasks 4
-  -- Checked as a role's or a listener's is: a tool no role could be given is not a typo to keep.
+  -- Checked as a listener's is: a tool no task could be given is not a typo to keep.
   match Json.parse "{\"spawn_policy\": {\"tools\": [\"rm_rf\"]}}" >>= Identity.parseResidentSpec "identity 'pm'" with
   | .ok _ => TestM.fail "an unknown tool must be refused"
   | .error e => TestM.assert (mentions e "rm_rf") (msg := e)

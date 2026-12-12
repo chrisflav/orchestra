@@ -95,7 +95,7 @@ def allowPreClaimIsRefusedInAClientPolicy : Test := do
 @[test]
 def anUnknownToolIsRefused : Test := do
   match clientOf "{\"token\": \"{{review_token}}\", \"tools\": [\"rm_rf\"]}" with
-  | .ok _ => TestM.fail "a tool no role could hold should be refused"
+  | .ok _ => TestM.fail "a tool no task could hold should be refused"
   | .error e => TestM.assert (mentions e "rm_rf") e
 
 /-! ## The request -/

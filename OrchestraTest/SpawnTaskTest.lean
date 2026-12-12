@@ -3,22 +3,19 @@ import Orchestra
 
 open Lean (Json FromJson ToJson)
 open Orchestra
-open Orchestra.Project
-open Orchestra.Project.Tools
 
 namespace OrchestraTest.SpawnTask
 
 /-! Everything the `queue_task` tool decides before it touches anything: parsing the call, and
     `SpawnPolicy.resolve`, which is the whole of the policy. Both are pure, so none of this needs
-    taxis, GitHub or a queue — which is the point of keeping the decision out of the enqueuing
+    GitHub or a queue — which is the point of keeping the decision out of the enqueuing
     (`TaskRunner.enqueueTaskImpl`, where the parts that must talk to something live). -/
 
 private def parent : SpawnContext :=
   { backend := some "claude"
   , model   := some "opus"
   , repo    := some { owner := "acme", name := "widgets" }
-  , tools   := ["work_issues", "comment"]
-  , projectId := some ⟨7⟩ }
+  , tools   := ["label_issue", "comment"] }
 
 private def ask (prompt : String := "do the thing") : SpawnRequest := { prompt }
 
@@ -42,8 +39,7 @@ def emptyPolicyInheritsEverything : Test := do
     TestM.assertEqual r.model   (some "opus")   (msg := "model inherited")
     TestM.assertEqual (r.repo.map (·.toString)) (some "acme/widgets")
       (msg := "repository inherited")
-    TestM.assertEqual r.tools ["work_issues", "comment"] (msg := "tools inherited")
-    TestM.assertEqual r.projectId (some (⟨7⟩ : Taxis.IssueId)) (msg := "project inherited")
+    TestM.assertEqual r.tools ["label_issue", "comment"] (msg := "tools inherited")
 
 @[test]
 def repolessParentQueuesRepolessChild : Test := do
@@ -98,8 +94,8 @@ def listedRepositoryIsAllowed : Test := do
 
 /-! ## Tools
 
-The policy may grant more than the spawning task holds — a read-only planner queueing an
-implementor is the case the tool exists for — and what the task already holds is grantable
+The policy may grant more than the spawning task holds — a read-only reviewer queueing an
+agent that may open a pull request is the case the tool exists for — and what the task already holds is grantable
 without being listed. -/
 
 @[test]
@@ -111,17 +107,17 @@ def policyMayGrantMoreThanTheSpawnerHolds : Test := do
 
 @[test]
 def ownToolsAreGrantableUnlisted : Test := do
-  match widensNothing.resolve parent { ask with tools := some ["work_issues"] } with
+  match widensNothing.resolve parent { ask with tools := some ["label_issue"] } with
   | .error e => TestM.fail s!"naming a tool the task already holds reaches nothing new: {e}"
-  | .ok r    => TestM.assertEqual r.tools ["work_issues"] (msg := "own tool re-granted")
+  | .ok r    => TestM.assertEqual r.tools ["label_issue"] (msg := "own tool re-granted")
 
 @[test]
 def toolsBeyondBothAreRefused : Test := do
   let p : SpawnPolicy := { tools := ["create_pr"] }
-  match p.resolve parent { ask with tools := some ["create_pr", "manage_issues"] } with
-  | .ok _ => TestM.fail "manage_issues is neither listed nor held, so it should be refused"
+  match p.resolve parent { ask with tools := some ["create_pr", "merge_pr"] } with
+  | .ok _ => TestM.fail "merge_pr is neither listed nor held, so it should be refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "manage_issues")
+    TestM.assert (e.containsSubstr "merge_pr")
       s!"the refusal should name the tool it turned down, got: {e}"
 
 /-- `none` (inherit) and `some []` (grant nothing) are different answers, and a task queued
@@ -168,33 +164,6 @@ def budgetUnderTheCeilingIsKept : Test := do
   | .error e => TestM.fail s!"1.5 is under the ceiling: {e}"
   | .ok r    => TestM.assert (r.budget == some 1.5) "budget kept as asked"
 
-/-! ## Pre-claim -/
-
-@[test]
-def preClaimNeedsThePolicyToAllowIt : Test := do
-  match widensNothing.resolve parent { ask with issueId := some ⟨11⟩, preClaim := true } with
-  | .ok _ => TestM.fail "allow_pre_claim is off, so claiming should be refused"
-  | .error e =>
-    TestM.assert (e.containsSubstr "allow_pre_claim")
-      s!"the refusal should name the field that would enable it, got: {e}"
-
-@[test]
-def preClaimNeedsAnIssue : Test := do
-  let p : SpawnPolicy := { allowPreClaim := true }
-  match p.resolve parent { ask with preClaim := true } with
-  | .ok _ => TestM.fail "there is nothing to claim without an issue"
-  | .error e =>
-    TestM.assert (e.containsSubstr "issue_id") s!"the refusal should say what is missing: {e}"
-
-@[test]
-def preClaimAllowedWithAnIssue : Test := do
-  let p : SpawnPolicy := { allowPreClaim := true }
-  match p.resolve parent { ask with issueId := some ⟨11⟩, preClaim := true } with
-  | .error e => TestM.fail s!"the policy allows it and an issue was named: {e}"
-  | .ok r =>
-    TestM.assert r.preClaim "pre-claim carried through"
-    TestM.assertEqual r.issueId (some (⟨11⟩ : Taxis.IssueId)) (msg := "issue bound")
-
 /-! ## What the agent never chooses -/
 
 @[test]
@@ -233,13 +202,13 @@ def blankPromptIsRefused : Test := do
   | .ok _ => TestM.fail "a queued task with a blank prompt runs an agent against nothing"
   | .error e => TestM.assert (e.containsSubstr "prompt") s!"names the empty field: {e}"
 
-/-! ## Config: policies are read strictly, and validated against the role vocabulary -/
+/-! ## Config: policies are read strictly, and validated against the grantable tools -/
 
 @[test]
 def policyRoundTrips : Test := do
   let p : SpawnPolicy :=
     { backends := ["claude"], models := ["opus"], tools := ["create_pr"]
-    , repos := [repoOf "acme/widgets"], maxTasks := 3, allowPreClaim := true
+    , repos := [repoOf "acme/widgets"], maxTasks := 3
     , maxBudget := some 2.5, priority := 40, readOnly := some true }
   match FromJson.fromJson? (ToJson.toJson p) (α := SpawnPolicy) with
   | .error e => TestM.fail s!"round-trip: {e}"
@@ -249,7 +218,6 @@ def policyRoundTrips : Test := do
     TestM.assertEqual got.tools ["create_pr"] (msg := "tools")
     TestM.assertEqual (got.repos.map (·.toString)) ["acme/widgets"] (msg := "repos")
     TestM.assertEqual got.maxTasks 3 (msg := "max_tasks")
-    TestM.assert got.allowPreClaim "allow_pre_claim"
     TestM.assert (got.maxBudget == some 2.5) "max_budget"
     TestM.assertEqual got.priority 40 (msg := "priority")
     TestM.assert (got.readOnly == some true) "read_only"
@@ -293,34 +261,33 @@ def unreadablePolicyIsAnError : Test := do
 
 @[test]
 def validateRejectsUnknownTools : Test := do
-  let p : SpawnPolicy := { tools := ["work_issues", "rm_rf"] }
-  match p.validate Role.knownPermissions with
-  | .ok _    => TestM.fail "'rm_rf' is not a tool a role may be granted"
+  let p : SpawnPolicy := { tools := ["label_issue", "rm_rf"] }
+  match p.validate knownTools with
+  | .ok _    => TestM.fail "'rm_rf' is not a tool a task may be granted"
   | .error e => TestM.assert (e.containsSubstr "rm_rf") s!"names the offending tool: {e}"
 
 @[test]
 def validateRejectsZeroMaxTasks : Test := do
-  match ({ maxTasks := 0 } : SpawnPolicy).validate Role.knownPermissions with
+  match ({ maxTasks := 0 } : SpawnPolicy).validate knownTools with
   | .ok _    => TestM.fail "max_tasks 0 refuses every call and is an off switch in disguise"
   | .error e => TestM.assert (e.containsSubstr "max_tasks") s!"names the field: {e}"
 
 @[test]
 def validateAcceptsAKnownSet : Test := do
-  let p : SpawnPolicy := { tools := ["create_pr", "work_issues"], maxBudget := some 1.0 }
-  match p.validate Role.knownPermissions with
+  let p : SpawnPolicy := { tools := ["create_pr", "label_issue"], maxBudget := some 1.0 }
+  match p.validate knownTools with
   | .ok _    => TestM.assert true "accepted"
-  | .error e => TestM.fail s!"every tool here is one a role may hold: {e}"
+  | .error e => TestM.fail s!"every tool here is one a task may hold: {e}"
 
 /-! ## Parsing the tool call -/
 
 @[test]
 def parseQueueTaskMinimal : Test := do
-  match tryParseToolCall "queue_task" (Json.mkObj [("prompt", "fix the flake")]) with
-  | some (.ok (.queueTask r)) =>
+  match QueueTaskTool.parseArgs (Json.mkObj [("prompt", "fix the flake")]) with
+  | .ok r =>
     TestM.assertEqual r.prompt "fix the flake" (msg := "prompt")
     TestM.assert r.backend.isNone "backend absent means inherit"
     TestM.assert r.tools.isNone "tools absent means inherit"
-    TestM.assert (!r.preClaim) "pre_claim defaults off"
   | other => TestM.fail s!"unexpected parse: {repr other}"
 
 @[test]
@@ -330,18 +297,14 @@ def parseQueueTaskFull : Test := do
     , ("backend", "codex")
     , ("model", "opus")
     , ("repo", "acme/widgets")
-    , ("tools", Json.arr #["create_pr", "work_issues"])
-    , ("budget", Json.num 3)
-    , ("issue_id", Json.num 42)
-    , ("pre_claim", Json.bool true) ]
-  match tryParseToolCall "queue_task" args with
-  | some (.ok (.queueTask r)) =>
+    , ("tools", Json.arr #["create_pr", "label_issue"])
+    , ("budget", Json.num 3) ]
+  match QueueTaskTool.parseArgs args with
+  | .ok r =>
     TestM.assertEqual r.backend (some "codex") (msg := "backend")
     TestM.assertEqual r.model (some "opus") (msg := "model")
     TestM.assertEqual (r.repo.map (·.toString)) (some "acme/widgets") (msg := "repo")
-    TestM.assertEqual r.tools (some ["create_pr", "work_issues"]) (msg := "tools")
-    TestM.assertEqual r.issueId (some (⟨42⟩ : Taxis.IssueId)) (msg := "issue_id")
-    TestM.assert r.preClaim "pre_claim"
+    TestM.assertEqual r.tools (some ["create_pr", "label_issue"]) (msg := "tools")
   | other => TestM.fail s!"unexpected parse: {repr other}"
 
 /-- Absent means "inherit mine", so a mistyped field read as absent would queue the task onto
@@ -349,72 +312,28 @@ def parseQueueTaskFull : Test := do
 @[test]
 def parseQueueTaskRejectsMistypedBackend : Test := do
   let args := Json.mkObj [("prompt", "x"), ("backend", Json.num 5)]
-  match tryParseToolCall "queue_task" args with
-  | some (.error _) => TestM.assert true "reported"
-  | other => TestM.fail s!"expected an error, got: {repr other}"
-
-/-- An id rendered as a string is the likeliest way to get this wrong — every tool output shows
-    taxis ids as text — and read as absent it would queue a task bound to nothing while answering
-    `ok`. -/
-@[test]
-def parseQueueTaskRejectsStringIssueId : Test := do
-  let args := Json.mkObj [("prompt", "x"), ("issue_id", Json.str "412")]
-  match tryParseToolCall "queue_task" args with
-  | some (.error _) => TestM.assert true "reported"
-  | other => TestM.fail s!"expected an error, got: {repr other}"
-
-/-- Read as absent, `pre_claim: "true"` would queue a task bound but unclaimed while the agent
-    believed the issue was locked for it. -/
-@[test]
-def parseQueueTaskRejectsStringPreClaim : Test := do
-  let args := Json.mkObj [("prompt", "x"), ("issue_id", Json.num 412), ("pre_claim", Json.str "true")]
-  match tryParseToolCall "queue_task" args with
-  | some (.error _) => TestM.assert true "reported"
+  match QueueTaskTool.parseArgs args with
+  | .error _ => TestM.assert true "reported"
   | other => TestM.fail s!"expected an error, got: {repr other}"
 
 @[test]
 def parseQueueTaskRejectsBadRepo : Test := do
   let args := Json.mkObj [("prompt", "x"), ("repo", "not-a-repo")]
-  match tryParseToolCall "queue_task" args with
-  | some (.error _) => TestM.assert true "reported"
+  match QueueTaskTool.parseArgs args with
+  | .error _ => TestM.assert true "reported"
   | other => TestM.fail s!"expected an error, got: {repr other}"
 
 @[test]
 def parseQueueTaskNeedsAPrompt : Test := do
-  match tryParseToolCall "queue_task" (Json.mkObj [("backend", "codex")]) with
-  | some (.error _) => TestM.assert true "reported"
+  match QueueTaskTool.parseArgs (Json.mkObj [("backend", "codex")]) with
+  | .error _ => TestM.assert true "reported"
   | other => TestM.fail s!"expected an error, got: {repr other}"
 
 /-! ## The documents that carry a policy
 
 Nothing here reaches the queue — that needs a daemon — but a policy that does not survive being
-read back off a role or a listener never reaches it either, and that is the half of the plumbing
+read back off a listener never reaches it either, and that is the half of the plumbing
 a test can hold. -/
-
-@[test]
-def aRoleCarriesItsPolicy : Test := do
-  let raw := "{\"name\": \"planner\", \"permissions\": [\"manage_issues\"], \
-\"prompt_template\": \"plan\", \"spawn_policy\": {\"tools\": [\"create_pr\"], \
-\"max_tasks\": 5, \"allow_pre_claim\": true}}"
-  match validateRole "planner" raw with
-  | .error e => TestM.fail s!"a role with a spawn policy should validate: {e}"
-  | .ok role =>
-    match role.spawnPolicy with
-    | none    => TestM.fail "the policy was dropped between the file and the role"
-    | some sp =>
-      TestM.assertEqual sp.tools ["create_pr"] (msg := "tools")
-      TestM.assertEqual sp.maxTasks 5 (msg := "max_tasks")
-      TestM.assert sp.allowPreClaim "allow_pre_claim"
-
-/-- The role vocabulary bounds what a policy may *list*, so `queue_task` cannot become a way
-    around the check on a role's own permissions. -/
-@[test]
-def aRoleWithAnUnknownPolicyToolIsRefused : Test := do
-  let raw := "{\"name\": \"planner\", \"permissions\": [\"manage_issues\"], \
-\"prompt_template\": \"plan\", \"spawn_policy\": {\"tools\": [\"rm_rf\"]}}"
-  match validateRole "planner" raw with
-  | .ok _    => TestM.fail "'rm_rf' is not a tool a role may be granted"
-  | .error e => TestM.assert (e.containsSubstr "rm_rf") s!"names the offending tool: {e}"
 
 @[test]
 def aListenerActionCarriesItsPolicy : Test := do
@@ -433,7 +352,7 @@ def aListenerActionCarriesItsPolicy : Test := do
 
 private def baseState (policy : Option SpawnPolicy) (hook : Bool) : Orchestra.Server.State :=
   { repo := some { upstream := repoOf "acme/widgets", fork := repoOf "acme/widgets" }
-  , allowedTools := ["work_issues"]
+  , allowedTools := ["label_issue"]
   , appId := 1, privateKeyPath := "/dev/null", installationId := none, pat := ""
   , spawnPolicy := policy
   , enqueueTask := if hook then some (fun _ _ => return .ok "queued") else none }
@@ -458,7 +377,7 @@ def queueTaskNotListedWithoutTheHook : Test := do
 /-- The policy is the only switch: naming it in `allowedTools` grants nothing. -/
 @[test]
 def permissionLabelDoesNotEnableIt : Test := do
-  let s := { baseState none true with allowedTools := ["work_issues", "queue_task"] }
+  let s := { baseState none true with allowedTools := ["label_issue", "queue_task"] }
   TestM.assert (!listsQueueTask s) "a label is not a policy and must not turn the tool on"
 
 /-- A resident is no task: no repository, no task id. It queues as itself, its tasks inherit no

@@ -73,7 +73,6 @@ def run : IO Unit := do
   copyFile      (legacy / "config.json") (configDest / "config.json") "config.json"
   copyJsonFiles (legacy / "listeners")   (configDest / "listeners")   "listeners/*.json"
   copyDir       (legacy / "prompts")     (configDest / "prompts")     "prompts/"
-  copyDir       (legacy / "roles")       (configDest / "roles")       "roles/"
 
   IO.println ""
   IO.println "State:"
@@ -85,7 +84,6 @@ def run : IO Unit := do
   copyDir (legacy / "repos")               (dataDest / "repos")               "repos/"
   copyDir (legacy / "memory")              (dataDest / "memory")              "memory/"
   copyDir (legacy / "logs")                (dataDest / "logs")                "logs/"
-  copyDir (legacy / "projects")            (dataDest / "projects")            "projects/"
 
   IO.println ""
   IO.println s!"Done. '{legacy}' has been left in place."

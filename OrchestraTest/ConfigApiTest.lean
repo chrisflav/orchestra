@@ -23,30 +23,27 @@ are redirected to a temporary directory, so the suite has no server, no port and
 private def tempRoot (tag : String) : IO System.FilePath := do
   return System.FilePath.mk "/tmp" / s!"orchestra-config-api-{tag}-{← IO.monoNanosNow}"
 
-/-- Run `act` with the listener, role and skill stores redirected into a temporary directory, so
+/-- Run `act` with the listener and skill stores redirected into a temporary directory, so
     that a test writing configuration cannot reach the developer's own.
 
-    Those three are configuration and keep their own overrides. Listener *state* is not
+    Those are configuration and keep their own overrides. Listener *state* is not
     configuration — it is a row of `listener_state` — so it travels with the database, which
     `withTempData` redirects along with the rest of the data directory. -/
 private def withTempStores (act : IO α) : IO α := do
   let root ← tempRoot "stores"
   IO.FS.createDirAll (root / "listeners")
-  IO.FS.createDirAll (root / "roles")
   IO.FS.createDirAll (root / "skills")
   Listener.setListenersConfigDirOverride (some (root / "listeners"))
-  Project.setGlobalRolesDirOverride (some (root / "roles"))
   Skill.setSkillsDirOverride (some (root / "skills"))
   try Orchestra.withTempData "config-api" act
   finally
     Listener.setListenersConfigDirOverride none
-    Project.setGlobalRolesDirOverride none
     Skill.setSkillsDirOverride none
     try IO.FS.removeDirAll root catch _ => pure ()
 
 /-! ## Names
 
-Every one of the three resources turns its name into a path component, so all three go through
+Every one of these resources turns its name into a path component, so all of them go through
 the same check. It is enforced in the store rather than at the HTTP boundary because the CLI
 writes through the same functions. -/
 
@@ -127,54 +124,6 @@ def validateListenerConfig_rejectsWhatWouldCorruptTheStore : Test := do
   TestM.assert (← listenerVerdict "nightly"
       (withLimits "[{\"max\": 0, \"per\": \"hour\"}]") |>.map Option.isSome)
     (msg := "a ceiling of zero is an off switch, and there is a better one")
-
-/-! ## Role validation -/
-
-private def goodRole : String :=
-  "{\"name\": \"implementor\", \"permissions\": [\"create_pr\", \"work_issues\"],
-    \"prompt_template\": \"work {{issue_id}}\", \"priority\": 20}"
-
-private def roleVerdict (name body : String) : Option String :=
-  match Project.validateRole name body with
-  | .ok _    => none
-  | .error e => some e
-
-@[test]
-def validateRole_acceptsAWellFormedRole : Test := do
-  TestM.assertEqual (roleVerdict "implementor" goodRole) none
-
-@[test]
-def validateRole_rejectsWhatWouldDispatchAnAgentWrong : Test := do
-  TestM.assert (roleVerdict "implementor" "nope").isSome (msg := "a body that is not JSON")
-  TestM.assert (roleVerdict "implementor" "{\"name\": \"implementor\"}").isSome
-    (msg := "a role with no permissions and no prompt template")
-  TestM.assert (roleVerdict "reviewer" goodRole).isSome
-    (msg := "a role whose own name disagrees with the one it is stored under")
-  let emptyPrompt := goodRole.replace "work {{issue_id}}" "   "
-  TestM.assert (roleVerdict "implementor" emptyPrompt).isSome
-    (msg := "an empty prompt template dispatches an agent with nothing to do")
-  -- The one worth having: a permission the sandbox does not grant is otherwise invisible until a
-  -- dispatched agent finds itself without the tool it was told to use.
-  let typo := goodRole.replace "\"work_issues\"" "\"work_issue\""
-  TestM.assert (roleVerdict "implementor" typo).isSome
-    (msg := "a misspelled permission")
-
-@[test]
-def roleKnownPermissions_isTheOptionalToolSet : Test := do
-  -- Pinned because the check above is only as good as this list: a tool group added to the MCP
-  -- server and not added here is one no role may name.
-  for p in ["create_pr", "comment", "label_issue", "manage_issues", "work_issues",
-            "review_issues"] do
-    TestM.assert (Project.Role.knownPermissions.contains p) (msg := s!"{p} is grantable")
-  -- `merge_pr` and `create_repository` are not here on purpose: a role dispatched at whatever
-  -- issue comes along is not the thing to hand a merge button — or a repository-creating one —
-  -- to. Only a task file or a workflow step may name them.
-  TestM.assert (!Project.Role.knownPermissions.contains "merge_pr")
-    (msg := "merge_pr is not grantable by role")
-  TestM.assert (!Project.Role.knownPermissions.contains "create_repository")
-    (msg := "create_repository is not grantable by role")
-  TestM.assertEqual Project.Role.knownPermissions.length 6
-    (msg := "no permission has been added without deciding what it means for a role")
 
 /-! ## Skill validation
 
@@ -355,23 +304,6 @@ def listenerStateImportsFromItsLegacyFiles : Test := do
     (msg := "and the second import leaves what was polled in between alone")
 
 @[test]
-def roleRoundTrip : Test := do
-  let (before, raw, loaded, removed, after) ← withTempStores do
-    let before ← Project.loadGlobalRoleRaw "implementor"
-    Project.saveGlobalRoleRaw "implementor" goodRole
-    let raw ← Project.loadGlobalRoleRaw "implementor"
-    let loaded := (← Project.loadGlobalRoles).find? (·.name == "implementor")
-    let removed ← Project.deleteGlobalRole "implementor"
-    let after ← Project.loadGlobalRoleRaw "implementor"
-    return (before, raw, loaded.map (·.priority), removed, after)
-  TestM.assertEqual before none
-  TestM.assertEqual raw (some goodRole) (msg := "stored verbatim")
-  TestM.assertEqual loaded (some 20)
-    (msg := "and the dispatcher's own loader sees it, which is what makes the write take effect")
-  TestM.assertEqual removed true
-  TestM.assertEqual after none
-
-@[test]
 def skillRoundTrip : Test := do
   let (before, loaded, listed, removed, after, removedAgain) ← withTempStores do
     let before ← Skill.loadSkill "pull-requests"
@@ -427,7 +359,7 @@ because the validator is what the path-based routes stand on too.
 That gap was real. `Skill.validate` shipped without the name check the other two had, and because
 the front matter check only compares two strings the caller controls, a `POST` of
 `{"name": "../../…", "content": "---\nname: ../../…\n---\n…"}` was accepted and wrote a
-`SKILL.md` outside the skills root. Hence: all three validators, and the stores under them,
+`SKILL.md` outside the skills root. Hence: both validators, and the stores under them,
 checked here against the same set of names. -/
 
 /-- Names that must never become a path, whichever resource they are offered to. -/
@@ -452,9 +384,6 @@ def noValidatorAcceptsATraversingName : Test := do
     -- itself exactly as the path does, which is what made the skill case slip through.
     TestM.assert (isNameRejection (← listenerVerdict bad goodListener))
       (msg := s!"listener named {repr bad} must be rejected as an unusable name")
-    let role := goodRole.replace "\"name\": \"implementor\"" s!"\"name\": \"{bad}\""
-    TestM.assert (isNameRejection (roleVerdict bad role))
-      (msg := s!"role named {repr bad} must be rejected as an unusable name")
     let skill := s!"---\nname: {bad}\ndescription: traversal probe\n---\n\nbody"
     TestM.assert (isNameRejection (skillVerdict bad skill))
       (msg := s!"skill named {repr bad} must be rejected as an unusable name")
@@ -470,7 +399,6 @@ def noStoreWritesOutsideItsRootEvenIfAskedDirectly : Test := do
     for bad in ["../../escaped", "../escaped"] do
       try Skill.saveSkill bad "---\nname: x\ndescription: d\n---\nb" catch _ => pure ()
       try Listener.saveListenerConfigRaw bad goodListener catch _ => pure ()
-      try Project.saveGlobalRoleRaw bad goodRole catch _ => pure ()
       try Listener.saveListenerState bad { lastChecked := "", processedIds := #[] }
       catch _ => pure ()
     -- Nothing may have appeared above the store roots.
@@ -487,8 +415,7 @@ def loadersRefuseATraversingNameRatherThanStatIt : Test := do
     for bad in ["../../../etc/passwd", ".."] do
       let a ← try let _ ← Skill.loadSkill bad; pure false catch _ => pure true
       let b ← try let _ ← Listener.loadListenerConfigRaw bad; pure false catch _ => pure true
-      let c ← try let _ ← Project.loadGlobalRoleRaw bad; pure false catch _ => pure true
-      all := all && a && b && c
+      all := all && a && b
     return all
   TestM.assert threw (msg := "every loader refuses to build a path from a traversing name")
 

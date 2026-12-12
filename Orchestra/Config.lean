@@ -1034,9 +1034,8 @@ structure AgentAuthConfig where
 
       Written as a single label to pin one account, or as a list to pool several. A pool is what
       lets accounts be kept level without every listener and workflow step naming them
-      itself — which matters because several dispatch paths have no field to name them in:
-      `Listener.buildRoleEntry` sets no candidates on a dispatched role, and a concert step's
-      YAML has nowhere to write them. Both arrive here with nothing named and take the pool.
+      itself — which matters because a dispatch path can have no field to name them in:
+      a concert step's YAML has nowhere to write them. Such a task arrives here with nothing named and take the pool.
 
       Empty means "not configured": with exactly one source configured that source is used
       anyway, and with several the task is asked to name one. -/
@@ -1252,13 +1251,12 @@ def ExecutionConfig.scriptsRunOnHost (c : ExecutionConfig) : Bool :=
       a commit is trusted already; the task then says so loudly every time it runs.
     * **Isolation on `local`.** `local` confines nothing, so an isolated checkout would promise
       what the agent can walk straight past.
-    * **The merger and triage.** Neither runs an agent on a checkout: the merger checks out the
-      pull request it merges, and triage reads none. A checkout there would be ignored, which is
-      worse than refused. -/
+    * **Triage.** It runs no agent on a checkout and reads none. A checkout there would be
+      ignored, which is worse than refused. -/
 def ExecutionConfig.checkoutRefusal? (exec : ExecutionConfig) (c : Option CheckoutSpec)
     (agentBackend : Option String) : Option String := Id.run do
   let some spec := c | return none
-  if agentBackend == some "merger" || agentBackend == some "triage" then
+  if agentBackend == some "triage" then
     return some s!"the '{agentBackend.getD ""}' backend runs no agent on a checkout; 'checkout' \
 is for tasks that do"
   if spec.isolate && exec.backend == "local" then
@@ -1443,8 +1441,8 @@ instance : FromJson ResidentsConfig where
     Keyed by repository rather than named per task the way `AuthSource` is, because which PAT is
     *correct* is a property of the repository and not a choice: an orchestra working across two
     accounts has exactly one token that can see each, and no policy to make about which. Keying it
-    also reaches the dispatch paths that have no field to name a label in — `Listener.buildRoleEntry`
-    sets no candidates on a dispatched role, and a concert step's YAML has nowhere to write one —
+    also reaches the dispatch paths that have no field to name a label in — a concert step's YAML
+    has nowhere to write one —
     which under a label scheme would quietly fall back to the wrong account on precisely the
     repositories a second token was added for.
 
@@ -1729,6 +1727,9 @@ deriving Repr
 
 instance : FromJson AppConfig where
   fromJson? j := do
+    -- First, so that a config written for the projects subsystem says so before anything else.
+    if (j.getObjVal? "taxis").toOption.isSome then
+      throw (projectsRemoved "the 'taxis' section from config.json")
     let ghApp ← j.getObjVal? "github_app"
     let appId ← ghApp.getObjValAs? Nat "app_id"
     let privateKeyPath ← ghApp.getObjValAs? String "private_key_path"
@@ -1766,8 +1767,6 @@ unique"
       | .error _ => pure #[]
       | .ok v    => (FromJson.fromJson? v : Except String (Array AgentAuthConfig))
     let additionalSandboxPaths := j.getObjValAs? SandboxPaths "additional_sandbox_paths" |>.toOption |>.getD {}
-    if (j.getObjVal? "taxis").toOption.isSome then
-      throw (projectsRemoved "the 'taxis' section from config.json")
     let queue := j.getObjValAs? QueueConfig "queue" |>.toOption |>.getD {}
     let execution := j.getObjValAs? ExecutionConfig "execution" |>.toOption |>.getD {}
     let interactive := j.getObjValAs? InteractiveConfig "interactive" |>.toOption |>.getD {}

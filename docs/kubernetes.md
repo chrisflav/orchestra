@@ -468,8 +468,6 @@ forever. Keep every task's `resources` within the quota.
   socket can size a pod; it becomes operator-only once the socket is authenticated (PR #224).
   Interactive sessions always get the configured `resources`; a resident gets its block's own
   `resources` when it names them ([several nodes](#several-nodes)).
-- **A merger task** (`"backend": "merger"`) whose task file names `resources` gets them for the pod
-  its validation runs in, too.
 - **On landrun and local** there is nothing to size: the field is ignored, and the daemon's log
   says so once for the task.
 

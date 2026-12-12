@@ -53,23 +53,6 @@ def aTaskFileCarriesItsImage : Test := do
   | .error e => TestM.assert (mentions e "execution_image") e
 
 @[test]
-def aRoleCarriesItsImage : Test := do
-  let raw := "{\"name\": \"reviewer\", \"permissions\": [\"comment\"], \
-\"prompt_template\": \"review\", \"execution_image\": \"" ++ reviewerImage ++ "\"}"
-  match Project.validateRole "reviewer" raw with
-  | .error e => TestM.fail s!"a role with an image should validate: {e}"
-  | .ok role =>
-    TestM.assertEqual role.executionImage (some reviewerImage)
-    match (FromJson.fromJson? (ToJson.toJson role) : Except String Project.Role) with
-    | .error e => TestM.fail s!"the role should read back: {e}"
-    | .ok back => TestM.assertEqual back.executionImage (some reviewerImage)
-  let bad := "{\"name\": \"reviewer\", \"permissions\": [], \"prompt_template\": \"r\", \
-\"execution_image\": \"a b\"}"
-  match Project.validateRole "reviewer" bad with
-  | .ok _ => TestM.fail "a role naming a malformed image should be refused"
-  | .error e => TestM.assert (mentions e "execution_image") e
-
-@[test]
 def aListenerActionCarriesItsImageOntoItsEntry : Test := do
   let raw := "{\"prompt_template\": \"go\", \"execution_image\": \"" ++ reviewerImage ++ "\"}"
   match Json.parse raw >>= FromJson.fromJson? (α := Listener.ActionConfig) with
@@ -126,12 +109,12 @@ def aConcertStepKeepsItsImageThroughItsJson : Test := do
 @[test]
 def queueTaskReadsAnImage : Test := do
   let args := Json.mkObj [("prompt", "review"), ("execution_image", .str reviewerImage)]
-  match Project.Tools.tryParseToolCall "queue_task" args with
-  | some (.ok (.queueTask r)) => TestM.assertEqual r.executionImage (some reviewerImage)
+  match QueueTaskTool.parseArgs args with
+  | .ok r => TestM.assertEqual r.executionImage (some reviewerImage)
   | other => TestM.fail s!"unexpected parse: {repr other}"
   let bad := Json.mkObj [("prompt", "review"), ("execution_image", .str "x y")]
-  match Project.Tools.tryParseToolCall "queue_task" bad with
-  | some (.error _) => TestM.assert true "reported"
+  match QueueTaskTool.parseArgs bad with
+  | .error _ => TestM.assert true "reported"
   | other => TestM.fail s!"a malformed image should be reported, got: {repr other}"
 
 /-! ## The policy bound -/
@@ -179,7 +162,7 @@ def aPolicysImagesRoundTripAndAreValidated : Test := do
   match (FromJson.fromJson? (ToJson.toJson p) : Except String SpawnPolicy) with
   | .error e => TestM.fail s!"the policy should read back: {e}"
   | .ok back => TestM.assertEqual back.images [reviewerImage]
-  match ({ images := ["not an image"] } : SpawnPolicy).validate Project.Role.knownPermissions with
+  match ({ images := ["not an image"] } : SpawnPolicy).validate knownTools with
   | .ok _ => TestM.fail "a policy listing a malformed image should be refused"
   | .error e => TestM.assert (mentions e "images") e
   match Json.parse "{\"images\": \"ghcr.io/acme/reviewer:1.4\"}"

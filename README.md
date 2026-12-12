@@ -54,7 +54,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   validation where the agent works, with the MCP server authenticated per task →
   [kubernetes](docs/kubernetes.md)
 - **Four agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `pi` and
-  `agy` (Google Antigravity) — plus two built-in agent-less backends: `merger`, which lands an approved pull request, and
+  `agy` (Google Antigravity) — plus a built-in agent-less backend,
   `triage`, which applies and removes labels deterministically.
 - **GitHub actions as MCP tools.** Creating pull requests, comments, reviews with inline
   annotations, and reading review threads are tools, not `gh` invocations. Each task is granted a
@@ -262,15 +262,12 @@ and that token is what fetches the upstream. Public targets are fine. A private 
 not installed on cannot be fetched — and cannot be forked in the first place — so such a task is
 skipped, with the reason on stderr under `[fork]`.
 
-Two kinds of task never fork. The **merger** merges with `gh pr merge` as the GitHub App, which requires
-write access to the pull request's own repository, and a fork cannot supply that; when the App
-cannot push to a pull request's repository — or the check stays inconclusive — the pull request has to
-be merged by hand. A **read-only reviewer** pushes nothing, so it works in the pull request's own
+A **read-only reviewer** never forks: it pushes nothing, so it works in the pull request's own
 repository and needs no writable fork at all.
 
 **A read-only task needs no installation.** A task queued directly on a repository the App is not
 installed on — a review an API client queues on the reviewed repository itself — would have no
-installation to mint its token from. If the task is `read_only` (and is not a merger or triage
+installation to mint its token from. If the task is `read_only` (and is not a triage
 task), the daemon checks it out anonymously instead, which is enough for a public repository, and
 logs that it did. It uses the PAT configured for the repository instead only where the operator
 named that repository: a `github.pats` entry covers it, or the task was queued by an API client
@@ -777,9 +774,9 @@ Fields:
   [MCP tools](#mcp-tools)
 - `mode` — legacy shorthand for `tools`, kept for compatibility: `"fork"` grants nothing, `"pr"`
   grants `create_pr`. Ignored when `tools` is present
-- `backend` — `"claude"` (default), `"vibe"`, `"pi"`, `"agy"`, or one of the agent-less
-  backends `"merger"` / `"triage"`. `"opencode"` was removed, and a task file that still names
-  it is refused when it is loaded
+- `backend` — `"claude"` (default), `"vibe"`, `"pi"`, `"agy"`, or the agent-less
+  backend `"triage"`. `"opencode"` was removed, and a task file that still names it is refused
+  when it is loaded; so is `"merger"`, which went with the projects subsystem
 - `model` — optional model override passed to the agent
 - `agent` — optional sub-agent name passed to the backend
 - `auth_source` — label of the authentication source to use
@@ -880,8 +877,7 @@ daemon's machine outside any sandbox, a checkout is refused — when it is queue
 and again when it runs — unless `"execution": {"allow_checkout_hooks_on_host": true}` is set, for a
 deployment where everyone who can name a commit is trusted; each such task then logs a warning.
 Use the `kubernetes` backend, which runs hooks in the task's pod, for checkouts named by API
-clients or agents. A checkout is refused for the `merger` and `triage` backends, which run no agent
-on one.
+clients or agents. A checkout is refused for the `triage` backend, which runs no agent on one.
 
 **What isolation is not.** It holds within git only. The agent still has the network, the token
 the task was given, and the memories it is granted; a determined task can fetch what came after
@@ -942,7 +938,7 @@ What such a task gets, and what it does not:
   `default_organization` set, one is minted and reaches `gh` in the sandbox as `GH_TOKEN`; with
   neither, the task runs without GitHub credentials rather than refusing to start.
 
-The `merger` and `triage` backends need a repository by definition and refuse to run without one.
+The `triage` backend needs a repository by definition and refuses to run without one.
 
 Workspaces are pooled the way clone slots are, so `--parallel-per-repo` bounds how many
 repository-independent tasks run at once — they share one pool with each other, and with nothing
@@ -1058,8 +1054,7 @@ and the tool names in `tools` become facts on the task's token that kleis's gran
 - `create_pr` — create a pull request on the upstream repository
 - `merge_pr` — merge a pull request on the upstream repository, authenticated by the configured
   PAT. Takes `pr_number`, plus an optional `merge_method` (`merge` | `squash` | `rebase`,
-  default `squash`) and `delete_branch` (default `true`) — the same way the `merger` backend
-  merges. A pull request that is already merged, closed, still a draft, in conflict with its base
+  default `squash`) and `delete_branch` (default `true`). A pull request that is already merged, closed, still a draft, in conflict with its base
   branch, or held back by branch protection is refused with that reason, for the agent to report
   back. Grant it deliberately: holding `create_pr` does not imply it, and most tasks have no
   business merging anything — a review task that should land what it approves is the case it was
@@ -1394,9 +1389,9 @@ included, so the scripts and `config.json` are never read from it. Before any ag
 asks the upstream for its default branch's tip, copies the script directory out of that commit into
 a directory only the daemon writes (`<data>/repos/<owner>/<name>-tasks/<task>.config`), checking
 that every object it reads hashes to its name, and runs every hook from that copy, with the
-checkout as the working directory. That holds for every task: a slot, a per-task checkout, a task
-checked out at a pull request's head, and the merger, which validates a pull request with the
-default branch's `validation.sh` rather than the pull request's own. To change what a hook does,
+checkout as the working directory. That holds for every task: a slot, a per-task checkout, and a task
+checked out at a pull request's head, which is validated with the default branch's
+`validation.sh` rather than the pull request's own. To change what a hook does,
 merge the change to the default branch. A task with no repository has no hooks. Whether `init.sh`
 has run for a tree is recorded beside it, not in it. A script finds the checkout as its working
 directory; `$(dirname "$0")` is the copy, so it reaches the script's siblings in `.orchestra/` but
@@ -1407,7 +1402,7 @@ those runs (`Repo.runGit`) pins `core.hooksPath=/dev/null`, `core.fsmonitor=fals
 `core.askPass`, `protocol.ext.allow=never` and `safe.bareRepository=explicit`, sets
 `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_REPLACE_OBJECTS` and a
 `GIT_CEILING_DIRECTORIES` that stops it walking up out of the clone, and passes the pins on to the
-git `gh` runs (the merger's `gh pr checkout` included) through `GIT_CONFIG_COUNT`. Before reusing a
+git `gh` runs through `GIT_CONFIG_COUNT`. Before reusing a
 clone, orchestra rewrites its `.git/config` from scratch: a few harmless keys are kept, then its own
 remotes and credential helper are written back, so no filter or diff driver, include, `core.worktree`
 or `insteadOf` survives. `config.worktree`, `info/attributes` and `objects/info/alternates` are

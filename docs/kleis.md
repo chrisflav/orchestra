@@ -215,8 +215,7 @@ and most `gh pr` and `gh issue` commands are mutations.
   refused unknown labels, but a grant cannot ask the repository which labels exist.
 - One App installation per credential. Forks in a second organisation need a second
   `github-app` credential in kleis and a `credential_route` to it.
-- The daemon's own GitHub calls — cloning into a slot, the merger, triage, listeners, approving
-  an issue — still use the App token and the PAT directly. None of them run in a sandbox.
+- The daemon's own GitHub calls — cloning into a slot, triage, listeners — still use the App token and the PAT directly. None of them run in a sandbox.
 - A token-sourced task carries no task facts (kleis adds checks only), so a grant that needs them
   — the GitHub one — does not apply to it.
 - A listener action that starts a workflow passes neither its identity nor its kleis fields to

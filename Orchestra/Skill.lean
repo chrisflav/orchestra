@@ -8,8 +8,8 @@ open Lean (Json)
 # Skills
 
 A *skill* is one Markdown file telling an agent how to do something orchestra-specific — reach
-for the MCP pull-request tools instead of `gh`, work a taxis issue the way the claim protocol
-expects. They are the third configuration surface, after listeners and roles, and the only one
+for the MCP pull-request tools instead of `gh`. They are the second configuration surface, after
+listeners, and the only one
 whose content is prose rather than a record.
 
 On disk they are a Claude plugin directory, because that is what the agent backends consume:

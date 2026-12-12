@@ -47,9 +47,6 @@ private def fullTask : TaskStore.TaskRecord := {
   prependPrompt := some "prepend.md"
   budget        := some 0.1
   priority      := 7
-  projectId     := some ⟨12⟩
-  issueId       := some ⟨34⟩
-  role          := some "maintainer"
   identity      := some "ada"
   kleisToken    := some "{{ada_token}}"
   kleisSpec     := some "secretary"
@@ -99,19 +96,15 @@ private def fullEntry : Queue.QueueEntry := {
   inputJson          := some (Json.str "go")
   outputJson         := some (Json.mkObj [("done", Json.bool true)])
   issueNumber        := some 42
-  projectId          := some ⟨12⟩
-  issueId            := some ⟨34⟩
-  role               := some "maintainer"
   prLabels           := ["automated"]
   triageAddLabels    := ["needs-triage"]
   triageRemoveLabels := ["stale"]
   listenerName       := some "labels"
   spawnPolicy        := some { backends := ["claude"], models := ["opus"], tools := ["comment"]
                                repos := [{ owner := "acme", name := "widgets" }]
-                               maxTasks := 3, allowPreClaim := true, maxBudget := some 2.5
+                               maxTasks := 3, maxBudget := some 2.5
                                priority := 4, readOnly := some false }
   spawnedBy          := some "t-parent"
-  scopeRoot          := some ⟨56⟩
 }
 
 private def sameJson [ToJson α] (a b : α) : Bool :=
@@ -288,8 +281,7 @@ def anUnreadableRowIsSkippedNotFatal : Test := do
       goal := none, session_id := none, status := "levitating"
       continues_from := none, series := none, backend := none, model := none
       agent := none, system_prompt := none, prepend_prompt := none
-      budget := none, priority := 10, project_id := none, issue_id := none
-      role := none, identity := none, kleis_token := none, kleis_spec := none
+      budget := none, priority := 10, identity := none, kleis_token := none, kleis_spec := none
       kleis_role_spec := none, kleis_narrow := none } : Orchestra.Store.TaskRow)
     pure (← TaskStore.loadAllTasks, ← TaskStore.loadTask "t-alien")
   TestM.assertEqual (all.map (·.id)).toList ["t-good"] (msg := "the readable row still comes back")
@@ -312,9 +304,6 @@ def aBadValueInALenientColumnCostsThatColumnOnly : Test := do
       triage_remove_labels := "{"
       input_type           := "\"no such type\""
       output_type          := "{"
-      project_id           := some "not a number"
-      issue_id             := some "not a number"
-      scope_root           := some "not a number"
       spawn_policy         := some "{" }
     Queue.loadEntry "q-bad"
   match loaded with
@@ -326,9 +315,6 @@ def aBadValueInALenientColumnCostsThatColumnOnly : Test := do
     TestM.assertEqual e.triageAddLabels [] (msg := "triage_add_labels")
     TestM.assertEqual e.triageRemoveLabels [] (msg := "triage_remove_labels")
     TestM.assert (e.inputType == .unit && e.outputType == .unit) "the declared types"
-    TestM.assertEqual e.projectId none (msg := "project_id")
-    TestM.assertEqual e.issueId none (msg := "issue_id")
-    TestM.assertEqual e.scopeRoot none (msg := "scope_root")
     TestM.assert e.spawnPolicy.isNone "the spawn policy"
     TestM.assertEqual e.prompt "p" (msg := "and the strict columns are still what was written")
 

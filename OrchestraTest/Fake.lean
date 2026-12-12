@@ -162,25 +162,6 @@ structure World where
   reactions : Array (Repository × Nat × Bool) := #[]
   /-- When set, every reaction fails with this message and records nothing; reads still answer. -/
   reactionFailure : Option String := none
-  /-- The pull requests that have merged. Any other is unmerged, and so is every one while
-      `gitHubFailure` is set, as `isPrMerged` answers when it cannot tell. -/
-  mergedPrs : List (Repository × Nat) := []
-  /-- The projects taxis has. -/
-  projects : Array Project.Project := #[]
-  /-- The issues taxis has, with their attached pull requests. -/
-  issues : Array Project.Issue := #[]
-  /-- Each issue's comment thread, oldest first. An issue not listed has an unreadable thread. -/
-  issueComments : List (Int64 × Array Taxis.Comment) := []
-  /-- What `taxisLabelSets` answers for a label; a label not listed does not exist. -/
-  labelSets : List (String × Project.LabelDispatchSets) := []
-  /-- Every taxis read made, oldest first, by operation name. -/
-  taxisReads : Array String := #[]
-  /-- The roles in each project's own `roles/` directory. -/
-  projectRoles : List (Int64 × Array Project.Role) := []
-  /-- The global roles. -/
-  globalRoles : Array Project.Role := #[]
-  /-- Each issue's context notes as rendered for a prompt. An issue not listed has none. -/
-  contextNotes : List (Int64 × String) := []
   /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
@@ -443,7 +424,6 @@ private def upsert [BEq κ] (key : ρ → κ) (rows : Array ρ) (row : ρ) : Arr
 def _root_.Orchestra.TaskQuery.selects : TaskQuery → Store.TaskRow → Bool
   | .all, _ => true
   | .byId i, r => r.id == i
-  | .issue i, r => r.issue_id == some i
   | .series n, r => r.series == some n
 
 private def tasksNewestFirst (rows : Array Store.TaskRow) : Array Store.TaskRow :=
@@ -491,7 +471,7 @@ instance : MonadListenerStore M where
   deleteListenerStateRow name := modify fun w =>
     { w with listenerStates := w.listenerStates.filter (·.name != name) }
 
-/-! ### A listener's GitHub, taxis and roles -/
+/-! ### A listener's GitHub -/
 
 instance : MonadGitHubPoll M where
   gitHubGet repo endpoint := do
@@ -503,47 +483,6 @@ instance : MonadGitHubPoll M where
     gitHubRequest
     if let some msg := (← get).reactionFailure then throw (IO.userError msg)
     modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
-  prMerged repo number := do
-    let w ← get
-    return w.gitHubFailure.isNone && w.mergedPrs.contains (repo, number)
 
-private def taxisRead (op : String) : M Unit :=
-  modify fun w => { w with taxisReads := w.taxisReads.push op }
-
-instance : MonadTaxisRead M where
-  taxisProject pid := do
-    taxisRead "project"
-    return (← get).projects.find? (·.id.val == pid.val)
-  taxisIssues pid := do
-    taxisRead "issues"
-    return ((← get).issues.filter (·.projectId.val == pid.val)).map ({ · with attachedPRs := #[] })
-  taxisIssue pid iid := do
-    taxisRead "issue"
-    return (← get).issues.find? fun i => i.id.val == iid.val && i.projectId.val == pid.val
-  taxisComments iid := do
-    taxisRead "comments"
-    match (← get).issueComments.lookup iid.val with
-    | some cs => return cs
-    | none => throw (IO.userError s!"fake taxis: no thread for issue {iid.val}")
-  taxisLabelSets label _ := do
-    taxisRead "labelSets"
-    return (← get).labelSets.lookup label
-  taxisCommentThread iid := do
-    taxisRead "commentThread"
-    match (← get).issueComments.lookup iid.val with
-    | none => throw (IO.userError s!"fake taxis: no thread for issue {iid.val}")
-    | some #[] => return none
-    | some cs => return some ("\n".intercalate
-        (cs.toList.map fun c => s!"{c.authorName.getD "(unknown)"}: {c.body}"))
-  taxisContextNotes iid := do
-    taxisRead "contextNotes"
-    return (← get).contextNotes.lookup iid.val
-
-instance : MonadRoleConfig M where
-  projectRoles pid := do
-    let w ← get
-    let own := (w.projectRoles.lookup pid.val).getD #[]
-    return own ++ w.globalRoles.filter fun g => !own.any (·.name == g.name)
-  globalRoles := return (← get).globalRoles
 
 end Orchestra.Fake

@@ -1,7 +1,6 @@
 import OrchestraTest.TestM
 import Orchestra.Server
 import Orchestra.Workflow
-import Orchestra.Project.Role
 
 open Lean (Json)
 open Orchestra
@@ -188,9 +187,9 @@ def createRepository_isAKnownToolName : Test := do
   -- actually carry; a tool nobody can name is a tool nobody has.
   TestM.assert (TaskSpec.knownTools.contains "create_repository")
     "a workflow step may ask for create_repository"
-  -- Roles are templates dispatched at whatever issue comes along, and creating repositories is
-  -- not something to grant a whole class of tasks — the same reason `merge_pr` is absent there.
-  TestM.assert (!Project.Role.knownPermissions.contains "create_repository")
-    "a role does not grant create_repository"
+  -- Creating repositories is not something to grant every task a listener or a spawn policy
+  -- hands tools to — the same reason `merge_pr` is absent from `knownTools`.
+  TestM.assert (!knownTools.contains "create_repository")
+    "the grantable set does not include create_repository"
 
 end OrchestraTest.CreateRepository

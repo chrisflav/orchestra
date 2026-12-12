@@ -8,8 +8,8 @@ import Orchestra.Utils.Http
 /-!
 # Reaching the world through kleis
 
-Each task resolves a **source** (`choose`): a kleis spec named by the task, its identity, its role
-or listener action or `kleis.default_spec`, or a token handed to the task or its identity. From it
+Each task resolves a **source** (`choose`): a kleis spec named by the task, its identity, the listener action
+or workflow step that queued it, or `kleis.default_spec`, or a token handed to the task or its identity. From it
 orchestra *derives* a task token (`/.kleis/v1/derive`), asks kleis what a sandbox needs to use it
 (`/.kleis/v1/setup`: environment, files in the home, the CA, and a **card** saying in prose what the
 token allows), starts the sandbox with all of that, puts the card in the system prompt, and revokes
@@ -367,7 +367,7 @@ deriving Repr, Inhabited
 inductive Choice where
   /-- The task's own token, by its `{{secret}}` reference. -/
   | taskToken (ref : String)
-  /-- A spec, and the level that named it (`task`, `identity`, `role`, `default_spec`). -/
+  /-- A spec, and the level that named it (`task`, `identity`, `role` — the listener action's or workflow step's —, `default_spec`). -/
   | spec (name : String) (level : String)
   /-- The identity's token. -/
   | identityToken
@@ -376,10 +376,10 @@ inductive Choice where
 deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- The first source that is set, in the order B.2.2 fixes: the task's token, the task's spec,
-    the identity's spec or token, the role's then the listener action's spec, `default_spec`.
+    the identity's spec or token, the listener action's or workflow step's spec, `default_spec`.
 
-    The identity comes before the role so that a task run as an identity keeps that identity's
-    access whatever role it fills; a role that wants less narrows instead of replacing. -/
+    The identity comes before the action's spec so that a task run as an identity keeps that
+    identity's access whatever queued it; an action that wants less narrows instead of replacing. -/
 def choose (l : SourceLevels) : Choice :=
   match l.taskToken, l.taskSpec, l.identitySpec, l.identityToken, l.roleSpec, l.defaultSpec with
   | some ref, _, _, _, _, _ => .taskToken ref

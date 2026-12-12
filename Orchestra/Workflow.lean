@@ -122,7 +122,7 @@ structure TaskSpec where
     reject a typo — which is the point of validating at all. An unknown name
     is otherwise invisible until the agent finds itself without the tool it was told to use. -/
 def TaskSpec.knownTools : List String :=
-  knownTools ++ ["merge_pr", "create_repository"]
+  Orchestra.knownTools ++ ["merge_pr", "create_repository"]
 
 /-- Specifies that a step iterates over a list. -/
 structure ForClause where

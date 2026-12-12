@@ -309,7 +309,7 @@ private def optionalToolDefs : List (String × Json) := [
     ("name", "merge_pr"),
     ("description",
       "Merge a pull request on the upstream repository. Squash-merges it and deletes the head " ++
-      "branch by default, which is what orchestra's own merger does; pass merge_method and " ++
+      "branch by default; pass merge_method and " ++
       "delete_branch to change that.\n\n" ++
       "Refuses, with the reason, when the pull request is already merged, closed, still a " ++
       "draft, in conflict with its base branch, or held back by branch protection (a missing " ++

@@ -806,7 +806,7 @@ without a repository ({e}); starting it without one"
                    ++ (kleisBundle.map Kleis.bundleGrant).toArray
       label   := record.id
       -- The upstream, not the fork: an operator pinning an image writes the name the repository is
-      -- known by, and the fork is per-bot. Same key as the queue path and the merger.
+      -- known by, and the fork is per-bot. Same key as the queue path.
       repo    := record.upstream.map (·.toString)
       image   := repoConfig.image
       -- The resident's own image, when its block names one: it has no repository to ask for one.
@@ -934,8 +934,6 @@ spawn_policy is not used: it queues through the client, under the client's queue
       allowedTools
       appId := appConfig.appId, privateKeyPath := appConfig.privateKeyPath
       installationId, pat := (record.upstream.map appConfig.patFor).getD appConfig.pat
-      agentBackend := backendName
-      identity
       authToken := mcpToken
       kleis := appConfig.kleis
       -- A resident's own tools: its watches (`docs/design/resident-sessions.md` §6), a new

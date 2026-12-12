@@ -35,8 +35,8 @@ in
     jq
     openssl
     gcc
-    # zlib, for taxis's gzip shim: an agent building orchestra itself, or any Lean project
-    # depending on taxis, compiles `bindings/gzip.c` and cannot without it. Mirrors
+    # zlib, for taxis's gzip shim: an agent building a Lean project depending on taxis
+    # compiles `bindings/gzip.c` and cannot without it. Mirrors
     # zlib1g-dev in docker/Dockerfile — but three things rather than one, because on NixOS a
     # package in this list is not a package on a compiler's search path: the headers are in
     # `zlib.dev` (the default output installs none), the system profile links no `/include` at

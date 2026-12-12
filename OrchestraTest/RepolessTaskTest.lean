@@ -9,7 +9,7 @@ open Orchestra
 
 A task without an `upstream`/`fork` pair runs in the sandbox with no checkout: an empty scratch
 workspace instead of a clone slot, and none of the tools that act on a repository. It is the
-shape meta-work takes — coordinating issues across projects on the taxis tracker, maintenance
+shape meta-work takes — coordinating work across repositories, maintenance
 that belongs to no one repository.
 
 Three things have to hold, and all three are checked here without a network or a filesystem:
@@ -308,8 +308,8 @@ def theRequestedToolsAreNarrowedBeforeTheAgentSeesThem : Test := do
   -- The gate before `tools/list`: what a task file asked for, minus what it cannot have. Order is
   -- kept, so the rest of the list reads as it was written.
   let kept ← Server.withoutRepoScopedTools none
-    ["create_pr", "manage_issues", "comment", "create_repository"] (warn := false)
-  TestM.assertEqual kept ["manage_issues", "create_repository"]
+    ["create_pr", "comment", "create_repository"] (warn := false)
+  TestM.assertEqual kept ["create_repository"]
     (msg := "the repository-scoped tools go, and only those")
   let unchanged ← Server.withoutRepoScopedTools (some repo) ["create_pr"] (warn := false)
   TestM.assertEqual unchanged ["create_pr"] (msg := "a task with a repository keeps them")

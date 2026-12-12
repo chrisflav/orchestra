@@ -2322,7 +2322,6 @@ execution.options.task_volumes); this one starts every session afresh."
     -- repository-independent session takes `github.pat`, which none of the tools it is left
     -- holding can spend — `withoutRepoScopedTools` above has already withheld every one.
     pat            := repo.map (fun r => appConfig.patFor r.upstream) |>.getD appConfig.pat
-    agentBackend   := backendName
     authToken           := mcpToken
     defaultOrganization := appConfig.defaultOrganization
     kleis               := appConfig.kleis
