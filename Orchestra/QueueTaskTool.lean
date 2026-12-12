@@ -91,7 +91,13 @@ def queueTaskToolDef : Json :=
         , ("auth_sources", strArrayProp
             ("The accounts to run it on, by auth source label, chosen between in the " ++
              "backend's default_auth_mode. Default: the backend's default account; not this " ++
-             "task's. Required if the spawn policy says so.")) ]
+             "task's. Required if the spawn policy says so."))
+        , ("notify", Json.mkObj
+            [ ("type", "boolean")
+            , ("description",
+                "For a resident: whether you are told, in your inbox, when the queued task " ++
+                "ends — its status, pull requests and the end of its answer. Default: true. " ++
+                "Pass false for work you will not follow up on.") ]) ]
         ["prompt"]) ]
 
 
@@ -145,8 +151,12 @@ def parseArgs (args : Json) : Except String SpawnRequest := do
     | .error _ | .ok .null => pure []
     | .ok j => (FromJson.fromJson? j : Except String (List String))
         |>.mapError fun _ => "'auth_sources' must be a list of auth source labels"
+  let notify ← match args.getObjVal? "notify" with
+    | .error _ | .ok .null => pure none
+    | .ok (.bool b) => pure (some b)
+    | .ok _ => .error "'notify' must be true or false"
   return { prompt, backend, model, tools, repo, budget,
-                      kleisNarrow, executionImage, checkout, node, authSources }
+                      kleisNarrow, executionImage, checkout, node, authSources, notify }
 
 /-! ## Evaluation -/
 
@@ -161,7 +171,7 @@ structure Env where
       of the task queueing it; returns the new entry's id, or the reason it could not be queued.
       Set wherever a task actually runs (`TaskRunner.runIOTask`); `none` in the contexts that
       serve tools without running a queued task. -/
-  enqueueTask : Option (ResolvedSpawn → String → IO (Except String String)) := none
+  enqueueTask : Option (ResolvedSpawn → String → IO (Except String (String × String))) := none
   /-- Current task ID, recorded as who queued it. -/
   taskId : Option String := none
   /-- Who queued it, when the caller is not a task (`Server.State.spawnerId`). -/
@@ -197,11 +207,12 @@ def eval (env : Env) (request : Except String SpawnRequest) : IO Json := do
     | .error e =>
       IO.println s!"  [mcp] queue_task: {e}"
       return content e (isError := true)
-    | .ok entryId =>
-      IO.println s!"  [mcp] queue_task: queued {entryId}"
+    | .ok (entryId, label) =>
+      IO.println s!"  [mcp] queue_task: queued {label} ({entryId})"
       return content (Json.mkObj
         [ ("ok", true)
         , ("queue_entry_id", Json.str entryId)
-        , ("note", Json.str s!"queued as {entryId}") ]).compress
+        , ("queue_entry", Json.str label)
+        , ("note", Json.str s!"queued as {label}") ]).compress
 
 end Orchestra.QueueTaskTool

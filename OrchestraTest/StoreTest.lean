@@ -52,6 +52,7 @@ private def fullTask : TaskStore.TaskRecord := {
   kleisSpec     := some "secretary"
   kleisRoleSpec := some "worker"
   kleisNarrow   := ["mail: only read", "caldav: only read"]
+  number        := some 42
 }
 
 /-- A queue entry with the same treatment: every option set, every list non-empty, both JSON
@@ -105,6 +106,7 @@ private def fullEntry : Queue.QueueEntry := {
                                maxTasks := 3, maxBudget := some 2.5
                                priority := 4, readOnly := some false }
   spawnedBy          := some "t-parent"
+  number             := some 43
 }
 
 private def sameJson [ToJson α] (a b : α) : Bool :=
@@ -282,7 +284,7 @@ def anUnreadableRowIsSkippedNotFatal : Test := do
       continues_from := none, series := none, backend := none, model := none
       agent := none, system_prompt := none, prepend_prompt := none
       budget := none, priority := 10, identity := none, kleis_token := none, kleis_spec := none
-      kleis_role_spec := none, kleis_narrow := none } : Orchestra.Store.TaskRow)
+      kleis_role_spec := none, kleis_narrow := none, number := none } : Orchestra.Store.TaskRow)
     pure (← TaskStore.loadAllTasks, ← TaskStore.loadTask "t-alien")
   TestM.assertEqual (all.map (·.id)).toList ["t-good"] (msg := "the readable row still comes back")
   TestM.assert direct.isNone "and the unreadable one reads as absent rather than throwing"

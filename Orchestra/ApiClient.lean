@@ -1,6 +1,9 @@
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Dirs
+import Orchestra.Effects.ApiClientStore
+import Orchestra.Effects.Logger
+import Orchestra.Effects.Secrets
 import Orchestra.Queue
 import Orchestra.Secret
 import Orchestra.Spawn
@@ -178,60 +181,49 @@ client to take its access away instead"
   return { name, token, policy, maxActive, resident
          , defaults := { backend, model, tools, readOnly, kleisSpec, kleisNarrow, executionImage } }
 
-/-! ## Filesystem layout -/
+/-! ## Reading
 
-/-- Optional override for the clients directory (tests redirect this, as they do for
-    identities). -/
-initialize clientsDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
+The clients directory (`clientsDir`) is in `Orchestra.Effects.ApiClientStore`, with the store that
+reads it. -/
 
-def setClientsDirOverride (p : Option System.FilePath) : IO Unit :=
-  clientsDirOverride.set p
+section Reading
 
-/-- Where the clients live: `<config>/clients`. -/
-def clientsDir : IO System.FilePath := do
-  match ← clientsDirOverride.get with
-  | some p => return p
-  | none   => return (← Dirs.configBase) / "clients"
+variable {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadApiClientStore m]
+  [MonadSecrets m]
 
 /-- Read client `name`. `none` when there is no such file; an error when there is one and it
     cannot be read. -/
-def loadClient (name : String) : IO (Option ApiClient) := do
-  Utils.ensureConfigName "client" name
-  let path := (← clientsDir) / s!"{name}.json"
-  if !(← path.pathExists) then return none
-  match Json.parse (← IO.FS.readFile path) with
-  | .error e => throw (.userError s!"{path}: JSON parse error: {e}")
+def loadClient (name : String) : m (Option ApiClient) := do
+  if let .error e := Utils.checkConfigName "client" name then throwThe IO.Error (.userError e)
+  let some (path, contents) ← clientRecord name | return none
+  match Json.parse contents with
+  | .error e => throwThe IO.Error (.userError s!"{path}: JSON parse error: {e}")
   | .ok j =>
-    match parse name j (← loadSecrets) with
+    match parse name j (← secretValues) with
     | .ok c    => return some c
-    | .error e => throw (.userError e)
+    | .error e => throwThe IO.Error (.userError e)
 
-/-- Every client that can be read. One that cannot is reported on stderr and left out: a broken
+/-- Every client that can be read. One that cannot is reported (`logLine`) and left out: a broken
     file locks out the client it describes, not every other one. -/
-def loadAllClients : IO (Array ApiClient) := do
-  let dir ← clientsDir
-  if !(← dir.pathExists) then return #[]
+def loadAllClients [MonadLogger m] : m (Array ApiClient) := do
   let mut out := #[]
-  for entry in ← dir.readDir do
-    let some stem := entry.fileName.dropSuffix? ".json" | continue
-    let name := stem.toString
-    unless Utils.validConfigName name do continue
+  for name in ← clientNames do
     try
       if let some c ← loadClient name then out := out.push c
-    catch e =>
-      IO.eprintln s!"[clients] {e}"
+    catch e : IO.Error =>
+      logLine s!"[clients] {e}"
   return out
 
 /-- The client that is `resident`'s API credential, if one is: what decides, when the resident's
     session starts, that it is offered neither `queue_task` nor its watch tools. More than one is
-    a configuration mistake, reported on stderr; the dashboard lets each of them reach the
+    a configuration mistake, reported (`logLine`); the dashboard lets each of them reach the
     resident's watches, since each names it, and queues for each under its own policy. -/
-def forResident (resident : String) : IO (Option ApiClient) := do
+def forResident [MonadLogger m] (resident : String) : m (Option ApiClient) := do
   let cs := (← loadAllClients).filter (·.resident == some resident)
   let cs := cs.qsort (·.name < ·.name)
   if let some first := cs[0]? then
     if cs.size > 1 then
-      IO.eprintln s!"[clients] {String.intercalate ", " (cs.map (·.name)).toList} all name \
+      logLine s!"[clients] {String.intercalate ", " (cs.map (·.name)).toList} all name \
 resident '{resident}'; using '{first.name}'"
   return cs[0]?
 
@@ -240,15 +232,17 @@ resident '{resident}'; using '{first.name}'"
 
     A token two clients share names neither: which of them a request came from would depend on
     the order the directory happens to list, and so would every policy it is held to. -/
-def authenticate (token : String) : IO (Option ApiClient) := do
+def authenticate [MonadLogger m] (token : String) : m (Option ApiClient) := do
   let mut found : Array ApiClient := #[]
   for c in ← loadAllClients do
     if Secret.constantTimeEq c.token token then found := found.push c
   if found.size > 1 then
-    IO.eprintln s!"[clients] {String.intercalate ", " (found.map (·.name)).toList} share a \
+    logLine s!"[clients] {String.intercalate ", " (found.map (·.name)).toList} share a \
 token; refusing it for all of them"
     return none
   return found[0]?
+
+end Reading
 
 /-! ## Queueing -/
 
@@ -259,11 +253,14 @@ structure QueueRequest where
   goal        : Option String := none
   issueNumber : Option Nat := none
   externalId  : Option String := none
+  /-- Whether the client is told when the entry ends (`Queue.QueueEntry.notify`); `none` is the
+      default, which is to tell. -/
+  notify      : Option Bool := none
 deriving Inhabited
 
 private def requestKeys : List String :=
   ["prompt", "goal", "upstream", "backend", "model", "tools", "budget", "issue_number",
-   "external_id", "kleis_narrow", "execution_image", "checkout", "node", "auth_sources"]
+   "external_id", "kleis_narrow", "execution_image", "checkout", "node", "auth_sources", "notify"]
 
 /-- Read a queue request out of a request body, strictly: an unknown field is refused, because a
     field the client believes it set — a `priority`, a `fork` — and the server ignored is a task
@@ -339,9 +336,13 @@ def parseRequest (j : Json) : Except String QueueRequest := do
     | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
       | .ok ls => pure ls
       | .error _ => .error "'auth_sources' must be a list of auth source labels"
+  let notify ← match j.getObjVal? "notify" with
+    | .error _ | .ok .null => pure none
+    | .ok (.bool b) => pure (some b)
+    | .ok _ => .error "'notify' must be true or false"
   return { spawn := { prompt, backend, model, tools, repo, budget, kleisNarrow, executionImage,
                       checkout, node, authSources }
-         , goal, issueNumber, externalId }
+         , goal, issueNumber, externalId, notify }
 
 /-- Check `r` against the client's policy and fill in everything it left out. Pure. -/
 def ApiClient.resolve (c : ApiClient) (r : QueueRequest) : Except String ResolvedSpawn :=
@@ -376,6 +377,8 @@ def ApiClient.entry (c : ApiClient) (r : QueueRequest) (resolved : ResolvedSpawn
   , spawnPolicy := none
   , apiClient := some c.name
   , externalId := r.externalId
+  , notify := r.notify
+
   -- The client's image, or one its policy lists that the request named.
   , executionImage := resolved.executionImage
   , checkout := resolved.checkout

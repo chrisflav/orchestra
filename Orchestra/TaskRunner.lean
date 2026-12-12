@@ -17,6 +17,7 @@ import Orchestra.Queue
 import Orchestra.Server
 import Orchestra.StreamFormat
 import Orchestra.TaskStore
+import Orchestra.TaskLog
 import Orchestra.RunState
 import Orchestra.Usage
 import Std.Sync
@@ -30,9 +31,10 @@ namespace Orchestra.TaskRunner
     recorded on the entry as `spawned_by`.
 
     Everything here needs something the pure resolution cannot reach: the queue, to count what
-    this task has already spawned; and GitHub, to resolve a fork for the repository. -/
+    this task has already spawned; and GitHub, to resolve a fork for the repository. Answers the
+    entry's id and how it is named to people (`QueueEntry.label`). -/
 def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
-    IO (Except String String) := do
+    IO (Except String (String × String)) := do
   -- Sources the agent named are chosen between in the backend's mode: it has no field for one.
   let resolved := resolved.withDefaultAuthMode appConfig
   try
@@ -92,12 +94,15 @@ spawn policy allows ({resolved.maxTasks})"
       , nodeSelector := resolved.nodeSelector
       , authSources := resolved.authSources
       -- Chosen between in the backend's `default_auth_mode` (`withDefaultAuthMode`, above).
-      , authMode := resolved.authMode }
+      , authMode := resolved.authMode
+      , notify := resolved.notify }
     try
       Queue.saveEntry entry
     catch e =>
       return .error s!"no task was queued: {e}"
-    return .ok id
+    -- Read back for the number the store gave it, which is what the agent is to call it by.
+    let label := ((← try Queue.loadEntry id catch _ => pure none).map (·.label)).getD id
+    return .ok (id, label)
   catch e =>
     return .error (toString e)
 
@@ -451,6 +456,43 @@ repository, so the PAT is not used for it)"
             fallback := some s!"the App is not installed on {owner}; this read-only task is \
 checked out {how}, and runs with no GitHub token of its own" }
 
+/-- Which installation a task's token comes from. One with a repository looks up the installation
+    on its fork's owner; one without has no owner to look up, so it falls back to the configured
+    `installation_id` and then to `default_organization` — the org orchestra already works in. A
+    configured `installation_id` comes before either. -/
+def TaskGitHubAuth.lookup (appConfig : AppConfig) (repo : Option RepoPair) : InstallationLookup :=
+  match appConfig.installationId with
+  | some id => .configured id
+  | none =>
+    match repo with
+    | some repo => .owner repo.fork.owner
+    | none =>
+      match appConfig.defaultOrganization with
+      | some org => .organisation org
+      | none     => .noLookup
+
+/-- Find a task's GitHub credentials (`TaskGitHubAuth.decide`): the installation `lookup` names,
+    with a token minted from it, and when there is none, whether the PAT is vouched for the task's
+    repository, by the configuration or by the API client that queued it (`patVouchedFor`). -/
+def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
+    [MonadApiClientStore m] [MonadSecrets m] (appConfig : AppConfig) (repo : Option RepoPair)
+    (readOnly : Bool) (backend apiClient : Option String) : m TaskGitHubAuth := do
+  let installation ← installationFor (TaskGitHubAuth.lookup appConfig repo)
+  let writes := TaskGitHubAuth.writes readOnly backend
+  let pat := (repo.map fun r => appConfig.patFor r.upstream).getD ""
+  -- Asked only when there is no installation: it is what decides whether the fallback may spend
+  -- the PAT on this repository. A client file that cannot be read vouches for nothing.
+  let patVouched ← match installation, repo with
+    | none, some r => do
+      let client ← match apiClient with
+        | some name => (try ApiClient.loadClient name catch _ : IO.Error => pure none)
+        | none => pure none
+      pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
+    | _, _ => pure false
+  match TaskGitHubAuth.decide (repo.map (·.fork.owner)) writes pat installation (patVouched := patVouched) with
+  | .ok auth => pure auth
+  | .error e => throwThe IO.Error (.userError e)
+
 /-- The PAT the task's MCP server holds: the configured one, except in the fallback. A task checked
     out without an installation gets none, so every tool that would spend it — `comment`,
     `create_pr target=upstream`, `merge_pr`, `label_issue`, `get_pr_comments` — declines rather
@@ -619,9 +661,11 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
         kleisNarrow   := ioTask.kleisNarrow
       }
       TaskStore.saveTask initialRecord
-      pure (taskId, initialRecord)
+      -- Read back for the number the store gave it (`Orchestra.RecordNumber`), which is what the
+      -- run is named by from here on: in the daemon's log and on the pull requests it opens.
+      pure (taskId, (← TaskStore.loadTask taskId).getD initialRecord)
   if reattach.isSome then
-    IO.println s!"  Picking up task {taskId} where the previous daemon left it"
+    IO.println s!"  Picking up task {initialRecord.label} where the previous daemon left it"
   onStart taskId
   -- Resolve initial resume session from the continued task: its own session, or — for a restart
   -- resume killed before its agent named one — the conversation that resume was itself picking up
@@ -685,37 +729,8 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   --
   -- A task with a repository whose owner has no installation is refused, unless it only reads: then
   -- it is checked out with the PAT, or anonymously, and runs with no token (`TaskGitHubAuth`).
-  let mint : IO TaskGitHubAuth := do
-    let jwt ← GitHub.createJWT appConfig.appId appConfig.privateKeyPath
-    let installationId : Option Nat ← match appConfig.installationId with
-      | some id => pure (some id)
-      | none    =>
-        match ioTask.repo with
-        -- "Not installed" is an answer here, not an error: `TaskGitHubAuth.decide` says what it
-        -- means for this task. A lookup that fails for any other reason still throws.
-        | some repo => GitHub.getInstallationId? jwt repo.fork.owner
-        | none      =>
-          match appConfig.defaultOrganization with
-          | some org => some <$> GitHub.getInstallationId jwt org
-          | none     => pure none
-    let installation ← match installationId with
-      | some id => pure (some (id, ← GitHub.createInstallationToken jwt id))
-      | none    => pure none
-    let writes := TaskGitHubAuth.writes ioTask.readOnly ioTask.backend
-    let pat := (ioTask.repo.map fun r => appConfig.patFor r.upstream).getD ""
-    -- Asked only when there is no installation: it is what decides whether the fallback may spend
-    -- the PAT on this repository. A client file that cannot be read vouches for nothing.
-    let patVouched ← match installation, ioTask.repo with
-      | none, some r => do
-        let client ← match ioTask.apiClient with
-          | some name => (try ApiClient.loadClient name catch _ => pure none)
-          | none => pure none
-        pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
-      | _, _ => pure false
-    match TaskGitHubAuth.decide (ioTask.repo.map (·.fork.owner)) writes pat installation
-        (patVouched := patVouched) with
-    | .ok auth => pure auth
-    | .error e => throw (.userError e)
+  let mint : IO TaskGitHubAuth := withApp appConfig.appId appConfig.privateKeyPath <|
+    TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
   let auth ← if reattach.isNone then mint else do
     let mut result : Option TaskGitHubAuth := none
     let mut lastErr : Option IO.Error := none
@@ -1251,6 +1266,11 @@ handed to the next daemon"
     let agentDef := agentDefOfBackend ioTask.backend
     let backendName := ioTask.backend.getD "claude"
     let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+    -- The credentials the run was handed (`Redact.runSecrets`), for scrubbing its validation's
+    -- output: the GitHub and MCP tokens and kleis's from the start, the agent's environment once a
+    -- launch has said what it was (`onSecrets`), and the configured ones throughout.
+    let runSecrets ← IO.mkRef (Redact.runSecrets token mcpToken
+      ((kleisLaunch.map (·.env)).getD #[]) ++ Redact.configSecrets appConfig)
     let runAttempt (attempt : Nat) (lastValidationOutput : String) (sessionId : Option String) :
         IO Sandbox.LaunchResult := do
       recordStep .attempt attempt
@@ -1283,8 +1303,10 @@ handed to the next daemon"
         (interactiveAgent := interactiveAgent) (goal := ioTask.goal) (session := session)
         (mcpToken := mcpToken) (kleis := kleisLaunch)
         (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
-        (attribution := appConfig.attribution.render backendName ioTask.model taskId)
+        (attribution := appConfig.attribution.render backendName ioTask.model taskId
+          initialRecord.label)
         (runId := some (stepRunId "agent" (some attempt)))
+        (onSecrets := fun ss => runSecrets.modify fun old => (ss ++ old).eraseDups)
         -- Written while the run is still `running`, as soon as the agent names its conversation.
         -- The save after the loop is the one that normally lands it, but a task whose daemon is
         -- killed mid-run never reaches that save, and a record with no session id is one that
@@ -1296,8 +1318,14 @@ handed to the next daemon"
     let validate (attempt : Nat) : IO (Option (Bool × String)) := do
       if !(← RepoConfig.hasValidationScript configRoot) then return none
       IO.println "  Running validation script..."
-      some <$> RepoConfig.runValidation session repoPath configRoot
+      let (passed, output) ← RepoConfig.runValidation session repoPath configRoot
         (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+      -- Next to the attempt's log, for whoever follows the run (`TaskLog`): what the validation
+      -- said is otherwise only in the retry prompt and the daemon's console.
+      try TaskLog.writeValidation ioTask.repo taskId attempt passed output (← runSecrets.get)
+      catch e => IO.eprintln s!"  Warning: could not record the validation result: {e}"
+      return some (passed, output)
+
     let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
       cancelRequested runAttempt validate (interactiveAgent := interactiveAgent)
       (onUsageLimit := fun result => do

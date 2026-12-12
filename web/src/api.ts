@@ -34,6 +34,10 @@ export type ConcertStatus = "running" | "done" | "failed" | "cancelled";
 
 export interface QueueEntry {
   id: string;
+  /** The short number people call it by, `null` before its first write. */
+  number: number | null;
+  /** How it is shown to people: `orchestra#1234`, or the id while it has no number. */
+  label: string;
   status: QueueStatus;
   createdAt: string;
   priority: number;
@@ -54,6 +58,10 @@ export interface QueueEntry {
 
 export interface TaskRecord {
   id: string;
+  /** The short number people call it by, `null` before its first write. */
+  number: number | null;
+  /** How it is shown to people: `orchestra#1234`, or the id while it has no number. */
+  label: string;
   status: TaskStatus;
   createdAt: string;
   /** Null for a repository-independent run, which ran in a scratch workspace. */
@@ -202,6 +210,10 @@ export interface LogEvent {
 
 export interface TaskDetail {
   id: string;
+  /** The short number people call it by, `null` before its first write. */
+  number: number | null;
+  /** How it is shown to people: `orchestra#1234`, or the id while it has no number. */
+  label: string;
   /**
    * The run `log` was read under. A queue entry and the task it becomes carry separate ids, so
    * an entry addressed by its own id resolves to this one; `null` means the entry has no run —
@@ -291,6 +303,8 @@ export interface AuthView {
 export interface CancelResult {
   /** The queue entry that was cancelled. */
   id: string;
+  number: number | null;
+  label: string;
   /** The run it became, if it had started one. */
   taskId: string | null;
 }

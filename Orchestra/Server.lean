@@ -62,7 +62,7 @@ structure State where
   spawnContext : SpawnContext := {}
   /-- Hook that puts an approved spawn on the queue. Plumbed to
       `QueueTaskTool.Env.enqueueTask`. -/
-  enqueueTask : Option (ResolvedSpawn → String → IO (Except String String)) := none
+  enqueueTask : Option (ResolvedSpawn → String → IO (Except String (String × String))) := none
   /-- Who a `queue_task` call is recorded as queued by, for a session that is not a task: a
       resident (`Orchestra.Interactive`). A task is its own `taskId`. -/
   spawnerId : Option String := none

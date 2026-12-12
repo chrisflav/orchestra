@@ -6,6 +6,7 @@ import OrchestraTest.ServerParseTest
 import OrchestraTest.MergePrTest
 import OrchestraTest.CreateRepositoryTest
 import OrchestraTest.KleisEffectsTest
+import OrchestraTest.IdentityEffectsTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest
@@ -43,6 +44,8 @@ import OrchestraTest.RepolessTaskTest
 import OrchestraTest.SpawnTaskTest
 import OrchestraTest.ApiClientTest
 import OrchestraTest.QueueInspectTest
+import OrchestraTest.QueueLogTest
+import OrchestraTest.RecordNumberTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest
 import OrchestraTest.InstallationFallbackTest

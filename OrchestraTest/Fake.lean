@@ -150,6 +150,8 @@ structure World where
   interrupted : Option (Array String) := none
   /-- When set, every write of the interrupted list fails with this message and changes nothing. -/
   failInterruptedWrites : Option String := none
+  /-- The last number the `record_number` sequence handed out; 0 before the first. -/
+  recordNumbers : Nat := 0
   /-- The `task` table, in insertion order. -/
   tasks : Array Store.TaskRow := #[]
   /-- The `series` table, in insertion order. -/
@@ -189,6 +191,17 @@ structure World where
   kleisAnswers : List ProbeAnswer := []
   /-- Every request kleis was sent, oldest first. -/
   kleisCalls : Array KleisCall := #[]
+  /-- The grants and TTL of the kleis being talked to (`kleisTerms`). -/
+  kleisTerms : KleisTerms := { grants := ["orchestra-github"], ttl := "12h" }
+  /-- The identity records, by name: `identity.json`'s text, before its `{{key}}` references are
+      replaced, and the `AGENTS.md`, if there is one. Listed in this order. -/
+  identities : List (String × String × Option String) := []
+  /-- The API client files, by name, as text. Listed in this order. -/
+  clients : List (String × String) := []
+  /-- The App's installations, by the account they are on. -/
+  installations : List (String × Nat) := []
+  /-- Every installation looked up for a task's token, oldest first. -/
+  installationLookups : Array InstallationLookup := #[]
   /-- `secrets.json`'s pairs. -/
   secrets : List (String × String) := []
 
@@ -308,6 +321,23 @@ instance : MonadGitHubApp M where
     return { owner := org, name := target.name }
   rememberedFork target := return (← get).knownForks.find? (·.1 == target) |>.map (·.2)
   rememberFork target fork := modify fun w => { w with knownForks := w.knownForks.push (target, fork) }
+  installationFor lookup := do
+    gitHubRequest
+    modify fun w => { w with installationLookups := w.installationLookups.push lookup }
+    let w ← get
+    let installationId ← match lookup with
+      | .configured id => pure (some id)
+      | .owner login => pure (w.installations.lookup login)
+      | .organisation org =>
+        match w.installations.lookup org with
+        | some id => pure (some id)
+        | none => throw (IO.userError s!"no installation found for owner '{org}'")
+      | .noLookup => pure none
+    match installationId with
+    | none => return none
+    | some id =>
+      modify fun w => { w with tokensMinted := w.tokensMinted.push id }
+      return some (id, s!"ghs-fake-{id}-{(← get).tokensMinted.size}")
 
 instance : MonadIdGen M where
   freshId := modifyGet fun w => (s!"id-{100001 + w.idsMinted}", { w with idsMinted := w.idsMinted + 1 })
@@ -370,6 +400,7 @@ def _root_.Orchestra.QueueEntryQuery.selects : QueueEntryQuery → Store.QueueEn
   | .clientStatusEither c a b, r => r.api_client == some c && (r.status == a || r.status == b)
   | .concert c, r => r.concert_id == some c
   | .since bound s?, r => decide (bound ≤ r.created_at) && s?.all (r.status == ·)
+  | .byNumber n, r => r.number == some (Int.ofNat n)
 
 /-- Newest first: `created_at`, then `id`, descending. Every query answers in this order, which
     is also one of the orders a query "in no particular order" may answer in. -/
@@ -384,6 +415,16 @@ private def entriesSelected (q : QueueEntryQuery) (w : World) : Array Store.Queu
 
 private def runsNewestFirst (rows : Array Store.ConcertRunRow) : Array Store.ConcertRunRow :=
   newestFirst (fun r => (r.started_at, r.id)) rows
+
+/-- The row a write stores, numbered as the store numbers it (`Store.recordNumberFor`): the number
+    on record, else the one the row carries, else the next of `recordNumbers`. -/
+private def numbered (w : World) (recorded carried : Option Int) (withNumber : Option Int → ρ) :
+    ρ × World :=
+  match recorded <|> carried with
+  | some n => (withNumber (some n), w)
+  | none =>
+    let n := w.recordNumbers + 1
+    (withNumber (some (Int.ofNat n)), { w with recordNumbers := n })
 
 private def failInterruptedIfAsked : M Unit := do
   if let some msg := (← get).failInterruptedWrites then throw (IO.userError msg)
@@ -405,6 +446,7 @@ instance : MonadQueueStore M where
   interruptedEntryIds := return (← get).interrupted.getD #[]
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
+    let (row, w) := numbered w (prev.bind (·.number)) row.number fun number => { row with number }
     let entries := match w.queueEntries.findIdx? (·.id == row.id) with
       | some i => w.queueEntries.set! i row
       | none   => w.queueEntries.push row
@@ -440,6 +482,7 @@ def _root_.Orchestra.TaskQuery.selects : TaskQuery → Store.TaskRow → Bool
   | .all, _ => true
   | .byId i, r => r.id == i
   | .series n, r => r.series == some n
+  | .byNumber n, r => r.number == some (Int.ofNat n)
 
 private def tasksNewestFirst (rows : Array Store.TaskRow) : Array Store.TaskRow :=
   newestFirst (fun r => (r.created_at, r.id)) rows
@@ -453,7 +496,10 @@ instance : MonadTaskStore M where
     return (all.extract skip (skip + take), all.size)
   seriesRowsNamed name := return (← get).series.filter (·.name == name)
   seriesRows := return (← get).series.qsort (·.name < ·.name)
-  saveTaskRow row := modify fun w => { w with tasks := upsert (·.id) w.tasks row }
+  saveTaskRow row := modify fun w =>
+    let (row, w) := numbered w ((w.tasks.find? (·.id == row.id)).bind (·.number)) row.number
+      fun number => { row with number }
+    { w with tasks := upsert (·.id) w.tasks row }
   saveSeriesRow row := modify fun w => { w with series := upsert (·.name) w.series row }
 
 instance : MonadRunStateStore M where
@@ -501,9 +547,25 @@ private def kleisAnswer (call : KleisCall) : M (Nat × String) := do
 instance : MonadKleis M where
   kleisPost path body := kleisAnswer (.post path ((Json.parse body).toOption.getD (.str body)))
   kleisGet path token := kleisAnswer (.get path token)
+  kleisTerms := return (← get).kleisTerms
 
 instance : MonadSecrets M where
   secretValues := return (← get).secrets
+
+/-! ### Identities and API clients -/
+
+instance : MonadIdentityStore M where
+  identitiesLocation := return "identities"
+  identityNames := return ((← get).identities.map (·.1)).toArray
+  identityRecord name := do
+    let w ← get
+    return (w.identities.lookup name).map fun (text, _) =>
+      (s!"identities/{name}/identity.json", applySecrets w.secrets text)
+  identityAgents name := return ((← get).identities.lookup name).bind (·.2)
+
+instance : MonadApiClientStore M where
+  clientNames := return ((← get).clients.map (·.1)).toArray
+  clientRecord name := return ((← get).clients.lookup name).map (s!"clients/{name}.json", ·)
 
 /-! ### A listener's GitHub -/
 

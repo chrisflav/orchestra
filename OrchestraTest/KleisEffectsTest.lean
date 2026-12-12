@@ -67,8 +67,9 @@ private def revoked (w : Fake.World) : List String :=
 
 @[test]
 def mint_asksForTheGrantsAndReadsTheToken : Test := do
-  let (m, w) ← runFake (mintWith cfg facts)
-    { kleisAnswers := [ok "{\"token\": \"tk\", \"revocation_ids\": [\"r1\", \"r2\"], \"expires\": 7}"] }
+  let (m, w) ← runFake (mintWith facts)
+    { kleisTerms := cfg.terms
+      kleisAnswers := [ok "{\"token\": \"tk\", \"revocation_ids\": [\"r1\", \"r2\"], \"expires\": 7}"] }
   TestM.assertEqual (m.map (·.token)) (some "tk")
   TestM.assertEqual (m.map (·.revocationId)) (some "r1") (msg := "the first revocation id")
   TestM.assertEqual (m.map (·.expires)) (some 7)
@@ -81,9 +82,9 @@ def mint_asksForTheGrantsAndReadsTheToken : Test := do
 
 @[test]
 def mint_refusesATokenItCouldNotRevoke : Test := do
-  let (e, _) := errorOf (mintWith cfg facts) { kleisAnswers := [ok "{\"token\": \"tk\"}"] }
+  let (e, _) := errorOf (mintWith facts) { kleisAnswers := [ok "{\"token\": \"tk\"}"] }
   TestM.assert (mentions e "without a revocation id") s!"refused: {e}"
-  let (e, _) := errorOf (mintWith cfg facts)
+  let (e, _) := errorOf (mintWith facts)
     { kleisAnswers := [.respond 403 #[] "{\"error\": \"no such grant\"}"] }
   TestM.assert (mentions e "(403): no such grant") s!"kleis's own error is reported: {e}"
 
@@ -104,7 +105,7 @@ def revoke_aTokenKleisForgotIsRevoked : Test := do
 
 @[test]
 def prepare_takesTheSetupsCardFirst : Test := do
-  let (p, w) ← runFake (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts ["x: y"])
+  let (p, w) ← runFake (prepareWith (.spec "worker" "task") (.spec "worker") facts ["x: y"])
     { kleisAnswers := [derived "tk" "r1" (card := some "derive's"), setupWith (card := some "setup's")] }
   TestM.assertEqual (p.map (·.card)) (some "setup's")
   TestM.assertEqual (p.map (·.setup.env)) (some #[("GH_TOKEN", "kleis")])
@@ -118,11 +119,11 @@ def prepare_takesTheSetupsCardFirst : Test := do
 
 @[test]
 def prepare_fetchesTheCardOnlyWhenNothingCarriedOne : Test := do
-  let (p, w) ← runFake (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts [])
+  let (p, w) ← runFake (prepareWith (.spec "worker" "task") (.spec "worker") facts [])
     { kleisAnswers := [derived "tk" "r1" (card := some "derive's"), setupWith] }
   TestM.assertEqual (p.map (·.card)) (some "derive's")
   TestM.assertEqual w.kleisCalls.size 2
-  let (p, w) ← runFake (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts [])
+  let (p, w) ← runFake (prepareWith (.spec "worker" "task") (.spec "worker") facts [])
     { kleisAnswers := [derived "tk" "r1", setupWith, ok "plain card"] }
   TestM.assertEqual (p.map (·.card)) (some "plain card") (msg := "a card as text is taken as is")
   TestM.assertEqual (paths w).getLast? (some "GET /.kleis/v1/card")
@@ -131,27 +132,27 @@ def prepare_fetchesTheCardOnlyWhenNothingCarriedOne : Test := do
 def prepare_revokesWhatItDerivedBeforeThrowing : Test := do
   -- The setup names a variable that is orchestra's to set, so it is refused.
   let badSetup := ok (Json.mkObj [("env", Json.mkObj [("HTTPS_PROXY", "elsewhere")])]).compress
-  let (e, w) := errorOf (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts [])
+  let (e, w) := errorOf (prepareWith (.spec "worker" "task") (.spec "worker") facts [])
     { kleisAnswers := [derived "tk" "r1", badSetup, ok "{}"] }
   TestM.assert (mentions e "HTTPS_PROXY") s!"the setup's refusal is what is thrown: {e}"
   TestM.assertEqual (revoked w) ["r1"] (msg := "and the token is not left live")
   -- A revocation that fails too does not hide why the preparation failed.
-  let (e, w) := errorOf (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts [])
+  let (e, w) := errorOf (prepareWith (.spec "worker" "task") (.spec "worker") facts [])
     { kleisAnswers := [derived "tk" "r1", .respond 502 #[] "bad gateway", .fail "unreachable"] }
   TestM.assert (mentions e "refused the setup for a task token (502)") s!"thrown: {e}"
   TestM.assertEqual (paths w) ["POST /.kleis/v1/derive", "GET /.kleis/v1/setup", "POST /.kleis/v1/revoke"]
   -- A derive kleis refuses leaves nothing to revoke.
-  let (e, w) := errorOf (prepareWith cfg (.spec "worker" "task") (.spec "worker") facts [])
+  let (e, w) := errorOf (prepareWith (.spec "worker" "task") (.spec "worker") facts [])
     { kleisAnswers := [.respond 403 #[] "{\"error\": \"unknown spec\"}"] }
   TestM.assert (mentions e "from spec 'worker' for task t1 (403): unknown spec") s!"thrown: {e}"
   TestM.assertEqual w.kleisCalls.size 1
 
 @[test]
 def derive_refusesAnAmbiguousRevocation : Test := do
-  let (e, _) := errorOf (deriveWith cfg (.spec "w") facts [])
+  let (e, _) := errorOf (deriveWith (.spec "w") facts [])
     { kleisAnswers := [ok "{\"token\": \"tk\", \"revocation_ids\": [\"a\", \"b\"]}"] }
   TestM.assert (mentions e "without a single revocation id") s!"refused: {e}"
-  let (m, w) ← runFake (deriveWith cfg (.token "parent") facts [] (ttl := some "5m"))
+  let (m, w) ← runFake (deriveWith (.token "parent") facts [] (ttl := some "5m"))
     { kleisAnswers := [ok "{\"token\": \"tk\", \"revocation_ids\": [\"a\"]}"] }
   TestM.assertEqual (m.map (·.revocationId)) (some "a")
   match w.kleisCalls.toList with
@@ -161,12 +162,22 @@ def derive_refusesAnAmbiguousRevocation : Test := do
     TestM.assert (body.getObjVal? "facts" |>.toOption).isNone "a token's derive carries no facts"
   | _ => TestM.fail "one derive"
 
+@[test]
+def derive_takesTheTtlFromTheKleisItAsks : Test := do
+  -- The TTL is not an argument the caller could take from another configuration: it is what the
+  -- kleis being talked to is configured with, unless the caller names one for this token.
+  let (_, w) ← runFake (deriveWith (.spec "w") facts [])
+    { kleisTerms := { grants := [], ttl := "3h" }, kleisAnswers := [derived "tk" "r1"] }
+  match w.kleisCalls.toList with
+  | [.post _ body] => TestM.assertEqual (body.getObjValAs? String "ttl" |>.toOption) (some "3h")
+  | _ => TestM.fail "one derive"
+
 /-! ## Which source, resolved -/
 
 @[test]
 def prepareChosen_resolvesATaskTokenFromTheSecretsAtLaunch : Test := do
   let w : Fake.World := { secrets := [("t", " parent-token ")], kleisAnswers := [derived "tk" "r1", setupWith (card := some "c")] }
-  let (p, w) ← runFake (prepareChosen cfg (.taskToken "{{t}}") none facts []) w
+  let (p, w) ← runFake (prepareChosen (.taskToken "{{t}}") none facts []) w
   TestM.assertEqual (p.bind (·.map (·.minted.token))) (some "tk")
   match w.kleisCalls[0]? with
   | some (Fake.KleisCall.post "/.kleis/v1/derive" body) =>
@@ -174,11 +185,11 @@ def prepareChosen_resolvesATaskTokenFromTheSecretsAtLaunch : Test := do
       (msg := "the secret's value, trimmed")
   | _ => TestM.fail "a derive first"
   -- A secret that is not there is refused before kleis is asked anything.
-  let (e, w) := errorOf (prepareChosen cfg (.taskToken "{{gone}}") none facts []) {}
+  let (e, w) := errorOf (prepareChosen (.taskToken "{{gone}}") none facts []) {}
   TestM.assert (mentions e "secrets.json does not define") s!"refused: {e}"
   TestM.assertEqual w.kleisCalls.size 0
   -- As is an identity whose token went missing between the choice and the launch.
-  let (e, w) := errorOf (prepareChosen cfg .identityToken none facts []) {}
+  let (e, w) := errorOf (prepareChosen .identityToken none facts []) {}
   TestM.assert (mentions e "kleis_token is gone") s!"refused: {e}"
   TestM.assertEqual w.kleisCalls.size 0
 

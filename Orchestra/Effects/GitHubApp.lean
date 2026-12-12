@@ -23,7 +23,8 @@ to a repository, and forking it into the configured organisation when it cannot.
 `canPush` and `forkInto`, with `GitHub.probeWriteAccessRetrying` and `GitHub.forkRepo` as their
 `IO` implementations, and the process's memory of resolutions already reached
 (`rememberedFork`, `rememberFork`), which was a global `IO.Ref` beside them and still is. The
-checkout's installation fallback in `TaskRunner` is a later phase.
+same credential mints the token a task runs with (`installationFor`), from the installation
+`TaskRunner` looks up for it (`InstallationLookup`).
 -/
 
 namespace Orchestra
@@ -39,6 +40,19 @@ abbrev AppT := ReaderT GitHubApp
 /-- Run `x` as the GitHub App `appId` with the private key at `privateKeyPath`. -/
 def withApp (appId : Nat) (privateKeyPath : String) (x : AppT m α) : m α :=
   x.run { appId, privateKeyPath }
+
+/-- Which of the App's installations a task's token is minted from. Chosen by
+    `TaskRunner.TaskGitHubAuth.lookup`. -/
+inductive InstallationLookup where
+  /-- The configured `installation_id`, asked about nothing. -/
+  | configured (id : Nat)
+  /-- The installation on a repository's owner, which may not exist. -/
+  | owner (login : String)
+  /-- The installation on the configured organisation, which must. -/
+  | organisation (org : String)
+  /-- None to look up. -/
+  | noLookup
+deriving DecidableEq, Repr
 
 /-- Acting on GitHub as orchestra's GitHub App. -/
 class MonadGitHubApp (m : Type → Type) where
@@ -67,9 +81,14 @@ class MonadGitHubApp (m : Type → Type) where
   rememberedFork : (target : Repository) → m (Option Repository)
   /-- Remember for the rest of the process that a task for `target` pushes to `fork`. -/
   rememberFork : (target fork : Repository) → m Unit
+  /-- The installation `lookup` names, with a fresh token of it: `none` when it names none, or an
+      owner the App is not installed on. Throws when the organisation it names has no
+      installation, and when GitHub cannot be asked. The App's key is used in every case, `.noLookup`
+      included, so a key that cannot sign fails a task here whatever it looks up. -/
+  installationFor : (lookup : InstallationLookup) → m (Option (Nat × String))
 
 export MonadGitHubApp (installationToken openPullRequestAsApp createRepository canPush forkInto
-  rememberedFork rememberFork)
+  rememberedFork rememberFork installationFor)
 
 /-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
 
@@ -107,6 +126,19 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
   rememberedFork target := do
     return (← (GitHub.forkResolutions.get : IO _)).find? (·.1 == target) |>.map (·.2)
   rememberFork target fork := (GitHub.forkResolutions.modify (·.push (target, fork)) : IO Unit)
+  installationFor lookup := do
+    let app ← read
+    let jwt ← GitHub.createJWT app.appId app.privateKeyPath
+    let installationId : Option Nat ← match lookup with
+      | .configured id => pure (some id)
+      -- "Not installed" is an answer here, not an error: `TaskGitHubAuth.decide` says what it
+      -- means for the task. A lookup that fails for any other reason still throws.
+      | .owner login => GitHub.getInstallationId? jwt login
+      | .organisation org => some <$> GitHub.getInstallationId jwt org
+      | .noLookup => pure none
+    match installationId with
+    | some id => pure (some (id, ← GitHub.createInstallationToken jwt id))
+    | none    => pure none
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHubApp n where
   installationToken i := liftM (installationToken i : m String)
@@ -117,5 +149,6 @@ instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHu
   forkInto t o := liftM (forkInto t o : m Repository)
   rememberedFork t := liftM (rememberedFork t : m (Option Repository))
   rememberFork t f := liftM (rememberFork t f : m Unit)
+  installationFor l := liftM (installationFor l : m (Option (Nat × String)))
 
 end Orchestra

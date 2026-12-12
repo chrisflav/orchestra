@@ -71,6 +71,12 @@ private def inheritSeries (continuesFrom : Option String) (series : Option Strin
     let some prev ← TaskStore.loadTask prevId | return none
     return prev.series
 
+/-- The task id a `--continues` names: a long id, or a number (`orchestra#1234`,
+    `TaskStore.resolveTask`). A reference that names no task is passed on as given, for the run
+    to report as it always has. -/
+private def resolveTaskRef (ref : String) : IO String := do
+  return ((← TaskStore.resolveTask ref).map (·.id)).getD ref
+
 -- Handlers
 
 private def isWorkflowFile (path : String) : Bool :=
@@ -86,7 +92,7 @@ private def runHandler (p : Parsed) : IO UInt32 := do
   let configPath    := p.flag? "config"    |>.map (·.as! String)
   let taskIdx       := p.flag? "task"      |>.map (·.as! Nat)
   let debug         := p.hasFlag "debug"
-  let continuesFrom := p.flag? "continues" |>.map (·.as! String)
+  let continuesFrom ← (p.flag? "continues" |>.map (·.as! String)).mapM resolveTaskRef
   let series        := p.flag? "series"    |>.map (·.as! String)
   let budgetFlag    := p.flag? "budget"    |>.bind (fun f => parseFloat? (f.as! String))
   let initVars      := p.flag? "vars"      |>.map (fun f => parseVarsJson (f.as! String)) |>.getD []
@@ -262,12 +268,12 @@ private def tasksHandler (p : Parsed) : IO UInt32 := do
       let some cid := (← Queue.entryForTask r.id).bind (·.concertId) | pure ""
       pure (if (← Queue.loadConcertRun cid).isSome then cid else "")
     let seriesLabel := r.series.getD ""
-    IO.println s!"{padRight r.id 16} {padRight r.createdAt 20} {padRight (repoLabel r.repo) 28} {padRight status 11} {padRight seriesLabel 16} {concertLabel}"
+    IO.println s!"{padRight r.label 16} {padRight r.createdAt 20} {padRight (repoLabel r.repo) 28} {padRight status 11} {padRight seriesLabel 16} {concertLabel}"
   return (0 : UInt32)
 
 private def taskShowHandler (p : Parsed) : IO UInt32 := do
   let id := p.positionalArg! "id" |>.as! String
-  match ← TaskStore.loadTask id with
+  match ← TaskStore.resolveTask id with
   | none =>
     IO.eprintln s!"Task '{id}' not found"
     return 1
@@ -276,6 +282,7 @@ private def taskShowHandler (p : Parsed) : IO UInt32 := do
       | .running => "running" | .completed => "completed" | .failed => "failed"
       | .unfinished => "unfinished" | .cancelled => "cancelled"
     let mode := match r.mode with | .fork => "fork" | .pr => "pr"
+    IO.println s!"Task:           {r.label}"
     IO.println s!"ID:             {r.id}"
     IO.println s!"Created:        {r.createdAt}"
     IO.println s!"Status:         {status}"
@@ -307,11 +314,11 @@ private def seriesHandler (_ : Parsed) : IO UInt32 := do
 private def tagHandler (p : Parsed) : IO UInt32 := do
   let id         := p.positionalArg! "id"     |>.as! String
   let seriesName := p.positionalArg! "series" |>.as! String
-  let some r ← TaskStore.loadTask id
+  let some r ← TaskStore.resolveTask id
     | IO.eprintln s!"Task '{id}' not found"; return 1
   TaskStore.saveTask { r with series := some seriesName }
-  TaskStore.updateSeriesPointer seriesName id
-  IO.println s!"Task {id} added to series '{seriesName}'"
+  TaskStore.updateSeriesPointer seriesName r.id
+  IO.println s!"Task {r.label} added to series '{seriesName}'"
   return (0 : UInt32)
 
 
@@ -380,7 +387,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
     return 1
   let configPath    := p.flag? "config"    |>.map (·.as! String)
   let taskIdx       := p.flag? "task"      |>.map (·.as! Nat)
-  let continuesFrom := p.flag? "continues" |>.map (·.as! String)
+  let continuesFrom ← (p.flag? "continues" |>.map (·.as! String)).mapM resolveTaskRef
   let series        := p.flag? "series"    |>.map (·.as! String)
   let resumeSeries  := p.flag? "resume"    |>.map (·.as! String)
   let prompt        := p.flag? "prompt"    |>.map (·.as! String)
@@ -445,7 +452,8 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
     }
     let req := Lean.Json.mkObj [("type", "add_task"), ("entry", Lean.ToJson.toJson entry)]
     let _ ← daemonRequest req
-    IO.println entry.id
+    -- Read back for the number the store gave it on its first write.
+    IO.println ((← Queue.loadEntry entry.id).getD entry).label
     return (0 : UInt32)
   | none, some taskFile =>
     -- Workflow-file mode: validate the YAML locally then ask the daemon to start the concert.
@@ -551,7 +559,7 @@ workflow's steps run where execution.options.node_selector puts them"
       }
       let req := Lean.Json.mkObj [("type", "add_task"), ("entry", Lean.ToJson.toJson entry)]
       let _ ← daemonRequest req
-      IO.println entry.id
+      IO.println ((← Queue.loadEntry entry.id).getD entry).label
     return (0 : UInt32)
 
 /-! ## Starting the backend
@@ -709,7 +717,7 @@ private def queueListHandler (p : Parsed) : IO UInt32 := do
       | .unfinished => "unfinished" | .cancelled => "cancelled"
     let concertLabel := e.concertId.getD ""
     let seriesLabel := e.series.getD ""
-    IO.println s!"{padRight e.id 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
+    IO.println s!"{padRight e.label 16} {padRight e.createdAt 20} {padRight (repoLabel e.repo) 28} {padRight status 10} {padRight (toString e.priority) 4} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   return (0 : UInt32)
 
 /-! ## Configuration, over the API
@@ -923,7 +931,7 @@ private def queueStatusHandler (_ : Parsed) : IO UInt32 := do
       let status := if e.status == .running then "running" else "pending"
       let concertLabel := e.concertId.getD ""
       let seriesLabel := e.series.getD ""
-      IO.println s!"{padRight e.id 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
+      IO.println s!"{padRight e.label 16} {padRight (repoLabel e.repo) 28} {padRight status 9} {padRight (toString e.priority) 8} {padRight seriesLabel 16} {concertLabel}{Queue.heldMarker e now}"
   -- Listener status
   let listenerConfigs ← Listener.loadAllListenerConfigs
   if !listenerConfigs.isEmpty then
@@ -983,7 +991,7 @@ private def runCmd' : Cmd := `[Cli|
     c, config : String; "Path to config file (default: ~/.config/orchestra/config.json)"
     t, task : Nat; "Run only the task at this index (0-based)"
     d, debug; "Print the landrun command before executing it"
-    continues : String; "Continue from a previous task by ID (requires --task with multi-task files)"
+    continues : String; "Continue from a previous task by number (orchestra#1234) or ID (requires --task with multi-task files)"
     series : String; "Assign this run to a named task series"
     budget : String; "Maximum spend in USD, overrides task file (default: 4.0)"
     vars : String; "Initial workflow variable bindings as a JSON object, e.g. '{\"key\":\"value\"}' (workflow files only)"
@@ -1044,7 +1052,7 @@ private def taskCmd : Cmd := `[Cli|
   "Show details of a task run."
 
   ARGS:
-    "id" : String; "Task ID"
+    "id" : String; "Task: its number (orchestra#1234 or 1234) or its ID"
 ]
 
 private def seriesCmd : Cmd := `[Cli|
@@ -1057,7 +1065,7 @@ private def tagCmd : Cmd := `[Cli|
   "Add a completed task to a series, making it the latest entry."
 
   ARGS:
-    "id" : String; "Task ID to tag"
+    "id" : String; "Task to tag: its number (orchestra#1234 or 1234) or its ID"
     "series" : String; "Series name"
 ]
 
@@ -1082,7 +1090,7 @@ private def queueAddCmd : Cmd := `[Cli|
   FLAGS:
     c, config : String; "Path to config file (default: ~/.config/orchestra/config.json)"
     t, task : Nat; "Enqueue only the task at this index (0-based, task-file mode only)"
-    continues : String; "Continue from a previous task by ID (task-file mode only)"
+    continues : String; "Continue from a previous task by number (orchestra#1234) or ID (task-file mode only)"
     series : String; "Assign queued task(s) to a named series (task-file mode only)"
     r, resume : String; "Continue the latest run in a named series (requires --prompt)"
     p, prompt : String; "Prompt for the new agent run (used with --resume)"
@@ -1171,8 +1179,8 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
     -- The same work under the same access and bounds, image included (`Queue.retryEntryFor`).
     let newEntry := Queue.retryEntryFor entry continuesFrom id createdAt
     Queue.saveEntry newEntry
-      { actor := "operator", reason := some s!"orchestra queue retry of entry {entry.id}" }
-    IO.println newEntry.id
+      { actor := "operator", reason := some s!"orchestra queue retry of entry {entry.label}" }
+    IO.println ((← Queue.loadEntry newEntry.id).getD newEntry).label
   return (if refused then 1 else 0 : UInt32)
 
 private def queueRetryCmd : Cmd := `[Cli|
@@ -1380,9 +1388,15 @@ private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
     -- Both checked against the client's `queue_policy` (`nodes`, `auth_sources`) by the server.
     ++ field "node" ((str "node").map Lean.Json.str)
     ++ field "auth_sources" (authSources.map fun ls => Lean.toJson ls)
+    -- Absent unless asked for: the server's default is to tell (`QueueEntry.notify`).
+    ++ field "notify" (if p.hasFlag "no-notify" then some (Lean.Json.bool false)
+        else if p.hasFlag "notify" then some (Lean.Json.bool true) else none)
+  if p.hasFlag "notify" && p.hasFlag "no-notify" then
+    IO.eprintln "Give --notify or --no-notify, not both."
+    return 1
   withClient p fun cfg =>
     apiCall (Client.post cfg "/api/v1/queue" body.compress) fun j => do
-      IO.println s!"Queued {Client.str j "id"} ({Client.str j "status"})."
+      IO.println s!"Queued {Client.label j} ({Client.str j "status"})."
 
 private def queueEntryHandler (p : Parsed) : IO UInt32 := do
   let id := p.positionalArg! "id" |>.as! String
@@ -1408,12 +1422,12 @@ private def queueTaskHandler (p : Parsed) : IO UInt32 := do
           return 0
         match entry.getObjVal? "task" with
         | .ok t@(.obj _) =>
-          IO.println s!"Task {Client.str t "id"} of entry {Client.str entry "id"} \
+          IO.println s!"Task {Client.label t} of entry {Client.label entry} \
 ({Client.str entry "status"})"
           for line in (Client.entryDetailLines entry).filter
               (fun l => l.startsWith "Task" || l.startsWith "           ") do
             IO.println line
-        | _ => IO.println s!"Entry {Client.str entry "id"} has no task yet ({Client.str entry "status"})."
+        | _ => IO.println s!"Entry {Client.label entry} has no task yet ({Client.str entry "status"})."
         let events := (log.getObjVal? "log" |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
         unless events.isEmpty do
           IO.println s!"\nLast {events.size} of {Client.nat log "logTotal"} log events:"
@@ -1429,8 +1443,8 @@ private def queueWithdrawHandler (p : Parsed) : IO UInt32 := do
     | some r => (Lean.Json.mkObj [("reason", Lean.Json.str r)]).compress
     | none   => "{}"
   withClient p fun cfg =>
-    apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" body) fun _ =>
-      IO.println s!"Cancelled {id}."
+    apiCall (Client.post cfg s!"/api/v1/queue/{Client.encodeSegment id}/cancel" body) fun j =>
+      IO.println s!"Cancelled {Client.str j "label" id}."
 
 private def queueMineHandler (p : Parsed) : IO UInt32 := do
   let limit := (p.flag? "limit" |>.map (·.as! Nat)).getD 20
@@ -1475,6 +1489,8 @@ private def queueSubmitCmd : Cmd := `[Cli|
     goal : String; "A short condition that says when the task is done"
     node : String; "The cluster node to run it on, by name (must be in the policy's nodes)"
     "auth-source" : String; "Comma-separated auth source labels to run it on (must be in the policy's auth_sources)"
+    notify; "Be told when it ends (the default): a resident by an inbox item, any client through 'orchestra queue completions'"
+    "no-notify"; "Do not be told when it ends"
 ]
 
 private def queueEntryCmd : Cmd := `[Cli|
@@ -1488,7 +1504,7 @@ private def queueEntryCmd : Cmd := `[Cli|
     json; "Print the API's answer as JSON"
 
   ARGS:
-    id : String; "The queue entry id"
+    id : String; "The entry: its number (orchestra#1234 or 1234) or its id"
 ]
 
 private def queueTaskCmd : Cmd := `[Cli|
@@ -1502,7 +1518,7 @@ private def queueTaskCmd : Cmd := `[Cli|
     json; "Print the API's answers as JSON"
 
   ARGS:
-    id : String; "The queue entry id, or its task id"
+    id : String; "The entry, or its task: a number (orchestra#1234 or 1234) or an id"
 ]
 
 private def queueWithdrawCmd : Cmd := `[Cli|
@@ -1515,7 +1531,182 @@ private def queueWithdrawCmd : Cmd := `[Cli|
     reason : String; "Why, for the entry's history"
 
   ARGS:
-    id : String; "The queue entry id"
+    id : String; "The entry: its number (orchestra#1234 or 1234) or its id"
+]
+
+/-! ### Following a queued task
+
+`orchestra queue log` reads the log of an entry the client queued (`GET /api/v1/queue/{id}/log`),
+compact by default so that an agent reading it does not flood its own context: the final answer
+once the task has ended, the last few events while it runs. `--follow` stays on it over
+`/sse/v1/queue/{id}/log` until it ends, reconnecting from where it got to. `orchestra queue
+completions` is the other half: which of the client's entries have ended. -/
+
+private def printLines (ls : List String) : IO Unit := do
+  for l in ls do IO.println l
+
+/-- The view the flags ask for: at most one of them. -/
+private def logViewFlag (p : Parsed) : Except String String :=
+  match [("final", p.hasFlag "final"), ("summary", p.hasFlag "summary"),
+         ("full", p.hasFlag "full"), ("tail", p.hasFlag "tail")].filter (·.2) with
+  | [] => .ok "auto"
+  | [(v, _)] => .ok v
+  | _ => .error "Give at most one of --final, --tail N, --summary and --full."
+
+/-- Print what one frame of a followed log adds, and answer the new cursor, how many history
+    events have been printed, and whether the stream is over. -/
+private def followFrame (frame : Lean.Json) (full : Bool) (cursor printed : Nat) :
+    IO (Nat × Nat × Bool) := do
+  let ty := Client.str frame "type"
+  let from_ := if ty == "update" then Client.nat frame "historyFrom" else 0
+  let (hl, printed) := Client.newHistoryLines frame from_ printed
+  printLines hl
+  if ty == "end" then
+    printLines (Client.endLines frame)
+    return (cursor, printed, true)
+  for ev in Client.arr frame "events" do
+    if Client.nat ev "seq" > cursor then printLines (Client.logItemLines ev full)
+  let next := if ty == "update" || Client.str frame "view" == "full" then Client.nat frame "nextSince"
+    else Client.nat frame "lastSeq"
+  return (max cursor next, printed, false)
+
+private def queueLogHandler (p : Parsed) : IO UInt32 := do
+  let id := p.positionalArg! "id" |>.as! String
+  let view ← match logViewFlag p with
+    | .ok v => pure v
+    | .error e => IO.eprintln e; return 1
+  let full := view == "full"
+  let tailN := (p.flag? "tail" |>.map (·.as! Nat))
+  let since := (p.flag? "since" |>.map (·.as! Nat)).getD 0
+  let limit := p.flag? "limit" |>.map (·.as! Nat)
+  let extra := (match tailN with | some n => s!"&tail={n}" | none => "") ++
+    (match limit with | some n => s!"&limit={n}" | none => "")
+  let path (since : Nat) := s!"/api/v1/queue/{Client.encodeSegment id}/log?view={view}&since={since}{extra}"
+  withClient p fun cfg => do
+    -- The first answer by a plain request, so a refusal (an entry that is not this client's, a
+    -- bad flag) is the server's sentence rather than a stream that closes.
+    let mut cursor := since
+    let mut j : Lean.Json := .null
+    match ← Client.get cfg (path since) with
+    | .ok page => j := page
+    | .error e => IO.eprintln e; return 1
+    if p.hasFlag "json" then IO.println j.compress
+    else if p.hasFlag "follow" && view == "final" && !Client.bool j "ended" then
+      IO.println s!"Entry {Client.label j}: {Client.str j "status"}; waiting for it to end…"
+    else printLines (Client.logViewLines j full)
+    -- The full log a page at a time, to its end.
+    while full && Client.bool j "more" do
+      cursor := Client.nat j "nextSince"
+      match ← Client.get cfg (path cursor) with
+      | .ok page => j := page
+      | .error e => IO.eprintln e; return 1
+      if p.hasFlag "json" then IO.println j.compress
+      else for ev in Client.arr j "events" do printLines (Client.logItemLines ev full)
+    unless p.hasFlag "follow" do return 0
+    if Client.bool j "ended" then return 0
+    cursor := if full then Client.nat j "nextSince" else Client.nat j "lastSeq"
+    let mut printed := (Client.arr j "history").size
+    let mut failures := 0
+    repeat
+      let stream ← try some <$> Client.openQueueLog cfg id s!"view={view}&since={cursor}{extra}"
+        catch _ => pure none
+      let mut over := false
+      if let some s := stream then
+        failures := 0
+        try
+          repeat
+            let some line ← s.nextLine | break
+            let some data := Client.sseData line | continue
+            let .ok frame := Lean.Json.parse data | continue
+            if p.hasFlag "json" then IO.println frame.compress
+            let (c, n, o) ← if p.hasFlag "json" then
+                pure (max cursor (Client.nat frame "nextSince"), printed,
+                  Client.str frame "type" == "end")
+              else followFrame frame full cursor printed
+            cursor := c; printed := n
+            if o then over := true; break
+        catch _ => pure ()
+        s.close
+      if over then return 0
+      -- The server ends a stream only when the entry is gone or over; anything else is a dropped
+      -- connection, picked up again from the cursor.
+      failures := failures + 1
+      if failures ≥ 5 then
+        IO.eprintln s!"Lost the log stream of {id}; resume with --follow --since {cursor}."
+        return 1
+      IO.sleep (1000 * failures).toUInt32
+    return 0
+
+private def queueCompletionsHandler (p : Parsed) : IO UInt32 := do
+  let after := (p.flag? "after" |>.map (·.as! String)).getD (if p.hasFlag "follow" then "latest" else "0")
+  let limit := (p.flag? "limit" |>.map (·.as! Nat)).getD 20
+  withClient p fun cfg => do
+    let j ← match ← Client.get cfg s!"/api/v1/queue/completions?after={Client.encodeSegment after}&limit={limit}" with
+      | .ok j => pure j
+      | .error e => IO.eprintln e; return 1
+    let display (j : Lean.Json) : IO Unit := do
+      if p.hasFlag "json" then IO.println j.compress
+      else for c in Client.arr j "items" do printLines (Client.completionLines c)
+    display j
+    let mut cursor := Client.nat j "cursor"
+    unless p.hasFlag "follow" do
+      unless p.hasFlag "json" do
+        if (Client.arr j "items").isEmpty then IO.println "Nothing has ended."
+        IO.println s!"(cursor {cursor}: --after {cursor} for what ends next)"
+      return 0
+    let mut failures := 0
+    repeat
+      match ← (try some <$> Client.openCompletions cfg cursor catch _ => pure none) with
+      | some s =>
+        failures := 0
+        try
+          repeat
+            let some line ← s.nextLine | break
+            let some data := Client.sseData line | continue
+            let .ok frame := Lean.Json.parse data | continue
+            display frame
+            cursor := max cursor (Client.nat frame "cursor")
+        catch _ => pure ()
+        s.close
+      | none => pure ()
+      failures := failures + 1
+      if failures ≥ 5 then
+        IO.eprintln s!"Lost the completions stream; resume with --follow --after {cursor}."
+        return 1
+      IO.sleep (1000 * failures).toUInt32
+    return 0
+
+private def queueLogCmd : Cmd := `[Cli|
+  log VIA queueLogHandler; ["0.1.0"]
+  "Show the log of an entry this API client queued (its run's agent events, attempts, validation results and status changes, with credentials redacted). Compact by default: the final answer once it has ended, the last few events while it runs."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    final; "Only the final answer and the status"
+    tail : Nat; "Only the last N events"
+    summary; "One line per attempt: how it ended, validation, pull requests"
+    full; "The whole log, every event in full, a page at a time"
+    follow; "Keep following it live until it ends, reconnecting if the stream drops"
+    since : Nat; "Only items after this seq (to resume; with --full or --follow)"
+    «limit» : Nat; "Items per page of --full (default: 200)"
+    json; "Print the API's answers (and stream frames) as JSON, one per line"
+
+  ARGS:
+    id : String; "The entry, or its task: a number (orchestra#1234 or 1234) or an id"
+]
+
+private def queueCompletionsCmd : Cmd := `[Cli|
+  completions VIA queueCompletionsHandler; ["0.1.0"]
+  "List the entries this API client queued that have ended -- done, failed, unfinished or cancelled -- with their pull requests and the end of their answer, from a cursor; --follow waits for more."
+
+  FLAGS:
+    "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or http://127.0.0.1:8080)"
+    "api-token" : String; "API client token (default: $ORCHESTRA_API_TOKEN)"
+    after : String; "Only what ended after this cursor, or 'latest' (default: 0, or 'latest' with --follow)"
+    «limit» : Nat; "How many at most (default: 20)"
+    follow; "Keep following, printing each completion as it happens"
+    json; "Print the API's answers as JSON, one per line"
 ]
 
 private def queueCmd : Cmd := `[Cli|
@@ -1536,7 +1727,9 @@ private def queueCmd : Cmd := `[Cli|
     queueEntryCmd;
     queueTaskCmd;
     queueWithdrawCmd;
-    queueMineCmd
+    queueMineCmd;
+    queueLogCmd;
+    queueCompletionsCmd
 ]
 
 /-- `orchestra usage` — what every configured authentication source has left.

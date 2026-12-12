@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Orchestra.Config
+import Orchestra.RecordNumber
 import Orchestra.Store
 import Orchestra.TaskStore
 import Orchestra.RunState
@@ -260,6 +261,16 @@ structure QueueEntry where
       what makes each `notBefore` later than the last (`putBackDelaySeconds`); reset to 0 by a
       put-back for any other want of room. Not carried to a retry: that is a new attempt. -/
   putBacks : Nat := 0
+  /-- Whether whoever queued the entry is told when it ends (`Orchestra.QueueNotify`): a resident
+      by an inbox item, any API client through `GET /api/v1/queue/completions`. `none` is the
+      default, which is to tell; `some false` opts out. Carried to a continuation, which is the
+      same piece of work. -/
+  notify : Option Bool := none
+  /-- The entry's number, `orchestra#1234` (`Orchestra.RecordNumber`): what people are shown and
+      may type instead of `id`. Allocated by the store on the entry's first write and read back
+      with it; `none` on an entry not yet written. Not the key — `id` is — and a write that
+      carries `none` keeps the number on record rather than clearing it. -/
+  number : Option Nat := none
 
 /-- The pool this entry draws its workspace slot from.
 
@@ -325,6 +336,8 @@ instance : ToJson QueueEntry where
     let fields := if let some n := e.nodeSelector then fields ++ [("node_selector", n)]               else fields
     let fields := if let some t := e.notBefore    then fields ++ [("not_before",    Json.num t)]      else fields
     let fields := if e.putBacks > 0 then fields ++ [("put_backs", Json.num e.putBacks)] else fields
+    let fields := if let some b := e.notify then fields ++ [("notify", Json.bool b)] else fields
+    let fields := if let some n := e.number then fields ++ [("number", Json.num n)] else fields
     Json.mkObj fields
 
 instance : FromJson QueueEntry where
@@ -396,6 +409,8 @@ instance : FromJson QueueEntry where
     -- Lenient: a hold that cannot be read is no hold, and the entry is claimable at once.
     let notBefore := (j.getObjValAs? Int "not_before").toOption
     let putBacks := (j.getObjValAs? Nat "put_backs").toOption.getD 0
+    let notify := (j.getObjValAs? Bool "notify").toOption
+    let number := (j.getObjValAs? Nat "number").toOption
     return { id, createdAt, status, repo, mode, prompt, goal,
              agent, systemPrompt, prependPrompt, backend, model, continuesFrom, series, taskId, configPath,
              budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow,
@@ -403,7 +418,7 @@ instance : FromJson QueueEntry where
              readOnly, priority, concertStepKey, concertId, inputType, outputType, inputJson, outputJson,
              issueNumber, prLabels, triageAddLabels, triageRemoveLabels,
              listenerName, spawnPolicy, spawnedBy, apiClient, externalId,
-             executionImage, checkout, resources, nodeSelector, notBefore, putBacks }
+             executionImage, checkout, resources, nodeSelector, notBefore, putBacks, notify, number }
 
 -- Directories and paths
 
@@ -489,7 +504,9 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
     resources            := Store.rawJsonColumn e.resources
     node_selector        := Store.rawJsonColumn e.nodeSelector
     not_before           := e.notBefore
-    put_backs            := if e.putBacks == 0 then none else some (Int.ofNat e.putBacks) }
+    put_backs            := if e.putBacks == 0 then none else some (Int.ofNat e.putBacks)
+    notify               := e.notify
+    number               := e.number.map Int.ofNat }
 
 /-- The entry a row holds, or why this build cannot read it.
 
@@ -578,7 +595,10 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
            executionImage := row.execution_image
            checkout, resources, nodeSelector
            notBefore := row.not_before
-           putBacks := (row.put_backs.map Int.toNat).getD 0 }
+           putBacks := (row.put_backs.map Int.toNat).getD 0
+           notify := row.notify
+           number := row.number.map Int.toNat }
+
 
 /-- The concert run as a row of the `concert_run` table. -/
 def ConcertRun.toRow (r : ConcertRun) : Store.ConcertRunRow :=
@@ -701,6 +721,19 @@ def loadEntry [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
     m (Option QueueEntry) := do
   let rows ← queueEntryRows (.byId id)
   return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
+
+/-- The entry `ref` names: the one whose long id it is, else the one whose number it spells
+    (`orchestra#1234`, `#1234` or `1234`; `RecordNumber.parse?`). What every command and endpoint
+    that takes an entry from a person looks it up with; code that holds an id uses `loadEntry`. -/
+def resolveEntry [Monad m] [MonadLogger m] [MonadQueueRead m] (ref : String) :
+    m (Option QueueEntry) := do
+  if let some e ← loadEntry ref then return some e
+  let some n := RecordNumber.parse? ref | return none
+  let rows ← queueEntryRows (.byNumber n)
+  return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
+
+/-- How the entry is named to people: `orchestra#1234`, or its id before it has a number. -/
+def QueueEntry.label (e : QueueEntry) : String := RecordNumber.label e.id e.number
 
 /-- Load all queue entries, newest first.
 
@@ -926,14 +959,25 @@ resources, on whichever node the configuration allows, on the backend's default 
 
     The dashboard's task detail and its cancel button are both reached from a link that may carry
     either id, and neither knows which it has. One query over both columns rather than a load of
-    the whole queue and a `find?` over it. -/
-def findEntry [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
+    the whole queue and a `find?` over it.
+
+    Either number answers too (`orchestra#1234`, `RecordNumber.parse?`) when no long id matches:
+    the entry's own, or that of the task its run became. -/
+def findEntry [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m] (id : String) :
     m (Option QueueEntry) := do
   let rows ← queueEntryRows (.idOrTask id)
   let entries ← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
   -- The entry's own id wins: an entry can carry a task id that is some *other* entry's id only
   -- by accident, and a caller that named an entry meant that entry.
-  return entries.find? (·.id == id) |>.orElse fun _ => entries[0]?
+  if let some e := entries.find? (·.id == id) |>.orElse fun _ => entries[0]? then return some e
+  let some n := RecordNumber.parse? id | return none
+  let rows ← queueEntryRows (.byNumber n)
+  if let some e := (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]? then
+    return some e
+  -- Numbers are one sequence, so a number no entry has may be a task's.
+  let some t := (← taskRows (.byNumber n))[0]? | return none
+  let rows ← queueEntryRows (.task t.id)
+  return (← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows)[0]?
 
 /-- How many entries task `taskId` has put on the queue.
 
@@ -1581,6 +1625,7 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     listenerName  := entry.listenerName
     spawnPolicy   := entry.spawnPolicy
     apiClient     := entry.apiClient
+    notify        := entry.notify
     executionImage := entry.executionImage
     checkout      := entry.checkout
     resources     := entry.resources
@@ -1636,6 +1681,7 @@ def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id creat
     issueNumber   := entry.issueNumber
     prLabels      := entry.prLabels
     apiClient     := entry.apiClient
+    notify        := entry.notify
     executionImage := entry.executionImage
     checkout      := entry.checkout
     resources     := entry.resources
