@@ -1,4 +1,5 @@
 import Orchestra.Store
+import Orchestra.Effects.Clock
 
 /-!
 # The task records, as a capability
@@ -28,6 +29,8 @@ inductive TaskQuery where
   | byId (id : String)
   /-- The records of the series with this name, newest first. -/
   | series (name : String)
+  /-- The record with this number (`orchestra#n`): at most one row. -/
+  | byNumber (n : Nat)
 deriving Repr, Inhabited
 
 /-- Reading the task records and the series pointers. -/
@@ -49,7 +52,10 @@ class MonadTaskRead (m : Type → Type) where
 
 /-- Writing the task records and the series pointers, and reading them. -/
 class MonadTaskStore (m : Type → Type) extends MonadTaskRead m where
-  /-- Insert or replace the row keyed by its `id`. One statement, no transaction. -/
+  /-- Insert or replace the row keyed by its `id`. The row's `number` is the one on record when
+      there is one, the row's own otherwise, and failing both a new one from the `record_number`
+      sequence (`Orchestra.RecordNumber`): a number, once given, is never changed or cleared. The
+      read of the row on record and the write share a connection but not a transaction. -/
   saveTaskRow : Store.TaskRow → m Unit
   /-- Insert or replace the series pointer keyed by its `name`. -/
   saveSeriesRow : Store.SeriesRow → m Unit
@@ -75,6 +81,20 @@ private def TaskQuery.querySet : TaskQuery → QuerySet Store.TaskRow
     select t
     order_by_desc t.created_at
     order_by_desc t.id
+  | .byNumber n => query% do
+    let t ← from Store.TaskRow
+    guard t.number = some (Int.ofNat n)
+    select t
+
+/-- The number a record written as `recordId` keeps: `recorded`, the one already on its row, when
+    there is one; else `carried`, the one the write brings; else the next of the `record_number`
+    sequence, handed out to `recordId` as a `kind` (`task` or `queue_entry`) at `now`. -/
+def Store.recordNumberFor (recordId kind now : String) (recorded carried : Option Int) :
+    PostgreSQL.M (Option Int) := do
+  if let some n := recorded <|> carried then return some n
+  let row ← HasModel.insertReturning
+    ({ id := 0, record_id := recordId, kind, allocated_at := now } : Store.RecordNumberRow)
+  return some (row.id : Int)
 
 open Db.Query.DSL in
 instance : MonadTaskStore IO where
@@ -111,8 +131,15 @@ instance : MonadTaskStore IO where
       let s ← from Store.SeriesRow
       select s
       order_by s.name
-  saveTaskRow row :=
-    Store.run <| HasModel.save row
+  saveTaskRow row := do
+    let now := Time.secsToIso8601 (← epochSecs)
+    Store.run do
+      let prev ← HasModel.fetch <| query% do
+        let t ← from Store.TaskRow
+        guard t.id = row.id
+        select t
+      let number ← Store.recordNumberFor row.id "task" now (prev[0]?.bind (·.number)) row.number
+      HasModel.save { row with number }
   saveSeriesRow row :=
     Store.run <| HasModel.save row
 

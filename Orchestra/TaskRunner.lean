@@ -31,9 +31,10 @@ namespace Orchestra.TaskRunner
     recorded on the entry as `spawned_by`.
 
     Everything here needs something the pure resolution cannot reach: the queue, to count what
-    this task has already spawned; and GitHub, to resolve a fork for the repository. -/
+    this task has already spawned; and GitHub, to resolve a fork for the repository. Answers the
+    entry's id and how it is named to people (`QueueEntry.label`). -/
 def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
-    IO (Except String String) := do
+    IO (Except String (String × String)) := do
   -- Sources the agent named are chosen between in the backend's mode: it has no field for one.
   let resolved := resolved.withDefaultAuthMode appConfig
   try
@@ -99,7 +100,9 @@ spawn policy allows ({resolved.maxTasks})"
       Queue.saveEntry entry
     catch e =>
       return .error s!"no task was queued: {e}"
-    return .ok id
+    -- Read back for the number the store gave it, which is what the agent is to call it by.
+    let label := ((← try Queue.loadEntry id catch _ => pure none).map (·.label)).getD id
+    return .ok (id, label)
   catch e =>
     return .error (toString e)
 
@@ -658,9 +661,11 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
         kleisNarrow   := ioTask.kleisNarrow
       }
       TaskStore.saveTask initialRecord
-      pure (taskId, initialRecord)
+      -- Read back for the number the store gave it (`Orchestra.RecordNumber`), which is what the
+      -- run is named by from here on: in the daemon's log and on the pull requests it opens.
+      pure (taskId, (← TaskStore.loadTask taskId).getD initialRecord)
   if reattach.isSome then
-    IO.println s!"  Picking up task {taskId} where the previous daemon left it"
+    IO.println s!"  Picking up task {initialRecord.label} where the previous daemon left it"
   onStart taskId
   -- Resolve initial resume session from the continued task: its own session, or — for a restart
   -- resume killed before its agent named one — the conversation that resume was itself picking up
@@ -1298,7 +1303,8 @@ handed to the next daemon"
         (interactiveAgent := interactiveAgent) (goal := ioTask.goal) (session := session)
         (mcpToken := mcpToken) (kleis := kleisLaunch)
         (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
-        (attribution := appConfig.attribution.render backendName ioTask.model taskId)
+        (attribution := appConfig.attribution.render backendName ioTask.model taskId
+          initialRecord.label)
         (runId := some (stepRunId "agent" (some attempt)))
         (onSecrets := fun ss => runSecrets.modify fun old => (ss ++ old).eraseDups)
         -- Written while the run is still `running`, as soon as the agent names its conversation.

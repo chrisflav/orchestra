@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Orchestra.Config
+import Orchestra.RecordNumber
 import Orchestra.Store
 import Orchestra.Effects.TaskStore
 import Orchestra.Utils.Time
@@ -91,6 +92,9 @@ structure TaskRecord where
   kleisSpec     : Option String    := none
   kleisRoleSpec : Option String    := none
   kleisNarrow   : List String      := []
+  /-- The run's number, `orchestra#1234`, as `Queue.QueueEntry.number`: allocated by the store on
+      the first write, `none` before it, and kept by a write that carries `none`. -/
+  number        : Option Nat       := none
 deriving Repr
 
 instance : ToJson TaskRecord where
@@ -119,6 +123,7 @@ instance : ToJson TaskRecord where
     let fields := if let some s := r.kleisSpec   then fields ++ [("kleis_spec",       Json.str s)]         else fields
     let fields := if let some s := r.kleisRoleSpec then fields ++ [("kleis_role_spec", Json.str s)]       else fields
     let fields := if !r.kleisNarrow.isEmpty      then fields ++ [("kleis_narrow",     ToJson.toJson r.kleisNarrow)] else fields
+    let fields := if let some n := r.number      then fields ++ [("number",           Json.num n)]         else fields
     Json.mkObj fields
 
 instance : FromJson TaskRecord where
@@ -145,9 +150,10 @@ instance : FromJson TaskRecord where
     let kleisSpec     := j.getObjValAs? String    "kleis_spec"      |>.toOption
     let kleisRoleSpec := j.getObjValAs? String    "kleis_role_spec" |>.toOption
     let kleisNarrow   := j.getObjValAs? (List String) "kleis_narrow" |>.toOption |>.getD []
+    let number        := j.getObjValAs? Nat "number" |>.toOption
     return { id, createdAt, repo, mode, prompt, goal, status, sessionId,
              continuesFrom, series, backend, model, agent, systemPrompt, prependPrompt, budget, priority,
-             identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow }
+             identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow, number }
 
 -- Directories
 
@@ -216,7 +222,8 @@ def TaskRecord.toRow (r : TaskRecord) : Store.TaskRow :=
     kleis_token    := r.kleisToken
     kleis_spec     := r.kleisSpec
     kleis_role_spec := r.kleisRoleSpec
-    kleis_narrow   := if r.kleisNarrow.isEmpty then none else some (Store.jsonColumn r.kleisNarrow) }
+    kleis_narrow   := if r.kleisNarrow.isEmpty then none else some (Store.jsonColumn r.kleisNarrow)
+    number         := r.number.map Int.ofNat }
 
 /-- The record a row holds, or why this build cannot read it.
 
@@ -250,7 +257,8 @@ def TaskRecord.ofRow? (row : Store.TaskRow) : Except String TaskRecord := do
            kleisToken    := row.kleis_token
            kleisSpec     := row.kleis_spec
            kleisRoleSpec := row.kleis_role_spec
-           kleisNarrow }
+           kleisNarrow
+           number        := row.number.map Int.toNat }
 
 -- Storage
 
@@ -267,6 +275,19 @@ def saveTask [MonadTaskStore m] (record : TaskRecord) : m Unit :=
 def loadTask [Monad m] [MonadLogger m] [MonadTaskRead m] (id : String) : m (Option TaskRecord) := do
   let rows ← taskRows (.byId id)
   return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows)[0]?
+
+/-- The record `ref` names: the one whose long id it is, else the one whose number it spells
+    (`orchestra#1234`, `#1234` or `1234`; `RecordNumber.parse?`). For what a person typed; code
+    that holds an id uses `loadTask`. -/
+def resolveTask [Monad m] [MonadLogger m] [MonadTaskRead m] (ref : String) :
+    m (Option TaskRecord) := do
+  if let some r ← loadTask ref then return some r
+  let some n := RecordNumber.parse? ref | return none
+  let rows ← taskRows (.byNumber n)
+  return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows)[0]?
+
+/-- How the run is named to people: `orchestra#1234`, or its id before it has a number. -/
+def TaskRecord.label (r : TaskRecord) : String := RecordNumber.label r.id r.number
 
 /-- Load all task records, newest first.
 
