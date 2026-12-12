@@ -11,10 +11,11 @@ same code twice.
 
 ## Deciding
 
-- `reject` needs a reason a worker can act on in one pass. "Needs work" is not one. Name the file,
-  the case that breaks, and what you expect instead.
-- `approve` is a verdict on the pull request, not on the issue. Approve when the code should land.
-- `complete` is the issue's own verdict, and may come several approved pull requests later.
+- Asking for changes needs a reason a worker can act on in one pass. "Needs work" is not one.
+  Name the file, the case that breaks, and what you expect instead.
+- Approving is a verdict on the pull request, not on the issue. Approve when the code should land.
+- Whether the issue is done is a separate question, and may be answered several approved pull
+  requests later.
 
 ## After you decide
 

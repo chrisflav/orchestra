@@ -48,14 +48,14 @@ PROMPTS = [
     "Triage the open backlog and label anything blocked",
     "Retry the failed merger run on chrisflav/taxis#412",
     "Update the docker entrypoint to wait for the queue socket",
-    "Document the role dispatcher claim locks",
+    "Document the queue claim locks",
     "Trim the task log tail to the last 500 events",
     "Bump the pinned Lean toolchain and rebuild the cache",
     "Make the listener poll interval configurable per source",
     "Investigate the dropped SSE frames on reconnect",
     "Give the dashboard an OpenAPI description",
     "Replace the hand-rolled HTTP server with Std.Http",
-    "Cache the taxis issue graph between dispatcher ticks",
+    "Cache the GitHub label lookups between listener ticks",
     "Report per-task spend against its budget",
 ]
 

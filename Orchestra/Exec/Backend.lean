@@ -438,7 +438,7 @@ structure SessionSpec where
   taskImage : Option String := none
   /-- The task, interactive session or `orchestra interactive` run this environment is for, for a
       backend that keeps its workspace after it ends (`Backend.persistentWorkspaces`). `none` for
-      what keeps nothing — the merger, `orchestra prepare` — which gets a throwaway one. -/
+      what keeps nothing — `orchestra prepare` — which gets a throwaway one. -/
   taskId : Option String := none
   /-- The task this one continues, whose kept workspace — tree, build and agent home — it should be
       handed instead of `workdir`'s contents. A waking interactive session names itself. -/

@@ -237,7 +237,7 @@ in between may drop if it goes quiet; see the note on long silences below.
 
 **A route from the pods to the daemon's MCP server.** This is the part that is easy to get wrong
 and silent when it is: without it the agent starts, finds no tools, and does the task by hand — it
-cannot open a pull request, comment, or claim an issue. `mcp_host` is where the pod should look. If
+cannot open a pull request or comment. `mcp_host` is where the pod should look. If
 the daemon runs in the cluster, that is a Service in front of it:
 
 ```yaml
@@ -272,7 +272,7 @@ this order:
 1. **An absolute pin**, an entry of `images` written as `{"image": "…", "absolute": true}`. The
    operator has said this repository runs in this image whatever the task is.
 2. **What the task asked for**, its own `execution_image`, if `allowed_task_images` permits it. Set where the task is described: a task
-   file, a role, a listener action (which also covers the steps of the workflow it starts, unless a
+   file, a listener action (which also covers the steps of the workflow it starts, unless a
    step names its own), a workflow step (`execution-image`), an API client's file, and — bounded by
    their policy's `images` — an agent's `queue_task` and an API client's request.
 3. **An operator's pin**, `images` in the options, keyed by `owner/name`. Deliberate, and nothing
@@ -305,12 +305,13 @@ work: a review that drives a review platform's CLI, a release that needs signing
 needs its tools on every repository it is done on, and fails without them whatever the repository
 is — so letting a pin win would mean a pinned repository can never be reviewed by the tool that
 reviews everything else, and the operator would have to fold every kind of work into every pinned
-image instead. A role for such work names its image once, and the pins stay about building code:
+image instead. A listener action for such work names its image once, and the pins stay about
+building code:
 
 ```json
-{ "name": "reviewer", "permissions": ["comment"], "read_only": true,
-  "execution_image": "ghcr.io/acme/reviewer:1.4",
-  "prompt_template": "Review {{pr_repo}}#{{pr_number}}. …" }
+"action": { "mode": "fork", "tools": ["comment"], "read_only": true,
+            "execution_image": "ghcr.io/acme/reviewer:1.4",
+            "prompt_template": "Review #{{pr_number}}. …" }
 ```
 
 The image a task's image is built from is the operator's to choose. It usually starts `FROM` the
@@ -323,7 +324,6 @@ needs](#what-you-need), a non-root `USER` included.
 | source | written by | bounded by |
 | --- | --- | --- |
 | task file (`execution_image`) | the operator | — |
-| role (`execution_image`) | the operator | — |
 | listener action (`execution_image`), also for its workflow's steps that name none | the operator | — |
 | workflow step (`execution-image`) | the operator: since workflows are parsed before an event is filled in, no event text can reach this field ([what an event fills in](workflow.md#what-an-event-fills-in)) | — |
 | API client file (`execution_image`) | the operator | — |
@@ -342,7 +342,7 @@ the image it would inherit anyway passes unlisted, for the same reason.
 Every task image, from any row, is also held to **`allowed_task_images`**: image references
 matched exactly, or prefixes ending in `/`. Empty — the default — permits any, since every row is
 either the operator's configuration or bounded by a policy the operator wrote; it is there for an
-operator who would rather state the set once than audit every role and policy that can name one.
+operator who would rather state the set once than audit every listener and policy that can name one.
 An image outside it fails the task with the list in the message, rather than quietly running in
 something else.
 
@@ -350,7 +350,7 @@ Neither `allow_repo_image` nor `allowed_image_prefixes` applies to a task's imag
 what a *repository* may ask for.
 
 **Making a pin absolute.** Write the pin as `{"image": "…", "absolute": true}`. It is settled
-before the task's image, so no task file, role, listener, workflow, API client, `queue_task` call
+before the task's image, so no task file, listener, workflow, API client, `queue_task` call
 or inherited image can move that repository's tasks into another image. The daemon logs it when a
 task asked for something else. To bound task images everywhere rather than per repository, set
 `allowed_task_images`.
@@ -359,16 +359,15 @@ Pins are matched against `owner/name` without regard to case, as GitHub matches 
 read strictly: an entry that is neither an image nor `{"image": …, "absolute": …}`, or names no
 usable image, stops the daemon from starting, since an `absolute` pin that silently failed to read
 would be a guarantee that does not hold. At startup the daemon also warns about any key no
-listener, role, API client or spawn policy names — a misspelt key pins nothing. Projects on the
-tracker are not consulted for that warning.
+listener, API client or spawn policy names — a misspelt key pins nothing.
 
 **On landrun and local** there is no image to change. A task that names one says so once, in the
 daemon's log, and runs as usual on the host — so the tools its image would carry have to be
 installed there, or reachable through `additional_sandbox_paths` under landrun.
 
 **Continuations keep the image.** `orchestra queue retry` and a restart resume copy it from entry
-to entry. The three continuations built from a *task record* — `orchestra resume <series>`,
-`orchestra queue add --resume <series>` and `orchestra issue continue` — take it from the queue
+to entry. The two continuations built from a *task record* — `orchestra resume <series>` and
+`orchestra queue add --resume <series>` — take it from the queue
 entry that ran the task being continued, since the record itself does not keep one; when no entry
 ran it (a task started directly with `orchestra run`), they say so on stderr and carry none.
 
@@ -460,17 +459,15 @@ forever. Keep every task's `resources` within the quota.
   quota's hard limit: the scheduler reports it as `Insufficient …` too, which is all the daemon can
   go by.
 - **Continuations keep it**, as they keep the image: `orchestra queue retry`, a restart resume, and
-  the three continuations built from a task record (`orchestra resume <series>`, `orchestra queue
-  add --resume`, `orchestra issue continue`), which read it from the entry that ran the task.
-- **Task files set it, and so does anything that can reach the daemon's control socket.** Roles,
-  listener actions, workflow steps, an agent's `queue_task` and API clients cannot, and a task
+  the two continuations built from a task record (`orchestra resume <series>` and `orchestra queue
+  add --resume`), which read it from the entry that ran the task.
+- **Task files set it, and so does anything that can reach the daemon's control socket.** Listener
+  actions, workflow steps, an agent's `queue_task` and API clients cannot, and a task
   queued with `queue_task` does not inherit its parent's. The control socket's `add_task` takes a
   whole queue entry, `resources` included, and is not authenticated yet, so whoever can open the
   socket can size a pod; it becomes operator-only once the socket is authenticated (PR #224).
   Interactive sessions always get the configured `resources`; a resident gets its block's own
   `resources` when it names them ([several nodes](#several-nodes)).
-- **A merger task** (`"backend": "merger"`) whose task file names `resources` gets them for the pod
-  its validation runs in, too.
 - **On landrun and local** there is nothing to size: the field is ignored, and the daemon's log
   says so once for the task.
 
@@ -528,8 +525,8 @@ a workflow the caller thinks is pinned running anywhere.
 - **Who may set it**: task files, `orchestra queue add`, an identity's `resident` block, and
   anything that can reach the daemon's control socket, in full; an agent's `queue_task` and an API
   client's request only by node name (`node`), and only a node their policy's `nodes` lists
-  ([queue-task.md](queue-task.md)), together with the accounts its `auth_sources` lists. Roles,
-  listener actions and workflow steps cannot, and a task queued with `queue_task` does not
+  ([queue-task.md](queue-task.md)), together with the accounts its `auth_sources` lists.
+  Listener actions and workflow steps cannot, and a task queued with `queue_task` does not
   inherit its parent's.
 - **A resident** may name `node_selector` and `resources` in its block, for its own pod (not what it
   queues): one whose `execution_image` is only on one node, and one that should not take the large
@@ -1145,7 +1142,7 @@ decide which *namespace* can: every pod's traffic leaves the cluster behind the 
 a rule written on the daemon's host sees one source for the whole cluster.
 
 That matters because the server is not a small thing to expose. It hands out the authority of the
-PAT the daemon holds — opening pull requests, commenting, claiming issues — and the per-task token
+PAT the daemon holds — opening pull requests, commenting — and the per-task token
 is the only thing in front of it. A pod in some unrelated namespace should not be able to try.
 
 Inside the cluster it is a `NetworkPolicy`, and the useful shape is the inverse of the obvious one:

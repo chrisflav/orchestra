@@ -122,8 +122,8 @@ Using it for PRs or issues bypasses the credential the task was given:
 
 - `create_pr` targeting upstream authenticates with the configured PAT; targeting the fork mints
   a fresh GitHub App installation token. `gh` has neither selected for the repository you mean.
-- The MCP tools record what a task did, so the queue entry, the taxis issue, and the PR stay in
-  agreement. A `gh` call is invisible to all of that.
+- The MCP tools record what a task did, so the queue entry and the PR stay in agreement. A `gh`
+  call is invisible to all of that.
 - Permission groups gate these tools per task. A task without `create_pr` is not supposed to open
   one; reaching for `gh` to get around a refusal defeats the point.
 
@@ -208,16 +208,3 @@ get_pr_comments(pr_number: 123, unresolved_only: true, exclude_outdated: true)
 ```
 
 Use the filters when addressing feedback — resolved and outdated threads are usually noise.
-
-## GitHub issues are not taxis issues
-
-`issue_number` here is a **GitHub** issue or PR number, scoped to a repository, and it is only
-ever the one the task was launched from.
-
-The issues you *claim and work on* are **taxis** issues, identified by taxis issue ids, and they
-live in a different system entirely with different tools. See the `orchestra-taxis-issues` skill.
-The two never mix: never pass a taxis issue id to `comment` or `get_pr_comments`, and never pass
-a GitHub issue number to `attach_pr`, `claim_issue`, or anything else in that group.
-
-After opening a PR for a taxis issue you are working, attach it with `attach_pr` — that is what
-moves the taxis issue into review. `create_pr` alone does not.

@@ -12,7 +12,7 @@ import Orchestra.Dirs
 import Orchestra.GitHub
 import Orchestra.Listener
 import Orchestra.Migrate
-import Orchestra.Project
+import Orchestra.RemovedProjects
 import Orchestra.Store.Import
 import Orchestra.Queue
 import Orchestra.Repo
@@ -314,10 +314,6 @@ private def tagHandler (p : Parsed) : IO UInt32 := do
   IO.println s!"Task {id} added to series '{seriesName}'"
   return (0 : UInt32)
 
--- The project / issue subcommands live in `Orchestra.Project.Cli` so the
--- domain code stays self-contained. We only re-export the top-level cmds
--- here so the macro that builds `orchestraCmd` can find them by name.
-open Orchestra.Project.Cli (projectCmd issueCmd spawnCmd rolesCmd)
 
 private def resumeHandler (p : Parsed) : IO UInt32 := do
   let seriesName := p.positionalArg! "series" |>.as! String
@@ -718,14 +714,14 @@ private def queueListHandler (p : Parsed) : IO UInt32 := do
 
 /-! ## Configuration, over the API
 
-Listeners, roles and skills are configuration, and configuration is the backend's to hold: it is
+Listeners and skills are configuration, and configuration is the backend's to hold: it is
 what the daemon reads on every tick and what the dashboard shows. So these commands are HTTP
 clients of `orchestrad` rather than second writers of the same files — which is the point of
-taxis #433. Two writers of one directory is a race nobody can see and a validation rule that has
+having a separate server. Two writers of one directory is a race nobody can see and a validation rule that has
 to be right in two places; one writer with a client in front of it is neither.
 
-The three resources answer the same four verbs, so they share one command with the resource as
-its first argument: `orchestra config list roles`, `orchestra config set skills my-skill x.md`.
+The resources answer the same four verbs, so they share one command with the resource as
+its first argument: `orchestra config list listeners`, `orchestra config set skills my-skill x.md`.
 That shape is the API's own — a kind and a name — which keeps the CLI a thin thing you can read
 the server's behaviour out of.
 
@@ -733,8 +729,8 @@ the server's behaviour out of.
 typed; they are the same requests with a table in front of them.
 -/
 
-/-- The three writable configuration resources, as they are spelled in a URL. -/
-private def configKinds : List String := ["listeners", "roles", "skills"]
+/-- The writable configuration resources, as they are spelled in a URL. -/
+private def configKinds : List String := ["listeners", "skills"]
 
 /-- Resolve the API endpoint, or print why it could not be and stop. -/
 private def withClient (p : Parsed) (act : Client.Config → IO UInt32) : IO UInt32 := do
@@ -783,23 +779,6 @@ private def configListHandler (p : Parsed) : IO UInt32 := do
 {padRight (Client.str r "sourceType") 20} \
 {padRight s!"{Client.nat r "intervalSeconds"}s" 9} \
 {padRight (Client.str r "lastCheckedAt" "never") 22} {Client.nat r "eventCount"}"
-        | "roles" =>
-          IO.println s!"{padRight "ROLE" 24} {padRight "BACKEND" 12} {padRight "PRI" 4} \
-{padRight "DISPATCH" 26} PERMISSIONS"
-          IO.println (String.ofList (List.replicate 96 '-'))
-          for r in rows do
-            let dispatch := match r.getObjVal? "dispatch" |>.toOption with
-              | some d => s!"{Client.str d "trigger" "-"} (max {Client.nat d "max"})"
-              | none   => "-"
-            let permArr := (r.getObjVal? "permissions" |>.toOption).bind (·.getArr?.toOption)
-            let perms := match permArr with
-              | some a =>
-                String.intercalate ","
-                  (a.toList.filterMap (fun (x : Lean.Json) => x.getStr?.toOption))
-              | none   => ""
-            IO.println s!"{padRight (Client.str r "name") 24} \
-{padRight (Client.str r "backend" "-") 12} {padRight (toString (Client.nat r "priority")) 4} \
-{padRight dispatch 26} {perms}"
         | _ =>
           IO.println s!"{padRight "SKILL" 32} DESCRIPTION"
           IO.println (String.ofList (List.replicate 96 '-'))
@@ -1278,7 +1257,7 @@ private def configSubDefault (_ : Parsed) : IO UInt32 := do
 
 private def configListCmd : Cmd := `[Cli|
   list VIA configListHandler; ["0.1.0"]
-  "List configured listeners, roles or skills."
+  "List configured listeners or skills."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \
@@ -1287,7 +1266,7 @@ http://127.0.0.1:8080)"
 persisted one)"
 
   ARGS:
-    "kind" : String; "listeners, roles or skills"
+    "kind" : String; "listeners or skills"
 ]
 
 private def configShowCmd : Cmd := `[Cli|
@@ -1301,7 +1280,7 @@ http://127.0.0.1:8080)"
 persisted one)"
 
   ARGS:
-    "kind" : String; "listeners, roles or skills"
+    "kind" : String; "listeners or skills"
     "name" : String; "Name of the record"
 ]
 
@@ -1318,7 +1297,7 @@ http://127.0.0.1:8080)"
 persisted one)"
 
   ARGS:
-    "kind" : String; "listeners, roles or skills"
+    "kind" : String; "listeners or skills"
     "name" : String; "Name to store it under; it must match the name inside the document"
     ...file : String; "File to read (default: standard input)"
 ]
@@ -1334,13 +1313,13 @@ http://127.0.0.1:8080)"
 persisted one)"
 
   ARGS:
-    "kind" : String; "listeners, roles or skills"
+    "kind" : String; "listeners or skills"
     "name" : String; "Name of the record"
 ]
 
 private def configCmd : Cmd := `[Cli|
   config VIA configSubDefault; ["0.1.0"]
-  "Read and change orchestra's configuration — listeners, roles and skills — through the \
+  "Read and change orchestra's configuration — listeners and skills — through the \
 backend's API, so a running daemon picks the change up without a restart."
 
   SUBCOMMANDS:
@@ -1382,6 +1361,10 @@ private def queueSubmitHandler (p : Parsed) : IO UInt32 := do
         return 1
   let tools := (str "tools").map fun t =>
     (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+  if let some ts := tools then
+    if let .error e := checkNoProjectTools "--tools" ts then
+      IO.eprintln e
+      return 1
   let authSources := (str "auth-source").map fun t =>
     (t.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let field (k : String) (v : Option Lean.Json) : List (String × Lean.Json) :=
@@ -1717,8 +1700,7 @@ $ORCHESTRA_OIDC_GROUPS_CLAIM)"
 
 -- All optional tool permission tokens recognised by --tools.
 private def allOptionalTools : List String :=
-  ["create_pr", "merge_pr", "label_issue", "comment", "create_repository",
-   "manage_issues", "work_issues", "review_issues"]
+  ["create_pr", "merge_pr", "label_issue", "comment", "create_repository"]
 
 /-! ## `orchestra chat` — a session on the backend, from a terminal
 
@@ -2029,6 +2011,9 @@ one, --list to see them, or --end to end one."
     if let some t := p.flag? "tools" then
       let names := ((t.as! String).splitOn ",").map (·.trimAscii.toString)
                      |>.filter (!·.isEmpty)
+      if let .error e := checkNoProjectTools "--tools" names then
+        IO.eprintln e
+        return 1
       unless names == ["all"] do
         fields := fields ++ [("tools", Lean.Json.arr (names.map Lean.Json.str).toArray)]
     if let some r := p.flag? "resume-from" then
@@ -2062,7 +2047,7 @@ private def chatCmd : Cmd := `[Cli|
     tools        : String; "Comma-separated optional tools to enable, or 'all' (default: all)"
     "resume-from" : String; "Start a session that picks up the conversation of this one"
     identity     : String; "Hold the session under this identity: its memory is mounted for the \
-agent, and where it has a taxis token, the session's tracker writes are recorded as coming from it"
+agent"
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \
 http://127.0.0.1:8080)"
     "api-token" : String; "Shared secret (default: $ORCHESTRA_DASHBOARD_PASSWORD, or the \
@@ -2256,7 +2241,7 @@ private def interactiveHandler (p : Parsed) : IO UInt32 := do
   -- `default_auth_mode` like every other path rather than forcing `ordered` onto a pool.
   let authMode    := (p.flag? "auth_mode" |>.map (·.as! String)).bind AuthMode.ofString?
   -- Both flags or neither, as everywhere else: with neither, this is a repository-independent
-  -- session — a sandbox with the tracker tools and an empty workspace, which is how you get a
+  -- session — a sandbox with an empty workspace, which is how you get a
   -- look at what a repository-independent task sees.
   let repo : Option RepoPair ← match upstreamStr, forkStr with
     | none, none => pure none
@@ -2267,6 +2252,9 @@ private def interactiveHandler (p : Parsed) : IO UInt32 := do
   let requested : List String := match toolsStr with
     | none | some "all" => allOptionalTools
     | some s => s.splitOn ","
+  if let .error e := checkNoProjectTools "--tools" requested then
+    IO.eprintln e
+    return 1
   -- The repository-scoped tools are not offered to a session that has no repository; the MCP
   -- server refuses them anyway, and `--tools all` should not read as a promise it cannot keep.
   -- Through the same helper a queued task goes through, so `--tools create_pr` typed at a session
@@ -2334,7 +2322,6 @@ execution.options.task_volumes); this one starts every session afresh."
     -- repository-independent session takes `github.pat`, which none of the tools it is left
     -- holding can spend — `withoutRepoScopedTools` above has already withheld every one.
     pat            := repo.map (fun r => appConfig.patFor r.upstream) |>.getD appConfig.pat
-    agentBackend   := backendName
     authToken           := mcpToken
     defaultOrganization := appConfig.defaultOrganization
     kleis               := appConfig.kleis
@@ -2491,10 +2478,6 @@ def orchestraCmd : Cmd := `[Cli|
     queueCmd;
     listenerCmd;
     configCmd;
-    projectCmd;
-    issueCmd;
-    spawnCmd;
-    rolesCmd;
     usageCmd;
     migrateCmd;
     dashboardCmd
@@ -2503,7 +2486,6 @@ def orchestraCmd : Cmd := `[Cli|
 def main (args : List String) : IO UInt32 := do
   Utils.unbufferIfPiped
   gRawArgs.set args
-  Project.ensureTaxisConfigured
   -- The one-time carry-over of the JSON record directories. Before anything reads a record, and
   -- wrapped: a database that cannot be imported into is a reason to say so, not a reason for the
   -- binary to refuse to run — every command that does not touch a record still works.

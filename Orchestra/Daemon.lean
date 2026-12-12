@@ -5,7 +5,6 @@ import Orchestra.Config
 import Orchestra.DaemonRequest
 import Orchestra.GitHub
 import Orchestra.Listener
-import Orchestra.Project
 import Orchestra.Queue
 import Orchestra.Interactive
 import Orchestra.Resident.Zulip
@@ -26,7 +25,7 @@ import Orchestra.ApiClient
 
 The long-running half of orchestra: the process that claims queued entries, launches agents in
 sandboxes, polls listeners, and answers the control socket. It lives in the library rather than
-in a `Main` because it is the *server*, and since taxis #433 the server and the CLI are separate
+in a `Main` because it is the *server*, and the server and the CLI are separate
 binaries — `orchestrad` runs this, `orchestra` talks to it. Leaving it in the CLI's root module
 would have compiled a task runner, a sandbox launcher and a socket server into a binary that only
 ever needs to make HTTP requests.
@@ -249,12 +248,6 @@ Marked unfinished.")
           let who := who?.getD { actor := "operator", reason := some "withdrawn over the queue socket" }
           if ← withdrawPending id who then pure (.withId id)
           else pure (.error s!"entry {id} is no longer pending")
-        | .claimIssue pid iid taskId agent series =>
-          let now ← TaskStore.currentIso8601
-          match ← Project.tryClaim TaskRunner.globalClaimManager pid iid taskId agent now series with
-          | .acquired _            => pure (.withId taskId)
-          | .alreadyClaimed exist  => pure (.error s!"already_claimed by task {exist.taskId}")
-          | .invalid reason        => pure (.error reason)
     conn.sendLine (Lean.ToJson.toJson response).compress
   catch e =>
     IO.eprintln s!"Socket request error: {e}"
@@ -436,13 +429,12 @@ def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String) 
     | none => true
 
 /-- Say once, at startup, which `execution.options.images` keys name no repository orchestra has
-    been told about anywhere — a listener's sources and action, a role's or a listener's
+    been told about anywhere — a listener's sources and action, or a listener's
     `spawn_policy.repos`, an API client's `queue_policy.repos`, where an `owner/*` there names all
     of the owner's (`unmatchedPinsCovering`). A pin under a misspelt key pins nothing, and an
     absolute one that matches nothing is a guarantee that does not hold.
 
-    Only what is on this disk is read; projects live on the tracker and are not consulted, so a
-    repository only a project names is reported here too, and the line says so. Best effort. -/
+    Only what is on this disk is read. Best effort. -/
 def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
   try
     unless appConfig.execution.backend == "kubernetes" do return
@@ -454,15 +446,12 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
       if !l.action.upstream.isEmpty && (l.action.upstream.splitOn "{{").length == 1 then
         known := known.push l.action.upstream
       known := known ++ ((l.action.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
-    for r in ← Project.loadGlobalRoles do
-      known := known ++ ((r.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
     for c in ← ApiClient.loadAllClients do
       known := known ++ c.policy.repos.toArray.map (·.toString)
     let unmatched := unmatchedPinsCovering kcfg known.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \
-which no listener, role, API client or spawn policy names (projects on the tracker were not \
-checked; matching ignores case). A misspelt key pins nothing."
+which no listener, API client or spawn policy names (matching ignores case). A misspelt key pins nothing."
   catch e => IO.eprintln s!"Could not check execution.options.images against the configured \
 repositories: {e}"
 
@@ -1008,14 +997,10 @@ its workspace; it will start from a clean checkout."
         readOnly         := entry.readOnly
         priority         := entry.priority
         issueNumber        := entry.issueNumber
-        projectId          := entry.projectId
-        issueId            := entry.issueId
-        role               := entry.role
         prLabels           := entry.prLabels
         triageAddLabels    := entry.triageAddLabels
         triageRemoveLabels := entry.triageRemoveLabels
         spawnPolicy        := entry.spawnPolicy
-        scopeRoot          := entry.scopeRoot
         executionImage     := entry.executionImage
         checkout           := entry.checkout
         resources          := entry.resources
@@ -1023,14 +1008,6 @@ its workspace; it will start from a clean checkout."
         apiClient          := entry.apiClient
       }
     }
-    -- If this entry holds a pre-claimed issue, release it back to open on any
-    -- unhandled exception so the issue never gets permanently stuck.
-    let releaseClaimOnError : IO Unit := do
-      match entry.projectId, entry.issueId with
-      | some pid, some iid =>
-        let now ← TaskStore.currentIso8601
-        let _ ← Project.release TaskRunner.globalClaimManager pid iid .open now
-      | _, _ => pure ()
     try
       -- Inside the `try` so that a bad per-entry config path is reported as a failed
       -- entry rather than escaping and taking the worker down with it.
@@ -1146,7 +1123,6 @@ it is not resumed now; the next start removes the pod and resumes it"
       else
         IO.eprintln s!"Queue entry {entry.id} failed: {e}"
         try finish .failed none none (some s!"failed: {e}") catch _ => pure ()
-        try releaseClaimOnError catch _ => pure ()
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
   -- The release wraps the *whole* body, not just the part that runs the task: an exception
   -- anywhere in it would otherwise escape past the release and leak the slot. A leaked slot is
@@ -1247,132 +1223,6 @@ it is not resumed now; the next start removes the pod and resumes it"
               if ← Queue.hasActiveEntryForListener name then
                 IO.println s!"  Listener '{name}': skipping (active entry already in queue)"
                 return
-            -- Project-dispatcher source: synthetic events carry only `role_name`
-            -- and (optionally) `issue_id`. Build the queue entry directly from
-            -- the named role template, pre-claiming through the in-process
-            -- ClaimManager when the role wants it.
-            match liveCfg.source with
-            | .projectDispatcher pid _ =>
-              let roleName := vars.find? (·.1 == "role_name") |>.map (·.2) |>.getD ""
-              let issueId := vars.find? (·.1 == "issue_id") |>.bind (fun p => Taxis.IssueId.parse? p.2)
-              let some project ← Project.loadProject pid | return
-              let some role ← Project.loadRole pid roleName | return
-              let issue? : Option Project.Issue ← match issueId with
-                | none => pure none
-                | some iid => Project.loadIssue pid iid
-              let entryOpt ← withApp appConfig.appId appConfig.privateKeyPath <|
-                Listener.buildRoleEntry appConfig project role issue?
-              match entryOpt with
-              | none =>
-                IO.eprintln s!"  Listener '{name}': cannot dispatch {roleName}: no effective \
-                  target, or its target is not writable and could not be forked (see [fork] logs)"
-              | some entry =>
-                -- Pre-claim if the role wants it and we have an issue.
-                let needsClaim :=
-                  match role.dispatch with
-                  | some d => d.preClaim
-                  | none   => false
-                let claimed ← match needsClaim, issue? with
-                  | true, some i =>
-                    let now ← TaskStore.currentIso8601
-                    let agent := role.backend.getD "claude"
-                    match ← Project.tryClaim TaskRunner.globalClaimManager pid i.id
-                                             entry.id agent now none with
-                    | .acquired _ => pure true
-                    | .alreadyClaimed e =>
-                      IO.eprintln s!"  Listener '{name}': skipping {roleName}: \
-                        issue {i.id.toString} already claimed by {e.taskId}"
-                      pure false
-                    | .invalid r =>
-                      IO.eprintln s!"  Listener '{name}': skipping {roleName}: {r}"
-                      pure false
-                  | _, _ => pure true
-                if claimed then
-                  Queue.saveEntry entry
-                  noteDispatch
-                  IO.println s!"  Listener '{name}': dispatched {roleName} → {entry.id}"
-              return
-            | .labelDispatcher label .. =>
-              -- Same shape as the branch above, but the project and target come from the event
-              -- rather than the listener config: this source spans projects, and each issue's
-              -- target was resolved from its taxis artifacts at poll time
-              -- (Project.artifactTarget) rather than inherited from a project default.
-              let getVar (k : String) := vars.find? (·.1 == k) |>.map (·.2)
-              let roleName := getVar "role_name" |>.getD ""
-              -- Absent for an unbound role (`always` trigger): it is scoped to the labelled root
-              -- in `project_id` and picks its own issues from there, claiming each through the
-              -- daemon. Only a malformed id is an error; no id at all is a valid event.
-              let issueIdVar := getVar "issue_id"
-              let issueId? := issueIdVar.bind Taxis.IssueId.parse?
-              if issueIdVar.isSome && issueId?.isNone then
-                IO.eprintln s!"  Listener '{name}': label-dispatcher event with an \
-                  unparseable issue_id; skipping"
-                return
-              let some projectId := getVar "project_id" |>.bind Taxis.IssueId.parse?
-                | IO.eprintln s!"  Listener '{name}': label-dispatcher event without a \
-                    usable project_id; skipping"
-                  return
-              let target? : Option Project.RepoTarget :=
-                match getVar "target_repo", getVar "target_branch" with
-                | some r, some b => (Repository.parse r).toOption.map ({ repo := ·, branch := b })
-                | _, _ => none
-              let some target := target?
-                | IO.eprintln s!"  Listener '{name}': label-dispatcher event for \
-                    {issueId?.map (·.toString) |>.getD projectId.toString} carried no usable \
-                    target; skipping"
-                  return
-              let some project ← Project.loadProject projectId | return
-              -- Global roles only: these issues can span projects, so no single project's
-              -- roles/ directory takes precedence (see Project.loadGlobalRoles).
-              let some role := (← Project.loadGlobalRoles).find? (·.name == roleName)
-                | IO.eprintln s!"  Listener '{name}': no global role '{roleName}'; skipping"
-                  return
-              let issue? ← match issueId? with
-                | none     => pure none
-                | some iid => Project.loadIssue projectId iid
-              -- A bound event naming an issue that cannot be loaded is a real failure; an
-              -- unbound one legitimately has none.
-              if issueId?.isSome && issue?.isNone then return
-              let scope := match issue? with
-                | some i => s!"issue {i.id.toString}"
-                | none   => s!"root {projectId.toString}"
-              let entryOpt ← withApp appConfig.appId appConfig.privateKeyPath <|
-                Listener.buildRoleEntry appConfig project role issue?
-                  (targetOverride := some target)
-              match entryOpt with
-              | none =>
-                IO.eprintln s!"  Listener '{name}': cannot dispatch {roleName} for \
-                  {scope}: no effective target, or its target is not writable and could not be \
-                  forked (see [fork] logs)"
-              | some entry =>
-                -- Pre-claiming needs an issue to claim. An unbound role has none by construction;
-                -- it claims for itself through the daemon once it picks one, which is the same
-                -- mutex this would have taken.
-                let needsClaim := match issue?, role.dispatch with
-                  | some _, some d => d.preClaim
-                  | _,      _      => false
-                let claimed ← match issue?, needsClaim with
-                  | some issue, true =>
-                    let now ← TaskStore.currentIso8601
-                    let agent := role.backend.getD "claude"
-                    match ← Project.tryClaim TaskRunner.globalClaimManager projectId issue.id
-                                             entry.id agent now none with
-                    | .acquired _ => pure true
-                    | .alreadyClaimed e =>
-                      IO.eprintln s!"  Listener '{name}': skipping {roleName}: issue \
-                        {issue.id.toString} already claimed by {e.taskId}"
-                      pure false
-                    | .invalid r =>
-                      IO.eprintln s!"  Listener '{name}': skipping {roleName}: {r}"
-                      pure false
-                  | _, _ => pure true
-                if claimed then
-                  Queue.saveEntry entry
-                  noteDispatch
-                  IO.println s!"  Listener '{name}': dispatched {roleName} for \
-                    {scope} ({label}) → {entry.id}"
-              return
-            | _ => pure ()
             if let some resident := liveCfg.action.deliverTo then
               -- Into a resident's inbox instead of the queue (`docs/design/resident-sessions.md`
               -- §5.5). Deduplicated by the event's id, so an event a dying tick already delivered

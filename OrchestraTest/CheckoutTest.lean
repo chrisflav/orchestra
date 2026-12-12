@@ -297,7 +297,6 @@ def aCheckoutIsRefusedWhereHooksRunOnTheHost : Test := do
     "unless the operator allows it"
   TestM.assert ((exec "local" (allow := true)).checkoutRefusal? iso none).isSome
     "isolation is refused on local whatever is allowed"
-  TestM.assert ((exec "kubernetes").checkoutRefusal? c (some "merger")).isSome "nor for the merger"
   TestM.assert ((exec "kubernetes").checkoutRefusal? c (some "triage")).isSome "nor for triage"
   TestM.assert ((exec "landrun").checkoutRefusal? none none).isNone "no checkout, no refusal"
   match (FromJson.fromJson? (Json.mkObj [("backend", .str "landrun"),
@@ -371,12 +370,12 @@ def aTaskFileWithACheckoutNeedsARepository : Test := do
 def queueTaskReadsACheckout : Test := do
   let args := Json.mkObj [("prompt", "review"),
     ("checkout", Json.mkObj [("commit", .str sha1), ("fetch_ref", .str "refs/pull/7/head")])]
-  match Project.Tools.tryParseToolCall "queue_task" args with
-  | some (.ok (.queueTask r)) => TestM.assertEqual (r.checkout.map (·.commit)) (some sha1)
+  match QueueTaskTool.parseArgs args with
+  | .ok r => TestM.assertEqual (r.checkout.map (·.commit)) (some sha1)
   | other => TestM.fail s!"unexpected parse: {repr other}"
   let bad := Json.mkObj [("prompt", "review"), ("checkout", Json.mkObj [("commit", .str "HEAD")])]
-  match Project.Tools.tryParseToolCall "queue_task" bad with
-  | some (.error _) => TestM.assert true
+  match QueueTaskTool.parseArgs bad with
+  | .error _ => TestM.assert true
   | other => TestM.fail s!"a malformed commit should be reported, got: {repr other}"
   -- And nothing to check out for a repository-independent queued task.
   match ({} : SpawnPolicy).resolve {} { prompt := "x", checkout := some { commit := sha1 } } with

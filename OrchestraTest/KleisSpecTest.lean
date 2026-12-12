@@ -2,7 +2,6 @@ import OrchestraTest.TestM
 import Orchestra.Kleis
 import Orchestra.Identity
 import Orchestra.Listener
-import Orchestra.Project.Role
 import Orchestra.Spawn
 import Orchestra.WorkflowParser
 
@@ -164,15 +163,7 @@ def identity_namesOneSource : Test := do
     "an unsubstituted secret is refused"
 
 @[test]
-def roleAndListenerAction_carryASpecAndNarrowings : Test := do
-  let role : Except String Project.Role := Json.parse r#"{"name":"reviewer","permissions":[],
-      "prompt_template":"x","kleis_spec":"reviewer","kleis_narrow":["github: only read"]}"#
-    >>= FromJson.fromJson?
-  match role with
-  | .error e => TestM.fail s!"a role with a spec should load: {e}"
-  | .ok r =>
-    TestM.assertEqual r.kleisSpec (some "reviewer")
-    TestM.assertEqual r.kleisNarrow ["github: only read"]
+def listenerAction_carriesASpecAndNarrowings : Test := do
   let action : Except String Listener.ActionConfig := Json.parse r#"{"prompt_template":"x",
       "kleis_spec":"triager","kleis_narrow":["mail: only read"]}"# >>= FromJson.fromJson?
   match action with
@@ -180,8 +171,8 @@ def roleAndListenerAction_carryASpecAndNarrowings : Test := do
   | .ok a =>
     TestM.assertEqual a.kleisSpec (some "triager")
     TestM.assertEqual a.kleisNarrow ["mail: only read"]
-  let bad : Except String Project.Role := Json.parse r#"{"name":"r","permissions":[],
-      "prompt_template":"x","kleis_narrow":[1]}"# >>= FromJson.fromJson?
+  let bad : Except String Listener.ActionConfig := Json.parse r#"{"prompt_template":"x",
+      "kleis_narrow":[1]}"# >>= FromJson.fromJson?
   TestM.assert (bad.toOption.isNone) "a narrowing that is not a string is refused"
 
 @[test]

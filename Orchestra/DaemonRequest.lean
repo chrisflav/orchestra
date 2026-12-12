@@ -1,7 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Queue
 import Orchestra.Interactive.Store
-import Taxis.Domain
+import Orchestra.RemovedProjects
 
 open Lean (Json FromJson ToJson)
 
@@ -58,11 +58,6 @@ inductive DaemonRequest where
       daemon's because it holds the App's key; the dashboard, which queues for API clients, does
       not, and should not. Answered as the fork's `owner/name`. -/
   | resolveFork (upstream : Repository)
-  /-- Acquire the orchestra-project claim on `issueId` for `taskId`.
-      Routed to `ClaimManager.tryClaim` inside the daemon so the in-process
-      mutex serialises CLI claims against agent claims. -/
-  | claimIssue (projectId : Taxis.IssueId) (issueId : Taxis.IssueId)
-               (taskId : String) (agent : String) (series : Option String := none)
 
 /-- Who a request acts as, from its optional `actor` and `reason` fields: `none` without an
     `actor`. Whatever sends these is already trusted with the socket, which is the operator's. -/
@@ -80,6 +75,10 @@ instance : FromJson DaemonRequest where
       -- A queue entry is read unchecked (it is also how stored entries are read back), so a new
       -- one is checked here, before it is queued.
       let _ ← checkBackend? entry.backend
+      -- And for the removed projects subsystem: the entry reader skips those fields so that
+      -- stored entries still load, which is exactly why a request must not slip them through.
+      checkNoProjectFields "the queue entry" entryJson
+      if let some ts := entry.tools then checkNoProjectTools "the entry's 'tools'" ts
       return .addTask entry (transitionOf j)
     | "add_concert" =>
       let wf    ← j.getObjValAs? String "workflow_file"
@@ -107,6 +106,8 @@ instance : FromJson DaemonRequest where
       let upstream ← repo "upstream"
       let fork     ← repo "fork"
       let backend ← checkBackend? (specJson.getObjValAs? String "backend" |>.toOption)
+      if let some ts := specJson.getObjValAs? (List String) "tools" |>.toOption then
+        checkNoProjectTools "the session's 'tools'" ts
       return .interactiveStart {
         upstream, fork
         backend
@@ -142,13 +143,7 @@ instance : FromJson DaemonRequest where
       let s ← j.getObjValAs? String "upstream"
       let r ← Repository.parse s |>.mapError (fun _ => s!"invalid upstream '{s}', expected 'owner/repo'")
       return .resolveFork r
-    | "claim_issue" =>
-      let pid    ← j.getObjValAs? Taxis.IssueId "project_id"
-      let iid    ← j.getObjValAs? Taxis.IssueId "issue_id"
-      let taskId ← j.getObjValAs? String "task_id"
-      let agent  ← j.getObjValAs? String "agent"
-      let series := j.getObjValAs? String "series" |>.toOption
-      return .claimIssue pid iid taskId agent series
+    | "claim_issue" => throw (projectsRemoved "the 'claim_issue' request")
     | t => throw s!"unknown request type: {t}"
 
 /-- All valid responses the daemon can send back over the socket. -/

@@ -296,8 +296,6 @@ def backendParallelSafety : Test := do
   TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "agy")) false
     (msg := "agy rewrites ~/.gemini/config/mcp_config.json")
   -- Non-agent backends never launch a sandbox, so they are safe regardless of the fallback.
-  TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "merger")) true
-    (msg := "merger")
   TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "triage")) true
     (msg := "triage")
 

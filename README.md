@@ -1,7 +1,7 @@
 # orchestra
 
 orchestra is a daemon that runs agentic coding tasks. Listeners watch issues, comments, pull
-request reviews and an issue tracker, turn what they find into tasks, and the daemon runs each one
+request reviews, labels or the output of a shell command, turn what they find into tasks, and the daemon runs each one
 in a sandbox with credentials the agent never gets to hold.
 
 ## the moving parts
@@ -20,7 +20,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
 [the two binaries](#the-two-binaries).
 
 ```
- task file      workflow       listener event      role dispatcher
+ task file      workflow       listener event      API / queue_task
       \             \                /                  /
        ─────────────► queue (priority, parallel slots) ◄──────
                              │
@@ -33,7 +33,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
             execution backend ──── agent backend
                              │           │
                              └► MCP server ◄┘
-                              (GitHub + issues)
+                                 (GitHub)
 ```
 
 ## what it does
@@ -44,7 +44,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   from how that is enforced, so another execution model — a container, a cluster — is a backend
   rather than a rewrite → [the execution model](docs/execution.md)
 - **Repository-independent tasks.** A task can name no repository at all and run in a scratch
-  workspace instead of a checkout — for maintenance and coordination that spans every project
+  workspace instead of a checkout — for maintenance and coordination that spans every repository
   rather than belonging to one → [repository-independent tasks](#repository-independent-tasks)
 - **Credentials the agent never sees.** A GitHub App installation token is minted per task and
   handed to `gh` for git transport only. The personal access token used for upstream pull
@@ -54,7 +54,7 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   validation where the agent works, with the MCP server authenticated per task →
   [kubernetes](docs/kubernetes.md)
 - **Four agent backends** — `claude` (Claude Code), `vibe` (mistral-vibe), `pi` and
-  `agy` (Google Antigravity) — plus two built-in agent-less backends: `merger`, which lands an approved pull request, and
+  `agy` (Google Antigravity) — plus a built-in agent-less backend,
   `triage`, which applies and removes labels deterministically.
 - **GitHub actions as MCP tools.** Creating pull requests, comments, reviews with inline
   annotations, and reading review threads are tools, not `gh` invocations. Each task is granted a
@@ -68,12 +68,8 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
   [usage limits](#usage-limits)
 - **Listeners** that poll GitHub issues, comments, pull request reviews, labels, or an arbitrary
   shell command, and enqueue a task — or a whole workflow — when something matches.
-- **An autonomous project pipeline.** Projects and issues live in a
-  [taxis](https://github.com/chrisflav/taxis) tracker; *roles* are task templates a dispatcher
-  spawns as work appears, with claim locks so two agents never pick up the same issue.
 - **Persistent identities.** A task can be performed under a named identity: it gets a memory of
-  its own that carries across every run under that name, and — where the identity has a taxis
-  token — writes to the tracker as itself rather than as orchestra → [identities](#identities)
+  its own that carries across every run under that name → [identities](#identities)
 - **Concert workflows**: YAML multi-step programs with typed step outputs, loops and conditionals.
 - **Per-repository hooks** for setup, validation and teardown, with an automatic retry loop when
   validation fails.
@@ -236,13 +232,13 @@ Create `~/.config/orchestra/config.json`:
 ```
 
 `default_organization` is the organisation under which orchestra may create repositories. It is
-used by every project/role-based task that pushes (the automatic dispatcher and `orchestra spawn`):
-a task targets a repository its pull requests must land in, and the agent works on a *fork* it can
+used whenever orchestra resolves the fork for a task that pushes (a task queued over the API, for
+instance, names only its target): a task targets a repository its pull requests must land in, and the agent works on a *fork* it can
 push to. When the GitHub App already has write access to the target, the fork is the target itself
 and nothing is created; when it does not, the target is forked into `default_organization` and that
 fork is what the agent pushes to. If the App cannot push to a target and `default_organization` is
 unset, the task is skipped rather than dispatched at a repository it cannot push to — so set this
-whenever the dispatcher works on repositories the App is not directly installed on. The App must be
+whenever orchestra queues work on repositories the App is not directly installed on. The App must be
 installed on `default_organization` with permission to create repositories.
 
 **A fork that already exists is reused, not re-created.** orchestra first looks for a repository
@@ -255,8 +251,8 @@ scoped to its installation's repositories rather than being a user who may fork 
 read. Since installing the App on the source is the access forking exists to avoid, the way to keep
 it off is to create the fork once by hand; orchestra picks it up from then on. It has to keep the
 target's own repository name — `{default_organization}/{name}` is the single path the lookup reads,
-so a fork renamed by hand, or renamed by GitHub on a name collision, is invisible to it and the
-dispatcher goes back to needing the source-side installation.
+so a fork renamed by hand, or renamed by GitHub on a name collision, is invisible to it and
+orchestra goes back to needing the source-side installation.
 
 It is also the destination of the `create_repository` MCP tool, which is the only way an agent
 creates a repository from scratch rather than by forking — and the only owner that tool will use.
@@ -266,21 +262,17 @@ and that token is what fetches the upstream. Public targets are fine. A private 
 not installed on cannot be fetched — and cannot be forked in the first place — so such a task is
 skipped, with the reason on stderr under `[fork]`.
 
-Two roles never fork. The **merger** merges with `gh pr merge` as the GitHub App, which requires
-write access to the pull request's own repository, and a fork cannot supply that; when the App
-cannot push to a pull request's repository — or the check stays inconclusive — no merger is queued
-and `decide_issue approve` reports that the pull request has to be merged by hand. The
-**auto-reviewer** is read-only and pushes nothing, so it works in the pull request's own repository
-and needs no writable fork at all.
+A **read-only reviewer** never forks: it pushes nothing, so it works in the pull request's own
+repository and needs no writable fork at all.
 
 **A read-only task needs no installation.** A task queued directly on a repository the App is not
 installed on — a review an API client queues on the reviewed repository itself — would have no
-installation to mint its token from. If the task is `read_only` (and is not a merger or triage
+installation to mint its token from. If the task is `read_only` (and is not a triage
 task), the daemon checks it out anonymously instead, which is enough for a public repository, and
 logs that it did. It uses the PAT configured for the repository instead only where the operator
 named that repository: a `github.pats` entry covers it, or the task was queued by an API client
 whose file names it (`queue_policy.repos`, or its default repository). Otherwise a repository chosen
-by whoever queued the task, such as an agent's `attach_pr`, could make the daemon read anything the
+by whoever queued the task, such as an agent through `queue_task`, could make the daemon read anything the
 PAT can. The PAT goes only to the daemon's own `git`, through that process's environment, while the
 workspace is prepared. The task itself is given no GitHub token, and its MCP server no PAT, so
 `comment`, `create_pr`, `merge_pr`, `label_issue` and `get_pr_comments` decline; it reaches GitHub
@@ -395,8 +387,8 @@ orchestra separates configuration from state:
 
 | Path | Contents |
 | --- | --- |
-| `$XDG_CONFIG_HOME/orchestra/` (or `~/.config/orchestra/`) | `config.json`, `secrets.json`, `prompts/`, `listeners/`, `roles/`, `skills/`, `identities/`, `clients/` |
-| `$XDG_DATA_HOME/orchestra/` (or `~/.local/share/orchestra/`) | `orchestra.db`, clones, logs, per-project role overrides, per-identity memory |
+| `$XDG_CONFIG_HOME/orchestra/` (or `~/.config/orchestra/`) | `config.json`, `secrets.json`, `prompts/`, `listeners/`, `skills/`, `identities/`, `clients/` |
+| `$XDG_DATA_HOME/orchestra/` (or `~/.local/share/orchestra/`) | `orchestra.db`, clones, logs, per-identity memory |
 
 The records — task history, queue entries, concert runs, interactive sessions and their
 transcripts, usage history, listener state — are rows of `orchestra.db`, one SQLite file. They
@@ -416,8 +408,7 @@ configs — can live in `secrets.json` next to it:
 ```json
 {
   "github_pat": "github_pat_...",
-  "work_pat": "github_pat_...",
-  "taxis_token": "..."
+  "work_pat": "github_pat_..."
 }
 ```
 
@@ -462,15 +453,15 @@ specificity resolve to the one written first. A repository no entry covers falls
 
 The token is resolved per repository at every point a PAT is spent: the MCP server's `create_pr`,
 `merge_pr`, `label_issue`, `comment` and `get_pr_comments`, the triage backend, and — per
-repository within a single tick — listener polling and the dispatchers' review classification. A
+repository within a single tick — listener polling. A
 listener's `repos` list may therefore span accounts. Because GitHub's rate limits are per token,
 splitting a busy listener across two also raises its ceiling; polling is the heaviest PAT consumer
 there is.
 
 Two things it deliberately does not do. It is not selected per task the way an agent
 [authentication source](#authentication-sources) is: which PAT is *correct* is a property of the
-repository, not a choice, and keying it by repository is what reaches the dispatch paths — a role
-dispatched by a listener, a concert step — that have nowhere to name a label and would otherwise
+repository, not a choice, and keying it by repository is what reaches the dispatch paths — a task
+enqueued by a listener, a concert step — that have nowhere to name a label and would otherwise
 fall back to the wrong account. And it does not extend the GitHub App: cloning, pushing, forking
 and merging all run on installation tokens, so a repository in a new organisation still needs the
 App installed there, or `default_organization` set so orchestra can fork into somewhere it can
@@ -597,12 +588,10 @@ which case `default_auth_source` applies as before.
 ### defaulting to several sources
 
 Naming candidates per task only reaches the paths that have somewhere to write
-them. Two do not: a role dispatched by a `label-dispatcher` or
-`project-dispatcher` listener is built from the role template, which has no
-auth fields, and a concert step is built from its own YAML, which has none
-either. Both arrive at resolution naming nothing, so both take whatever
-`default_auth_source` says — and a single label there means every dispatched
-agent and every workflow step runs on one account while the others idle.
+them. One does not: a concert step is built from its own YAML, which has no auth
+fields. It arrives at resolution naming nothing, so it takes whatever
+`default_auth_source` says — and a single label there means every workflow
+step runs on one account while the others idle.
 
 Give the field a list to pool them instead:
 
@@ -785,9 +774,9 @@ Fields:
   [MCP tools](#mcp-tools)
 - `mode` — legacy shorthand for `tools`, kept for compatibility: `"fork"` grants nothing, `"pr"`
   grants `create_pr`. Ignored when `tools` is present
-- `backend` — `"claude"` (default), `"vibe"`, `"pi"`, `"agy"`, or one of the agent-less
-  backends `"merger"` / `"triage"`. `"opencode"` was removed, and a task file that still names
-  it is refused when it is loaded
+- `backend` — `"claude"` (default), `"vibe"`, `"pi"`, `"agy"`, or the agent-less
+  backend `"triage"`. `"opencode"` was removed, and a task file that still names it is refused
+  when it is loaded; so is `"merger"`, which went with the projects subsystem
 - `model` — optional model override passed to the agent
 - `agent` — optional sub-agent name passed to the backend
 - `auth_source` — label of the authentication source to use
@@ -801,16 +790,13 @@ Fields:
 - `memory` — which shared memory directories the agent may persist to: `"none"`, `"global"`,
   `"project"`, or `"both"` (default)
 - `identity` — name of the [identity](#identities) this task is performed under. The task gets
-  that identity's own memory, and where the identity has a taxis token, its tracker writes are
-  recorded as coming from it. Naming one that is not configured fails the task
+  that identity's own memory. Naming one that is not configured fails the task
 - `priority` — queue priority, higher runs first (default `10`)
 - `series` — name of the series this run belongs to
 - `issue_number` — GitHub issue or PR the task was launched from; enables the `comment` tool
 - `pr_labels` — labels applied to every pull request `create_pr` opens during the task, created on
   the target repository if missing
 - `triage_add_labels` / `triage_remove_labels` — labels the `triage` backend applies
-- `project_id` / `issue_id` / `role` — set by the project subsystem; see
-  [projects, issues and roles](#projects-issues-and-roles)
 - `spawn_policy` — what this task may itself put on the queue through the `queue_task` tool, and
   how much of it. Absent means nothing, and the tool is not offered →
   [queueing tasks from inside a task](docs/queue-task.md)
@@ -818,7 +804,7 @@ Fields:
   that needs tools of its own. It beats the repository's own image and the operator's
   per-repository pin, unless that pin is `absolute`, and is held to `allowed_task_images`; on
   landrun and local it is logged and the task runs on the host as usual.
-  Roles, listener actions, workflow steps (`execution-image`) and API clients take it too →
+  Listener actions, workflow steps (`execution-image`) and API clients take it too →
   [what is installed, when repositories
   disagree](docs/kubernetes.md#what-is-installed-when-repositories-disagree)
 - `checkout` — the commit to check the workspace out at instead of the default branch:
@@ -891,8 +877,7 @@ daemon's machine outside any sandbox, a checkout is refused — when it is queue
 and again when it runs — unless `"execution": {"allow_checkout_hooks_on_host": true}` is set, for a
 deployment where everyone who can name a commit is trusted; each such task then logs a warning.
 Use the `kubernetes` backend, which runs hooks in the task's pod, for checkouts named by API
-clients or agents. A checkout is refused for the `merger` and `triage` backends, which run no agent
-on one.
+clients or agents. A checkout is refused for the `triage` backend, which runs no agent on one.
 
 **What isolation is not.** It holds within git only. The agent still has the network, the token
 the task was given, and the memories it is granted; a determined task can fetch what came after
@@ -921,16 +906,15 @@ act on a repository are withheld from it.
 {
   "tasks": [
     {
-      "prompt": "Go through the open issues on the tracker, close the ones that duplicate work already merged elsewhere, and open a coordination issue for anything blocked on another project.",
-      "tools": ["manage_issues"],
+      "prompt": "Go through the open pull requests across our repositories and write up which of them are blocked on one another.",
       "budget": 6.0
     }
   ]
 }
 ```
 
-This is the shape meta-work takes: maintenance across the whole set of projects, coordinating
-efforts on the [taxis](#projects-issues-and-roles) tracker, anything where checking out one
+This is the shape meta-work takes: maintenance across the whole set of repositories, coordinating
+efforts between them, anything where checking out one
 repository would mean picking an arbitrary one of the several the task is about.
 
 What such a task gets, and what it does not:
@@ -939,23 +923,22 @@ What such a task gets, and what it does not:
   `/tmp`. It is *emptied* between tasks rather than cleaned selectively — a clone slot can keep
   gitignored build output because git says which files those are, and a workspace has nothing
   that could draw that line. Anything meant to outlive a run belongs in a memory directory.
-- **The project, issue and task tools** — `manage_issues`, `work_issues`, `review_issues`,
-  `get_task_input`, `submit_task_output`, `health`. This is what the task is for.
+- **The task tools** — `get_task_input`, `submit_task_output`, `health`.
 - **`create_repository`**, which creates a repository in `default_organization` rather than acting
   on one the task named, so there is nothing about it a repository-independent task lacks. Starting
-  a project that does not exist yet is meta-work like any other.
+  a repository that does not exist yet is meta-work like any other.
 - **No `create_pr`, `merge_pr`, `label_issue` or `comment`.** Asking for one in `tools` is reported
   on stderr and dropped, and the MCP server refuses the call as well. `get_pr_comments`, which no
   task has to ask for, is simply not offered — nor is `refresh_token` when there is no
   installation behind it.
 - **No per-project memory.** There is no upstream to name a directory after, so `memory: "project"`
   resolves to nothing and `"both"` to the global directory alone — which is the right home for
-  what work spanning projects learns anyway.
+  what work spanning repositories learns anyway.
 - **A GitHub App token only if the config says which installation.** With `installation_id` or
   `default_organization` set, one is minted and reaches `gh` in the sandbox as `GH_TOKEN`; with
   neither, the task runs without GitHub credentials rather than refusing to start.
 
-The `merger` and `triage` backends need a repository by definition and refuse to run without one.
+The `triage` backend needs a repository by definition and refuses to run without one.
 
 Workspaces are pooled the way clone slots are, so `--parallel-per-repo` bounds how many
 repository-independent tasks run at once — they share one pool with each other, and with nothing
@@ -1071,8 +1054,7 @@ and the tool names in `tools` become facts on the task's token that kleis's gran
 - `create_pr` — create a pull request on the upstream repository
 - `merge_pr` — merge a pull request on the upstream repository, authenticated by the configured
   PAT. Takes `pr_number`, plus an optional `merge_method` (`merge` | `squash` | `rebase`,
-  default `squash`) and `delete_branch` (default `true`) — the same way the `merger` backend
-  merges. A pull request that is already merged, closed, still a draft, in conflict with its base
+  default `squash`) and `delete_branch` (default `true`). A pull request that is already merged, closed, still a draft, in conflict with its base
   branch, or held back by branch protection is refused with that reason, for the agent to report
   back. Grant it deliberately: holding `create_pr` does not imply it, and most tasks have no
   business merging anything — a review task that should land what it approves is the case it was
@@ -1109,36 +1091,24 @@ and the tool names in `tools` become facts on the task's token that kleis's gran
   The `comment` tool requires the task to carry an `issue_number` (set automatically by the
   listener when triggered from an issue or pull request).
 
-- `queue_task` — put a task on orchestra's queue for an agent to pick up, optionally bound to a
-  taxis issue and claiming it. This is the one tool the `tools` list cannot enable: what it may do
-  — which backends, models, tools and repositories a queued task may be given, how many may be
-  queued, whether an issue may be claimed — is written in the task's `spawn_policy`, and a task
-  without one is not offered the tool at all. Everything the agent omits is inherited from the
+- `queue_task` — put a task on orchestra's queue for an agent to pick up. This is the one tool
+  the `tools` list cannot enable: what it may do — which backends, models, tools and repositories
+  a queued task may be given, and how many may be queued — is written in the task's
+  `spawn_policy`, and a task without one is not offered the tool at all. Everything the agent omits is inherited from the
   queueing task, so an empty policy still lets it queue more of itself and nothing else, and a
   queued task never carries a policy of its own → [queueing tasks from inside a
   task](docs/queue-task.md)
 
-Three more tool groups — `manage_issues`, `work_issues`, `review_issues` — are available when a
-task carries them in its `tools` list, backing orchestra's project/issue/claim workflow (a taxis
-issue tracker instance, not local files — see [`examples/projects/README.md`](examples/projects/README.md)
-for the full concept mapping, the `taxis` config section, and a CLI/tool cheat sheet).
-
 ## skills
 
-`skills/` is a Claude plugin directory loaded into every agent by default. It carries two skills:
+`skills/` is a Claude plugin directory loaded into every agent by default. It carries one skill:
 
 - **`orchestra-pull-requests`** — opening PRs, commenting, reading review feedback.
-- **`orchestra-taxis-issues`** — claiming, splitting, attaching PRs, managing tracker issues,
-  and keeping an issue's context notes.
 
-Both exist mainly to state one rule the agent cannot infer: **`gh` must never be used for pull
+It exists mainly to state one rule the agent cannot infer: **`gh` must never be used for pull
 requests or issues.** Everything goes through the MCP tools, which select the right credential
 (PAT vs GitHub App token), record what the task did, and enforce the per-task permission groups.
 `gh` is authenticated for git transport only. Plain `git` is fine.
-
-They also draw the distinction between **taxis** issues (the tracker; what agents claim and work)
-and **GitHub** issues (the thread a task was launched from). The ids look alike and nothing stops
-you passing one where the other belongs.
 
 Install by copying into the config directory, from where orchestra picks it up automatically:
 
@@ -1146,7 +1116,7 @@ Install by copying into the config directory, from where orchestra picks it up a
 cp -r skills $XDG_CONFIG_HOME/orchestra/skills      # or ~/.config/orchestra/skills
 ```
 
-The Docker image bundles them and seeds `/config/orchestra/skills` on first start, so nothing is
+The Docker image bundles it and seeds `/config/orchestra/skills` on first start, so nothing is
 needed there. Local edits survive restarts; delete the directory to get the shipped copy back.
 
 Anything in `plugin_dirs` in `config.json` is loaded as well — the skills directory is prepended,
@@ -1159,9 +1129,8 @@ with.
 
 ## identities
 
-An identity is a persistent someone for a task to be. A task, a role or a listener names one, and
-the run gets a memory that was there before it started — and, where the identity carries a taxis
-token, writes to the tracker as itself rather than as orchestra.
+An identity is a persistent someone for a task to be. A task or a listener names one, and
+the run gets a memory that was there before it started.
 
 An identity is a directory, because it is a bundle rather than a record:
 
@@ -1175,8 +1144,7 @@ An identity is a directory, because it is a bundle rather than a record:
 // identity.json
 {
   "name": "maintainer",
-  "description": "Keeps the tracker in order: triages what comes in and chases what has gone quiet.",
-  "taxis_token": "{{taxis_maintainer_token}}"
+  "description": "Keeps the tracker in order: triages what comes in and chases what has gone quiet."
 }
 ```
 
@@ -1184,14 +1152,8 @@ An identity is a directory, because it is a bundle rather than a record:
 | --- | --- |
 | `name` | Must match the directory name. Every surface refers to the identity by it |
 | `description` | One or two sentences, shown to the agent as part of who it is |
-| `taxis_token` | API token for the taxis actor this identity is. Optional; `{{secret}}` placeholders are substituted from `secrets.json` |
 
-A `taxis_token` that is present but unusable — blank, not a string, or a `{{placeholder}}` no
-`secrets.json` defines — is refused when the record is read, naming the identity. Two of those
-would otherwise read as *no token*, and an identity with no token authors everything as orchestra:
-the run succeeds and the only way to notice is to look at who signed the comments.
-
-Name it from a task file, a role, or a listener's `action`:
+Name it from a task file or a listener's `action`:
 
 ```json
 { "prompt": "Triage what came in overnight.", "identity": "maintainer" }
@@ -1210,16 +1172,15 @@ dormant and is woken later comes back as the same one. A session gets the identi
 no other: there is no `memory` field on a session to select the shared ones with.
 
 Naming an identity that is not configured fails the task, rather than running it as the instance:
-the fallback would use the wrong tracker actor and the wrong memory, and look like it had worked.
+the fallback would use the wrong memory, and look like it had worked.
 
 ### what an identity is, and is not
 
-A **role** says what a task does — its prompt, its tools, its model. An **identity** says who does
-it, and it is the half that accumulates: two tasks dispatched for the same role a week apart share
-nothing, while two tasks run under the same identity share everything the first one wrote down.
+A task's prompt, tools and model say what it does. An **identity** says who does it, and it is the
+half that accumulates: two tasks queued with the same prompt a week apart share nothing, while two tasks run under the same identity share everything the first one wrote down.
 
 An identity is **not a permission**. What a task may do is still its `tools`, and where it may
-write is still its project subtree; an identity narrows neither and widens neither. Per-identity
+write is still its workspace; an identity narrows neither and widens neither. Per-identity
 permissions want an authorization service to hold them and are not here yet.
 
 An identity is **assigned, never chosen**. It is written in configuration, and `queue_task` has no
@@ -1263,35 +1224,6 @@ Worth knowing: memory directories are also passed to the agent as plugin directo
 leave behind a skill that every later run under that identity loads as instructions. That is how
 shared memory has always worked; per-identity memory makes it durable and scoped to one name.
 
-### acting on the tracker
-
-With a `taxis_token`, everything the task's issue tools write — comments, reviews, issues created
-and updated, context notes, labels and assignees — goes out on that token, so taxis records the
-identity as the author. A reviewer identity's request-changes review is signed by the reviewer,
-and the next agent reading the thread can see who asked for what.
-
-Two things stay on orchestra's own token, deliberately:
-
-- **Claims.** `o-claimed` is orchestra's bookkeeping, written and read back by the daemon, and it
-  records a task id rather than an author. Keeping it on the instance token means a claim taken
-  under an identity whose token is later revoked is still one the daemon can release.
-- **GitHub.** Pull requests, comments and reviews on GitHub go out on the App installation token
-  and the configured PAT as before. A pull request an identity opens is opened by orchestra —
-  per-identity GitHub credentials are not part of this.
-
-Mint the token in taxis for an actor of its own (`POST /api/me/tokens` as that actor, or
-`POST /actors/:id/tokens` as an admin — see taxis's README). It needs no admin rights: orchestra
-creates the labels it maintains on its own token.
-
-**One known limit.** The token never enters the sandbox — nothing serializes it, no environment
-variable carries it, and the MCP server that spends it runs in the daemon. But the taxis client
-passes its bearer as a `curl` argument rather than through a config file, and `/proc` is mounted
-read-only in the sandbox, so an agent that watched `/proc/*/cmdline` while a tracker write was in
-flight could read it. That is true of orchestra's own taxis token and of the GitHub tokens today;
-it is a fix in the taxis client (orchestra's own `Utils.Http` already uses `curl -K -` for exactly
-this reason), not here. Do not treat an identity's token as a secret kept *from* the agent
-running as it.
-
 ## running tasks
 
 ```
@@ -1324,7 +1256,7 @@ orchestra interactive --upstream owner/repo --fork your-org/fork
 ```
 
 Leave both flags out for a session with no repository, which is what a
-[repository-independent task](#repository-independent-tasks) sees: an empty workspace, the tracker
+[repository-independent task](#repository-independent-tasks) sees: an empty workspace, the task
 tools, and none of the ones that act on a repository.
 
 ```
@@ -1457,9 +1389,9 @@ included, so the scripts and `config.json` are never read from it. Before any ag
 asks the upstream for its default branch's tip, copies the script directory out of that commit into
 a directory only the daemon writes (`<data>/repos/<owner>/<name>-tasks/<task>.config`), checking
 that every object it reads hashes to its name, and runs every hook from that copy, with the
-checkout as the working directory. That holds for every task: a slot, a per-task checkout, a task
-checked out at a pull request's head, and the merger, which validates a pull request with the
-default branch's `validation.sh` rather than the pull request's own. To change what a hook does,
+checkout as the working directory. That holds for every task: a slot, a per-task checkout, and a task
+checked out at a pull request's head, which is validated with the default branch's
+`validation.sh` rather than the pull request's own. To change what a hook does,
 merge the change to the default branch. A task with no repository has no hooks. Whether `init.sh`
 has run for a tree is recorded beside it, not in it. A script finds the checkout as its working
 directory; `$(dirname "$0")` is the copy, so it reaches the script's siblings in `.orchestra/` but
@@ -1470,7 +1402,7 @@ those runs (`Repo.runGit`) pins `core.hooksPath=/dev/null`, `core.fsmonitor=fals
 `core.askPass`, `protocol.ext.allow=never` and `safe.bareRepository=explicit`, sets
 `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_REPLACE_OBJECTS` and a
 `GIT_CEILING_DIRECTORIES` that stops it walking up out of the clone, and passes the pins on to the
-git `gh` runs (the merger's `gh pr checkout` included) through `GIT_CONFIG_COUNT`. Before reusing a
+git `gh` runs through `GIT_CONFIG_COUNT`. Before reusing a
 clone, orchestra rewrites its `.git/config` from scratch: a few harmless keys are kept, then its own
 remotes and credential helper are written back, so no filter or diff driver, include, `core.worktree`
 or `insteadOf` survives. `config.worktree`, `info/attributes` and `objects/info/alternates` are
@@ -1542,20 +1474,10 @@ Example — `issue-comments.json`, responding to issue comments containing a tri
 Fields:
 
 - `source.type` — one of `"github-issues"`, `"github-comments"`, `"github-pr-reviews"`,
-  `"github-labels"`, `"github-label-count"`, `"shell"`, or the two auto-dispatchers
-  `"project-dispatcher"` and `"label-dispatcher"` (documented in
-  [`examples/projects/README.md`](examples/projects/README.md) — the first works on one project,
-  the second on every issue carrying a given label, wherever it lives)
+  `"github-labels"`, `"github-label-count"` or `"shell"`
 - `source.repos` — list of `{"upstream": "...", "fork": "..."}` pairs
 - `source.trigger` — only events whose body contains this string are processed
 - `source.authorized_users` — list of GitHub logins that may trigger the listener; empty means allow everyone
-- `source.limit_unclaimed_to_open_issues` — `label-dispatcher` only: bound the caps of roles that
-  do not pre-claim an issue by the work in scope, and skip issues an agent is already on, so one
-  open issue dispatches one agent rather than a capful of them onto the same work
-  ([`examples/projects/README.md`](examples/projects/README.md))
-- `source.exclude_root_issues` — `label-dispatcher` only: treat the labelled issues as epics —
-  neither dispatched onto nor counted as work, while still rooting their subtree — so only what
-  inherited the label is worked
 - `action.prompt_template` — template rendered with event variables (e.g. `{{upstream}}`, `{{fork}}`, `{{issue_number}}`, `{{body}}`, `{{author}}`)
 - `action.upstream` / `action.fork` — the repositories the queued task works on, as templates.
   Left out, they fall back to the `{{upstream}}`/`{{fork}}` variables the event source supplies —
@@ -1675,66 +1597,28 @@ the field from a listener that had one drops the timestamps it had kept, too.
 
 See `examples/listeners/` for further listener examples.
 
-## projects, issues and roles
+## goals
 
-This is the autonomous end of orchestra. A **project** is a repository-independent unit owning a
-tree of **issues**; tasks attach to issues, worker agents *claim* them, reviewer agents approve or
-reject, and the built-in `merger` backend lands the pull request. All of it is stored in a
-[taxis](https://github.com/chrisflav/taxis) instance configured under `taxis` in `config.json` —
-issues created in the taxis UI behave exactly like ones created through the tools.
-
-A **role** (`<config>/roles/<name>.json`) is a reusable task template: backend, prompt template,
-tool permissions, a dispatch policy, and optionally the [identity](#identities) its agents are
-dispatched under. `examples/projects/roles/` ships `implementor`,
-`reviewer`, `planner` and `maintainer`. A `project-dispatcher` or `label-dispatcher` listener
-spawns them as work appears, up to per-role caps, taking a claim lock so no two agents land on the
-same issue.
-
-```sh
-orchestra project create "API v2" --default-repo myorg/api --default-branch main
-orchestra issue add <project-id> --title "Rewrite the auth handler"
-orchestra issue list <project-id> --status open
-orchestra issue show <issue-id>
-orchestra roles list <project-id>
-orchestra spawn implementor <project-id> --issue <issue-id>
-orchestra project health <project-id>          # find claims whose task is gone
-```
-
-[`examples/projects/README.md`](examples/projects/README.md) is the full reference: how orchestra
-concepts map onto taxis, the `taxis` config block, role templates and their prompt variables, the
-dispatch triggers, and how the two dispatchers differ.
-
-### goals
-
-A taxis issue carries a **goal**: one sentence saying what must hold for it to be done. Set it in
-the taxis UI, or through taxis's own tools — orchestra reads it and never invents one.
-
-When a task is launched for an issue that has one — `orchestra spawn --issue`, `orchestra issue
-continue`, or either dispatcher — the goal becomes the task's goal, and the agent is held to it:
-it may not stop before the condition holds, and a second model call, not the agent itself, decides
-whether it does. Every hop preserves it, so a queued task that runs after a daemon restart, or a
-continuation of one that hit a usage limit, is still held to the same bar. `orchestra issue
-continue` re-reads it from the issue, so editing a goal changes what the next attempt is judged
-against.
+A task can carry a **goal**: one sentence saying what must hold for it to be done. The agent is
+held to it: it may not stop before the condition holds, and a second model call, not the agent
+itself, decides whether it does. Every hop preserves it, so a queued task that runs after a daemon
+restart, or a continuation of one that hit a usage limit, is still held to the same bar.
 
 What the agent is *told* and what it is *judged on* are deliberately different things. The prompt
-is the role template with the issue title, body, comment thread and target rendered into it —
-thousands of words on a busy issue. The goal is the `goal` field alone. Nothing derives one from
-the other, in either direction: a goal assembled out of a prompt would be unjudgeable, and a
+can run to thousands of words of context; the goal is the `goal` field alone. Nothing derives one
+from the other, in either direction: a goal assembled out of a prompt would be unjudgeable, and a
 prompt cut down to a goal would starve the agent of context.
 
 Only the `claude` backend can enforce a goal (it is what its `/goal` command does). Give a goal to
 `vibe`, `pi` or `agy` and the run says so once on stderr and proceeds without it, rather than
 failing or pretending.
 
-A task file can set `goal` directly, for work that has no issue behind it — see
-[task files](#task-files).
+A task file sets `goal` directly — see [task files](#task-files).
 
 ## dashboard
 
 A web view of everything above: the queue and concert runs, listeners and when they last
-checked, task history with the full structured log of each run, projects with their issue
-dependency graph, and every configured authentication source with the usage limits last reported
+checked, task history with the full structured log of each run, and every configured authentication source with the usage limits last reported
 for it. Pages stream updates over Server-Sent Events, so they stay current without a reload.
 
 It reads, with one exception: a running task's page carries a *Cancel* button beside its status,
@@ -1890,8 +1774,7 @@ curl -H "Authorization: Bearer $PASSWORD" \
 
 ### writing
 
-Three resources are configuration, and all three are writable: **listeners**, **roles** and
-**skills**. Everything else the API serves is a record of something that already happened, or is
+Two resources are configuration, and both are writable: **listeners** and **skills**. Everything else the API serves is a record of something that already happened, or is
 owned by another system, and stays read-only. The operator's credential enqueues no *task* — the
 queue is fed over the daemon's control socket, which is not on the network at all. The one route
 that queues work is for [API clients](#queueing-over-http), each held to a policy of its own.
@@ -1962,8 +1845,7 @@ The rules, in full:
 
 What a write costs: a listener change takes effect on that listener's next tick, and a listener
 *added* or *deleted* within fifteen seconds, which is how often the daemon rescans the directory.
-A role change takes effect on the dispatcher's next tick, since roles are read per dispatch. A
-skill change applies to tasks launched after it. Nothing here needs a restart.
+A skill change applies to tasks launched after it. Nothing here needs a restart.
 
 ### queueing over HTTP
 
@@ -2004,8 +1886,7 @@ something that only queues work should hold. A client is a file, `<config>/clien
   only from `queue_policy.images`.
 - `queue_policy` — a [`spawn_policy`](docs/queue-task.md), with the rules the `queue_task` tool is
   held to: the client's own fields play the spawning task, and the policy says what a request may
-  name instead. `max_tasks` and `allow_pre_claim` are refused here: a client has no run to count
-  over, and cannot bind a taxis issue.
+  name instead. `max_tasks` is refused here: a client has no run to count over.
 - `max_active` — how many of the client's entries may be pending or running at once (default
   `10`); past it a request is a `429`.
 - `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
@@ -2162,11 +2043,9 @@ memory that outlasts it:
 orchestra chat --upstream owner/repo --fork your-org/repo --identity maintainer
 ```
 
-The agent is told who it is, the identity's memory directory is mounted read-write, and where the
-identity carries a taxis token the session's tracker writes are recorded as coming from it. The
-record is read when the session starts or wakes, so a rotated token reaches it at its next wake
-rather than mid-conversation. Like
-the model it is a property of the session and lives on the record, so a dormant session wakes as
+The agent is told who it is, and the identity's memory directory is mounted read-write. The
+record is read when the session starts or wakes, so an edit to it reaches the session at its next
+wake rather than mid-conversation. Like the model it is a property of the session and lives on the record, so a dormant session wakes as
 the same identity — and, like the model, changing it means starting a new session that resumes the
 old. A session gets the identity's memory and no other: there is no `memory` field on a session to
 select the shared ones with. Naming an identity that is not configured is a `400` listing the ones
@@ -2249,18 +2128,16 @@ schemas — is in [`docs/interactive.md`](docs/interactive.md).
 rather than editing files, so a running daemon sees the change and nothing races it for the file.
 
 ```
-orchestra config list   <kind>                 # listeners | roles | skills
+orchestra config list   <kind>                 # listeners | skills
 orchestra config show   <kind> <name>          # the document as stored
 orchestra config set    <kind> <name> [file]   # create or replace; '-' or no file reads stdin
 orchestra config remove <kind> <name>
 ```
 
 ```sh
-orchestra config list roles
+orchestra config list listeners
 orchestra config set listeners nightly ./nightly.json
 orchestra config show skills orchestra-pull-requests
-echo '{"name":"planner","permissions":["manage_issues"],"prompt_template":"plan"}' \
-  | orchestra config set roles planner
 ```
 
 `orchestra listener list|show|enable|disable` are the same requests with a table in front of
@@ -2271,15 +2148,12 @@ with the same secret the server uses, resolved from `--api-token`,
 `$ORCHESTRA_DASHBOARD_PASSWORD`, or `<data>/dashboard.secret`. On one host that means no
 configuration at all; pointing the CLI at a remote orchestra means setting both.
 
-Two things are deliberately *not* writable through the API:
+One thing is deliberately *not* writable through the API:
 
 - **`config.json`** — it holds the GitHub App private key path, the PAT and the agent OAuth
   tokens. Exposing a write route for the file that holds every credential the daemon has, gated
   on one shared secret, trades a large amount of blast radius for a small amount of convenience.
   Edit it on the host.
-- **Project-scoped role overrides** (`<data>/projects/<id>/roles/`) — the API writes the global
-  role catalogue. A project's own copy shadows a global role rather than extending it, and
-  belongs with the project.
 
 ## other commands
 
@@ -2337,7 +2211,7 @@ incus. See [`docker/README.md`](docker/README.md) for the details.
 
 ```
 cd docker
-cp .env.example .env      # fill in at least ORCHESTRA_TAXIS_URL and a token
+cp .env.example .env      # fill in at least the GitHub App and an agent token
 docker compose up --build
 ```
 
@@ -2352,14 +2226,13 @@ The daemon container runs `orchestrad queue`; override the command for one-off s
 against the same volumes:
 
 ```
-docker compose run --rm orchestra project list
+docker compose run --rm orchestra listener list
 ```
 
 Config and state live in gitignored host directories — `docker/config/`, `docker/data/` and
 `docker/secrets/` — created on first `up`, so `config/orchestra/config.json` can be edited
 directly and a GitHub App key just gets dropped in `secrets/`.
 
-It expects an existing taxis instance rather than starting one — `ORCHESTRA_TAXIS_URL` must be
-reachable from inside the container, so not `localhost`. Agents are sandboxed with landrun
+Agents are sandboxed with landrun
 (Landlock), which works under Docker's default seccomp profile; the entrypoint probes it at
 start-up and `docker/README.md` covers what to check if that warning appears.

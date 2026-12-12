@@ -106,24 +106,23 @@ structure TaskSpec where
   executionImage     : Option String := none
   deriving Repr
 
-/-- The tool names a step's `tools` field may ask for: the optional MCP tools and the project
-    permission groups, which is what `Server.toolsList` filters on.
+/-- The tool names a step's `tools` field may ask for: the optional MCP tools, which is what
+    `Server.toolsList` filters on.
 
     The always-available tools (`health`, `refresh_token`, `get_pr_comments`) are left out
     because naming one grants nothing — they are already there.
 
-    This is `Project.Role.knownPermissions` plus `merge_pr` and `create_repository`. A role is a
-    template dispatched at whatever issue comes along, so it may neither land a pull request nor
-    create a repository; a workflow step is written for one job, and naming the step that merges
-    — or the step that creates the repository the rest of the workflow fills — is a decision the
-    author has already made.
+    This is `Config.knownTools` plus `merge_pr` and `create_repository`. A listener action is
+    dispatched at whatever comes along, so it may neither land a pull request nor create a
+    repository; a workflow step is written for one job, and naming the step that merges — or the
+    step that creates the repository the rest of the workflow fills — is a decision the author
+    has already made.
 
-    Kept beside the field it validates, so the parser does not have to link the MCP server or the
-    project tooling to reject a typo — which is the point of validating at all. An unknown name
+    Kept beside the field it validates, so the parser does not have to link the MCP server to
+    reject a typo — which is the point of validating at all. An unknown name
     is otherwise invisible until the agent finds itself without the tool it was told to use. -/
 def TaskSpec.knownTools : List String :=
-  ["create_pr", "merge_pr", "comment", "label_issue", "create_repository",
-   "manage_issues", "work_issues", "review_issues"]
+  Orchestra.knownTools ++ ["merge_pr", "create_repository"]
 
 /-- Specifies that a step iterates over a list. -/
 structure ForClause where
@@ -157,7 +156,7 @@ structure WorkflowProgram where
   steps       : List Step
   deriving Repr
 
-/-- Every task step of `prog` with a listener action's `kleis_spec` as its role-level spec and
+/-- Every task step of `prog` with a listener action's `kleis_spec` as its listener-level spec and
     the action's `kleis_narrow` added to its own: what a listener says of "every task it queues"
     holds of the tasks its workflow runs, as it does of the one task a listener without a workflow
     queues (`Listener.buildQueueEntry`). A narrowing left off a workflow's steps would be access
@@ -324,8 +323,8 @@ private def execTask (prog : WorkflowProgram) (stepName : String) (spec : TaskSp
   let (env, _) ← get
   -- A step inherits the program's repositories unless it names its own, and a workflow that
   -- names neither runs its steps repository-independent: in a scratch workspace, with the
-  -- repository-scoped tools withheld. That is the shape a workflow coordinating several projects
-  -- through the issue tracker takes, where there is no one repository to check out.
+  -- repository-scoped tools withheld. That is the shape a workflow coordinating several repositories
+  -- takes, where there is no one repository to check out.
   --
   -- Half a pair is refused rather than half-inherited. `upstream` from the program and `fork`
   -- from the step is a combination somebody meant; `upstream` alone, at either level, is a

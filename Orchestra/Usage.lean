@@ -1601,8 +1601,7 @@ The single entry point every running mode shares. -/
     The mode is the task's when it names one and the config's otherwise, which is why `mode` is
     an `Option` all the way down rather than defaulting to `ordered` at the edges. A task that
     names nothing must not be read as asking for `ordered`: the paths that arrive here with
-    nothing named are exactly the ones with no field to name a mode in (a dispatched role, a
-    concert step), and walking a pool in `ordered` takes the first account every time — the
+    nothing named are exactly the ones with no field to name a mode in (a concert step), and walking a pool in `ordered` takes the first account every time — the
     pinning a pool exists to undo. A task that *does* say `auth_mode` still gets it, whether or
     not it brought its own candidates. A task that brings its own candidates and no mode gets
     `ordered`: its list is in the order it wants them tried. (`queue_task` and API clients, which

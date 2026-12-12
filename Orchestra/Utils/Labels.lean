@@ -1,12 +1,8 @@
 /-
-Relabelling arithmetic, shared by the two trackers orchestra labels things in.
+Relabelling arithmetic for `Orchestra.GitHub`.
 
-`Orchestra.GitHub` grew the original version of this against api.github.com; it is lifted here
-so the taxis side (`Orchestra.Project.Basic.setIssueLabels`) can reuse it instead of keeping a
-second copy of the same rules. The two write labels very differently — GitHub takes one call per
-label, taxis takes the whole set in a `PATCH` — but *deciding* what a relabelling request comes
-down to is the same problem in both, and it is the part worth getting right once: matching the
-tracker's spelling, refusing a name it does not define, and reporting the halves of the request
+*Deciding* what a relabelling request comes down to is the part worth getting right on its own,
+and without a network: matching the tracker's spelling, refusing a name it does not define, and reporting the halves of the request
 that turned out to be nothing to do.
 
 Pure, so the whole mapping is tested without a network (`OrchestraTest.LabelIssue`).
@@ -44,7 +40,7 @@ private def dedup (xs : List String) : List String :=
     auto-creation exists for labels the *configuration* names, not ones an agent invented.
 
     `owner` names whatever holds that vocabulary, since the refusal quotes it back and the two
-    callers do not share one — a taxis label belongs to the tracker as a whole, a GitHub label
+    callers do not share one — a GitHub label
     to one repository. -/
 def planLabelChange (known current add remove : List String)
     (owner : String := "the repository") : Except String LabelChange :=

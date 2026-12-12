@@ -217,10 +217,10 @@ MCP tools to the agent running that step:
 
 Both are derived from `input` / `output` and are not affected by `tools`.
 
-### MCP tools for GitHub and issues
+### MCP tools for GitHub
 
 Everything else a step can reach — opening a pull request, posting a review,
-labelling, the orchestra issue tools — is opt-in per step:
+labelling — is opt-in per step:
 
 ```yaml
 steps:
@@ -239,22 +239,10 @@ steps:
 | `comment` | `comment` — needs `issue-number` on the step too, since that is the issue or PR it posts to |
 | `label_issue` | `label_issue` |
 | `create_repository` | `create_repository` — creates in `default_organization`, so the config must set one |
-| `manage_issues` | the orchestra project/issue tools — but see below |
-| `work_issues` | `claim_issue`, `split_issue`, `attach_pr`, … |
-| `review_issues` | `list_issues_in_review`, `decide_issue`, … |
 
 `comment` needs `issue-number` on the same step, since that is the issue or
 pull request it posts to; asking for one without the other is refused at parse
 time.
-
-`manage_issues` is only half useful to a step. Its read tools (`list_issues`,
-`get_issue`, `list_labels`, `list_actors`) work, but `create_issue` and
-`update_issue` are scoped by `refuseOutsideScope` to the project or issue the
-task is attached to — and a workflow step is attached to neither, since
-`TaskSpec` has no way to name one. Both therefore fail at runtime, which takes
-setting labels and assignees with them, since those ride on `update_issue`.
-`work_issues` and `review_issues` are unaffected: they take the project id as a
-tool argument.
 
 `health`, `refresh_token` and `get_pr_comments` are always available; naming them
 grants nothing. A name outside the table fails the workflow at parse time rather
@@ -556,8 +544,7 @@ supported.
 
 A step with no repository at either level runs **repository-independent**: in a
 scratch workspace, with the repository-scoped tools withheld. That is the shape
-a workflow coordinating several projects through the issue tracker takes, where
-there is no one repository to check out. See
+a step takes when there is no one repository to check out. See
 [repository-independent tasks](../README.md#repository-independent-tasks).
 
 Half a pair is refused rather than half-inherited: an `upstream` from the

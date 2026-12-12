@@ -3,18 +3,17 @@ import Orchestra.Config
 import Orchestra.Dirs
 import Orchestra.Utils.Files
 import Orchestra.Resident.Feed
-import Orchestra.Project.Role
+import Orchestra.RemovedProjects
 
 open Lean (Json FromJson ToJson)
 
 /-!
 # Identities
 
-An *identity* is a persistent someone for a task to be. It is the fourth configuration surface,
-after listeners, roles and skills, and the only one that outlives the run it is used in: a task
+An *identity* is a persistent someone for a task to be. It is a configuration surface alongside
+listeners and skills, and the only one that outlives the run it is used in: a task
 names an identity, and the identity hands it a memory that was there before the task started and
-is still there afterwards, plus the credentials to act on the tracker as itself rather than as
-the instance.
+is still there afterwards, plus the access (a kleis spec or token) its tasks run with.
 
 ```
 <config>/identities/<name>/identity.json   -- the record
@@ -28,14 +27,9 @@ telling an agent that. Keeping the instructions in their own file is what makes 
 prose — a `"prompt"` string inside JSON is a paragraph with `\n` in it that nobody wants to
 maintain.
 
-An identity is *not* a role and the two are worth keeping apart. A role says what a task does —
-its prompt, its tools, its model. An identity says who does it, and it is the half that
-accumulates: two tasks dispatched for the same role a week apart share nothing, while two tasks
-run under the same identity share everything the first one wrote down.
-
 ## Why the memory is not under `<data>/memory`
 
-The obvious home for it would be beside the global and per-project memories, as
+The obvious home for it would be beside the global and per-repository memories, as
 `<data>/memory/identities/<name>`. It cannot go there. Global memory is the memory *root*
 itself — `resolveMemoryDirs` hands `<data>/memory` to any task whose `memory` is `global` or
 `both` — so every directory below it is readable and writable by every such task. An identity's
@@ -48,33 +42,23 @@ somebody and got none of their memory would have got the shell of an identity an
 
 ## What "acting as" reaches, and what it does not
 
-An identity may carry a `taxis_token`. Every write a task's issue tools make — comments, reviews,
-issues created and updated, context notes — is then made with that token, so the tracker records
-the identity as the author instead of whatever actor orchestra's own token belongs to. This is
-the whole of the first version. GitHub is still reached with orchestra's App installation token
-and the configured PAT: a pull request an identity opens is opened by orchestra, and there is no
-per-identity credential for it here.
-
-Claims are the deliberate exception on the taxis side. `o-claimed` is orchestra's own bookkeeping,
-written and read back by the daemon rather than authored by anyone, and the holder it records is
-a task id. It stays on the instance token so that a claim taken under an identity whose token is
-later rotated or revoked is still one the daemon can release.
+There is no per-identity GitHub credential: GitHub is reached with orchestra's App installation
+token and the configured PAT, so a pull request an identity opens is opened by orchestra.
 
 Permissions per identity are not here either. They want an authorization service to hold them
 (kleis), and a permission list in this file would be a second, weaker answer to the question that
 service exists to answer — one every task-configuration surface could already override, since
-`tools` is written on the task. The token is what an identity carries for now, and the tracker is
-what enforces what that token may do.
+`tools` is written on the task.
 
 What an identity *does* name is where its access comes from: a `kleis_spec` (or a `kleis_token`)
-that tasks run as it derive their kleis tokens from, ahead of the role's and the default
-(`Kleis.choose`, `docs/kleis.md`). The access itself is written in kleis, as a spec; the identity
+that tasks run as it derive their kleis tokens from, ahead of the listener action's and the
+default (`Kleis.choose`, `docs/kleis.md`). The access itself is written in kleis, as a spec; the identity
 only says which.
 
 ## An identity is assigned, never chosen
 
-Nothing an agent says selects an identity: it is written on the task, the role or the listener
-action, all of which are configuration. `queue_task` does not offer it as a field either — a task
+Nothing an agent says selects an identity: it is written on the task or the listener
+action, both of which are configuration. `queue_task` does not offer it as a field either — a task
 queued by a task inherits the identity of the task that queued it (`SpawnContext`), so an agent
 can hand its own identity onwards but cannot put on another one.
 -/
@@ -204,7 +188,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     | .error e => throw s!"{who}: resident.spawn_policy: {e}"
     | .ok none => pure none
     | .ok (some p) =>
-      match p.validate Project.Role.knownPermissions with
+      match p.validate knownTools with
       | .error e => throw s!"{who}: resident.{e}"
       | .ok () => pure (some p)
   let executionImage ← parseExecutionImage? j s!"{who}: resident.execution_image"
@@ -220,7 +204,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
 
 /-- One identity, as configuration writes it and as a task carries it. -/
 structure Identity where
-  /-- The name a task, role or listener action refers to it by, and the file it is stored in. -/
+  /-- The name a task or listener action refers to it by, and the file it is stored in. -/
   name : String
   /-- One or two sentences saying who this is, shown to the agent in its system prompt.
 
@@ -228,17 +212,12 @@ structure Identity where
       regardless, and a name with nothing behind it ("maintainer") tells it as little as it tells
       a person reading the tracker afterwards. -/
   description : Option String := none
-  /-- The taxis API token this identity's tracker writes are made with. `none` leaves them on
-      orchestra's own token, which is a usable identity — one with a dedicated memory and no
-      separate presence on the tracker. -/
-  taxisToken : Option String := none
   /-- The kleis spec tasks run as this identity derive their tokens from (`Kleis.choose`), when
-      the task names no source of its own. Above the role's: a secretary dispatched for a role
-      keeps the secretary's access. At most one of this and `kleisToken`. -/
+      the task names no source of its own. Above the listener action's. At most one of this and `kleisToken`. -/
   kleisSpec : Option String := none
   /-- A kleis token tasks run as this identity derive theirs from, instead of a spec: what the
       identity was handed by whoever owns the accounts it reaches. Resolved from `secrets.json`
-      when the record is read, like `taxisToken`, and redacted the same way. -/
+      when the record is read, and redacted from `Repr`. -/
   kleisToken : Option String := none
   /-- Narrowings every task run as this identity carries, on top of the task's own. -/
   kleisNarrow : List String := []
@@ -259,27 +238,26 @@ structure Identity where
   resident : Option ResidentSpec := none
 deriving Inhabited
 
-/-- Hand-written so the token cannot be printed. `deriving Repr` would put it in whatever a
+/-- Hand-written so the kleis token cannot be printed. `deriving Repr` would put it in whatever a
     `s!"{repr identity}"` in a debug line goes to, which for the daemon is its log — undoing, in
     one line somebody adds in a hurry, what the `ToJson` instance below is careful about. The
     fields worth seeing in a debug print are the name and whether there is a token at all. -/
 instance : Repr Identity where
   reprPrec i _ :=
     let described := if i.description.isSome then "described" else "no description"
-    let token     := if i.taxisToken.isSome then "token <redacted>" else "no token"
-    let agents    := if i.agents.isSome then "AGENTS.md" else "no AGENTS.md"
+        let agents    := if i.agents.isSome then "AGENTS.md" else "no AGENTS.md"
     let kleis     := match i.kleisSpec, i.kleisToken with
       | some s, _    => s!"kleis spec {s}"
       | none, some _ => "kleis token <redacted>"
       | none, none   => "no kleis source"
-    f!"identity {i.name} ({described}, {token}, {kleis}, {agents})"
+    f!"identity {i.name} ({described}, {kleis}, {agents})"
 
 instance : ToJson Identity where
   toJson i :=
     let fields : List (String × Json) := [("name", Json.str i.name)]
     let fields := if let some d := i.description then fields ++ [("description", Json.str d)]
                   else fields
-    -- The spec is configuration and worth listing; the token, like `taxis_token`, is not.
+    -- The spec is configuration and worth listing; the token is not.
     let fields := if let some s := i.kleisSpec then fields ++ [("kleis_spec", Json.str s)]
                   else fields
     let fields := if !i.kleisNarrow.isEmpty then fields ++ [("kleis_narrow", Lean.toJson i.kleisNarrow)]
@@ -297,34 +275,14 @@ instance : FromJson Identity where
   fromJson? j := do
     let name        ← j.getObjValAs? String "name"
     let description := j.getObjValAs? String "description" |>.toOption
-    -- Strict where the fields above are lenient, and held to the same three rules
-    -- `github.pats` entries are (`Config.GitHubAuth`), because the failure is the same shape: a
-    -- token that is present but not a usable one authenticates as nobody, and every write the
-    -- identity makes is refused by taxis at the far end of a run that has already been paid for.
-    --
-    -- The silent cases are the ones worth refusing. A number, or the field misspelled as
-    -- `taxisToken` — the name the Lean field carries, so a plausible typo — reads as *no token*,
-    -- and an identity with no token quietly authors everything as orchestra: the run succeeds,
-    -- and the only way to notice is to look at who signed the comments.
-    let taxisToken ← match j.getObjVal? "taxis_token" with
-      | .error _ => pure none
-      | .ok v    =>
-        match (FromJson.fromJson? v : Except String String) with
-        | .error _ => throw s!"identity '{name}': 'taxis_token' must be a string"
-        | .ok t =>
-          if t.trimAscii.toString.isEmpty then
-            throw s!"identity '{name}' has an empty 'taxis_token'; remove the field to act as \
-orchestra, or fill it in"
-          -- An unresolved `{{key}}` is a secret that secrets.json does not define. Left alone it
-          -- becomes a bearer token authenticating as nobody, which taxis answers with a 401 —
-          -- and `decide_issue` records a failed comment as one stderr line and completes the
-          -- issue anyway, so the reviewer's verdict is simply lost.
-          else if (t.splitOn "{{").length > 1 then
-            throw s!"identity '{name}' still holds an unsubstituted placeholder in \
-'taxis_token'; define it in secrets.json"
-          else pure (some t)
+    -- A `taxis_token` is a leftover of the removed projects subsystem. Refused, not ignored: an
+    -- identity that silently lost the token it was configured with would author as somebody else.
+    if (j.getObjVal? "taxis_token").toOption.isSome then
+      throw s!"identity '{name}': {projectsRemoved "'taxis_token'"}"
+    -- Strict where the fields above are lenient: a token that is present but not a usable one
+    -- fails the task at derive time, and one read as absent runs it under the default spec.
     -- Held to the same rules, for the same reason: a token that is present but unusable fails
-    -- the task at derive time, and one silently read as absent would run it under the role's or
+    -- the task at derive time, and one silently read as absent would run it under the listener's or
     -- the default spec instead — the wrong access, with nothing to say so.
     let kleisSpec ← parseKleisSpec? j s!"identity '{name}': kleis_spec"
     let kleisToken ← match j.getObjVal? "kleis_token" with
@@ -347,12 +305,11 @@ one source"
     let resident ← match j.getObjVal? "resident" with
       | .error _ => pure none
       | .ok v    => some <$> parseResidentSpec s!"identity '{name}'" v
-    return { name, description, taxisToken, kleisSpec, kleisToken, kleisNarrow, resident }
+    return { name, description, kleisSpec, kleisToken, kleisNarrow, resident }
 
 /-! ## Filesystem layout -/
 
-/-- Optional override for the identities directory (tests redirect this, exactly as
-    `Project.globalRolesDirOverride` does for roles). -/
+/-- Optional override for the identities directory (tests redirect this). -/
 initialize identitiesDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
 
 def setIdentitiesDirOverride (p : Option System.FilePath) : IO Unit :=
@@ -396,13 +353,11 @@ def ensureMemoryDir (name : String) : IO System.FilePath := do
 
 /-- Read one identity. `none` when no record of that name exists.
 
-    A file that exists and cannot be read is an error rather than a `none`, which is where this
-    parts company with `Project.loadRole`. A role that fails to parse takes that role out of the
-    dispatcher's rotation and nothing else happens; an identity that answered `none` would leave
-    the task it belongs to looking exactly like a task that named no identity at all — running on
-    orchestra's own taxis token, against no memory, with the run's whole point silently dropped.
+    A file that exists and cannot be read is an error rather than a `none`, since an identity that
+    answered `none` would leave the task it belongs to looking exactly like a task that named no
+    identity at all — against no memory, with the run's whole point silently dropped.
 
-    `{{secret}}` substitution is applied first, so the `taxis_token` can be held in
+    `{{secret}}` substitution is applied first, so the `kleis_token` can be held in
     `secrets.json` with the record naming it rather than holding it. -/
 def loadIdentity (name : String) : IO (Option Identity) := do
   let path ← identityFile name
@@ -448,8 +403,7 @@ def loadAllIdentities : IO (Array Identity) := do
 
     Every path that runs a task as somebody goes through this. A name with no record behind it is
     a configuration mistake with no safe reading: running the task anyway would run it as the
-    instance, writing to the tracker under orchestra's own actor and into a memory the identity
-    never sees, and it would look like it had worked. -/
+    instance, against a memory the identity never sees, and it would look like it had worked. -/
 def requireIdentity (name : String) : IO Identity := do
   match ← loadIdentity name with
   | some i => return i

@@ -3,7 +3,7 @@ import Orchestra
 
 open Lean (Json FromJson ToJson)
 open Orchestra
-open Orchestra.Project.Tools
+
 
 /-!
 # Where a queued task runs, and on whose accounts
@@ -172,14 +172,14 @@ def aClientsPolicyMayRequireBoth : Test := do
 def queueTaskReadsNodeAndAuthSources : Test := do
   let args := Json.mkObj [("prompt", "ship it"), ("node", "lana"),
                           ("auth_sources", Json.arr #["lana-max"])]
-  match tryParseToolCall "queue_task" args with
-  | some (.ok (.queueTask r)) =>
+  match QueueTaskTool.parseArgs args with
+  | .ok r =>
     TestM.assertEqual r.node (some "lana")
     TestM.assertEqual r.authSources ["lana-max"]
   | other => TestM.fail s!"unexpected parse: {repr other}"
   for (key, bad) in [("node", Json.num 4), ("auth_sources", Json.str "lana-max")] do
-    match tryParseToolCall "queue_task" (Json.mkObj [("prompt", "ship it"), (key, bad)]) with
-    | some (.error _) => pure ()
+    match QueueTaskTool.parseArgs (Json.mkObj [("prompt", "ship it"), (key, bad)]) with
+    | .error _ => pure ()
     | other => TestM.fail s!"a mistyped {key} should be refused: {repr other}"
 
 /-! ## An API client's request -/
