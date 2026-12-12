@@ -11,6 +11,9 @@ import Orchestra.Usage
 import Orchestra.Identity
 import Orchestra.Resident.Feed
 import Orchestra.Effects.ListenerStore
+import Orchestra.Effects.GitHubPoll
+import Orchestra.Effects.TaxisRead
+import Orchestra.Effects.RoleConfig
 
 open Lean (Json FromJson ToJson)
 
@@ -1035,6 +1038,24 @@ def noteDispatch [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogge
   modify fun t => { t with dispatches := stamps }
   let _ ← modifyListenerState name fun cur => { cur with dispatches := stamps }
 
+/-- A dispatch that has to be prepared first, and whose preparation may fail: run `prepare`,
+    report a failure with `onError`, and count the dispatch (`noteDispatch`) only once it is
+    prepared, outside the `catch`; then run what `prepare` answered, which starts it. `none`
+    means nothing was prepared and nothing is counted.
+
+    The count must not be inside the `catch`. A `catch` in `StateT TickState` restores the state
+    from before the `try`, so a stamp whose write-through threw would be dropped from the tick's
+    own count while the tick went on dispatching, and the window could let one dispatch more
+    through than its limit. Out here a failed write ends the tick, as it does after any other
+    dispatch, and the next tick reads the stored stamps. -/
+def dispatchPrepared [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadListenerStore m] (name : String) (limits : List RateLimit)
+    (prepare : m (Option (m Unit))) (onError : IO.Error → m Unit) : StateT TickState m Unit := do
+  let prepared ← (try prepare catch e : IO.Error => do onError e; pure none : m (Option (m Unit)))
+  let some start := prepared | return
+  noteDispatch name limits
+  start
+
 /-- One tick of listener `name` with configuration `cfg`: `poll` the source for events, and hand
     each to `dispatch`, which calls `noteDispatch` for every dispatch it makes. Then record what
     the tick saw. `say` reports to whoever runs the daemon (its standard output).
@@ -1188,40 +1209,6 @@ def inboxItemFor (action : ActionConfig) (vars : List (String × String)) (liste
     ("vars", Json.mkObj (vars.map fun (k, v) => (k, Json.str v)))]
   (s!"listener:{listenerName}", if eventId.isEmpty then fallbackId else eventId, action.trusted,
    payload)
-
--- GitHub helpers
-
-private def runGhApi (endpoint : String) (ghToken : String) : IO (Option Json) := do
-  let env : Array (String × Option String) :=
-    if ghToken.isEmpty then #[] else #[("GH_TOKEN", some ghToken)]
-  let child ← IO.Process.spawn {
-    cmd  := "gh"
-    args := #["api", endpoint, "--paginate"]
-    env
-    stdin  := .null
-    stdout := .piped
-    stderr := .null
-  }
-  let out ← child.stdout.readToEnd
-  let _   ← child.wait
-  return (Json.parse out.trimAscii.toString).toOption
-
-private def reactToComment (repo : String) (commentId : Nat) (ghToken : String)
-    (inline : Bool := false) : IO Unit := do
-  let env : Array (String × Option String) :=
-    if ghToken.isEmpty then #[] else #[("GH_TOKEN", some ghToken)]
-  let resource := if inline then "pulls" else "issues"
-  let child ← IO.Process.spawn {
-    cmd  := "gh"
-    args := #["api", "--method", "POST",
-              s!"/repos/{repo}/{resource}/comments/{commentId}/reactions",
-              "-f", "content=rocket"]
-    env
-    stdin  := .null
-    stdout := .null
-    stderr := .null
-  }
-  let _ ← child.wait
 
 -- Authorization helper
 
@@ -1532,17 +1519,22 @@ def dispositionOf (anyUnmerged requestsChanges : Bool) : ReviewDisposition :=
   else if requestsChanges then .changesRequested
   else .awaitingReview
 
+section Poll
+
+variable {m : Type → Type}
+
 /-- Whether the most recent review verdict on `iid` asked for changes.
 
     taxis returns comments ordered by id, so the last one carrying a verdict is the current one;
     a plain comment posted afterwards does not clear a rejection, only a later verdict does.
     Answers `false` when the thread cannot be read, which routes the issue to a reviewer — the
     same direction `isPrMerged` fails in, and the one that cannot silently drop work. -/
-def latestReviewRequestsChanges (iid : Taxis.IssueId) : IO Bool := do
+def latestReviewRequestsChanges [Monad m] [MonadExceptOf IO.Error m] [MonadTaxisRead m]
+    (iid : Taxis.IssueId) : m Bool := do
   try
-    let comments ← Project.loadComments iid
+    let comments ← taxisComments iid
     return (comments.filterMap (·.review)).back? == some .requestChanges
-  catch _ => return false
+  catch _ : IO.Error => return false
 
 /-- Classify those of `issues` (whose `attachedPRs` must already be populated) that carry a pull
     request or a proposal to complete them without one (`Project.Issue.awaitsReviewer`). Other
@@ -1553,8 +1545,8 @@ def latestReviewRequestsChanges (iid : Taxis.IssueId) : IO Bool := do
     lives here rather than in the pure selection. `isPrMerged` answers `false` when it cannot
     tell, so an unreachable GitHub queues a reviewer that finds nothing to do rather than
     silently dropping review of real work. -/
-def classifyReview (patFor : Repository → String) (issues : Array Project.Issue) :
-    IO (Array (Project.Issue × ReviewDisposition)) := do
+def classifyReview [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubPoll m] [MonadTaxisRead m]
+    (issues : Array Project.Issue) : m (Array (Project.Issue × ReviewDisposition)) := do
   let mut out : Array (Project.Issue × ReviewDisposition) := #[]
   for i in issues do
     if !i.awaitsReviewer then continue
@@ -1564,8 +1556,9 @@ def classifyReview (patFor : Repository → String) (issues : Array Project.Issu
     for pr in i.attachedPRs do
       unless anyUnmerged do
         -- Per pull request, not per call: the label dispatcher classifies across every project on
-        -- the tracker, so two PRs in one batch can sit in different accounts.
-        unless ← GitHub.isPrMerged (patFor pr.repo) pr.repo pr.number do anyUnmerged := true
+        -- the tracker, so two PRs in one batch can sit in different accounts. The instance reads
+        -- each with its own repository's PAT.
+        unless ← prMerged pr.repo pr.number do anyUnmerged := true
     let requestsChanges ← if anyUnmerged then latestReviewRequestsChanges i.id else pure false
     out := out.push (i, dispositionOf anyUnmerged requestsChanges)
   return out
@@ -1590,12 +1583,12 @@ def splitForDispatch (structuralWorkable : Array Project.Issue)
 
 /-- Re-fetch `issues` with their attached pull requests. `Project.loadIssues` leaves `attachedPRs`
     empty for speed, so the review path has to ask for detail; only open issues are worth it. -/
-def withAttachedPRs (pid : Taxis.IssueId) (issues : Array Project.Issue) :
-    IO (Array Project.Issue) := do
+def withAttachedPRs [Monad m] [MonadTaxisRead m] (pid : Taxis.IssueId)
+    (issues : Array Project.Issue) : m (Array Project.Issue) := do
   let mut out : Array Project.Issue := #[]
   for i in issues do
     if i.status != .open then continue
-    if let some full ← Project.loadIssue pid i.id then out := out.push full
+    if let some full ← taxisIssue pid i.id then out := out.push full
   return out
 
 /-- Build a queue entry for a role spawn. Returns `none` if the role refers
@@ -1668,15 +1661,20 @@ Event IDs for GitHub sources are prefixed with the upstream slug
 (e.g. `"my-account/orchestra:12345"`) so a single listener state
 correctly deduplicates events across multiple repos.
 
-`patFor` is `AppConfig.patFor`: a listener's `repos` can span accounts, and a token is resolved
-per repository at the top of each loop rather than once for the source, so one listener can watch
-repositories no single PAT can see. Polling is also the heaviest PAT consumer there is — every
-tick, per repository — and GitHub's rate limits are per token, so splitting a source across two
-raises its ceiling as well as its reach.
+Every GitHub read names the repository it reads, and the `MonadGitHubPoll` instance reads it with
+that repository's PAT (`AppConfig.patFor` in the daemon, `pollSourceIO`): a listener's `repos` can
+span accounts, so one listener can watch repositories no single PAT can see. Polling is also the
+heaviest PAT consumer there is — every tick, per repository — and GitHub's rate limits are per
+token, so splitting a source across two raises its ceiling as well as its reach.
+
+`say` reports to whoever runs the daemon (its standard output), as in `runTick`. `shell` runs a
+`shell` source's command with its arguments and answers what it printed.
 -/
-def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Repository → String)
-    (globalAuthorizedUsers : List String := [])
-    : IO (Array (String × List (String × String)) × Option (Array String)) := do
+def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHubPoll m]
+    [MonadTaxisRead m] [MonadRoleConfig m] [MonadQueueRead m]
+    (source : SourceConfig) (state : ListenerState) (say : String → m Unit)
+    (shell : String → List String → m String) (globalAuthorizedUsers : List String := [])
+    : m (Array (String × List (String × String)) × Option (Array String)) := do
   match source with
 
   | .githubIssues repos labels trigger sourceAuthorizedUsers => do
@@ -1684,9 +1682,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     let labelParam := if labels.isEmpty then "" else "&labels=" ++ ",".intercalate labels
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
-      let ghToken := patFor entry.upstream
       let endpoint := s!"/repos/{entry.upstream}/issues?state=open&per_page=100{labelParam}"
-      let jsonOpt ← runGhApi endpoint ghToken
+      let jsonOpt ← gitHubGet entry.upstream endpoint
       match jsonOpt with
       | none => pure ()
       | some json =>
@@ -1720,9 +1717,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
-      let ghToken := patFor entry.upstream
       -- Fetch open PRs
-      let prJsonOpt ← runGhApi s!"/repos/{entry.upstream}/pulls?state=open&per_page=100" ghToken
+      let prJsonOpt ← gitHubGet entry.upstream s!"/repos/{entry.upstream}/pulls?state=open&per_page=100"
       let prArr ← match prJsonOpt with
         | none    => pure (#[] : Array Json)
         | some j  => match j.getArr? with
@@ -1738,8 +1734,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
               (fun l => l.getObjValAs? String "name" |>.toOption)
           if !labels.any (fun l => prLabels.contains l) then continue
         -- Fetch reviews for this PR
-        let reviewJsonOpt ← runGhApi
-          s!"/repos/{entry.upstream}/pulls/{prNum}/reviews?per_page=100" ghToken
+        let reviewJsonOpt ← gitHubGet entry.upstream
+          s!"/repos/{entry.upstream}/pulls/{prNum}/reviews?per_page=100"
         let reviews ← match reviewJsonOpt with
           | none   => pure (#[] : Array Json)
           | some j => match j.getArr? with
@@ -1783,11 +1779,10 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
-      let ghToken := patFor entry.upstream
       -- Helper: extract an event from a comment JSON object, react with 🚀, return vars.
       -- `inline = true` handles inline PR review comments (different ID prefix, URL field, and
       -- reaction endpoint) vs regular issue/PR comments.
-      let processCommentJson (inline : Bool) : Json → IO (Option (String × List (String × String))) :=
+      let processCommentJson (inline : Bool) : Json → m (Option (String × List (String × String))) :=
         fun comment => do
           let .ok idNum := comment.getObjValAs? Nat "id" | return none
           let idStr   := if inline then s!"inline:{toString idNum}" else toString idNum
@@ -1802,7 +1797,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
           -- Authorization check: skip unauthorized users (no reaction either)
           if !isAuthorized allowed author then return none
           -- React with a rocket emoji (best-effort; ignore failures)
-          try reactToComment entry.upstream.toString idNum ghToken inline catch _ => pure ()
+          try reactRocket entry.upstream idNum inline catch _ : IO.Error => pure ()
           let url           := comment.getObjValAs? String "html_url" |>.toOption |>.getD ""
           -- Extract issue/PR number from the relevant parent URL field
           let parentUrlField := if inline then "pull_request_url" else "issue_url"
@@ -1822,7 +1817,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
         -- Use the global issue comments endpoint with a `since` filter
         let endpoint :=
           s!"/repos/{entry.upstream}/issues/comments?since={state.lastChecked}&per_page=100&direction=asc"
-        let jsonOpt ← runGhApi endpoint ghToken
+        let jsonOpt ← gitHubGet entry.upstream endpoint
         let comments ← match jsonOpt with
           | none   => pure (#[] : Array Json)
           | some j => match j.getArr? with
@@ -1834,7 +1829,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
         -- Also fetch inline PR review comments
         let inlineEndpoint :=
           s!"/repos/{entry.upstream}/pulls/comments?since={state.lastChecked}&per_page=100&direction=asc"
-        let inlineJsonOpt ← runGhApi inlineEndpoint ghToken
+        let inlineJsonOpt ← gitHubGet entry.upstream inlineEndpoint
         let inlineComments ← match inlineJsonOpt with
           | none   => pure (#[] : Array Json)
           | some j => match j.getArr? with
@@ -1846,8 +1841,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
       else
         -- Fetch only issues/PRs that carry one of the requested labels
         let labelParam := ",".intercalate labels
-        let issuesOpt ← runGhApi
-          s!"/repos/{entry.upstream}/issues?state=open&labels={labelParam}&per_page=100" ghToken
+        let issuesOpt ← gitHubGet entry.upstream
+          s!"/repos/{entry.upstream}/issues?state=open&labels={labelParam}&per_page=100"
         let issues ← match issuesOpt with
           | none   => pure (#[] : Array Json)
           | some j => match j.getArr? with
@@ -1855,9 +1850,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
             | .error _ => pure #[]
         for issue in issues do
           let .ok issNum := issue.getObjValAs? Nat "number" | continue
-          let commentsOpt ← runGhApi
+          let commentsOpt ← gitHubGet entry.upstream
             s!"/repos/{entry.upstream}/issues/{issNum}/comments?since={state.lastChecked}&per_page=100"
-            ghToken
           let comments ← match commentsOpt with
             | none   => pure (#[] : Array Json)
             | some j => match j.getArr? with
@@ -1867,9 +1861,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
             if let some ev ← processCommentJson false comment then
               allEvents := allEvents.push ev
           -- Also fetch inline PR review comments for this PR
-          let inlineCommentsOpt ← runGhApi
+          let inlineCommentsOpt ← gitHubGet entry.upstream
             s!"/repos/{entry.upstream}/pulls/{issNum}/comments?since={state.lastChecked}&per_page=100"
-            ghToken
           let inlineComments ← match inlineCommentsOpt with
             | none   => pure (#[] : Array Json)
             | some j => match j.getArr? with
@@ -1881,45 +1874,37 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     return (allEvents, none)
 
   | .shell cmd args => do
-    let child ← IO.Process.spawn {
-      cmd
-      args := args.toArray
-      stdin  := .null
-      stdout := .piped
-      stderr := .null
-    }
-    let out ← child.stdout.readToEnd
-    let _   ← child.wait
+    let out ← shell cmd args
     let trimmed := out.trimAscii.toString
     if trimmed.isEmpty then return (#[], none)
     return (#[("", [("output", trimmed)])], none)
 
   | .projectDispatcher pid caps => do
-    let some project ← Project.loadProject pid
-      | IO.eprintln s!"[dispatcher] project {pid.toString} not found; skipping"; return (#[], none)
+    let some project ← taxisProject pid
+      | logLine s!"[dispatcher] project {pid.toString} not found; skipping"; return (#[], none)
     -- Settled before the issues are read: a finished project needs neither the taxis reads nor
     -- the GitHub calls below, and each role still gets its line saying why it was skipped.
     if project.isFinished then
-      let roles ← Project.loadAllRoles pid
-      IO.println s!"[dispatcher] project {pid.toString}: completed or closed; dispatching nothing"
+      let roles ← projectRoles pid
+      say s!"[dispatcher] project {pid.toString}: completed or closed; dispatching nothing"
       for d in dispatcherDecisions { issues := #[], caps, roles, projectFinished := true } do
-        IO.println s!"[dispatcher] {renderDecision d}"
+        say s!"[dispatcher] {renderDecision d}"
       return (#[], none)
-    let issues ← Project.loadIssues pid
-    let roles  ← Project.loadAllRoles pid
+    let issues ← taxisIssues pid
+    let roles  ← projectRoles pid
     -- Count active per-role queue entries scoped to this project.
     let mut active : Std.HashMap String Nat := {}
     for e in ← Queue.activeEntries do
       if e.projectId != some pid then continue
       if let some r := e.role then
         active := active.insert r ((active.getD r 0) + 1)
-    let classified ← classifyReview patFor (← withAttachedPRs pid issues)
+    let classified ← classifyReview (← withAttachedPRs pid issues)
     -- Narrowed here, where every issue in the project is in hand: whether a child or dependency
     -- has closed cannot be told from the workable set itself. The review split then takes the
     -- reviewer's issues back out of it, so no issue is offered to two roles in one tick.
     let (workable, reviewable) := splitForDispatch (Project.workableIssues issues) classified
     let reworking := classified.filter (·.2 == .changesRequested) |>.size
-    IO.println s!"[dispatcher] project {pid.toString}: {issues.size} issues, \
+    say s!"[dispatcher] project {pid.toString}: {issues.size} issues, \
       {workable.size} workable (of which {reworking} sent back for changes), \
       {reviewable.size} awaiting review; roles available: \
       {String.intercalate ", " (roles.map (·.name)).toList}"
@@ -1927,9 +1912,9 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
       { activeByRole := active, issues := workable, reviewable, caps, roles }
     let decisions := dispatcherDecisions input
     if decisions.isEmpty then
-      IO.println "[dispatcher] no roles named in caps, so nothing to check"
+      say "[dispatcher] no roles named in caps, so nothing to check"
     for d in decisions do
-      IO.println s!"[dispatcher] {renderDecision d}"
+      say s!"[dispatcher] {renderDecision d}"
     let spawns := dispatcherTick input
     -- Emit synthetic events. eventId is empty so the listener-state dedup
     -- doesn't accumulate (each tick is fresh; the cap is the dedup mechanism).
@@ -1941,8 +1926,8 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
       ("", vars), none)
 
   | .labelDispatcher label caps limitUnclaimed excludeRoots => do
-    let some sets ← Project.issuesWithLabel label excludeRoots
-      | IO.eprintln s!"[dispatcher] label '{label}' does not exist on the taxis instance; \
+    let some sets ← taxisLabelSets label excludeRoots
+      | logLine s!"[dispatcher] label '{label}' does not exist on the taxis instance; \
           skipping"; return (#[], none)
     let gaps := sets.gaps
     -- Report unroutable issues every tick rather than once: the fix is to attach an artifact in
@@ -1950,10 +1935,10 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     for (iid, gap) in gaps do
       match gap with
       | .noRepository =>
-        IO.eprintln s!"[dispatcher] issue {iid.toString} is in scope for '{label}' but has no \
+        logLine s!"[dispatcher] issue {iid.toString} is in scope for '{label}' but has no \
           repository artifact on it or any ancestor; skipping"
       | .noBranch repo =>
-        IO.eprintln s!"[dispatcher] issue {iid.toString} is in scope for '{label}' and \
+        logLine s!"[dispatcher] issue {iid.toString} is in scope for '{label}' and \
           resolves to {repo} but has no github-branch artifact on it or any ancestor; skipping"
     let issues := sets.work.map (·.1)
     -- What happens next to an issue carrying a PR needs a GitHub call per PR and a taxis call
@@ -1961,10 +1946,10 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     -- `work` and `reviewable` from two independent tests, so an issue that is both a dispatch
     -- candidate and carries a PR appears in both; the split below is what keeps one role from
     -- taking it out from under the other.
-    let classified ← classifyReview patFor (sets.reviewable.map (·.1))
+    let classified ← classifyReview (sets.reviewable.map (·.1))
     let (issues, reviewable) := splitForDispatch issues classified
     let reworking := classified.filter (·.2 == .changesRequested) |>.size
-    let roles ← Project.loadGlobalRoles
+    let roles ← globalRoles
     -- Named in the tick's own line rather than once at startup: "nothing workable" on a tracker
     -- whose only labelled issue is the root is otherwise indistinguishable from a broken config.
     -- Says what the option did, not what it prevented: a root with children was never workable
@@ -1974,7 +1959,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
         s!", {sets.roots.size} labelled root(s) treated as epics by exclude_root_issues \
           (neither dispatched onto nor counted)"
       else ""
-    IO.println s!"[dispatcher] label '{label}': {issues.size} workable \
+    say s!"[dispatcher] label '{label}': {issues.size} workable \
       (of which {reworking} sent back for changes), {sets.reviewable.size} with a PR attached \
       of which {reviewable.size} await a reviewer, \
       {gaps.size} skipped for want of a target{rootNote}; roles available: \
@@ -2001,7 +1986,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
       if limitUnclaimed then limitBoundCaps roles configuredBound issues.size reviewable.size
       else configuredBound
     for (n, cap, cap') in loweredCaps configuredBound boundCaps do
-      IO.println s!"[dispatcher] cap for '{n}' lowered from {cap} to {cap'} by \
+      say s!"[dispatcher] cap for '{n}' lowered from {cap} to {cap'} by \
         limit_unclaimed_to_open_issues: it does not pre-claim, so it is bounded by the issues in \
         scope for its trigger (counted above)"
     -- An issue an agent is already on is out of this tick's selection, so the cap is spent on
@@ -2012,16 +1997,16 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     let (freeIssues, freeReviewable) := (free issues, free reviewable)
     let held := (issues.size - freeIssues.size) + (reviewable.size - freeReviewable.size)
     if held > 0 then
-      IO.println s!"[dispatcher] {held} issue(s) left out of this tick's selection by \
+      say s!"[dispatcher] {held} issue(s) left out of this tick's selection by \
         limit_unclaimed_to_open_issues: an agent is on them already"
     let input : DispatcherInput :=
       { activeByRole := active, issues := freeIssues, reviewable := freeReviewable
       , caps := boundCaps, roles }
     let decisions := dispatcherDecisions input
     if decisions.isEmpty then
-      IO.println "[dispatcher] no roles named in caps, so nothing to check"
+      say "[dispatcher] no roles named in caps, so nothing to check"
     for d in decisions do
-      IO.println s!"[dispatcher] {renderDecision d}"
+      say s!"[dispatcher] {renderDecision d}"
     let spawns := dispatcherTick input
     -- Report rather than silently drop: an entry's repository and branch come from the issue's
     -- own artifacts, so a role that binds no issue has no target here — unless it is `always`,
@@ -2029,7 +2014,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     -- (planners) still cannot run here: they bind nothing *and* have no root to stand in for it.
     for s in spawns do
       if s.issueId.isNone then
-        IO.eprintln s!"[dispatcher] role '{s.roleName}' was due but binds to no issue, and this \
+        logLine s!"[dispatcher] role '{s.roleName}' was due but binds to no issue, and this \
           dispatcher takes its target from the issue; not dispatched. Use a project-dispatcher \
           for roles with the 'idle' trigger, or the 'always' trigger to run one per labelled root."
     let boundEvents := spawns.filterMap fun s =>
@@ -2051,7 +2036,7 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     let mut unboundEvents : Array (String × List (String × String)) := #[]
     if !unboundCaps.isEmpty then
       if sets.roots.isEmpty then
-        IO.eprintln s!"[dispatcher] label '{label}' has unbound roles configured \
+        logLine s!"[dispatcher] label '{label}' has unbound roles configured \
           ({String.intercalate ", " (unboundCaps.map (·.1))}) but no open issue carries the label \
           directly, so there is no root to scope them to; not dispatched"
       for (root, target) in sets.roots do
@@ -2062,14 +2047,14 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
         let rootCaps := if limitUnclaimed then limitUnboundCaps unboundCaps openHere
                         else unboundCaps
         for (n, cap, cap') in loweredCaps unboundCaps rootCaps do
-          IO.println s!"[dispatcher] root {root.id.toString}: cap for '{n}' lowered from {cap} \
+          say s!"[dispatcher] root {root.id.toString}: cap for '{n}' lowered from {cap} \
             to {cap'} by limit_unclaimed_to_open_issues: it claims nothing at spawn, and this \
             root has {openHere} open issue(s) in scope"
         let rootInput : DispatcherInput :=
           { activeByRole := unboundActiveByRole activeEntries root.id
           , issues := #[], reviewable := #[], caps := rootCaps, roles }
         for d in dispatcherDecisions rootInput do
-          IO.println s!"[dispatcher] root {root.id.toString} \"{root.title}\": {renderDecision d}"
+          say s!"[dispatcher] root {root.id.toString} \"{root.title}\": {renderDecision d}"
         for s in dispatcherTick rootInput do
           unboundEvents := unboundEvents.push
             ("", [ ("role_name",     s.roleName)
@@ -2081,10 +2066,9 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
   | .githubLabelCount repos labels max kind => do
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
-      let ghToken := patFor entry.upstream
       let labelParam := if labels.isEmpty then "" else "&labels=" ++ ",".intercalate labels
       let endpoint := s!"/repos/{entry.upstream}/issues?state=open&per_page=100{labelParam}"
-      let jsonOpt ← runGhApi endpoint ghToken
+      let jsonOpt ← gitHubGet entry.upstream endpoint
       let items ← match jsonOpt with
         | none   => pure (#[] : Array Json)
         | some j => match j.getArr? with
@@ -2115,19 +2099,18 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
     -- processedIds so that a label removal followed by re-application re-triggers).
     let mut currentIds : Array String := #[]
     for entry in repos do
-      let ghToken := patFor entry.upstream
       -- Collect candidate items. One query per label (OR logic); one unlabelled query if empty.
       let mut items : Array Json := #[]
       if labels.isEmpty then
-        let jsonOpt ← runGhApi
-          s!"/repos/{entry.upstream}/issues?state=open&per_page=100" ghToken
+        let jsonOpt ← gitHubGet entry.upstream
+          s!"/repos/{entry.upstream}/issues?state=open&per_page=100"
         items := match jsonOpt with
           | none   => #[]
           | some j => j.getArr?.toOption |>.getD #[]
       else
         for lbl in labels do
-          let jsonOpt ← runGhApi
-            s!"/repos/{entry.upstream}/issues?state=open&per_page=100&labels={lbl}" ghToken
+          let jsonOpt ← gitHubGet entry.upstream
+            s!"/repos/{entry.upstream}/issues?state=open&per_page=100&labels={lbl}"
           let batch : Array Json := match jsonOpt with
             | none   => #[]
             | some j => j.getArr?.toOption |>.getD #[]
@@ -2183,5 +2166,28 @@ def pollSource (source : SourceConfig) (state : ListenerState) (patFor : Reposit
   -- Not polled: the daemon runs a long-poll source in a fiber of its own
   -- (`Orchestra.Resident.Zulip.runFeed`), which delivers into an inbox itself.
   | .zulipFeed _ => return (#[], none)
+
+end Poll
+
+/-- Run a `shell` source's command: its standard output, with standard input and error closed. -/
+def runShellSource (cmd : String) (args : List String) : IO String := do
+  let child ← IO.Process.spawn {
+    cmd
+    args := args.toArray
+    stdin  := .null
+    stdout := .piped
+    stderr := .null
+  }
+  let out ← child.stdout.readToEnd
+  let _   ← child.wait
+  return out
+
+/-- `pollSource` as the daemon runs it: each repository read with its PAT from `patFor`, a `shell`
+    source's command run as a process, and the dispatchers' lines on standard output. -/
+def pollSourceIO (source : SourceConfig) (state : ListenerState) (patFor : Repository → String)
+    (globalAuthorizedUsers : List String := []) :
+    IO (Array (String × List (String × String)) × Option (Array String)) :=
+  withPats patFor <| pollSource source state (fun line => (IO.println line : IO Unit))
+    (fun cmd args => (runShellSource cmd args : IO String)) globalAuthorizedUsers
 
 end Orchestra.Listener

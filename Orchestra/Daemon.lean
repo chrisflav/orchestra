@@ -1395,11 +1395,14 @@ it is not resumed now; the next start removes the pod and resumes it"
               -- the config directory itself (`Listener.resolveWorkflowPath`).
               let resolvedPath := (← Listener.resolveWorkflowPath (← Dirs.configBase)
                 (Listener.renderRestricted wfPath vars Listener.workflowPathVars)).toString
-              try
+              -- Counted outside the `catch` (`Listener.dispatchPrepared`), so a failed write of the
+              -- stamp cannot be caught here and leave the tick with one dispatch fewer counted.
+              Listener.dispatchPrepared name liveCfg.rateLimits (prepare := do
                 let rawYaml ← IO.FS.readFile resolvedPath
                 match Workflow.WorkflowProgram.parseYamlFor rawYaml vars with
                 | .error e =>
                   IO.eprintln s!"  Listener '{name}': workflow parse error: {e}"
+                  return none
                 | .ok prog =>
                   let upstreamStr :=
                     let r := Listener.renderTemplate liveCfg.action.upstream vars
@@ -1433,19 +1436,20 @@ it is not resumed now; the next start removes the pod and resumes it"
                     workflowFile := some resolvedPath
                   }
                   Queue.saveConcertRun concertRun
-                  noteDispatch
-                  let _concertTask ← IO.asTask (prio := .dedicated) do
-                    try
-                      Concert.evalQueued concertMgr appConfig cfg.debug none (some concertId) concert
-                      let t ← TaskStore.currentIso8601
-                      Queue.saveConcertRun { concertRun with status := .done, finishedAt := some t }
-                    catch e =>
-                      IO.eprintln s!"  Concert {concertId} failed: {e}"
-                      let t ← TaskStore.currentIso8601
-                      Queue.saveConcertRun { concertRun with status := .failed, finishedAt := some t }
-                  pure ()
-              catch e =>
-                IO.eprintln s!"  Listener '{name}': failed to load workflow: {e}"
+                  -- What starts the concert, run once the dispatch is counted.
+                  return some do
+                    let _concertTask ← IO.asTask (prio := .dedicated) do
+                      try
+                        Concert.evalQueued concertMgr appConfig cfg.debug none (some concertId) concert
+                        let t ← TaskStore.currentIso8601
+                        Queue.saveConcertRun { concertRun with status := .done, finishedAt := some t }
+                      catch e =>
+                        IO.eprintln s!"  Concert {concertId} failed: {e}"
+                        let t ← TaskStore.currentIso8601
+                        Queue.saveConcertRun { concertRun with status := .failed, finishedAt := some t }
+                    pure ())
+                (onError := fun e =>
+                  IO.eprintln s!"  Listener '{name}': failed to load workflow: {e}")
             else
               -- Single-task mode: enqueue a QueueEntry as before.
               let qentry ← Listener.buildQueueEntry liveCfg.action vars (some name)
@@ -1453,7 +1457,7 @@ it is not resumed now; the next start removes the pod and resumes it"
               noteDispatch
               IO.println s!"  Listener '{name}': queued entry {qentry.id}"
           Listener.runTick name liveCfg IO.println
-            (fun state => Listener.pollSource liveCfg.source state
+            (fun state => Listener.pollSourceIO liveCfg.source state
               appConfig.patFor
               appConfig.authorizedUsers)
             dispatchEvent

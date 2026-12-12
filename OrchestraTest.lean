@@ -38,6 +38,7 @@ import OrchestraTest.UsageEffectsTest
 import OrchestraTest.GitHubEffectsTest
 import OrchestraTest.QueueEffectsTest
 import OrchestraTest.ListenerEffectsTest
+import OrchestraTest.ListenerPollTest
 import OrchestraTest.TaskEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest

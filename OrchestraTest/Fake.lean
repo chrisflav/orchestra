@@ -150,6 +150,35 @@ structure World where
   runStates : Array Store.TaskRunStateRow := #[]
   /-- The `listener_state` table, in insertion order. -/
   listenerStates : Array Store.ListenerStateRow := #[]
+  /-- How many of the next `listener_state` writes fail; a failed write changes nothing. -/
+  failListenerWrites : Nat := 0
+  /-- What a listener's GitHub reads answer, by endpoint. An endpoint not listed answers `none`,
+      as a failed `gh api` does; so does every read while `gitHubFailure` is set. -/
+  gitHubPages : List (String × Json) := []
+  /-- Every GitHub read made, oldest first: the repository whose PAT it was made with, and the
+      endpoint. -/
+  gitHubGets : Array (Repository × String) := #[]
+  /-- Every 🚀 reaction made, oldest first: repository, comment id, and whether inline. -/
+  reactions : Array (Repository × Nat × Bool) := #[]
+  /-- When set, every reaction fails with this message and records nothing; reads still answer. -/
+  reactionFailure : Option String := none
+  /-- The pull requests that have merged. Any other is unmerged, and so is every one while
+      `gitHubFailure` is set, as `isPrMerged` answers when it cannot tell. -/
+  mergedPrs : List (Repository × Nat) := []
+  /-- The projects taxis has. -/
+  projects : Array Project.Project := #[]
+  /-- The issues taxis has, with their attached pull requests. -/
+  issues : Array Project.Issue := #[]
+  /-- Each issue's comment thread, oldest first. An issue not listed has an unreadable thread. -/
+  issueComments : List (Int64 × Array Taxis.Comment) := []
+  /-- What `taxisLabelSets` answers for a label; a label not listed does not exist. -/
+  labelSets : List (String × Project.LabelDispatchSets) := []
+  /-- Every taxis read made, oldest first, by operation name. -/
+  taxisReads : Array String := #[]
+  /-- The roles in each project's own `roles/` directory. -/
+  projectRoles : List (Int64 × Array Project.Role) := []
+  /-- The global roles. -/
+  globalRoles : Array Project.Role := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -412,15 +441,68 @@ instance : MonadRunStateStore M where
     { w with runStates := w.runStates.filter (·.task_id != taskId) }
   allRunStateRows := return (← get).runStates
 
+private def failListenerIfAsked : M Unit := do
+  let n := (← get).failListenerWrites
+  if n > 0 then
+    modify fun w => { w with failListenerWrites := n - 1 }
+    throw (IO.userError "fake store: listener_state write failed")
+
 instance : MonadListenerStore M where
   listenerStateRows name := return (← get).listenerStates.filter (·.name == name)
-  saveListenerStateRow row := modify fun w =>
-    { w with listenerStates := upsert (·.name) w.listenerStates row }
+  saveListenerStateRow row := do
+    failListenerIfAsked
+    modify fun w => { w with listenerStates := upsert (·.name) w.listenerStates row }
   modifyListenerStateRow name f := do
+    failListenerIfAsked
     let prev := (← get).listenerStates.find? (·.name == name)
     modify fun w => { w with listenerStates := upsert (·.name) w.listenerStates (f prev) }
     return prev
   deleteListenerStateRow name := modify fun w =>
     { w with listenerStates := w.listenerStates.filter (·.name != name) }
+
+/-! ### A listener's GitHub, taxis and roles -/
+
+instance : MonadGitHubPoll M where
+  gitHubGet repo endpoint := do
+    modify fun w => { w with gitHubGets := w.gitHubGets.push (repo, endpoint) }
+    let w ← get
+    if w.gitHubFailure.isSome then return none
+    return w.gitHubPages.lookup endpoint
+  reactRocket repo commentId inline := do
+    gitHubRequest
+    if let some msg := (← get).reactionFailure then throw (IO.userError msg)
+    modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
+  prMerged repo number := do
+    let w ← get
+    return w.gitHubFailure.isNone && w.mergedPrs.contains (repo, number)
+
+private def taxisRead (op : String) : M Unit :=
+  modify fun w => { w with taxisReads := w.taxisReads.push op }
+
+instance : MonadTaxisRead M where
+  taxisProject pid := do
+    taxisRead "project"
+    return (← get).projects.find? (·.id.val == pid.val)
+  taxisIssues pid := do
+    taxisRead "issues"
+    return ((← get).issues.filter (·.projectId.val == pid.val)).map ({ · with attachedPRs := #[] })
+  taxisIssue pid iid := do
+    taxisRead "issue"
+    return (← get).issues.find? fun i => i.id.val == iid.val && i.projectId.val == pid.val
+  taxisComments iid := do
+    taxisRead "comments"
+    match (← get).issueComments.lookup iid.val with
+    | some cs => return cs
+    | none => throw (IO.userError s!"fake taxis: no thread for issue {iid.val}")
+  taxisLabelSets label _ := do
+    taxisRead "labelSets"
+    return (← get).labelSets.lookup label
+
+instance : MonadRoleConfig M where
+  projectRoles pid := do
+    let w ← get
+    let own := (w.projectRoles.lookup pid.val).getD #[]
+    return own ++ w.globalRoles.filter fun g => !own.any (·.name == g.name)
+  globalRoles := return (← get).globalRoles
 
 end Orchestra.Fake
