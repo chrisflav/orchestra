@@ -3,7 +3,6 @@ import Orchestra.AgentDef
 import Orchestra.ApiClient
 import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
-import Orchestra.Agents.Opencode
 import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe
 import Orchestra.Exec
@@ -366,11 +365,10 @@ private def runTriage {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTas
     Unknown and absent names both fall back to claude, which is the default backend. -/
 def agentDefOfBackend (backend : Option String) : AgentDef :=
   match backend with
-  | some "pi"       => AgentDef.pi
-  | some "vibe"     => AgentDef.vibe
-  | some "opencode" => AgentDef.opencode
-  | some "agy"      => AgentDef.agy
-  | _               => AgentDef.claude
+  | some "pi"   => AgentDef.pi
+  | some "vibe" => AgentDef.vibe
+  | some "agy"  => AgentDef.agy
+  | _           => AgentDef.claude
 
 /-- Whether a queue entry's backend tolerates another task running beside it.
     The non-agent backends (`merger`, `triage`) never launch a sandbox at all, so they are
@@ -829,6 +827,12 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
     -- for the task and it drains on a stop, as every task always did.
     (handOverable : Bool := false)
     : IO ((String × TaskStore.TaskStatus) × Option o.Type × Option Lean.Json) := do
+  -- Refused here as well as where the name is read: a backend name also comes back from stored
+  -- records (a queue entry, a task a series continues), and whatever path carries it here, the
+  -- run must not go ahead on claude, where an unknown name falls (`agentDefOfBackend`). Before
+  -- anything is recorded, so a refused run leaves nothing behind.
+  if let some e := ioTask.backend.bind removedBackendError? then
+    throw (IO.userError e)
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
   -- Record this run in the task store
   -- TODO: unify queue entry IDs and task IDs. Currently the queue entry gets

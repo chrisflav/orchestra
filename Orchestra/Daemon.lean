@@ -543,6 +543,8 @@ def run (cfg : Config) : IO UInt32 := do
   -- tasks this restart interrupted, which `Queue.resumeInterrupted` below may pick up again.
   let _ ← Queue.markStaleRunningAsUnfinished (keep := adoptions.map (·.1.id))
   Queue.cancelStaleConcertEntries
+  for (id, why) in ← Queue.failRemovedBackendEntries do
+    IO.eprintln s!"Failed queue entry {id}: {why}"
   Queue.cancelStaleRunningConcerts
   -- After the entry sweeps, not before: the sweep is what makes the entries of the last
   -- daemon's in-flight tasks non-`running`, and non-`running` is what this reads as proof that

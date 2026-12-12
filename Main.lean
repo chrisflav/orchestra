@@ -1,7 +1,6 @@
 import Orchestra.AgentDef
 import Orchestra.Agents.Agy
 import Orchestra.Agents.Claude
-import Orchestra.Agents.Opencode
 import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe
 import Orchestra.Client
@@ -333,6 +332,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
     | throw (.userError s!"series '{seriesName}' not found")
   let some prevRecord ← TaskStore.loadTask prevId
     | throw (.userError s!"task '{prevId}' not found in store")
+  let backend ← IO.ofExcept (Queue.continuationBackend prevRecord)
   -- The record keeps none of the image, the checkout, the pod's resources and node selector and
   -- the accounts; the entry that ran it does.
   let carried ← Queue.carriedForContinuation prevId
@@ -343,7 +343,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
       mode          := prevRecord.mode
       prompt
       goal          := prevRecord.goal
-      backend       := prevRecord.backend
+      backend
       model         := prevRecord.model
       agent         := prevRecord.agent
       systemPrompt  := prevRecord.systemPrompt
@@ -415,6 +415,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       | throw (.userError s!"series '{seriesName}' not found")
     let some prevRecord ← TaskStore.loadTask prevId
       | throw (.userError s!"task '{prevId}' not found in store")
+    let backend ← IO.ofExcept (Queue.continuationBackend prevRecord)
     let carried ← Queue.carriedForContinuation prevId
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
@@ -427,7 +428,7 @@ private def enqueueHandler (p : Parsed) : IO UInt32 := do
       continuesFrom := some prevId
       series        := some seriesName
       configPath
-      backend       := prevRecord.backend
+      backend
       model         := prevRecord.model
       agent         := prevRecord.agent
       systemPrompt  := prevRecord.systemPrompt
@@ -1126,7 +1127,7 @@ private def queueStartCmd : Cmd := `[Cli|
     b, background; "Run the daemon in the background, detached from the terminal"
     parallel : Nat; "Maximum number of tasks to run in parallel. Overrides queue.parallel in \
 config.json (default: 1). Backends that keep per-run state at a fixed global path (pi, \
-opencode, agy) always run exclusively, so they start only while the daemon is otherwise idle and \
+agy) always run exclusively, so they start only while the daemon is otherwise idle and \
 may wait a long time under steady load"
     "parallel-per-repo" : Nat; "Maximum parallel tasks per repository; each runs in its own clone. \
 Overrides queue.parallel_per_repo in config.json (default: 1). \
@@ -1162,7 +1163,12 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
   if retryable.isEmpty then
     IO.println "No unfinished or cancelled entries to retry."
     return (0 : UInt32)
+  let mut refused := false
   for entry in retryable do
+    if let some why := Queue.retryRefusal? entry then
+      IO.eprintln why
+      refused := true
+      continue
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
     -- Unfinished tasks: continue from their partial session (taskId).
@@ -1188,7 +1194,7 @@ private def queueRetryHandler (p : Parsed) : IO UInt32 := do
     Queue.saveEntry newEntry
       { actor := "operator", reason := some s!"orchestra queue retry of entry {entry.id}" }
     IO.println newEntry.id
-  return (0 : UInt32)
+  return (if refused then 1 else 0 : UInt32)
 
 private def queueRetryCmd : Cmd := `[Cli|
   retry VIA queueRetryHandler; ["0.1.0"]
@@ -2236,6 +2242,9 @@ private def interactiveHandler (p : Parsed) : IO UInt32 := do
   let forkStr     := p.flag? "fork"     |>.map (·.as! String)
   let toolsStr    := p.flag? "tools"    |>.map (·.as! String)
   let backend     := p.flag? "backend"  |>.map (·.as! String)
+  if let .error e := checkBackend? backend then
+    IO.eprintln s!"--backend: {e}"
+    return 1
   let model       := p.flag? "model"    |>.map (·.as! String)
   let budget      := p.flag? "budget"   |>.bind (fun f => parseFloat? (f.as! String)) |>.getD 4.0
   let debug       := p.hasFlag "debug"
@@ -2334,11 +2343,10 @@ execution.options.task_volumes); this one starts every session afresh."
     (portRange := mcpPorts)
   IO.println s!"  MCP server on port {port}"
   let agentDef := match backend with
-    | some "pi"       => AgentDef.pi
-    | some "vibe"     => AgentDef.vibe
-    | some "opencode" => AgentDef.opencode
-    | some "agy"      => AgentDef.agy
-    | _               => AgentDef.claude
+    | some "pi"   => AgentDef.pi
+    | some "vibe" => AgentDef.vibe
+    | some "agy"  => AgentDef.agy
+    | _           => AgentDef.claude
   let extraPorts := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
     |>.map (·.extraPorts) |>.getD #[]
   -- Interactive sessions go through the same resolver as queued and one-shot runs, so an
@@ -2450,7 +2458,7 @@ private def interactiveCmd : Cmd := `[Cli|
     upstream    : String; "Upstream repository in 'owner/repo' format (omit with --fork for a session with no repository)"
     fork        : String; "Fork repository in 'owner/repo' format (given together with --upstream, or not at all)"
     tools       : String; "Comma-separated optional tools to enable, or 'all' (default: all)"
-    backend     : String; "Agent backend: claude (default), vibe, opencode, pi, agy"
+    backend     : String; "Agent backend: claude (default), vibe, pi, agy"
     model       : String; "Model override passed to the agent"
     budget      : String; "Maximum spend in USD (default: 4.0)"
     auth_source : String; "Authentication source label to use (overrides default_auth_source)"

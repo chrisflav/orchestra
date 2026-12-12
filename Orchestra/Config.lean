@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Orchestra.Backend
 import Orchestra.Dirs
 import Orchestra.Exec.Spec
 import Orchestra.Taxis
@@ -483,7 +484,7 @@ instance : FromJson SpawnPolicy where
       match j.getObjVal? key with
       | .error _ => .ok []
       | .ok v    => FromJson.fromJson? v
-    let backends ← listOr "backends"
+    let backends ← (← listOr "backends").mapM checkBackend
     let models   ← listOr "models"
     let tools    ← listOr "tools"
     let images   ← listOr "images"
@@ -856,7 +857,7 @@ structure IOTask (i o : ResultType) where
   agent : Option String := none
   systemPrompt : Option String := none
   prependPrompt : Option String := none
-  /-- Agent backend to use: "claude" (default), "vibe", "opencode", "pi" or "agy". -/
+  /-- Agent backend to use: "claude" (default), "vibe", "pi" or "agy". -/
   backend : Option String := none
   /-- Model override passed to the agent (e.g. "sonnet", "devstral-small"). -/
   model : Option String := none
@@ -1143,7 +1144,7 @@ instance : FromJson Task where
     let agent      := j.getObjValAs? String "agent"          |>.toOption
     let systemPrompt := j.getObjValAs? String "system_prompt" |>.toOption
     let prependPrompt := j.getObjValAs? String "prepend_prompt" |>.toOption
-    let backend    := j.getObjValAs? String "backend"        |>.toOption
+    let backend    ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     let model      := j.getObjValAs? String "model"          |>.toOption
     let budget     := j.getObjValAs? Float "budget"          |>.toOption
     let memory     := j.getObjValAs? MemoryMode "memory"     |>.toOption |>.getD .both

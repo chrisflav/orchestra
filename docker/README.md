@@ -34,7 +34,7 @@ Two containers come up: `orchestra` (the queue daemon) and `dashboard` (the web 
 | Claude Code CLI | The default agent backend (`role.backend.getD "claude"`). |
 | `/opt/orchestra/dashboard-site` | The dashboard's React front-end, built by the Dockerfile's Node stage and served by the `dashboard` container. |
 
-Only the Claude backend is installed. `opencode`, `pi` and `vibe` exist in `Orchestra/Agents/`
+Only the Claude backend is installed. `pi` and `vibe` exist in `Orchestra/Agents/`
 and in the Nix container but are not in this image; add them to the Dockerfile if you use them.
 `agy` (Google Antigravity) is in neither: it installs as one binary in `~/.local/bin` with Google's
 script, and needs a sign-in or a Gemini API key of its own (see the main README).

@@ -136,7 +136,7 @@ carry {String.intercalate ", " knownKeys}"
   if token.length < 32 then
     .error s!"{what}: the secret '{key}' is shorter than 32 characters; generate one with \
 `openssl rand -hex 32`"
-  let backend ← optString j "backend" what
+  let backend ← (checkBackend? (← optString j "backend" what)).mapError (s!"{what}: " ++ ·)
   let model   ← optString j "model" what
   let tools ← match j.getObjVal? "tools" with
     | .error _ | .ok .null => pure []
@@ -280,7 +280,7 @@ def parseRequest (j : Json) : Except String QueueRequest := do
 {String.intercalate ", " requestKeys}"
   let some prompt ← optString j "prompt" "the request"
     | .error "the request has no 'prompt'"
-  let backend ← optString j "backend" "the request"
+  let backend ← checkBackend? (← optString j "backend" "the request")
   let model ← optString j "model" "the request"
   -- A blank model is no model, as for an interactive session: `--model ""` is refused by the
   -- vendor CLI only after the clone and the sandbox launch.

@@ -508,6 +508,9 @@ def issueContinueHandler (p : Parsed) : IO UInt32 := do
   let some prevRecord ← TaskStore.loadTask claim.taskId
     | IO.eprintln s!"Claim references task '{claim.taskId}' which is not in the task store"
       return 1
+  let backend ← match Queue.continuationBackend prevRecord with
+    | .ok b    => pure b
+    | .error e => IO.eprintln e; return 1
   -- 3. Build the continuation entry. projectId/issueId are inherited from the
   --    issue (so the daemon's claim-release hook fires on terminal status).
   -- The image, the checkout, the pod's resources and node selector and the accounts, which the
@@ -526,7 +529,7 @@ def issueContinueHandler (p : Parsed) : IO UInt32 := do
     , goal          := goalFor (some issue)
     , continuesFrom := some claim.taskId
     , series        := claim.series
-    , backend       := prevRecord.backend
+    , backend
     , model         := prevRecord.model
     , agent         := prevRecord.agent
     , systemPrompt  := prevRecord.systemPrompt

@@ -706,7 +706,7 @@ def tryParseToolCall (name : String) (args : Json) : Option (Except String Proje
       -- Optional, and mistyped is reported rather than read as absent: absent means "inherit
       -- mine", so a `backend: 5` swallowed here would silently queue the task onto this task's
       -- backend while the agent believed it had chosen another.
-      let backend ← optStrArg args "backend"
+      let backend ← checkBackend? (← optStrArg args "backend")
       let model   ← optStrArg args "model"
       let repo ← match ← optStrArg args "repo" with
         | none   => pure none

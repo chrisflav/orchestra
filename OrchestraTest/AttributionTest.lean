@@ -72,7 +72,7 @@ def claudeLeavesAnUnsetCommitToTheCli : Test := do
 
 @[test]
 def otherBackendsDeclineCleanly : Test := do
-  for (name, agent) in [("vibe", AgentDef.vibe), ("opencode", AgentDef.opencode),
+  for (name, agent) in [("vibe", AgentDef.vibe),
                         ("pi", AgentDef.pi), ("agy", AgentDef.agy)] do
     TestM.assert (agent.attributionArgs { pr := "x" } |>.isNone) s!"{name} has no attribution setting"
 

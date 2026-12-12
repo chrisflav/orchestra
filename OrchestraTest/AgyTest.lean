@@ -386,7 +386,7 @@ def agyOnlyATerminalToolStateAnswersTheCall : Test := do
 @[test]
 def agyIsTheOnlyBackendWithTerminals : Test := do
   let backends := [("claude", AgentDef.claude), ("pi", AgentDef.pi), ("vibe", AgentDef.vibe),
-                   ("opencode", AgentDef.opencode), ("agy", AgentDef.agy)]
+                   ("agy", AgentDef.agy)]
   for (name, d) in backends do
     let p := d.sandboxPaths
     let terminal (path : String) := Exec.Landrun.pathWithin path "/dev/pts" ||

@@ -161,7 +161,7 @@ instance : FromJson Role where
     let name           ← j.getObjValAs? String "name"
     let permissions    ← j.getObjValAs? (List String) "permissions"
     let promptTemplate ← j.getObjValAs? String "prompt_template"
-    let backend       := j.getObjValAs? String "backend"        |>.toOption
+    let backend       ← checkBackend? (j.getObjValAs? String "backend" |>.toOption)
     let model         := j.getObjValAs? String "model"          |>.toOption
     let systemPrompt  := j.getObjValAs? String "system_prompt"  |>.toOption
     let prependPrompt := j.getObjValAs? String "prepend_prompt" |>.toOption

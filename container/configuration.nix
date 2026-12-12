@@ -51,7 +51,6 @@ in
     elan
     landrun
     # Coding agents
-    unstable.opencode
     unstable.claude-code
     unstable.mistral-vibe
     pi-coding-agent-wrapped

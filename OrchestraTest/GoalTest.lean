@@ -158,6 +158,6 @@ def claudeGoalArgsCarryTheConditionVerbatim : Test := do
 def backendsWithoutGoalSupportSayNone : Test := do
   -- `none` is what makes `Sandbox.launchAgent` warn and run without a goal instead of handing
   -- the CLI a flag it has never heard of.
-  for (name, agent) in [("vibe", AgentDef.vibe), ("opencode", AgentDef.opencode),
-                        ("pi", AgentDef.pi), ("agy", AgentDef.agy)] do
+  for (name, agent) in [("vibe", AgentDef.vibe), ("pi", AgentDef.pi),
+                        ("agy", AgentDef.agy)] do
     TestM.assert (agent.goalArgs "anything" |>.isNone) s!"{name} declines the goal cleanly"
