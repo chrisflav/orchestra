@@ -251,6 +251,17 @@ def aRequestMayOptOut : Test := do
   TestM.assertEqual (QueueNotify.residentOfStamp "resident-pm@ops@2026-12-12") (some "pm@ops")
   TestM.assertEqual (QueueNotify.residentOfStamp "t-42") none
 
+@[test]
+def queueTaskReadsNotify : Test := do
+  let parse (extra : List (String × Json)) :=
+    (QueueTaskTool.parseArgs (Json.mkObj (("prompt", Json.str "p") :: extra))).toOption.map (·.notify)
+  TestM.assertEqual (parse []) (some none) (msg := "absent: the default")
+  TestM.assertEqual (parse [("notify", Json.bool false)]) (some (some false))
+  TestM.assertEqual (parse [("notify", Json.bool true)]) (some (some true))
+  TestM.assert (QueueTaskTool.parseArgs (Json.mkObj [("prompt", "p"), ("notify", "no")]) matches .error _)
+    "not a boolean"
+  TestM.assert (has QueueTaskTool.queueTaskToolDef.compress "\"notify\"") "listed in the tool's schema"
+
 /-! ## Redaction, every form -/
 
 private def scrubbed (s secret : String) : Bool :=
@@ -291,6 +302,101 @@ def quotedEscapedAndJsonSecretsAreScrubbed : Test := do
                 "the password reset flow sends a mail",
                 "a bearer instrument"] do
     TestM.assertEqual (Redact.scrubPatterns prose) prose (msg := "prose is not redacted")
+
+@[test]
+def theBypassesOfTheFirstRoundAreScrubbed : Test := do
+  let tok := "kleis-tok-0123456789abcdef"
+  -- Blanks around `=`, as Python, TOML and ini files write it.
+  TestM.assert (scrubbed s!"api_key = \"{tok}\"" tok) "api_key = \"…\""
+  TestM.assert (scrubbed s!"GH_TOKEN = {tok}" tok) "GH_TOKEN = x"
+  TestM.assert (scrubbed s!"[auth]\npassword\t=\t'{tok}'" tok) "ini, with tabs"
+  for code in ["max_tokens = 4096", "password = getpass.getpass()", "token = env[\"X\"]",
+               "if token == other:"] do
+    TestM.assertEqual (Redact.scrubPatterns code) code (msg := "code is not a credential")
+  -- A header with no space after the colon.
+  TestM.assert (scrubbed s!"curl -H 'X-Api-Key:{tok}' x" tok) "X-Api-Key:abc"
+  TestM.assert (scrubbed "Authorization:Basic YWxpY2U6aHVudGVyMg==" "YWxpY2U6aHVudGVyMg") "Authorization:Basic"
+  TestM.assertEqual (Redact.scrubPatterns "Authorization:Basic YWxpY2U6aHVudGVyMg==")
+    "Authorization:Basic [REDACTED]" (msg := "the scheme is kept")
+  -- JSON printed inside a tool result's JSON: escaped twice in the log line.
+  let inner := (Json.mkObj [("GEMINI_API_KEY", .str tok)]).compress
+  let twice := (Json.mkObj [("stdout", .str (Json.mkObj [("result", .str inner)]).compress)]).compress
+  TestM.assert (has twice "\\\\\\\"GEMINI_API_KEY\\\\\\\"") s!"the test line is escaped twice: {twice}"
+  let out := Redact.scrubPatterns twice
+  TestM.assert (!has out tok) s!"a doubly escaped JSON key: {out}"
+  TestM.assert (Json.parse out).toOption.isSome "which still parses"
+  let shell := (Json.mkObj [("stdout", .str (Json.mkObj [("cmd", .str s!"KLEIS_TOKEN=\"{tok}\"")]).compress)]).compress
+  let out := Redact.scrubPatterns shell
+  TestM.assert (!has out tok) s!"a doubly escaped assignment: {out}"
+  TestM.assert (Json.parse out).toOption.isSome "which still parses"
+  -- A key, then a tab or a line break, then the value: pretty-printed JSON.
+  TestM.assert (scrubbed s!"\{\"api_key\":\t\"{tok}\"}" tok) "a tab after the colon"
+  TestM.assert (scrubbed s!"\{\n  \"api_key\":\n    \"{tok}\"\n}" tok) "a newline after the colon"
+  let pretty := (Json.mkObj [("stdout", .str s!"\{\n  \"api_key\":\n    \"{tok}\"\n}")]).compress
+  let out := Redact.scrubPatterns pretty
+  TestM.assert (!has out tok) s!"an escaped newline after the colon: {out}"
+  TestM.assert (Json.parse out).toOption.isSome "which still parses"
+  -- URL credentials: a password with `:` in it, and a token as the user.
+  TestM.assert (scrubbed "https://user:pa:ss-0123456789@host/x" "ss-0123456789") "a password with a colon"
+  TestM.assertEqual (Redact.scrubPatterns "https://user:pa:ss-0123456789@host/x")
+    "https://user:[REDACTED]@host/x" (msg := "the user is kept")
+  TestM.assert (scrubbed s!"git clone https://{tok}@github.com/a/b" tok) "a token as the user"
+  for url in ["ssh://git@github.com/a/b", "https://x-access-token@host", "https://github.com/a/b",
+              "http://host:8080/path"] do
+    TestM.assertEqual (Redact.scrubPatterns url) url (msg := "an ordinary URL is left alone")
+  -- curl and mysql options.
+  TestM.assert (scrubbed "curl -usomeone:hunter2pass https://x" "hunter2pass") "-uuser:password"
+  TestM.assert (scrubbed "curl -U proxyuser:hunter2pass https://x" "hunter2pass") "-U"
+  TestM.assert (scrubbed "docker login --password hunter2pass" "hunter2pass") "--password x"
+  TestM.assert (scrubbed "tool --password=hunter2pass" "hunter2pass") "--password=x"
+  TestM.assert (scrubbed "gh auth --api-key 'hunter2pass' x" "hunter2pass") "--api-key 'x'"
+  TestM.assert (scrubbed "mysql -u root -phunter2pass db" "hunter2pass") "mysql -psecret"
+  TestM.assert (scrubbed "mysqldump -h h -p'hunter2pass' db" "hunter2pass") "mysqldump -p'secret'"
+  for cmd in ["echo x | docker login --password-stdin -u alice", "mkdir -p some/dir",
+              "ssh -p 2222 host", "mysql -p dbname", "tool --token-file /run/token",
+              "pip install --upgrade foo"] do
+    TestM.assertEqual (Redact.scrubPatterns cmd) cmd (msg := "an option that is not a credential")
+
+/-- A megabyte of each line that made the scrubber quadratic, and a few more of the same kind:
+    each is scrubbed in well under a second here (the bound leaves a slow CI machine room), where
+    re-reading a run from every word in it took hours. -/
+@[test]
+def theScrubberIsLinearOnAdversarialLines : Test := do
+  let n := 1024 * 1024
+  let rep (unit : String) : String := String.join (List.replicate (n / unit.length) unit)
+  let lines := [rep "a.", rep "x-", rep "eyJ.", rep "eyJ-", rep "aZ09-_", rep "-u=", rep "--a",
+    rep "\"a\":", rep "\\\"x_token\\\":", rep "X-Api-Key", rep "://a", rep "a b ", rep "\\\\\\",
+    rep "TOKEN = ", rep "-u a", rep "\"api_key\": \"", rep "mysql -p"]
+  for line in lines do
+    let t0 ← IO.monoMsNow
+    let out ← IO.lazyPure fun _ => Redact.scrubPatterns line
+    let ms := (← IO.monoMsNow) - t0
+    TestM.assert (out.length > 0) "scrubbed"
+    TestM.assert (ms < 10000) s!"{(line.take 12).toString}…: {ms} ms for a megabyte"
+
+@[test]
+def aGrownLogIsReadFromWhereItStopped : Test := do
+  let (first, grown, rewritten) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    let path := TaskLog.attemptFile dir "t" 0
+    IO.FS.writeFile path (run1[0]! ++ "\n" ++ run1[1]! ++ "\n")
+    let a ← TaskLog.load none "t"
+    let h ← IO.FS.Handle.mk path .append
+    h.putStr (run1[2]! ++ "\n" ++ run1[3]! ++ "\n")
+    h.flush
+    let b ← TaskLog.load none "t"
+    -- Written anew from its start, longer than before: read whole, not from the old end.
+    IO.FS.writeFile path (run2[0]! ++ "\n" ++ run2[1]! ++ "\n" ++ run1[0]! ++ "\n" ++ run1[1]! ++ "\n" ++
+      run1[2]! ++ "\n")
+    let c ← TaskLog.load none "t"
+    return (a.map (·.event.compress), b.map (·.event.compress), c.map (·.event.compress))
+  TestM.assertEqual first.size 3 (msg := "the attempt marker and two events")
+  TestM.assertEqual (grown.extract 0 3) first (msg := "what was read is kept")
+  TestM.assertEqual grown.size 5 (msg := "and what was appended follows")
+  TestM.assert (!grown.any (has · "ghs_abcdefghijklmnopqrstuvwxyz0123")) "the appended part is redacted"
+  TestM.assertEqual (rewritten.size) 6 (msg := "a rewritten file is read from its start")
+  TestM.assert (has rewritten[1]! "pull/7") s!"{rewritten[1]!}"
 
 @[test]
 def theAgentsInjectedKeyIsScrubbedByValue : Test := do

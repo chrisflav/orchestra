@@ -4,6 +4,7 @@ import Orchestra.Config
 import Orchestra.Dirs
 import Orchestra.Redact
 import Orchestra.TaskStore
+import Orchestra.Utils.FileRange
 
 open Lean (Json ToJson FromJson)
 
@@ -203,19 +204,21 @@ private def readEvents (path : System.FilePath) (secrets : List String) (key : U
   let cached := (← fileCache.get)[path.toString]?
   if let some c := cached then
     if c.secretsKey == key && c.size == size && c.mtime == mtime then return c.events
-  let bytes ← IO.FS.readBinFile path
-  let head := bytes.extract 0 (min headBytes bytes.size)
-  let (from_, prior) := match cached with
+  let fileSize := size.toNat
+  let head ← Utils.FileRange.read path 0 (min headBytes fileSize)
+  let (from_, prior, keptHead) := match cached with
     | some c =>
-      if c.secretsKey == key && c.consumed ≤ bytes.size &&
+      if c.secretsKey == key && c.consumed ≤ fileSize &&
           sameBytes (head.extract 0 (min c.head.size head.size)) c.head &&
-          c.head.size == min headBytes c.consumed then (c.consumed, c.events)
-      else (0, #[])
-    | none => (0, #[])
+          c.head.size == min headBytes c.consumed then (c.consumed, c.events, c.head)
+      else (0, #[], ByteArray.empty)
+    | none => (0, #[], ByteArray.empty)
+  -- Only what was appended since the last read: a follower of a long run looks every second.
+  let bytes ← Utils.FileRange.read path from_ (fileSize - from_)
   -- Up to the last newline: what follows it is a line still being written.
   let mut lastNl := none
   let mut j := bytes.size
-  while j > from_ do
+  while j > 0 do
     j := j - 1
     if bytes.get! j == 10 then
       lastNl := some j
@@ -223,11 +226,12 @@ private def readEvents (path : System.FilePath) (secrets : List String) (key : U
   let (events, consumed) ← match lastNl with
     | none => pure (prior, from_)
     | some nl =>
-      let chunk := String.fromUTF8? (bytes.extract from_ (nl + 1)) |>.getD ""
+      let chunk := String.fromUTF8? (bytes.extract 0 (nl + 1)) |>.getD ""
       let lines := (chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)
-      pure (prior ++ (lines.map (parseLine secrets)).toArray, nl + 1)
-  let entry : FileCache := { size, mtime, head := bytes.extract 0 (min headBytes consumed)
-                             consumed, events, secretsKey := key }
+      pure (prior ++ (lines.map (parseLine secrets)).toArray, from_ + nl + 1)
+  let newHead := if keptHead.size == min headBytes consumed then keptHead
+    else head.extract 0 (min headBytes consumed)
+  let entry : FileCache := { size, mtime, head := newHead, consumed, events, secretsKey := key }
   fileCache.modify fun m =>
     (if m.size ≥ maxCachedLogs && !m.contains path.toString then {} else m).insert path.toString entry
   return events

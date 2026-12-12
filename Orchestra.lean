@@ -17,6 +17,7 @@ import Orchestra.Kleis
 import Orchestra.Listener
 import Orchestra.Queue
 import Orchestra.DaemonRequest
+import Orchestra.Utils.FileRange
 import Orchestra.Utils.Format
 import Orchestra.Utils.Http
 import Orchestra.Utils.Labels
