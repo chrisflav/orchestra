@@ -18,6 +18,7 @@ import Orchestra.Queue
 import Orchestra.Server
 import Orchestra.StreamFormat
 import Orchestra.TaskStore
+import Orchestra.TaskLog
 import Orchestra.RunState
 import Orchestra.Usage
 import Std.Sync
@@ -218,7 +219,9 @@ by task {e.taskId}"
       , nodeSelector := resolved.nodeSelector
       , authSources := resolved.authSources
       -- Chosen between in the backend's `default_auth_mode` (`withDefaultAuthMode`, above).
-      , authMode := resolved.authMode }
+      , authMode := resolved.authMode
+      , notify := resolved.notify }
+
     -- A claim taken for an entry that then failed to be written is held by an id no entry has,
     -- and nothing downstream would ever release it: the daemon releases on behalf of the entry
     -- it is running, and there would be none.
@@ -1593,8 +1596,14 @@ handed to the next daemon"
     let validate (attempt : Nat) : IO (Option (Bool × String)) := do
       if !(← RepoConfig.hasValidationScript configRoot) then return none
       IO.println "  Running validation script..."
-      some <$> RepoConfig.runValidation session repoPath configRoot
+      let (passed, output) ← RepoConfig.runValidation session repoPath configRoot
         (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+      -- Next to the attempt's log, for whoever follows the run (`TaskLog`): what the validation
+      -- said is otherwise only in the retry prompt and the daemon's console.
+      try TaskLog.writeValidation ioTask.repo taskId attempt passed output
+      catch e => IO.eprintln s!"  Warning: could not record the validation result: {e}"
+      return some (passed, output)
+
     let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
       cancelRequested runAttempt validate (interactiveAgent := interactiveAgent)
       (onUsageLimit := fun result => do

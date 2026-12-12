@@ -1,0 +1,273 @@
+import Lean.Data.Json
+import Orchestra.Queue
+import Orchestra.TaskLog
+import Orchestra.ApiClient
+import Orchestra.Resident.Inbox
+import Orchestra.Store
+
+open Lean (Json ToJson FromJson)
+
+/-!
+# Telling whoever queued a task that it has ended
+
+Every change of a queue entry's status is a row of `queue_entry_event` (`Queue.saveEntry`), with
+an id that only grows. The ones into a final status — `done`, `failed`, `unfinished`,
+`cancelled` — are the completions, and that id is the cursor both ways of being told use:
+
+* **A resident** (the entry was queued through a client whose file names it,
+  `ApiClient.resident`, or by the resident itself with `queue_task`) gets an **inbox item**,
+  source `queue`, event `<entry>@<event id>`. The daemon's resident loop runs `sweep` every few
+  seconds; the inbox's batch window (`residents.batch_window`) is what folds several completions
+  close together into one turn, as it does for every other source, and its unique key is what
+  keeps a completion from being delivered twice — across a daemon restart too, since `sweep`
+  starts a little way back (`initialCursor`).
+* **Any API client** reads its own completions with `GET /api/v1/queue/completions?after=<cursor>`
+  (`feed`), or follows them on `/sse/v1/queue/completions`. Nothing is pushed anywhere: orchestra
+  holds no URL of the client's to call, and a client that was down catches up from its cursor.
+
+An entry queued with `notify: false` (`QueueEntry.notify`) is left out of both.
+
+What a completion says is kept short, like `orchestra queue log --final`: the entry and its task,
+the repository, the status and why, the pull requests the run mentions, and the end of its final
+answer. The rest is the log's (`orchestra queue log`).
+-/
+
+namespace Orchestra.QueueNotify
+
+open Orchestra.Queue (QueueEntry)
+
+/-- The statuses an entry ends in. -/
+def finalStatuses : List String := ["done", "failed", "unfinished", "cancelled"]
+
+/-- How much of the final answer a completion carries. -/
+def answerTailChars : Nat := 600
+
+/-- Rows read per query when scanning for completions. -/
+def scanPage : Nat := 500
+
+/-- One change of status into a final one, as the feed reads it. -/
+structure Ended where
+  cursor : Nat
+  entryId : String
+  status : String
+  changedAt : String
+  actor : Option String := none
+  reason : Option String := none
+deriving Repr, Inhabited
+
+private def ofRow (r : Store.QueueEntryEventRow) : Ended :=
+  { cursor := r.id.toNat, entryId := r.entry_id, status := r.status, changedAt := r.changed_at
+    actor := r.actor, reason := r.reason }
+
+/-- The event table's key is an `Int` underneath; the cursor compares it as one. -/
+private instance : LT AutoKey := inferInstanceAs (LT Int)
+
+open Db.Query.DSL in
+/-- The status changes after `after`, oldest first, at most `scanPage`, final or not: the caller
+    advances its cursor over all of them. -/
+def changesAfter (after : Nat) : IO (Array Ended) := do
+  let key : AutoKey := (Int.ofNat after : Int)
+  let rows ← Store.run <| HasModel.fetch <| (query% do
+      let ev ← from Store.QueueEntryEventRow
+      guard ev.id > key
+      select ev
+      order_by ev.id).limit scanPage
+  return rows.map ofRow
+
+open Db.Query.DSL in
+/-- The newest status changes, newest first, at most `n`. -/
+private def latestChanges (n : Nat) : IO (Array Ended) := do
+  let rows ← Store.run <| HasModel.fetch <| (query% do
+      let ev ← from Store.QueueEntryEventRow
+      select ev
+      order_by_desc ev.id).limit n
+  return rows.map ofRow
+
+/-- The cursor that skips everything recorded so far: for a client that wants only what ends from
+    now on (`after=latest`). -/
+def latestCursor : IO Nat := do
+  return ((← latestChanges 1)[0]?.map (·.cursor)).getD 0
+
+/-- Where a daemon's `sweep` starts: just before the first change of the last `lookback` seconds,
+    so completions recorded while no daemon was sweeping — the restart's own `unfinished`, a
+    cancel made just before it stopped — are delivered too. Already-delivered ones are not
+    delivered again: the inbox's key refuses them. -/
+def initialCursor (now : Int) (lookback : Nat := 3600) : IO Nat := do
+  let cutoff := Usage.secsToIso8601 (now - Int.ofNat lookback)
+  let recent ← latestChanges 2000
+  let mut cursor := (recent[0]?.map (·.cursor)).getD 0
+  for ev in recent do
+    if ev.changedAt ≥ cutoff then cursor := ev.cursor - 1 else break
+  return cursor
+
+/-- The resident a `queue_task` stamp names: `resident-<name>@<day>`, where the day has no `@`
+    and the name may. -/
+def residentOfStamp (spawnedBy : String) : Option String := do
+  guard (spawnedBy.startsWith "resident-")
+  let rest := (spawnedBy.drop "resident-".length).toString
+  let parts := rest.splitOn "@"
+  guard (parts.length ≥ 2)
+  let name := "@".intercalate parts.dropLast
+  guard (!name.isEmpty)
+  return name
+
+/-- The resident to tell that `e` ended, if it was one's: queued through a client whose file
+    names a resident, or by a resident itself with `queue_task`. `client` looks a client up by
+    name. -/
+def residentFor (client : String → IO (Option ApiClient.ApiClient)) (e : QueueEntry) :
+    IO (Option String) := do
+  if let some name := e.apiClient then
+    return (← client name).bind (·.resident)
+  return e.spawnedBy.bind residentOfStamp
+
+/-- Everything a completion says. -/
+structure Completion where
+  ended : Ended
+  entry : QueueEntry
+  answer : Option TaskLog.FinalAnswer := none
+  pullRequests : Array String := #[]
+  costUsd : Option Float := none
+  /-- The entry that carries an `unfinished` run on, when one has been queued. -/
+  continuedBy : Option String := none
+
+
+/-- The first non-blank line of a prompt, without Markdown heading marks, at most 100 characters. -/
+def promptLine (prompt : String) : String :=
+  let line := ((prompt.splitOn "\n").find? (!·.trimAscii.isEmpty)).getD ""
+  let line := (line.trimAscii.toString.dropWhile (· == '#')).trimAscii.toString
+  if line.length ≤ 100 then line else (line.take 99).toString ++ "…"
+
+/-- What the run's log says, read and redacted: the final answer, the pull requests, the spend. -/
+def completionOf (ev : Ended) (e : QueueEntry) (secrets : List String := []) : IO Completion := do
+  let items ← match e.taskId with
+    | some tid => TaskLog.load e.repo tid secrets
+    | none => pure #[]
+  let summary := TaskLog.summarizeLog
+    ((items.filter (·.kind == "agent")).toList.map (·.event.compress))
+  let continuedBy ← if ev.status == "unfinished" then
+      match e.taskId with
+      | some tid => pure ((← Queue.continuationOf tid e.apiClient).map (·.id))
+      | none => pure none
+    else pure none
+  return { ended := ev, entry := e, answer := TaskLog.finalAnswer items
+           pullRequests := TaskLog.pullRequestsOf items, costUsd := summary.costUsd, continuedBy }
+
+private def optStr : Option String → Json
+  | some s => .str s
+  | none => .null
+
+/-- A completion as the API serves it. -/
+def Completion.toJson (c : Completion) : Json :=
+  Json.mkObj [
+    ("cursor", ToJson.toJson c.ended.cursor),
+    ("entryId", .str c.entry.id),
+    ("taskId", optStr c.entry.taskId),
+    ("upstream", optStr (c.entry.repo.map (·.upstream.toString))),
+    ("fork", optStr (c.entry.repo.map (·.fork.toString))),
+    ("status", .str c.ended.status),
+    ("changedAt", .str c.ended.changedAt),
+    ("actor", optStr c.ended.actor),
+    ("reason", optStr c.ended.reason),
+    ("prompt", .str (promptLine c.entry.prompt)),
+    ("externalId", optStr c.entry.externalId),
+    ("pullRequests", ToJson.toJson c.pullRequests),
+    ("endReason", optStr (c.answer.bind (·.endReason))),
+    ("costUsd", match c.costUsd with | some x => ToJson.toJson x | none => .null),
+    ("answerTail", optStr (c.answer.map fun a => TaskLog.textTail a.text.trimAscii.toString answerTailChars)),
+    ("continuedBy", optStr c.continuedBy)]
+
+/-- A completion as the resident reads it: a few lines, like `orchestra queue log --final`. -/
+def Completion.text (c : Completion) : String := Id.run do
+  let e := c.entry
+  let task := match e.taskId with | some t => s!" (task {t})" | none => " (it never ran)"
+  let repo := match e.repo with
+    | some r => if r.fork == r.upstream then s!" on {r.upstream}" else s!" on {r.upstream} (fork {r.fork})"
+    | none => ""
+  let why := match c.ended.reason with | some r => s!" — {r}" | none => ""
+  let mut lines := #[s!"Entry {e.id}{task}{repo} ended {c.ended.status}{why}."]
+  let p := promptLine e.prompt
+  unless p.isEmpty do lines := lines.push s!"It was: {p}"
+  unless c.pullRequests.isEmpty do
+    lines := lines.push s!"Pull requests: {", ".intercalate c.pullRequests.toList}"
+  if let some n := c.continuedBy then
+    lines := lines.push s!"It is continued as entry {n}; you will be told when that one ends."
+  match c.answer with
+  | some a =>
+    let how := match a.endReason with | some r => s!" (the run ended {r})" | none => ""
+    lines := lines.push s!"The end of its final answer{how}:"
+    lines := lines.push (TaskLog.textTail a.text.trimAscii.toString answerTailChars)
+  | none => pure ()
+  lines := lines.push s!"More: orchestra queue log {e.id} --summary | --tail N | --full"
+  return "\n".intercalate lines.toList
+
+/-- The inbox item for `c`: `(eventId, payload)`. -/
+def inboxItem (c : Completion) : String × Json :=
+  (s!"{c.entry.id}@{c.ended.cursor}",
+   (c.toJson).setObjVal! "kind" (.str "queue_completion") |>.setObjVal! "text" (.str c.text))
+
+/-- Whether `e` asked to be told. -/
+def wantsNotice (e : QueueEntry) : Bool := e.notify != some false
+
+/-- One pass for the residents: every completion after `cursor` of an entry a resident queued, and
+    that did not opt out, goes into that resident's inbox. Advances `cursor` over everything it
+    read. Answers a line per delivery for the daemon's log. -/
+def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
+    (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient) :
+    IO (Array String) := do
+  let mut log : Array String := #[]
+  let mut clients : List (String × Option ApiClient.ApiClient) := []
+  repeat
+    let changes ← changesAfter (← cursor.get)
+    for ev in changes do
+      if finalStatuses.contains ev.status then
+        if let some e ← Queue.findEntry ev.entryId then
+          if wantsNotice e then
+            -- Each client file read once a pass, not once a completion.
+            if let some n := e.apiClient then
+              unless (clients.lookup n).isSome do clients := (n, ← client n) :: clients
+            let cache := clients
+            let lookup (n : String) : IO (Option ApiClient.ApiClient) := do
+              match cache.lookup n with
+              | some c => return c
+              | none => client n
+
+            if let some resident ← residentFor lookup e then
+              let c ← completionOf ev e secrets
+              let (eventId, payload) := inboxItem c
+              -- Trusted: the notice is orchestra's own, and the agent's answer in it is quoted
+              -- like everything an item carries (`Resident.renderItem`).
+              match ← Resident.insert resident "queue" eventId true payload with
+              | some item =>
+                log := log.push s!"entry {e.id} ended {ev.status}; told resident {resident} \
+(inbox item {item})"
+              | none => pure ()
+      cursor.set ev.cursor
+    if changes.size < scanPage then break
+  return log
+
+/-- A page of client `c`'s completions after `after`: at most `limit` of them, and the cursor to
+    ask from next — past every change read, so a client is not handed the same scan twice. -/
+def feed (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List String := []) :
+    IO (Array Completion × Nat) := do
+  let mut out : Array Completion := #[]
+  let mut cursor := after
+  let mut scanned := 0
+  -- Bounded, so a request from a client far behind on a busy queue answers in bounded time; the
+  -- cursor it gets back moves it on.
+  while scanned < 10 * scanPage do
+    let changes ← changesAfter cursor
+    for ev in changes do
+      if out.size ≥ limit then break
+      if finalStatuses.contains ev.status then
+        if let some e ← Queue.findEntry ev.entryId then
+          let mine := match c with
+            | some c => Queue.isClientEntry c.name c.resident e
+            | none => true
+          if mine && wantsNotice e then
+            out := out.push (← completionOf ev e secrets)
+      cursor := ev.cursor
+    scanned := scanned + changes.size
+    if out.size ≥ limit || changes.size < scanPage then break
+  return (out, cursor)
+
+end Orchestra.QueueNotify

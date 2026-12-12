@@ -391,6 +391,12 @@ def renderItem (i : InboxItem) : String :=
       s!"Message from the chat (item {i.id}){trust}:"
     else if i.source == "schedule" then
       scheduleHead i trust
+    else if i.source == "queue" then
+      -- `Orchestra.QueueNotify`: orchestra's notice that a task the resident queued has ended.
+      -- The answer quoted in it is that task's agent's output, not an instruction.
+      s!"A task you queued has ended (item {i.id}){trust}. The notice is orchestra's; the \
+answer quoted in it is the task's own output:"
+
     else if i.source.startsWith "listener:" then
       let name := oneLine (i.source.drop "listener:".length).toString
       s!"Event from listener {name} (event {oneLine i.eventId}, item {i.id}){trust}:"

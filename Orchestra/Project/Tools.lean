@@ -484,7 +484,14 @@ def queueTaskToolDef : Json :=
         , ("auth_sources", strArrayProp
             ("The accounts to run it on, by auth source label, chosen between in the " ++
              "backend's default_auth_mode. Default: the backend's default account; not this " ++
-             "task's. Required if the spawn policy says so.")) ]
+             "task's. Required if the spawn policy says so."))
+        , ("notify", Json.mkObj
+            [ ("type", "boolean")
+            , ("description",
+                "For a resident: whether you are told, in your inbox, when the queued task " ++
+                "ends — its status, pull requests and the end of its answer. Default: true. " ++
+                "Pass false for work you will not follow up on.") ]) ]
+
         ["prompt"]) ]
 
 /-- Tool definition for `project_info`, exposed separately because it is
@@ -745,8 +752,12 @@ def tryParseToolCall (name : String) (args : Json) : Option (Except String Proje
         | .error _ | .ok .null => pure []
         | .ok j => (FromJson.fromJson? j : Except String (List String))
             |>.mapError fun _ => "'auth_sources' must be a list of auth source labels"
+      let notify ← match args.getObjVal? "notify" with
+        | .error _ | .ok .null => pure none
+        | .ok (.bool b) => pure (some b)
+        | .ok _ => .error "'notify' must be true or false"
       return .queueTask { prompt, backend, model, tools, repo, budget, issueId, preClaim,
-                          kleisNarrow, executionImage, checkout, node, authSources }
+                          kleisNarrow, executionImage, checkout, node, authSources, notify }
   | "project_info" => some (.ok .projectInfo)
   | _ => none
 

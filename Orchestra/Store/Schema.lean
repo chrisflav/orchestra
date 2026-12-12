@@ -15,6 +15,8 @@ import Orchestra.Store.Migrations.TaskResources
 import Orchestra.Store.Migrations.ResidentSchedules
 import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
+import Orchestra.Store.Migrations.QueueEntryNotify
+
 import Orchestra.Store.Migrations.QueueEntryEvents
 
 /-!
@@ -169,6 +171,9 @@ structure QueueEntryRow where
   /-- How many times in a row the entry has been put back because its node was away; NULL for
       none. -/
   put_backs : Option Int
+  /-- Whether whoever queued the entry is told when it ends (`QueueEntry.notify`); NULL for the
+      default, which is to tell. -/
+  notify : Option Bool
   deriving Repr
 
 /-- One change of a queue entry's status: when, to what, who made it and why. Appended by
@@ -491,6 +496,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0014_resident_schedules,
    Orchestra.Store.Migrations.migration_0015_task_node_selector,
    Orchestra.Store.Migrations.migration_0016_queue_not_before,
-   Orchestra.Store.Migrations.migration_0017_queue_entry_events]
+   Orchestra.Store.Migrations.migration_0017_queue_entry_events,
+   Orchestra.Store.Migrations.migration_0018_queue_entry_notify]
 
 end Orchestra.Store

@@ -3,6 +3,8 @@ import Orchestra.PromptArg
 import Orchestra.StreamFormat
 import Orchestra.Exec
 import Orchestra.Kleis
+import Orchestra.Redact
+
 import Std.Sync
 
 /-!
@@ -384,6 +386,13 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     let debugHandle : Option IO.FS.Handle ← match debugLogFile with
       | none      => pure none
       | some path => some <$> IO.FS.Handle.mk path .write
+    -- The credentials this run is handed, taken out of every line before it is written: the log
+    -- outlives the run, and an API client may read it (`Orchestra.Redact`).
+    let logSecrets : List String :=
+      ([ghToken] ++ mcpToken.toList).filter
+        (·.length ≥ Redact.minSecretLength) ++
+      Redact.secretsOfEnv (extraEnv.filterMap fun (k, v) => v.map (k, ·)) ++
+      (kleis.map fun l => Redact.secretsOfEnv l.env).getD []
     -- Open the structured JSON log file (one per task, always created when path is given)
     let logHandle : Option IO.FS.Handle ← match logFile with
       | none      => pure none
@@ -457,8 +466,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
             saidRef.modify (StreamFormat.spokenAfter · event)
             -- Write the parsed event as a JSON line to the structured log
             if let some h := logHandle then
-              h.putStrLn (Lean.Json.compress (Lean.ToJson.toJson event))
+              h.putStrLn (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
               h.flush
+
     -- Stream stderr to console and capture it for usage-limit detection
     let stderrRef ← IO.mkRef ""
     let errTask ← match handle.stderr with

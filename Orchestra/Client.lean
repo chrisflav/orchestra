@@ -1,6 +1,8 @@
 import Lean.Data.Json
 import Orchestra.Secret
 import Orchestra.Utils.Http
+import Orchestra.StreamFormat
+
 
 open Lean (Json)
 
@@ -301,5 +303,129 @@ def openTranscript (cfg : Config) (id : String) (after : Nat) : IO Utils.Http.St
 def sseData (line : String) : Option String :=
   let line := line.trimAsciiEnd.toString
   if line.startsWith "data: " then some (line.drop "data: ".length).toString else none
+
+/-! ## Task logs and completions
+
+What `orchestra queue log` and `orchestra queue completions` print, from what
+`GET /api/v1/queue/{id}/log` and `GET /api/v1/queue/completions` answer. Pure, so
+`OrchestraTest.QueueLog` pins them. -/
+
+/-- Follow entry `id`'s log; `query` is the query string, without the `?`. -/
+def openQueueLog (cfg : Config) (id query : String) : IO Utils.Http.Stream :=
+  Utils.Http.openStream s!"{cfg.baseUrl}/sse/v1/queue/{encodeSegment id}/log?{query}" cfg.token
+
+/-- Follow this client's completions from cursor `after`. -/
+def openCompletions (cfg : Config) (after : Nat) : IO Utils.Http.Stream :=
+  Utils.Http.openStream s!"{cfg.baseUrl}/sse/v1/queue/completions?after={after}" cfg.token
+
+/-- An array field of a payload, or empty. -/
+def arr (j : Json) (field : String) : Array Json :=
+  (j.getObjVal? field |>.toOption).bind (·.getArr?.toOption) |>.getD #[]
+
+private def lastLines (s : String) (n : Nat) : List String :=
+  let ls := (s.splitOn "\n").filter (!·.trimAscii.isEmpty)
+  if ls.length ≤ n then ls else s!"… ({ls.length - n} earlier lines; --full shows them)" :: ls.drop (ls.length - n)
+
+/-- One log item (`TaskLog.Item`) as lines: an attempt's start, a validation's verdict and the end
+    of its output (all of it with `full`), or an agent event as the console shows it. -/
+def logItemLines (item : Json) (full : Bool := false) : List String :=
+  let ev := (item.getObjVal? "event").toOption.getD .null
+  let attempt := nat item "attempt" + 1
+  match str item "kind" with
+  | "attempt" => [s!"── attempt {attempt} ──"]
+  | "validation" =>
+    let verdict := if bool ev "passed" then "passed" else "FAILED"
+    let out := str ev "output"
+    let body := if full then (out.splitOn "\n").filter (!·.trimAscii.isEmpty) else lastLines out 20
+    s!"Validation of attempt {attempt}: {verdict}" :: body.map ("  " ++ ·)
+  | _ =>
+    match (Lean.FromJson.fromJson? ev : Except String StreamFormat.Event) with
+    | .ok e => [StreamFormat.format e]
+    | .error _ => [ev.compress]
+
+/-- The history events of a view or update from absolute index `from_`, skipping the first
+    `printed`: what a follower has not shown yet. Answers the lines and the new count. -/
+def newHistoryLines (frame : Json) (from_ printed : Nat) : List String × Nat := Id.run do
+  let hist := arr frame "history"
+  let mut out : Array String := #[]
+  let mut count := printed
+  for h : k in [0:hist.size] do
+    if from_ + k ≥ count then
+      out := out.push s!"[status]{eventLine hist[k]}"
+      count := from_ + k + 1
+  return (out.toList, count)
+
+private def headerLine (j : Json) : String :=
+  let task := match str j "taskId" with | "" => " (no task yet)" | t => s!" (task {t})"
+  s!"Entry {str j "id"}{task}: {str j "status"}"
+
+private def prLines (j : Json) : List String :=
+  match (arr j "pullRequests").filterMap (·.getStr?.toOption) with
+  | #[] => []
+  | prs => [s!"Pull requests: {", ".intercalate prs.toList}"]
+
+/-- The `final` of a view as lines: how the run ended and its answer. -/
+def finalAnswerLines (j : Json) : List String :=
+  match j.getObjVal? "final" with
+  | .ok f@(.obj _) =>
+    let how := match str f "endReason" with | "" => "" | r => s!" (ended {r})"
+    s!"Final answer{how}:" :: ((str f "text").splitOn "\n")
+  | _ => if bool j "ended" then ["The run left no final answer."] else ["No final answer yet."]
+
+/-- One line per attempt of a `summary` view. -/
+def attemptLines (j : Json) : List String :=
+  (arr j "attempts").toList.map fun a =>
+    let parts := [some s!"Attempt {nat a "attempt" + 1}: {nat a "events"} events",
+      (match str a "endReason" with | "" => none | r => some s!"ended {r}"),
+      (match a.getObjVal? "numTurns" with | .ok (.num n) => some s!"{n} turns" | _ => none),
+      (match a.getObjVal? "costUsd" with | .ok (.num n) => some s!"${n}" | _ => none),
+      (match str a "validation" with | "" => none | v => some s!"validation {v}"),
+      (match (arr a "pullRequests").filterMap (·.getStr?.toOption) with
+        | #[] => none | prs => some (", ".intercalate prs.toList))]
+    ", ".intercalate (parts.filterMap id)
+
+/-- What the last frame of a followed log (`"type": "end"`) adds to what was already printed:
+    the pull requests, the attempts for a summary, and the final answer. -/
+def endLines (j : Json) : List String :=
+  s!"Entry {str j "id"} ended {str j "status"}." :: prLines j ++
+    (if str j "view" == "summary" then attemptLines j else []) ++ finalAnswerLines j
+
+/-- A view of an entry's log (`Dashboard.queueLogView`) as `orchestra queue log` prints it. -/
+
+def logViewLines (j : Json) (full : Bool := false) : List String := Id.run do
+  let mut out : Array String := #[headerLine j]
+  let hist := arr j "history"
+  match str j "view" with
+  | "final" =>
+    if let some last := hist.back? then out := out.push s!"[status]{eventLine last}"
+    out := out ++ (prLines j).toArray ++ (finalAnswerLines j).toArray
+  | "summary" =>
+    for h in hist do out := out.push s!"[status]{eventLine h}"
+    out := out ++ (attemptLines j).toArray ++ (finalAnswerLines j).toArray
+  | _ =>
+    let events := arr j "events"
+    for ev in events do out := out ++ (logItemLines ev full).toArray
+    if str j "view" == "tail" then
+      out := out.push s!"(the last {events.size} of {nat j "total"} log items; --full for all of \
+them, --summary for one line per attempt)"
+    if bool j "more" then
+      out := out.push s!"(more after item {nat j "nextSince"}; --since {nat j "nextSince"} for the next page)"
+    if bool j "ended" && str j "view" == "tail" then
+      out := out ++ (finalAnswerLines j).toArray
+  return out.toList
+
+/-- One completion (`QueueNotify.Completion.toJson`) as lines. -/
+def completionLines (c : Json) : List String := Id.run do
+  let why := match str c "reason" with | "" => "" | r => s!" — {r}"
+  let task := match str c "taskId" with | "" => "" | t => s!" (task {t})"
+  let repo := match str c "upstream" with | "" => "" | u => s!" on {u}"
+  let mut out := #[s!"{str c "entryId"}{task}{repo} ended {str c "status"}{why}"]
+  unless (str c "prompt").isEmpty do out := out.push s!"  {str c "prompt"}"
+  out := out ++ ((prLines c).map ("  " ++ ·)).toArray
+  unless (str c "continuedBy").isEmpty do out := out.push s!"  continued as {str c "continuedBy"}"
+  unless (str c "answerTail").isEmpty do
+    out := out.push "  answer:"
+    out := out ++ (((str c "answerTail").splitOn "\n").map ("    " ++ ·)).toArray
+  return out.toList
 
 end Orchestra.Client
