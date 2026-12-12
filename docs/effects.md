@@ -3,7 +3,8 @@
 Tracking issue: chrisflav/orchestra#88. This document has a survey of where orchestra's effects
 happen, the design of the classes that replace `IO`, the rules for new code, and a phased
 migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
-#253), the GitHub PR path (phase 2, #254) and the queue store (phase 3).
+#253), the GitHub PR path (phase 2, #254), the queue store (phase 3, #255) and the task, run-state
+and listener stores with the listener's tick (phase 4).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -13,7 +14,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue](#5-the-slices-usage-tracking-the-pr-path-the-queue)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -190,6 +191,9 @@ preserved by construction. For the slice:
 | `MonadGitHubPat` | `Orchestra/Effects/GitHubPat.lean` | the `GitHub` `gh` helpers, called with the PAT from `PatT`'s reader |
 | `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, with the App id and key path from `AppT`'s reader |
 | `MonadQueueRead`, `MonadQueueStore` | `Orchestra/Effects/QueueStore.lean` | the `query%` / `HasModel` statements formerly in `Queue.lean`, one per `QueueEntryQuery` case, and the reads and writes of the interrupted list |
+| `MonadTaskRead`, `MonadTaskStore` | `Orchestra/Effects/TaskStore.lean` | the statements formerly in `TaskStore.lean`, one per `TaskQuery` case, and the series pointers |
+| `MonadRunStateStore` | `Orchestra/Effects/RunStateStore.lean` | the statements formerly in `RunState.lean`, with `TaskStore.currentIso8601` stamping a write |
+| `MonadListenerStore` | `Orchestra/Effects/ListenerStore.lean` | the statements formerly in `Listener.lean`, and `listenerStateLock` around the read-modify-write |
 
 ### 3.6 Test instances: a fake world
 
@@ -206,6 +210,9 @@ preserved by construction. For the slice:
   GitHub in the same way: `prsOpened`, `merges`, `comments`, `tokensMinted`, `reposCreated` record
   what was asked for, `prViews`, `repoLabels`, `issueLabels`, `reviewCommentPrs` are what GitHub
   answers with;
+- **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
+  argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
+  that logs what it was handed;
 - **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`,
   `failInterruptedWrites`).
 
@@ -286,7 +293,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path, the queue
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners
 
 ### 5.1 Why `Usage`
 
@@ -455,6 +462,68 @@ As a check, removing the `try … catch` around the write of the interrupted lis
 `markStale_sweepsEvenWhenTheListCannotBeWritten`, and nothing else: no test before could make
 that write fail.
 
+### 5.5 Phase 4: task records, run state, listener state and the listener's tick
+
+- **Classes.** `MonadTaskRead` ⊂ `MonadTaskStore` (the `task` and `series` tables; the read-only
+  half is for the listings, as with the queue), `MonadRunStateStore` (`task_run_state`) and
+  `MonadListenerStore` (`listener_state`). One authority each: what orchestra remembers of a run,
+  where a running task has got to, what a listener has seen. Reads take a `TaskQuery`, one case
+  per statement, as the queue's do (§5.4).
+- **The listener lock is in the instance.** `modifyListenerState` took a process-wide
+  `BaseMutex`, read the row, applied `f` and wrote it back. A lock is skeleton (§4.3), so it moved
+  into the `IO` instance of the one operation that needs it, `modifyListenerStateRow name f`,
+  where `f` is the pure step from the row read to the row written. The generic
+  `modifyListenerState` decodes the row (a blank state for an unreadable one, as before) inside
+  that `f`, and logs the unreadable row after the write rather than before it. The name check
+  is `Utils.checkConfigName` and `throwThe IO.Error`, the same error `ensureConfigName` threw.
+- **The listener's tick.** The daemon's poll fiber held the whole tick inline: load the state,
+  skip a disabled listener, check the rate limits before polling, poll, hand each event to the
+  dispatch unless a window filled part-way, count every dispatch at once, and finally write
+  `lastChecked`, `processedIds` and the pruned stamps. Everything but the poll and the dispatch
+  is now `Listener.runTick`, generic over the clock, the logger and the listener store. The two
+  `IO.Ref`s of the tick (stamps so far, events held) became a `StateT TickState` that the
+  dispatch runs in, and the dispatch calls `Listener.noteDispatch` where it used to call the
+  local `noteDispatch`. `Daemon` passes `pollSource` and its dispatch, whose body is unchanged
+  except that `continue` became `return`; the `IO.println` lines of the tick are its `say`
+  argument, so they still go to standard output.
+- **Two lines not moved verbatim.** `lastChecked` was `TaskStore.currentIso8601`, which runs
+  `date -u +%Y-%m-%dT%H:%M:%SZ`; it is now `secsToIso8601` of the same clock reading the tick
+  already makes for its stamps, which is the same string. And a dispatch inside the concert
+  branch's `try` now runs in `StateT`, where a `catch` restores the state from before the
+  `try`: if `IO.asTask` threw after `noteDispatch`, the in-memory stamp would be dropped while
+  the stored one stays. `IO.asTask` does not throw, and the stored stamp is what the next tick
+  reads.
+- **Generic.** `TaskStore`'s `saveTask`, `loadTask`, `loadAllTasks`, `count`, `recent`, `page`,
+  `tasksForIssue`, `tasksInSeries`, `latestInSeries`, `updateSeriesPointer`, `allSeries`;
+  `RunState.save`, `load`, `delete`, `allTaskIds`; `Listener.loadListenerState`,
+  `saveListenerState`, `modifyListenerState`, `noteDispatch`, `runTick`; and `Queue`'s
+  `markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`,
+  `sessionFor`. No caller changed: every one in `TaskRunner`, `Daemon`, `Dashboard`, `Main`,
+  `Interactive`, `Resident/*`, `Project/*` and the tests elaborates at `IO`. The `withTempData`
+  tests of the stores (`TaskStoreTest`, `ConfigApiTest`, `ResidentFeedTest`, `RunStateTest`, …)
+  run the `IO` instances against PostgreSQL, unchanged.
+- **Tests.** `ListenerEffectsTest` has eight tests in `Fake.M`: an event dispatched once across a
+  restart, with no stamps kept by an unpaced listener; a disabled listener not polled; a full
+  window holding the rest of a tick (said once), skipping the poll while it is full, and offering
+  the held events again once it moves; a source that pages by time keeping its cursor when it
+  holds and only then; a tick that dies after one dispatch keeping that stamp and marking
+  nothing processed; a disable made during the tick surviving the tick's own write; an
+  unreadable state row read and modified as a blank one and reported once; a name no config file
+  could have refused before anything is written. `TaskEffectsTest` has eight: `markTaskUnfinished`
+  touching only a `running` record; `reconcileStaleTaskRecords` repairing exactly the records
+  whose entry is not running; `sessionOwner` walking back through restart resumes and not past a
+  hand-queued run or the limit; `chainPrompts` stopping at a loop, a missing record and the
+  limit; an unreadable task row left out of a listing and logged; `page`'s window and total; the
+  series pointers; and the run state's round trip, its stamp, an unreadable row and `delete`.
+- **Left for later.** Polling itself (`pollSource`: the GitHub reads with a PAT per repository,
+  the 🚀 reactions, the taxis reads of the dispatchers, `classifyReview`'s `isPrMerged`) needs
+  a read-only GitHub class and `MonadTaxis`, and is phase 4b. `resumeInterrupted` stays `IO`: it
+  loads the configuration an entry names (phase 6's `MonadConfig`), mints ids (phase 5's
+  `MonadIdGen`) and prints to standard output. `TaskRunner`'s label writes move with it in phase 5.
+
+As a check, making `runTick` advance `lastChecked` even when it held an event fails
+`runTick_aTimePagedSourceKeepsItsCursorWhenItHolds`, and nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -559,10 +628,11 @@ them. Each phase must leave the full suite green with no behaviour change.
 |---|---|---|---|
 | **1** (done, #253) | design; usage-limit tracking | `MonadClock`, `MonadLogger`, `MonadUsageStore`, `MonadUsageProbe` | polling, backoff, block recording and resolution end to end |
 | **2** (done, #254) | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label/`refresh_token`/`create_repository` tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons (§5.3) |
-| **3** (done, this PR) | the queue store: `Queue`'s load/save/put-back/cancel cascade, the startup sweep, concert runs | `MonadQueueRead`, `MonadQueueStore` | put-back holds through the row, claim order, `cancelDependents`, the stale-running sweep and its interrupted list, status history, without PostgreSQL, against a fake clock (§5.4) |
-| **4** | tasks, run state, listener state; the listener's dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`, `resumeInterrupted`) | `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore`, `MonadTaxis` | a listener seeing scripted GitHub/taxis events and dispatching, deduplication across restarts, rate limits |
+| **3** (done, #255) | the queue store: `Queue`'s load/save/put-back/cancel cascade, the startup sweep, concert runs | `MonadQueueRead`, `MonadQueueStore` | put-back holds through the row, claim order, `cancelDependents`, the stale-running sweep and its interrupted list, status history, without PostgreSQL, against a fake clock (§5.4) |
+| **4** (done, this PR) | tasks, run state, listener state; the listener's tick around poll and dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`) | `MonadTaskRead`, `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore` | deduplication across restarts, rate limits holding and releasing events, the cursor of a time-paged source, a tick dying mid-way, the startup repair of task records, session lookup along a resume chain (§5.5) |
+| **4b** | the listener's polling: `pollSource`'s GitHub reads and reactions, the dispatchers' taxis reads | a read-only GitHub class per credential (or `MonadGitHubPat` grows the reads), `MonadTaxis` | a listener seeing scripted GitHub/taxis events: authorisation, triggers, labels, the dispatchers' caps |
 | **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including fork resolution and the installation fallback | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen`; `MonadGitHubApp` grows the fork/probe operations | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
-| **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
+| **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), `Queue.resumeInterrupted`, config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
 Ordering rationale (as of phase 1): phase 2 is next because the PR path is the main example in the issue

@@ -1236,65 +1236,17 @@ it is not resumed now; the next start removes the pod and resumes it"
             break
         interval := liveCfg.intervalSeconds
         try
-          let state  ← Listener.loadListenerState name
-          if !state.enabled then pure () else
-          -- This listener's dispatch ceilings. Empty is the common case — and every listener
-          -- written before the field existed — and every use of `limits` below short-circuits
-          -- on it, so an unpaced listener reads no clock, keeps no stamp and makes no check.
-          let limits := liveCfg.rateLimits
-          -- Already full before anything is polled: skip the tick outright rather than poll and
-          -- throw the result away. A poll is neither free nor side-effect-free — a `shell`
-          -- source runs its command, `github-comments` reacts 🚀 to every comment it picks up —
-          -- and for a source that *consumes* what it reads, polling only to hold the result
-          -- does not pace the work, it loses it. Nothing is missed by waiting: every source
-          -- re-derives its candidates on a later tick, and `lastChecked` stays where it is, so
-          -- the one source that pages by time still has its cursor.
-          let ceilingHit ← if limits.isEmpty then pure none
-            else pure (Listener.rateLimitHit? limits state.dispatches (← Usage.nowEpoch))
-          if let some hit := ceilingHit then
-            IO.println s!"  Listener '{name}': at its rate limit of {hit.describe}; \
-not polling until the window moves"
-          else
-          let (events, processedIdsReplacement) ← Listener.pollSource liveCfg.source state
-            appConfig.patFor
-            appConfig.authorizedUsers
-          let dispatchesRef ← IO.mkRef state.dispatches
-          -- Events this tick declined to handle because a ceiling was already full. They are
-          -- deliberately *not* marked processed below, so the listener offers them again once
-          -- the window has moved; a rate limit paces work, it does not discard it.
-          let heldRef ← IO.mkRef (#[] : Array String)
-          -- Called at each point a dispatch actually happened, and written through immediately:
-          -- the whole tick runs inside a `catch`, and a tick that dies after dispatching must
-          -- not forget what it spent, or the ceiling is one failed poll away from being
-          -- exceeded.
-          let noteDispatch : IO Unit := do
-            if limits.isEmpty then return
-            -- Stamped when the dispatch happened rather than when the tick began. `nowEpoch`
-            -- reads a clock rather than spawning one, so there is nothing to save by reusing a
-            -- stale reading across a tick that may take a while.
-            let now ← Usage.nowEpoch
-            let stamps := Listener.pruneDispatches limits
-              ((← dispatchesRef.get).push (Usage.secsToIso8601 now)) now
-            dispatchesRef.set stamps
-            let _ ← Listener.modifyListenerState name fun cur => { cur with dispatches := stamps }
-          for (eventId, vars) in (events : Array (String × List (String × String))) do
-            if !limits.isEmpty then
-              -- The tick began with room and filled up part-way through it. What is left over
-              -- is held: not marked processed, so a later tick offers it again.
-              let now ← Usage.nowEpoch
-              if let some hit := Listener.rateLimitHit? limits (← dispatchesRef.get) now then
-                -- Once, not once per event: a full window holds back everything left in the
-                -- tick, and a busy source would otherwise fill the log with the same sentence.
-                if (← heldRef.get).isEmpty then
-                  IO.println s!"  Listener '{name}': reached its rate limit of {hit.describe}; \
-holding the rest of this tick until the window moves"
-                heldRef.modify (·.push eventId)
-                continue
+          let noteDispatch := Listener.noteDispatch name liveCfg.rateLimits
+          -- One event of the tick. `Listener.runTick` does the rest: whether the listener is
+          -- enabled, its rate limits, and what the tick leaves in its state. `return` goes on
+          -- to the next event.
+          let dispatchEvent (eventId : String) (vars : List (String × String)) :
+              StateT Listener.TickState IO Unit := do
             -- github-label-count: skip if a task from this listener is already active.
             if let .githubLabelCount .. := liveCfg.source then
               if ← Queue.hasActiveEntryForListener name then
                 IO.println s!"  Listener '{name}': skipping (active entry already in queue)"
-                continue
+                return
             -- Project-dispatcher source: synthetic events carry only `role_name`
             -- and (optionally) `issue_id`. Build the queue entry directly from
             -- the named role template, pre-claiming through the in-process
@@ -1303,8 +1255,8 @@ holding the rest of this tick until the window moves"
             | .projectDispatcher pid _ =>
               let roleName := vars.find? (·.1 == "role_name") |>.map (·.2) |>.getD ""
               let issueId := vars.find? (·.1 == "issue_id") |>.bind (fun p => Taxis.IssueId.parse? p.2)
-              let some project ← Project.loadProject pid | continue
-              let some role ← Project.loadRole pid roleName | continue
+              let some project ← Project.loadProject pid | return
+              let some role ← Project.loadRole pid roleName | return
               let issue? : Option Project.Issue ← match issueId with
                 | none => pure none
                 | some iid => Project.loadIssue pid iid
@@ -1338,7 +1290,7 @@ holding the rest of this tick until the window moves"
                   Queue.saveEntry entry
                   noteDispatch
                   IO.println s!"  Listener '{name}': dispatched {roleName} → {entry.id}"
-              continue
+              return
             | .labelDispatcher label .. =>
               -- Same shape as the branch above, but the project and target come from the event
               -- rather than the listener config: this source spans projects, and each issue's
@@ -1354,11 +1306,11 @@ holding the rest of this tick until the window moves"
               if issueIdVar.isSome && issueId?.isNone then
                 IO.eprintln s!"  Listener '{name}': label-dispatcher event with an \
                   unparseable issue_id; skipping"
-                continue
+                return
               let some projectId := getVar "project_id" |>.bind Taxis.IssueId.parse?
                 | IO.eprintln s!"  Listener '{name}': label-dispatcher event without a \
                     usable project_id; skipping"
-                  continue
+                  return
               let target? : Option Project.RepoTarget :=
                 match getVar "target_repo", getVar "target_branch" with
                 | some r, some b => (Repository.parse r).toOption.map ({ repo := ·, branch := b })
@@ -1367,19 +1319,19 @@ holding the rest of this tick until the window moves"
                 | IO.eprintln s!"  Listener '{name}': label-dispatcher event for \
                     {issueId?.map (·.toString) |>.getD projectId.toString} carried no usable \
                     target; skipping"
-                  continue
-              let some project ← Project.loadProject projectId | continue
+                  return
+              let some project ← Project.loadProject projectId | return
               -- Global roles only: these issues can span projects, so no single project's
               -- roles/ directory takes precedence (see Project.loadGlobalRoles).
               let some role := (← Project.loadGlobalRoles).find? (·.name == roleName)
                 | IO.eprintln s!"  Listener '{name}': no global role '{roleName}'; skipping"
-                  continue
+                  return
               let issue? ← match issueId? with
                 | none     => pure none
                 | some iid => Project.loadIssue projectId iid
               -- A bound event naming an issue that cannot be loaded is a real failure; an
               -- unbound one legitimately has none.
-              if issueId?.isSome && issue?.isNone then continue
+              if issueId?.isSome && issue?.isNone then return
               let scope := match issue? with
                 | some i => s!"issue {i.id.toString}"
                 | none   => s!"root {projectId.toString}"
@@ -1417,7 +1369,7 @@ holding the rest of this tick until the window moves"
                   noteDispatch
                   IO.println s!"  Listener '{name}': dispatched {roleName} for \
                     {scope} ({label}) → {entry.id}"
-              continue
+              return
             | _ => pure ()
             if let some resident := liveCfg.action.deliverTo then
               -- Into a resident's inbox instead of the queue (`docs/design/resident-sessions.md`
@@ -1500,27 +1452,11 @@ holding the rest of this tick until the window moves"
               Queue.saveEntry qentry
               noteDispatch
               IO.println s!"  Listener '{name}': queued entry {qentry.id}"
-          let held ← heldRef.get
-          let newIds := events.filterMap (fun ev =>
-            if (ev.1 : String).isEmpty then none else some ev.1)
-          let nowIso ← TaskStore.currentIso8601
-          let stamps ← dispatchesRef.get
-          let nowEpoch ← Usage.nowEpoch
-          -- Applied to the row as it is now, under the state lock, so a disable issued mid-tick
-          -- is not overwritten.
-          let _ ← Listener.modifyListenerState name fun cur => { cur with
-            -- For a source that pages by time, this is a fetch cursor and not just a display:
-            -- advancing it past an event this tick held would drop that event rather than
-            -- delay it. See `Listener.pagesByTime`. Re-reading the same slice next tick is
-            -- free — what was dispatched from it is in `processedIds` and filtered there.
-            lastChecked  := if !held.isEmpty && Listener.pagesByTime liveCfg.source
-                            then state.lastChecked else nowIso
-            processedIds := Listener.nextProcessedIds state.processedIds newIds held
-                              processedIdsReplacement
-            -- Pruned here as well as in `noteDispatch`, so that stamps left behind by a
-            -- `rate_limits` since removed from the config are dropped rather than kept for
-            -- ever: `pruneDispatches` answers `#[]` when there are no limits to count them.
-            dispatches   := Listener.pruneDispatches limits stamps nowEpoch }
+          Listener.runTick name liveCfg IO.println
+            (fun state => Listener.pollSource liveCfg.source state
+              appConfig.patFor
+              appConfig.authorizedUsers)
+            dispatchEvent
         catch e =>
           IO.eprintln s!"  Listener '{name}' poll error: {e}"
   let _listenerSupervisor ← IO.asTask (prio := .dedicated) do

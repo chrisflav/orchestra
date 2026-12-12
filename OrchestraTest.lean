@@ -37,6 +37,8 @@ import OrchestraTest.UsageLimitTest
 import OrchestraTest.UsageEffectsTest
 import OrchestraTest.GitHubEffectsTest
 import OrchestraTest.QueueEffectsTest
+import OrchestraTest.ListenerEffectsTest
+import OrchestraTest.TaskEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest

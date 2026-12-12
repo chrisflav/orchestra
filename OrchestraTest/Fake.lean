@@ -7,7 +7,8 @@ import Orchestra.Effects
 `Orchestra.Effects`. A function generic in its monad runs here exactly as it runs in `IO`, except
 that the clock is a field, the store is two arrays, the probe answers from a script and records
 what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
-for instead of making them, the queue is three arrays and a list, and a logged line is kept rather than printed. Nothing here touches the
+for instead of making them, the queue is three arrays and a list, the task records, run states and listener states are
+arrays too, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -141,6 +142,14 @@ structure World where
   interrupted : Option (Array String) := none
   /-- When set, every write of the interrupted list fails with this message and changes nothing. -/
   failInterruptedWrites : Option String := none
+  /-- The `task` table, in insertion order. -/
+  tasks : Array Store.TaskRow := #[]
+  /-- The `series` table, in insertion order. -/
+  series : Array Store.SeriesRow := #[]
+  /-- The `task_run_state` table, in insertion order. -/
+  runStates : Array Store.TaskRunStateRow := #[]
+  /-- The `listener_state` table, in insertion order. -/
+  listenerStates : Array Store.ListenerStateRow := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -361,5 +370,57 @@ instance : MonadQueueStore M where
     failInterruptedIfAsked
     modify fun w => { w with interrupted := some ids }
   clearInterruptedEntryIds := modify fun w => { w with interrupted := none }
+
+/-! ### The task records, run states and listener states -/
+
+/-- Insert `row`, or replace the one `key` says is the same. -/
+private def upsert [BEq κ] (key : ρ → κ) (rows : Array ρ) (row : ρ) : Array ρ :=
+  match rows.findIdx? (key · == key row) with
+  | some i => rows.set! i row
+  | none   => rows.push row
+
+/-- Whether `q` selects `r`, as its statement's `WHERE` clause does. -/
+def _root_.Orchestra.TaskQuery.selects : TaskQuery → Store.TaskRow → Bool
+  | .all, _ => true
+  | .byId i, r => r.id == i
+  | .issue i, r => r.issue_id == some i
+  | .series n, r => r.series == some n
+
+private def tasksNewestFirst (rows : Array Store.TaskRow) : Array Store.TaskRow :=
+  newestFirst (fun r => (r.created_at, r.id)) rows
+
+instance : MonadTaskStore M where
+  taskRows q := return tasksNewestFirst ((← get).tasks.filter q.selects)
+  recentTaskRows n := return (tasksNewestFirst (← get).tasks).extract 0 n
+  countTaskRows := return (← get).tasks.size
+  taskPage bound skip take := do
+    let all := tasksNewestFirst ((← get).tasks.filter fun r => decide (bound ≤ r.created_at))
+    return (all.extract skip (skip + take), all.size)
+  seriesRowsNamed name := return (← get).series.filter (·.name == name)
+  seriesRows := return (← get).series.qsort (·.name < ·.name)
+  saveTaskRow row := modify fun w => { w with tasks := upsert (·.id) w.tasks row }
+  saveSeriesRow row := modify fun w => { w with series := upsert (·.name) w.series row }
+
+instance : MonadRunStateStore M where
+  saveRunStateRow taskId phase attempt state := modify fun w =>
+    let row : Store.TaskRunStateRow :=
+      { task_id := taskId, updated_at := Time.secsToIso8601 w.epoch, phase
+        attempt := attempt, state }
+    { w with runStates := upsert (·.task_id) w.runStates row }
+  runStateRows taskId := return (← get).runStates.filter (·.task_id == taskId)
+  deleteRunStateRow taskId := modify fun w =>
+    { w with runStates := w.runStates.filter (·.task_id != taskId) }
+  allRunStateRows := return (← get).runStates
+
+instance : MonadListenerStore M where
+  listenerStateRows name := return (← get).listenerStates.filter (·.name == name)
+  saveListenerStateRow row := modify fun w =>
+    { w with listenerStates := upsert (·.name) w.listenerStates row }
+  modifyListenerStateRow name f := do
+    let prev := (← get).listenerStates.find? (·.name == name)
+    modify fun w => { w with listenerStates := upsert (·.name) w.listenerStates (f prev) }
+    return prev
+  deleteListenerStateRow name := modify fun w =>
+    { w with listenerStates := w.listenerStates.filter (·.name != name) }
 
 end Orchestra.Fake

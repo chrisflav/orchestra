@@ -10,6 +10,7 @@ import Orchestra.Utils.Files
 import Orchestra.Usage
 import Orchestra.Identity
 import Orchestra.Resident.Feed
+import Orchestra.Effects.ListenerStore
 
 open Lean (Json FromJson ToJson)
 
@@ -932,13 +933,34 @@ def deleteListenerConfig (name : String) : IO Bool := do
   let path ← listenerConfigFile name
   if !(← path.pathExists) then return false
   IO.FS.removeFile path
-  let _ ← Store.run <| HasModel.delete (α := Store.ListenerStateRow)
-    (.eq (.var Store.ListenerStateRowIndex.name .text) (.text name))
+  deleteListenerStateRow name
   return true
 
 -- State I/O
 
-open Db.Query.DSL in
+section State
+
+variable {m : Type → Type}
+
+/-- `Utils.ensureConfigName`, in any monad that can throw what `IO` throws. -/
+private def ensureListenerName [Monad m] [MonadExceptOf IO.Error m] (name : String) : m Unit :=
+  match Utils.checkConfigName "listener" name with
+  | .ok _    => pure ()
+  | .error e => throwThe IO.Error (.userError e)
+
+/-- The state a row holds, or a blank one for no row; and why the row could not be read, when it
+    could not. -/
+private def stateOfRow? (row? : Option Store.ListenerStateRow) : ListenerState × Option String :=
+  match row? with
+  | none     => ({ lastChecked := "", processedIds := #[] }, none)
+  | some row => match ListenerState.ofRow? row with
+    | .ok s    => (s, none)
+    | .error e => ({ lastChecked := "", processedIds := #[] }, some e)
+
+private def reportUnreadable [Monad m] [MonadLogger m] (name : String) : Option String → m Unit
+  | none   => pure ()
+  | some e => logLine s!"[orchestra] listener '{name}': state row unreadable ({e}); starting again"
+
 /-- What a listener has already seen, or a blank state for one that has never run.
 
     The name check stays even though there is no path to build out of it any more: it is what
@@ -948,40 +970,142 @@ open Db.Query.DSL in
     A row this build cannot read is a blank state, which is what an unparseable file was. It is
     worth knowing about, though — a listener that starts again from nothing re-queues everything
     its source still shows — so it is said once, here, rather than swallowed. -/
-def loadListenerState (name : String) : IO ListenerState := do
-  Utils.ensureConfigName "listener" name
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.ListenerStateRow
-    guard s.name = name
-    select s
-  match rows[0]? with
-  | none     => return { lastChecked := "", processedIds := #[] }
-  | some row => match ListenerState.ofRow? row with
-    | .ok s    => return s
-    | .error e =>
-      IO.eprintln s!"[orchestra] listener '{name}': state row unreadable ({e}); starting again"
-      return { lastChecked := "", processedIds := #[] }
+def loadListenerState [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadListenerStore m]
+    (name : String) : m ListenerState := do
+  ensureListenerName name
+  let rows ← listenerStateRows name
+  let (s, unreadable) := stateOfRow? rows[0]?
+  reportUnreadable name unreadable
+  return s
 
-def saveListenerState (name : String) (state : ListenerState) : IO Unit := do
-  Utils.ensureConfigName "listener" name
-  Store.run <| HasModel.save (state.toRow name)
-
-/-- Serialises every read-modify-write of a listener's state in this process. Every writer is in
-    the daemon — the poll fibers, a feed's runner, the API's enable switch — and a blind write of
-    the whole row from a copy read a moment earlier would put back whatever another writer changed
-    meanwhile: a feed runner recording its checkpoint undid a `disable` issued while it held the
-    copy. -/
-initialize listenerStateLock : Std.BaseMutex ← Std.BaseMutex.new
+def saveListenerState [Monad m] [MonadExceptOf IO.Error m] [MonadListenerStore m]
+    (name : String) (state : ListenerState) : m Unit := do
+  ensureListenerName name
+  saveListenerStateRow (state.toRow name)
 
 /-- Change a listener's state with `f`, applied to the row as it is now, atomically with respect to
-    every other writer that goes through here. Answers the state written. -/
-def modifyListenerState (name : String) (f : ListenerState → ListenerState) : IO ListenerState := do
-  listenerStateLock.lock
-  try
-    let next := f (← loadListenerState name)
-    saveListenerState name next
-    return next
-  finally listenerStateLock.unlock
+    every other writer that goes through here (`modifyListenerStateRow`). Answers the state
+    written. -/
+def modifyListenerState [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadListenerStore m] (name : String) (f : ListenerState → ListenerState) :
+    m ListenerState := do
+  ensureListenerName name
+  let prev ← modifyListenerStateRow name fun row? => (f (stateOfRow? row?).1).toRow name
+  let (s, unreadable) := stateOfRow? prev
+  reportUnreadable name unreadable
+  return f s
+
+end State
+
+/-! ## One tick of a polling listener
+
+What the daemon's poll fiber does every interval, other than polling and dispatching: whether the
+listener is enabled, the rate limits before and during the tick, and what the tick leaves in the
+listener's state. The poll and the dispatch of one event are passed in, and the daemon passes
+`pollSource` and its own dispatch (`Daemon.run`); the fiber and its sleep stay there. -/
+
+section Tick
+
+variable {m : Type → Type}
+
+/-- What a tick has spent and held back so far. -/
+structure TickState where
+  /-- The dispatch stamps the rate limits count, oldest first: the state's own at the start of the
+      tick, and one for every dispatch made since. -/
+  dispatches : Array String
+  /-- Events this tick declined to handle because a ceiling was already full. They are
+      deliberately *not* marked processed, so the listener offers them again once the window has
+      moved; a rate limit paces work, it does not discard it. -/
+  held : Array String := #[]
+
+/-- Count one dispatch of listener `name` against its `limits`. Called at each point a dispatch
+    actually happened, and written through immediately: the whole tick runs inside a `catch`, and
+    a tick that dies after dispatching must not forget what it spent, or the ceiling is one failed
+    poll away from being exceeded. -/
+def noteDispatch [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadListenerStore m] (name : String) (limits : List RateLimit) :
+    StateT TickState m Unit := do
+  if limits.isEmpty then return
+  -- Stamped when the dispatch happened rather than when the tick began. `nowEpoch`
+  -- reads a clock rather than spawning one, so there is nothing to save by reusing a
+  -- stale reading across a tick that may take a while.
+  let now ← Usage.nowEpoch
+  let stamps := pruneDispatches limits
+    ((← get).dispatches.push (Usage.secsToIso8601 now)) now
+  modify fun t => { t with dispatches := stamps }
+  let _ ← modifyListenerState name fun cur => { cur with dispatches := stamps }
+
+/-- One tick of listener `name` with configuration `cfg`: `poll` the source for events, and hand
+    each to `dispatch`, which calls `noteDispatch` for every dispatch it makes. Then record what
+    the tick saw. `say` reports to whoever runs the daemon (its standard output).
+
+    Throws what `poll` or `dispatch` throw; what was dispatched before that is still counted. -/
+def runTick [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadListenerStore m] (name : String) (cfg : ListenerConfig) (say : String → m Unit)
+    (poll : ListenerState → m (Array (String × List (String × String)) × Option (Array String)))
+    (dispatch : String → List (String × String) → StateT TickState m Unit) : m Unit := do
+  let state  ← loadListenerState name
+  if !state.enabled then return
+  -- This listener's dispatch ceilings. Empty is the common case — and every listener
+  -- written before the field existed — and every use of `limits` below short-circuits
+  -- on it, so an unpaced listener reads no clock, keeps no stamp and makes no check.
+  let limits := cfg.rateLimits
+  -- Already full before anything is polled: skip the tick outright rather than poll and
+  -- throw the result away. A poll is neither free nor side-effect-free — a `shell`
+  -- source runs its command, `github-comments` reacts 🚀 to every comment it picks up —
+  -- and for a source that *consumes* what it reads, polling only to hold the result
+  -- does not pace the work, it loses it. Nothing is missed by waiting: every source
+  -- re-derives its candidates on a later tick, and `lastChecked` stays where it is, so
+  -- the one source that pages by time still has its cursor.
+  let ceilingHit ← if limits.isEmpty then pure none
+    else pure (rateLimitHit? limits state.dispatches (← Usage.nowEpoch))
+  if let some hit := ceilingHit then
+    say s!"  Listener '{name}': at its rate limit of {hit.describe}; \
+not polling until the window moves"
+    return
+  let (events, processedIdsReplacement) ← poll state
+  let events : Array (String × List (String × String)) := events
+  let handleAll : StateT TickState m Unit := do
+    for (eventId, vars) in events do
+      if !limits.isEmpty then
+        -- The tick began with room and filled up part-way through it. What is left over
+        -- is held: not marked processed, so a later tick offers it again.
+        let now ← Usage.nowEpoch
+        if let some hit := rateLimitHit? limits (← get).dispatches now then
+          -- Once, not once per event: a full window holds back everything left in the
+          -- tick, and a busy source would otherwise fill the log with the same sentence.
+          if (← get).held.isEmpty then
+            say s!"  Listener '{name}': reached its rate limit of {hit.describe}; \
+holding the rest of this tick until the window moves"
+          modify fun t => { t with held := t.held.push eventId }
+          continue
+      dispatch eventId vars
+  let ((), tick) ← handleAll.run { dispatches := state.dispatches }
+  let held := tick.held
+  let newIds := events.filterMap (fun ev =>
+    if (ev.1 : String).isEmpty then none else some ev.1)
+  -- One reading for both stamps. `lastChecked` was `TaskStore.currentIso8601`, `date -u` in the
+  -- same format as `secsToIso8601`, read from the same clock.
+  let nowEpoch ← Usage.nowEpoch
+  let nowIso := Usage.secsToIso8601 nowEpoch
+  let stamps := tick.dispatches
+  -- Applied to the row as it is now, under the state lock, so a disable issued mid-tick
+  -- is not overwritten.
+  let _ ← modifyListenerState name fun cur => { cur with
+    -- For a source that pages by time, this is a fetch cursor and not just a display:
+    -- advancing it past an event this tick held would drop that event rather than
+    -- delay it. See `pagesByTime`. Re-reading the same slice next tick is
+    -- free — what was dispatched from it is in `processedIds` and filtered there.
+    lastChecked  := if !held.isEmpty && pagesByTime cfg.source
+                    then state.lastChecked else nowIso
+    processedIds := nextProcessedIds state.processedIds newIds held
+                      processedIdsReplacement
+    -- Pruned here as well as in `noteDispatch`, so that stamps left behind by a
+    -- `rate_limits` since removed from the config are dropped rather than kept for
+    -- ever: `pruneDispatches` answers `#[]` when there are no limits to count them.
+    dispatches   := pruneDispatches limits stamps nowEpoch }
+
+end Tick
 
 -- Template rendering
 
