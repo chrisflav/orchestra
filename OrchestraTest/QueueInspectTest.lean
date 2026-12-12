@@ -65,7 +65,7 @@ def aListShowsThePromptsFirstLine : Test := do
 
 @[test]
 def theHistoryMigrationIsTheSeventeenth : Test := do
-  TestM.assertEqual ((Store.migrations.map (·.name)).drop 16) ["0017_queue_entry_events"]
+  TestM.assertEqual (((Store.migrations.map (·.name)).drop 16).take 1) ["0017_queue_entry_events"]
 
 @[test]
 def everyStatusChangeIsRecordedWithItsActorAndReason : Test := do
@@ -181,13 +181,13 @@ def theLogSaysWhatTheRunSpentAndHowItEnded : Test := do
     "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"result\":\"\",\"num_turns\":3,\"total_cost_usd\":0.5}",
     "{\"type\":\"assistant\",\"item\":{\"text\":\"Updated https://github.com/acme/widgets/pull/12.\"}}",
     "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\",\"num_turns\":7,\"total_cost_usd\":1.25}"]
-  let sum := Dashboard.summarizeLog lines
+  let sum := TaskLog.summarizeLog lines
   TestM.assert (sum.costUsd == some 1.75) s!"the attempts' costs add up, got {repr sum.costUsd}"
   TestM.assertEqual sum.endReason (some "success") (msg := "the last result is how it ended")
   TestM.assertEqual sum.numTurns (some 7)
   TestM.assertEqual sum.pullRequests.toList ["https://github.com/acme/widgets/pull/12"]
     (msg := "each pull request once")
-  TestM.assertEqual (Dashboard.pullRequestUrls
+  TestM.assertEqual (TaskLog.pullRequestUrls
     "see https://github.com/a/b/pull/3, https://github.com/a/b/issues/4 and https://github.com/x/y/pull/").toList
     ["https://github.com/a/b/pull/3"]
 
@@ -217,8 +217,9 @@ def aClientReachesTheLogOfItsOwnEntryOnly : Test := do
   let c : ApiClient.ApiClient := { name := "pm", token := "", defaults := {}, policy := {} }
   TestM.assertEqual (Dashboard.clientGate c .get "/api/v1/queue/q-1/log") (.ownEntry "q-1")
     (msg := "the log is checked against the entry's owner, like the entry")
-  TestM.assertEqual (Dashboard.clientGate c .get "/sse/v1/queue/q-1/log") .forbidden
-    (msg := "and not streamed")
+  TestM.assertEqual (Dashboard.clientGate c .get "/sse/v1/queue/q-1/log") (.ownEntry "q-1")
+    (msg := "and so is following it")
+
   TestM.assertEqual (Dashboard.clientGate c .get "/api/v1/queue/q-1") (.ownEntry "q-1")
   TestM.assertEqual (Dashboard.clientGate c .get "/api/v1/tasks/t-1") .forbidden
     (msg := "the task routes stay the operator's")

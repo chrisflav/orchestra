@@ -51,6 +51,7 @@ import OrchestraTest.RepolessTaskTest
 import OrchestraTest.SpawnTaskTest
 import OrchestraTest.ApiClientTest
 import OrchestraTest.QueueInspectTest
+import OrchestraTest.QueueLogTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest
 import OrchestraTest.InstallationFallbackTest

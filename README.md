@@ -2031,8 +2031,10 @@ A request may carry `prompt` (required), `goal`, `upstream`, `backend`, `model`,
 [checking out a commit](#checking-out-a-commit)), `node` (a node name `queue_policy.nodes` lists;
 the task's pod is pinned to it, see [several nodes](docs/kubernetes.md#several-nodes)) and
 `auth_sources` (a list of auth source labels `queue_policy.auth_sources` lists; the accounts the
-task runs on, otherwise the backend's default). `orchestra queue submit --node <name>
---auth-source a,b` sends the last two. Any other field is a
+task runs on, otherwise the backend's default), and `notify` (`false` not to be told when the
+task ends; `orchestra queue submit --no-notify`). `orchestra queue submit --node <name>
+--auth-source a,b` sends `node` and `auth_sources`. Any other field is a
+
 `400`, so a `priority` or a `fork` the client believes it set is never silently ignored. What it
 never chooses:
 
@@ -2058,7 +2060,12 @@ work to the end, and `POST /api/v1/queue/{id}/cancel`, which stops a running ent
 pending one. A run a daemon restart interrupted ends `unfinished` and is carried on under a new
 id (so is one `orchestra queue retry` picks up after an interrupted run); the entry's
 `continuedBy` names it, and it carries the client's name, so the client may read
-and cancel it too.
+and cancel it too. It also reads the whole log of its own entries' runs, redacted, compact by
+default and followable live (`GET /api/v1/queue/{id}/log`, `/sse/v1/queue/{id}/log`, `orchestra
+queue log <id> [--final|--tail N|--summary|--full] [--follow]`), and which of them have ended
+(`GET /api/v1/queue/completions`, `orchestra queue completions [--follow]`); a resident is told of
+the latter in its inbox. See [following a task](docs/queue-task.md#following-a-tasks-log).
+
 `orchestra queue retry` keeps a client's entries the client's, with the tools, budget, read-only
 flag and image they were queued with. Every other route answers a client `403`,
 and `POST /api/v1/queue` answers the password `403` in turn: the operator queues from a shell, and
