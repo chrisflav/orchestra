@@ -260,6 +260,11 @@ structure QueueEntry where
       what makes each `notBefore` later than the last (`putBackDelaySeconds`); reset to 0 by a
       put-back for any other want of room. Not carried to a retry: that is a new attempt. -/
   putBacks : Nat := 0
+  /-- Whether whoever queued the entry is told when it ends (`Orchestra.QueueNotify`): a resident
+      by an inbox item, any API client through `GET /api/v1/queue/completions`. `none` is the
+      default, which is to tell; `some false` opts out. Carried to a continuation, which is the
+      same piece of work. -/
+  notify : Option Bool := none
 
 /-- The pool this entry draws its workspace slot from.
 
@@ -325,6 +330,7 @@ instance : ToJson QueueEntry where
     let fields := if let some n := e.nodeSelector then fields ++ [("node_selector", n)]               else fields
     let fields := if let some t := e.notBefore    then fields ++ [("not_before",    Json.num t)]      else fields
     let fields := if e.putBacks > 0 then fields ++ [("put_backs", Json.num e.putBacks)] else fields
+    let fields := if let some b := e.notify then fields ++ [("notify", Json.bool b)] else fields
     Json.mkObj fields
 
 instance : FromJson QueueEntry where
@@ -396,6 +402,7 @@ instance : FromJson QueueEntry where
     -- Lenient: a hold that cannot be read is no hold, and the entry is claimable at once.
     let notBefore := (j.getObjValAs? Int "not_before").toOption
     let putBacks := (j.getObjValAs? Nat "put_backs").toOption.getD 0
+    let notify := (j.getObjValAs? Bool "notify").toOption
     return { id, createdAt, status, repo, mode, prompt, goal,
              agent, systemPrompt, prependPrompt, backend, model, continuesFrom, series, taskId, configPath,
              budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow,
@@ -403,7 +410,7 @@ instance : FromJson QueueEntry where
              readOnly, priority, concertStepKey, concertId, inputType, outputType, inputJson, outputJson,
              issueNumber, prLabels, triageAddLabels, triageRemoveLabels,
              listenerName, spawnPolicy, spawnedBy, apiClient, externalId,
-             executionImage, checkout, resources, nodeSelector, notBefore, putBacks }
+             executionImage, checkout, resources, nodeSelector, notBefore, putBacks, notify }
 
 -- Directories and paths
 
@@ -489,7 +496,8 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
     resources            := Store.rawJsonColumn e.resources
     node_selector        := Store.rawJsonColumn e.nodeSelector
     not_before           := e.notBefore
-    put_backs            := if e.putBacks == 0 then none else some (Int.ofNat e.putBacks) }
+    put_backs            := if e.putBacks == 0 then none else some (Int.ofNat e.putBacks)
+    notify               := e.notify }
 
 /-- The entry a row holds, or why this build cannot read it.
 
@@ -578,7 +586,9 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
            executionImage := row.execution_image
            checkout, resources, nodeSelector
            notBefore := row.not_before
-           putBacks := (row.put_backs.map Int.toNat).getD 0 }
+           putBacks := (row.put_backs.map Int.toNat).getD 0
+           notify := row.notify }
+
 
 /-- The concert run as a row of the `concert_run` table. -/
 def ConcertRun.toRow (r : ConcertRun) : Store.ConcertRunRow :=
@@ -1581,6 +1591,7 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     listenerName  := entry.listenerName
     spawnPolicy   := entry.spawnPolicy
     apiClient     := entry.apiClient
+    notify        := entry.notify
     executionImage := entry.executionImage
     checkout      := entry.checkout
     resources     := entry.resources
@@ -1636,6 +1647,7 @@ def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id creat
     issueNumber   := entry.issueNumber
     prLabels      := entry.prLabels
     apiClient     := entry.apiClient
+    notify        := entry.notify
     executionImage := entry.executionImage
     checkout      := entry.checkout
     resources     := entry.resources

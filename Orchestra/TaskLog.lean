@@ -1,0 +1,438 @@
+import Lean.Data.Json
+import Std.Data.HashMap
+import Orchestra.Config
+import Orchestra.Dirs
+import Orchestra.Redact
+import Orchestra.TaskStore
+import Orchestra.Utils.FileRange
+
+open Lean (Json ToJson FromJson)
+
+/-!
+# A run's log, as a client reads it
+
+A task's trace lives in `<data>/logs/<repo>/`, one file per attempt: `<id>.log` for the first,
+`<id>.retry<k>.log` for the `k`-th validation retry, each a JSON line per agent event
+(`StreamFormat.Event`). Next to each attempt the run writes what its validation said,
+`<id>[.retry<k>].validation.json` (`writeValidation`) — kept out of the attempt's own file, which
+the agent's stream rewrites whole when a restarted daemon picks the run up again.
+
+The log a client follows (`GET /api/v1/queue/{id}/log`) is these read in order and numbered: per
+attempt a marker, the agent's events, then the validation record. Attempt `k + 1`'s file is only
+created after attempt `k` and its validation are over, so the numbering only ever grows at the
+end, and `seq` is a cursor a client can reconnect from (`--since`).
+
+Everything read here goes through `Redact.redact` first: the log is the agent's whole run, and a
+client is not the operator.
+
+The views a reading agent asks for so as not to flood its context — the final answer, the last
+few events, one line per attempt — are computed here, from the items, so that they are pure and
+pinned by `OrchestraTest.QueueLog`.
+-/
+
+namespace Orchestra.TaskLog
+
+/-- How many attempts a log is followed across: the first, plus this many validation retries.
+
+    A hard ceiling, not a guess at the usual case — a repository whose `validation.max_retries`
+    reaches it would have its last attempts left out. It is set well above any retry count that
+    makes sense (each attempt is a full agent run) so that this is a bound on a runaway config
+    rather than one anybody tunes against. -/
+def maxAttempts : Nat := 100
+
+/-- Where the logs of tasks on `repo` are. -/
+def logDir (repo : Option RepoPair) : IO System.FilePath :=
+  return (← Dirs.dataBase) / "logs" / repoLogDir repo
+
+/-- What attempt `k`'s files are suffixed with: nothing for the first. -/
+def attemptSuffix (attempt : Nat) : String :=
+  if attempt == 0 then "" else s!".retry{attempt}"
+
+def attemptFile (dir : System.FilePath) (id : String) (attempt : Nat) : System.FilePath :=
+  dir / s!"{id}{attemptSuffix attempt}.log"
+
+def validationFile (dir : System.FilePath) (id : String) (attempt : Nat) : System.FilePath :=
+  dir / s!"{id}{attemptSuffix attempt}.validation.json"
+
+/-- The complete lines of `raw`: a last line with no newline after it is still being written,
+    and is left for the read that finds it whole — a follower that counted it now would count it
+    again, or skip what comes after it, once it is. -/
+def completeLines (raw : String) : Array String :=
+  ((raw.splitOn "\n").dropLast.filter (!·.trimAscii.isEmpty)).toArray
+
+private def readLines (path : System.FilePath) : IO (Array String) := do
+  return completeLines (← IO.FS.readFile path)
+
+/-- Each attempt's lines, in order, up to the first attempt that has no file. -/
+def attemptLines (repo : Option RepoPair) (id : String) : IO (Array (Array String)) := do
+  let dir ← logDir repo
+  let mut out : Array (Array String) := #[]
+  for attempt in [0:maxAttempts] do
+    let path := attemptFile dir id attempt
+    if !(← path.pathExists) then break
+    out := out.push (← readLines path)
+  return out
+
+/-- Every attempt's lines, concatenated: the run's whole agent trace. Unredacted — for the
+    operator's own routes and for summaries; a client is served `load`. -/
+def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) := do
+  -- Joined once at the end rather than appended to per attempt: this runs on every SSE tick,
+  -- and `++` would recopy the whole run's log for each retry it has been through.
+  return ((← attemptLines repo id).map (·.toList)).toList.flatten
+
+/-! ## Validation records -/
+
+/-- How much of a validation's output is kept: the end of it, which is where a build or a test
+    run says what failed. -/
+def maxValidationOutput : Nat := 65536
+
+/-- The last `n` characters of `s`, marked as cut when they are not all of it. -/
+def textTail (s : String) (n : Nat) : String :=
+  if s.length ≤ n then s else "…" ++ (s.drop (s.length - n)).toString
+
+/-- Record what attempt `attempt`'s validation said: whether it passed, and the end of its output,
+    redacted (`Redact.redact`) with the run's own `secrets` — the credentials the run was handed,
+    which nothing that reads the record later knows. -/
+def writeValidation (repo : Option RepoPair) (id : String) (attempt : Nat) (passed : Bool)
+    (output : String) (secrets : List String := []) : IO Unit := do
+  let dir ← logDir repo
+  IO.FS.createDirAll dir
+  let output := Redact.redact secrets output
+  let j := Json.mkObj [("type", "validation"), ("attempt", ToJson.toJson attempt),
+    ("passed", Json.bool passed), ("output", Json.str (textTail output maxValidationOutput)),
+    ("at", Json.str (← TaskStore.currentIso8601))]
+  IO.FS.writeFile (validationFile dir id attempt) (j.compress ++ "\n")
+
+/-! ## The items a client follows -/
+
+/-- One numbered item of a run's log. `kind` is `attempt` (an attempt began), `agent` (one of the
+    agent's events, as `StreamFormat.Event` writes it), or `validation`. -/
+structure Item where
+  seq : Nat
+  attempt : Nat
+  kind : String
+  event : Json
+deriving Inhabited
+
+instance : ToJson Item where
+  toJson i := Json.mkObj [("seq", ToJson.toJson i.seq), ("attempt", ToJson.toJson i.attempt),
+    ("kind", Json.str i.kind), ("event", i.event)]
+
+/-- Parse one redacted line; a line that is not JSON (a torn write) is kept as an `unknown`. -/
+private def parseLine (secrets : List String) (line : String) : Json :=
+  match Json.parse (Redact.redact secrets line) with
+  | .ok j => j
+  | .error _ => Json.mkObj [("type", "unknown"), ("event_type", "parse_error")]
+
+/-- Number a run's attempts' events and validation records, already parsed and redacted, into
+    items. -/
+def collectParsed (attempts : Array (Array Json)) (validations : Array (Option Json)) :
+    Array Item := Id.run do
+  let mut out : Array Item := #[]
+  let mut seq := 0
+  for h : k in [0:attempts.size] do
+    seq := seq + 1
+    out := out.push { seq, attempt := k, kind := "attempt"
+                      event := Json.mkObj [("type", "attempt"), ("attempt", ToJson.toJson k)] }
+    for ev in attempts[k] do
+      seq := seq + 1
+      out := out.push { seq, attempt := k, kind := "agent", event := ev }
+    if let some (some v) := validations[k]? then
+      seq := seq + 1
+      out := out.push { seq, attempt := k, kind := "validation", event := v }
+  return out
+
+/-- Number a run's attempts (`attemptLines`) and validation records into items, redacting every
+    line. Pure, so the numbering is pinned without files.
+
+    The numbering is stable because the files only grow: an attempt's log is appended to, a
+    restarted daemon keeps the lines the one before wrote (`Sandbox.launchAgent`), a line still
+    being written is not read (`completeLines`), and attempt `k + 1`'s file is only created after
+    attempt `k` and its validation are over. -/
+def collect (attempts : Array (Array String)) (validations : Array (Option String))
+    (secrets : List String := []) : Array Item :=
+  collectParsed (attempts.map (·.map (parseLine secrets))) (validations.map (·.map (parseLine secrets)))
+
+/-! ### Reading without redoing
+
+A follower looks at the log every second, and every follower of a run, and every completion
+summary, reads the same files. What has been read, redacted and parsed is kept: a file whose size
+and modification time have not changed is not read again, and one that has grown is read only from
+where the last read stopped. -/
+
+/-- What has been made of one file so far. -/
+private structure FileCache where
+  size : UInt64
+  mtime : IO.FS.SystemTime
+  /-- The first bytes of the file, so a file written anew from its start is not mistaken for one
+      that grew. -/
+  head : ByteArray
+  /-- Bytes made into `events`: up to and including the last newline read. -/
+  consumed : Nat
+  events : Array Json
+  secretsKey : UInt64
+
+/-- A whole run as last loaded: the size and time of each of its files, and the items. -/
+private structure RunCache where
+  stamp : Array (Option (UInt64 × IO.FS.SystemTime))
+  secretsKey : UInt64
+  items : Array Item
+
+/-- How many files and runs are kept. A follower's run stays in; a run nobody reads drops out
+    when the cache is full and is cleared. -/
+def maxCachedLogs : Nat := 64
+
+private initialize fileCache : IO.Ref (Std.HashMap String FileCache) ← IO.mkRef {}
+private initialize runCache : IO.Ref (Std.HashMap String RunCache) ← IO.mkRef {}
+
+private def headBytes : Nat := 64
+
+private def stampOf (path : System.FilePath) : IO (Option (UInt64 × IO.FS.SystemTime)) := do
+  try
+    let md ← path.metadata
+    return some (md.byteSize, md.modified)
+  catch _ => return none
+
+private def sameBytes (a b : ByteArray) : Bool :=
+  a.size == b.size && (List.range a.size).all fun i => a.get! i == b.get! i
+
+/-- The events of the file at `path`, parsed and redacted, its last line left out while it is
+    incomplete; reading only what was appended since the last call. -/
+private def readEvents (path : System.FilePath) (secrets : List String) (key : UInt64)
+    (stamp : UInt64 × IO.FS.SystemTime) : IO (Array Json) := do
+  let (size, mtime) := stamp
+  let cached := (← fileCache.get)[path.toString]?
+  if let some c := cached then
+    if c.secretsKey == key && c.size == size && c.mtime == mtime then return c.events
+  let fileSize := size.toNat
+  let head ← Utils.FileRange.read path 0 (min headBytes fileSize)
+  let (from_, prior, keptHead) := match cached with
+    | some c =>
+      if c.secretsKey == key && c.consumed ≤ fileSize &&
+          sameBytes (head.extract 0 (min c.head.size head.size)) c.head &&
+          c.head.size == min headBytes c.consumed then (c.consumed, c.events, c.head)
+      else (0, #[], ByteArray.empty)
+    | none => (0, #[], ByteArray.empty)
+  -- Only what was appended since the last read: a follower of a long run looks every second.
+  let bytes ← Utils.FileRange.read path from_ (fileSize - from_)
+  -- Up to the last newline: what follows it is a line still being written.
+  let mut lastNl := none
+  let mut j := bytes.size
+  while j > 0 do
+    j := j - 1
+    if bytes.get! j == 10 then
+      lastNl := some j
+      break
+  let (events, consumed) ← match lastNl with
+    | none => pure (prior, from_)
+    | some nl =>
+      let chunk := String.fromUTF8? (bytes.extract 0 (nl + 1)) |>.getD ""
+      let lines := (chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)
+      pure (prior ++ (lines.map (parseLine secrets)).toArray, from_ + nl + 1)
+  let newHead := if keptHead.size == min headBytes consumed then keptHead
+    else head.extract 0 (min headBytes consumed)
+  let entry : FileCache := { size, mtime, head := newHead, consumed, events, secretsKey := key }
+  fileCache.modify fun m =>
+    (if m.size ≥ maxCachedLogs && !m.contains path.toString then {} else m).insert path.toString entry
+  return events
+
+/-- The run `id` (on `repo`) as numbered, redacted items. `secrets` are scrubbed by value as well
+    as by shape (`Redact.redact`). Nothing is read again while no file of the run has changed,
+    and a log that grew is redacted only where it grew. -/
+def load (repo : Option RepoPair) (id : String) (secrets : List String := []) :
+    IO (Array Item) := do
+  let dir ← logDir repo
+  let key := hash secrets
+  -- Each attempt's file and validation record, up to the first attempt that has no file.
+  let mut stamps : Array (Option (UInt64 × IO.FS.SystemTime)) := #[]
+  for attempt in [0:maxAttempts] do
+    let some st ← stampOf (attemptFile dir id attempt) | break
+    stamps := stamps.push (some st) |>.push (← stampOf (validationFile dir id attempt))
+  let runKey := (dir / id).toString
+  if let some c := (← runCache.get)[runKey]? then
+    if c.secretsKey == key && c.stamp == stamps then return c.items
+  let mut attempts : Array (Array Json) := #[]
+  let mut validations : Array (Option Json) := #[]
+  for k in [0:stamps.size / 2] do
+    let some st := stamps[2 * k]! | break
+    attempts := attempts.push (← readEvents (attemptFile dir id k) secrets key st)
+    let v ← match stamps[2 * k + 1]! with
+      | none => pure none
+      | some _ =>
+        let raw ← try IO.FS.readFile (validationFile dir id k) catch _ => pure ""
+        -- Written whole, with its newline last; anything else is a write still in progress.
+        pure (if raw.endsWith "\n" then some (parseLine secrets raw.trimAscii.toString) else none)
+    validations := validations.push v
+  let items := collectParsed attempts validations
+  runCache.modify fun m =>
+    (if m.size ≥ maxCachedLogs && !m.contains runKey then {} else m).insert runKey
+      { stamp := stamps, secretsKey := key, items }
+  return items
+
+/-! ## Views -/
+
+private def jStr? (j : Json) (key : String) : Option String := (j.getObjValAs? String key).toOption
+
+/-- The event's own type: an agent event's `type`, otherwise the item's kind. -/
+def Item.type (i : Item) : String :=
+  if i.kind == "agent" then (jStr? i.event "type").getD "unknown" else i.kind
+
+/-- Bookkeeping a reader looking at "the last few messages" does not want: the agent's session
+    start, system notices, rate-limit events, and lines that did not parse. -/
+def Item.isNoise (i : Item) : Bool :=
+  i.kind == "agent" && ["init", "system", "rate_limit", "unknown"].contains i.type
+
+/-- Every string in `j` longer than `n` characters cut to its first `n`, saying how much went:
+    what the compact views show of a tool's output, which may be megabytes. -/
+partial def shorten (n : Nat) : Json → Json
+  | .str s => if s.length ≤ n then .str s
+    else .str ((s.take n).toString ++ s!"… [{s.length - n} more characters; --full shows them]")
+  | .arr xs => .arr (xs.map (shorten n))
+  | .obj kvs => Json.mkObj (kvs.toList.map fun (k, v) => (k, shorten n v))
+  | j => j
+
+/-- How long a string the compact views show. -/
+def compactChars : Nat := 2000
+
+/-- The last `n` items that are not noise, their strings shortened (`shorten`). -/
+def tail (items : Array Item) (n : Nat) : Array Item :=
+  let kept := items.filter (!·.isNoise)
+  (kept.extract (kept.size - n) kept.size).map fun i => { i with event := shorten compactChars i.event }
+
+/-- How a run's agent answered at the end. -/
+structure FinalAnswer where
+  attempt : Nat
+  /-- The last `result`'s subtype (`success`, `error_max_turns`, ...); `none` when the answer is
+      the agent's last message because no `result` was written. -/
+  endReason : Option String
+  text : String
+deriving Repr, BEq, Inhabited
+
+/-- The run's final response: the last `result` event's text, or — for a run that wrote none, or
+    an empty one — the last thing the agent said. -/
+def finalAnswer (items : Array Item) : Option FinalAnswer := Id.run do
+  let mut lastResult : Option FinalAnswer := none
+  let mut lastText : Option FinalAnswer := none
+  for i in items do
+    unless i.kind == "agent" do continue
+    match i.type with
+    | "result" =>
+      lastResult := some { attempt := i.attempt, endReason := jStr? i.event "subtype"
+                           text := (jStr? i.event "result").getD "" }
+    | "assistant" =>
+      let item := (i.event.getObjVal? "item").toOption.getD .null
+      if jStr? item "type" == some "text" then
+        lastText := some { attempt := i.attempt, endReason := none, text := (jStr? item "text").getD "" }
+    | _ => pure ()
+  match lastResult, lastText with
+  | some r, some t => if r.text.trimAscii.isEmpty then some { t with endReason := r.endReason } else some r
+  | some r, none => some r
+  | none, t => t
+
+/-- The GitHub pull request URLs in `text` (`https://github.com/<owner>/<name>/pull/<n>`), in
+    order, each once. -/
+def pullRequestUrls (text : String) : Array String := Id.run do
+  let pre := "https://github.com/"
+  let mut out : Array String := #[]
+  for piece in (text.splitOn pre).drop 1 do
+    let segs := (piece.splitOn "/").take 4
+    match segs with
+    | [owner, name, "pull", num] =>
+      let digits := (num.takeWhile Char.isDigit).toString
+      let ok (seg : String) := !seg.isEmpty &&
+        seg.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.'
+      if ok owner && ok name && !digits.isEmpty then
+        let url := s!"{pre}{owner}/{name}/pull/{digits}"
+        unless out.contains url do out := out.push url
+    | _ => pure ()
+  return out
+
+/-- What a run's log says about how it went, for an entry's `task`. -/
+structure LogSummary where
+  /-- What the agent reported spending, summed over every attempt's `result`. -/
+  costUsd     : Option Float := none
+  /-- The last `result`'s subtype: `success`, `error_max_budget_usd`, `error_max_turns`, ... -/
+  endReason   : Option String := none
+  numTurns    : Option Nat := none
+  /-- Pull request URLs the log mentions, in the order they first appear. -/
+  pullRequests : Array String := #[]
+deriving Repr, Inhabited
+
+/-- Summarise a run's log lines (`taskLogLines`). Pure, so `OrchestraTest.QueueInspect` can pin
+    it on recorded lines. -/
+def summarizeLog (lines : List String) : LogSummary := Id.run do
+  let mut sum : LogSummary := {}
+  for line in lines do
+    -- Pull requests from any line: a `create_pr` answer is a tool result, a mention is text.
+    for url in pullRequestUrls line do
+      unless sum.pullRequests.contains url do
+        sum := { sum with pullRequests := sum.pullRequests.push url }
+    let some j := (Json.parse line).toOption | continue
+    unless (j.getObjValAs? String "type").toOption == some "result" do continue
+    let cost := match j.getObjVal? "total_cost_usd" with
+      | .ok (.num n) => some n.toFloat
+      | _ => none
+    sum := { sum with
+      costUsd := match sum.costUsd, cost with
+        | some a, some b => some (a + b)
+        | none, some b   => some b
+        | a, none        => a
+      endReason := (j.getObjValAs? String "subtype").toOption.orElse fun _ => sum.endReason
+      numTurns := (j.getObjValAs? Nat "num_turns").toOption.orElse fun _ => sum.numTurns }
+  return sum
+
+/-- One attempt, in a line: how the agent's run ended, what validation said, its pull requests. -/
+structure AttemptSummary where
+  attempt : Nat
+  events : Nat
+  summary : LogSummary
+  /-- `some passed` once the attempt's validation has run; `none` while it has not, or when the
+      repository has no validation. -/
+  validation : Option Bool
+deriving Inhabited
+
+/-- One `AttemptSummary` per attempt in `items`. -/
+def attemptSummaries (items : Array Item) : Array AttemptSummary := Id.run do
+  let attempts := items.foldl (fun n i => max n (i.attempt + 1)) 0
+  let mut out : Array AttemptSummary := #[]
+  for k in [0:attempts] do
+    let mine := items.filter (·.attempt == k)
+    let agentLines := (mine.filter (·.kind == "agent")).toList.map (·.event.compress)
+    let validation := (mine.find? (·.kind == "validation")).bind fun v =>
+      (v.event.getObjValAs? Bool "passed").toOption
+    out := out.push { attempt := k, events := agentLines.length, summary := summarizeLog agentLines
+                      validation }
+  return out
+
+instance : ToJson AttemptSummary where
+  toJson a := Json.mkObj [
+    ("attempt", ToJson.toJson a.attempt),
+    ("events", ToJson.toJson a.events),
+    ("endReason", match a.summary.endReason with | some s => .str s | none => .null),
+    ("numTurns", match a.summary.numTurns with | some n => ToJson.toJson n | none => .null),
+    ("costUsd", match a.summary.costUsd with | some c => ToJson.toJson c | none => .null),
+    ("validation", match a.validation with
+      | some true => "passed" | some false => "failed" | none => .null),
+    ("pullRequests", ToJson.toJson a.summary.pullRequests)]
+
+/-- The pull requests the whole run mentions, each once, in order. -/
+def pullRequestsOf (items : Array Item) : Array String :=
+  items.foldl (init := #[]) fun acc i =>
+    (pullRequestUrls i.event.compress).foldl (init := acc) fun acc u =>
+      if acc.contains u then acc else acc.push u
+
+/-- A page of the full log: the items after `since`, at most `limit` of them and at most about
+    `maxBytes` of JSON — the first always, however large — and whether there are more. -/
+def page (items : Array Item) (since limit maxBytes : Nat) : Array Item × Bool := Id.run do
+  let after := items.filter (·.seq > since)
+  let mut out : Array Item := #[]
+  let mut bytes := 0
+  for i in after do
+    if out.size ≥ limit then break
+    let size := i.event.compress.utf8ByteSize
+    if !out.isEmpty && bytes + size > maxBytes then break
+    out := out.push i
+    bytes := bytes + size
+  return (out, out.size < after.size)
+
+end Orchestra.TaskLog

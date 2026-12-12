@@ -115,6 +115,9 @@ structure SpawnRequest where
   /-- The authentication sources the queued task runs on, by label (`QueueEntry.authSources`).
       Every one bounded by the policy's `auth_sources`; never inherited. Empty: the default. -/
   authSources : List String := []
+  /-- Whether the queueing side is told when the task ends (`Queue.QueueEntry.notify`): only a
+      resident is, by an inbox item. `none` is the default, which is to tell. -/
+  notify : Option Bool := none
 deriving Repr, Inhabited
 
 /-- What the spawning task itself has, which is what every omitted field inherits. -/
@@ -182,6 +185,8 @@ structure ResolvedSpawn where
       and filled in from the backend's `default_auth_mode` by `withDefaultAuthMode`, which needs
       the configuration this pure check does not have. -/
   authMode : Option AuthMode := none
+  /-- As asked for (`SpawnRequest.notify`). -/
+  notify : Option Bool := none
   /-- Carried through so the enqueuing side can report the ceiling it enforced with the number
       in it, rather than saying "too many" and leaving the agent to guess. -/
   maxTasks  : Nat
@@ -308,6 +313,8 @@ holds itself" else String.intercalate ", " p.tools}"
          , executionImage
          , checkout := r.checkout
          , nodeSelector, authSources := r.authSources.eraseDups
+         , notify := r.notify
          , maxTasks := p.maxTasks }
+
 
 end Orchestra
