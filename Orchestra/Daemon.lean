@@ -1305,8 +1305,8 @@ it is not resumed now; the next start removes the pod and resumes it"
             else
               -- Single-task mode: enqueue a QueueEntry as before.
               let qentry ← Listener.buildQueueEntry liveCfg.action vars (some name)
-              Queue.saveEntry qentry
-              noteDispatch
+              -- Counted before it is queued (`Listener.dispatchEntry`).
+              Listener.dispatchEntry name liveCfg.rateLimits qentry
               IO.println s!"  Listener '{name}': queued entry {qentry.id}"
           Listener.runTick name liveCfg IO.println
             (fun state => Listener.pollSourceIO liveCfg.source state

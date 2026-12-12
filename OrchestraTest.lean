@@ -5,6 +5,7 @@ import OrchestraTest.ListenerRateLimitTest
 import OrchestraTest.ServerParseTest
 import OrchestraTest.MergePrTest
 import OrchestraTest.CreateRepositoryTest
+import OrchestraTest.KleisEffectsTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest
