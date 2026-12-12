@@ -2486,11 +2486,14 @@
       },
       "TaskDetail": {
         "type": "object",
-        "required": ["id", "number", "label", "taskId", "status", "fork", "createdAt", "prompt", "log", "logTotal", "logLimit", "logTruncated"],
+        "required": ["id", "number", "label", "taskId", "entryId", "entryNumber", "entryLabel", "status", "fork", "createdAt", "prompt", "log", "logTotal", "logLimit", "logTruncated"],
         "properties": {
-          "id": { "type": "string" },
-          "number": { "type": ["integer", "null"], "description": "The number of the task, or of the entry when `id` names an entry without a task record." },
+          "id": { "type": "string", "description": "The run's id, whichever of its ids or numbers the path named; the entry's for an entry that has no run." },
+          "number": { "type": ["integer", "null"], "description": "The number of the record `id` names: the run's, or the entry's for an entry that has no run." },
           "label": { "type": "string", "description": "`orchestra#<number>`, or the id while there is no number." },
+          "entryId": { "type": ["string", "null"], "description": "The queue entry the run came from; null for a run that came from no entry." },
+          "entryNumber": { "type": ["integer", "null"], "description": "The entry's own number." },
+          "entryLabel": { "type": ["string", "null"], "description": "The entry's own `orchestra#<number>`, or its id while it has no number." },
           "taskId": {
             "type": ["string", "null"],
             "description": "The run the log was read under. A queue entry and the task it becomes are numbered separately, so this is the record's own id when `id` names a task, the entry's run when it names an entry that has one, and null for an entry with no run — one still queued, or one that failed before it started."

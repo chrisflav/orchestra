@@ -86,15 +86,38 @@ private def TaskQuery.querySet : TaskQuery → QuerySet Store.TaskRow
     guard t.number = some (Int.ofNat n)
     select t
 
+open Db.Query.DSL in
 /-- The number a record written as `recordId` keeps: `recorded`, the one already on its row, when
-    there is one; else `carried`, the one the write brings; else the next of the `record_number`
-    sequence, handed out to `recordId` as a `kind` (`task` or `queue_entry`) at `now`. -/
+    there is one; else `carried`, the one the write brings; else the one the `record_number`
+    sequence hands out to `recordId` as a `kind` (`task` or `queue_entry`) at `now`.
+
+    Reading the row and writing it are two statements, so two first writes of one record can both
+    get here with nothing recorded. The allocation is `INSERT … ON CONFLICT DO NOTHING` against
+    the unique `(kind, record_id)` of `record_number`, then a `SELECT` of that row: whichever
+    write inserts it, both read back the one number. -/
 def Store.recordNumberFor (recordId kind now : String) (recorded carried : Option Int) :
     PostgreSQL.M (Option Int) := do
   if let some n := recorded <|> carried then return some n
-  let row ← HasModel.insertReturning
+  let _ ← HasModel.insertIfAbsent
     ({ id := 0, record_id := recordId, kind, allocated_at := now } : Store.RecordNumberRow)
-  return some (row.id : Int)
+  let rows ← HasModel.fetch <| query% do
+    let r ← from Store.RecordNumberRow
+    guard r.kind = kind
+    guard r.record_id = recordId
+    select r
+  return rows[0]?.map (·.id : Store.RecordNumberRow → Int)
+
+/-- Write `row` over whatever is under its `id`, as `HasModel.save` does, except that a `number`
+    already on the stored row stays: the upsert sets it to `COALESCE(<table>.number,
+    EXCLUDED.number)`. So a write never replaces a record's number, even one racing the write
+    that gave it. -/
+def Store.saveKeepingNumber {α : Type} [HasModel α] (row : α) : PostgreSQL.M Unit := do
+  let ins := SQL.Insert.fromInsert (HasModel.insertData row)
+  let set := ins.values.map (·.1) |>.filter fun c => c != "id" && c != "number"
+  let table := SQL.quoteIdent ins.intoTable
+  let _ ← PostgreSQL.execCounting <|
+    (({ ins with onConflict := .update ["id"] set } : SQL.Insert).toString .postgres) ++
+      s!", \"number\" = COALESCE({table}.\"number\", excluded.\"number\")"
 
 open Db.Query.DSL in
 instance : MonadTaskStore IO where
@@ -139,7 +162,7 @@ instance : MonadTaskStore IO where
         guard t.id = row.id
         select t
       let number ← Store.recordNumberFor row.id "task" now (prev[0]?.bind (·.number)) row.number
-      HasModel.save { row with number }
+      Store.saveKeepingNumber { row with number }
   saveSeriesRow row :=
     Store.run <| HasModel.save row
 

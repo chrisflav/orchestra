@@ -152,6 +152,9 @@ structure World where
   failInterruptedWrites : Option String := none
   /-- The last number the `record_number` sequence handed out; 0 before the first. -/
   recordNumbers : Nat := 0
+  /-- The `record_number` table: the number handed out to each `(kind, record_id)`, at most one
+      each, as its unique index makes it. -/
+  recordNumberRows : Array (String × String × Int) := #[]
   /-- The `task` table, in insertion order. -/
   tasks : Array Store.TaskRow := #[]
   /-- The `series` table, in insertion order. -/
@@ -417,14 +420,22 @@ private def runsNewestFirst (rows : Array Store.ConcertRunRow) : Array Store.Con
   newestFirst (fun r => (r.started_at, r.id)) rows
 
 /-- The row a write stores, numbered as the store numbers it (`Store.recordNumberFor`): the number
-    on record, else the one the row carries, else the next of `recordNumbers`. -/
-private def numbered (w : World) (recorded carried : Option Int) (withNumber : Option Int → ρ) :
-    ρ × World :=
+    on record, else the one the row carries, else the one `recordNumberRows` has for `recordId` as
+    a `kind`, handing out the next of `recordNumbers` when it has none. The real store's upsert
+    keeps a number already on the row (`Store.saveKeepingNumber`); here the row is read and written
+    in one step, so the number on record is that number. -/
+private def numbered (w : World) (kind recordId : String) (recorded carried : Option Int)
+    (withNumber : Option Int → ρ) : ρ × World :=
   match recorded <|> carried with
   | some n => (withNumber (some n), w)
   | none =>
-    let n := w.recordNumbers + 1
-    (withNumber (some (Int.ofNat n)), { w with recordNumbers := n })
+    match w.recordNumberRows.find? fun (k, i, _) => k == kind && i == recordId with
+    | some (_, _, n) => (withNumber (some n), w)
+    | none =>
+      let n := w.recordNumbers + 1
+      (withNumber (some (Int.ofNat n)),
+       { w with recordNumbers := n
+                recordNumberRows := w.recordNumberRows.push (kind, recordId, Int.ofNat n) })
 
 private def failInterruptedIfAsked : M Unit := do
   if let some msg := (← get).failInterruptedWrites then throw (IO.userError msg)
@@ -446,7 +457,8 @@ instance : MonadQueueStore M where
   interruptedEntryIds := return (← get).interrupted.getD #[]
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
-    let (row, w) := numbered w (prev.bind (·.number)) row.number fun number => { row with number }
+    let (row, w) := numbered w "queue_entry" row.id (prev.bind (·.number)) row.number
+      fun number => { row with number }
     let entries := match w.queueEntries.findIdx? (·.id == row.id) with
       | some i => w.queueEntries.set! i row
       | none   => w.queueEntries.push row
@@ -497,7 +509,8 @@ instance : MonadTaskStore M where
   seriesRowsNamed name := return (← get).series.filter (·.name == name)
   seriesRows := return (← get).series.qsort (·.name < ·.name)
   saveTaskRow row := modify fun w =>
-    let (row, w) := numbered w ((w.tasks.find? (·.id == row.id)).bind (·.number)) row.number
+    let (row, w) := numbered w "task" row.id ((w.tasks.find? (·.id == row.id)).bind (·.number))
+      row.number
       fun number => { row with number }
     { w with tasks := upsert (·.id) w.tasks row }
   saveSeriesRow row := modify fun w => { w with series := upsert (·.name) w.series row }
