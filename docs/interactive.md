@@ -292,7 +292,9 @@ without counting as a failure. A conversation resumed on another of them goes on
 it is the session's own files, not the account's. Without `auth_sources` the resident runs on the
 backend's default account(s) (`default_auth_source`), as before; `auth_mode` alone applies to
 that pool. The list must not be empty, and every label must be one the backend configures: a
-resident naming another is not taken up, and the daemon's log says which label. What the resident
+resident naming another is not taken up, and the daemon's log says which label, once. A session
+already awake keeps the accounts it was woken with: a change to the block reaches it at its next
+cold wake, after it has idled out. What the resident
 **queues** is not bound by this: a queued task's accounts are its spawn policy's
 (`auth_sources`, [queue-task.md](queue-task.md)) or its API client's to decide. `budget_per_day`
 is counted as before, whichever account a turn ran on.

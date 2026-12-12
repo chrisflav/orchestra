@@ -189,6 +189,10 @@ structure Manager where
   /-- The residents configuration names, with their settings. Refreshed by the daemon
       (`Manager.setConfigured`). -/
   private configured : IO.Ref (Array (String × Identity.ResidentSettings))
+  /-- The residents the last refresh refused for naming accounts their backend does not
+      configure, with those accounts: so the refusal is logged when it starts or changes, not on
+      every refresh. -/
+  private refused : IO.Ref (List (String × List String))
 
 /-- Resident `name`'s runtime: from memory, else from the database (`Resident.loadRuntime`) — so a
     restarted daemon picks up the backoff and failure count where the last one left them. -/
@@ -471,7 +475,8 @@ def Manager.new (cfg : Config)
     (releaseSlot : Repository → Nat → IO Unit) : IO Manager := do
   return { sessions := ← Std.Mutex.new #[], starting := ← IO.mkRef 0, cfg, reserveSlot,
            releaseSlot, residentState := ← Std.Mutex.new {}, residentWaking := ← IO.mkRef 0
-           configured := ← IO.mkRef #[] }
+           configured := ← IO.mkRef #[]
+           refused := ← IO.mkRef [] }
 
 /-- Close a live session: stop the agent, shut down its MCP server, release its slot, and stamp
     the record terminal.
@@ -1906,12 +1911,17 @@ def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit :
     mgr.setConfigured #[]
     return
   let mut found : Array (String × Identity.ResidentSettings) := #[]
+  let mut refused : List (String × List String) := []
+  let refusedBefore ← mgr.refused.get
   for idn in ← Identity.loadAllIdentities do
     let some spec := idn.resident | continue
     let settings := spec.settings mgr.cfg.residents
     let unknown := settings.unknownAuthSources appConfig
     unless unknown.isEmpty do
-      IO.eprintln s!"resident {idn.name}: not taken up: its auth_sources name \
+      refused := refused ++ [(idn.name, unknown)]
+      -- Said when it starts or changes, not on every refresh (every ~30 s).
+      unless refusedBefore.contains (idn.name, unknown) do
+        IO.eprintln s!"resident {idn.name}: not taken up: its auth_sources name \
 {", ".intercalate unknown}, which backend '{settings.agent}' does not configure"
       continue
     try
@@ -1919,6 +1929,7 @@ def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit :
       found := found.push (idn.name, settings)
     catch e =>
       IO.eprintln s!"resident {idn.name}: could not prepare its session: {e}"
+  mgr.refused.set refused
   let before ← mgr.configuredResidents
   if before != found.map (·.1) then
     IO.println s!"Residents: {if found.isEmpty then "none" else ", ".intercalate (found.map (·.1)).toList}"
