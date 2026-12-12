@@ -366,7 +366,8 @@ def theScrubberIsLinearOnAdversarialLines : Test := do
   let rep (unit : String) : String := String.join (List.replicate (n / unit.length) unit)
   let lines := [rep "a.", rep "x-", rep "eyJ.", rep "eyJ-", rep "aZ09-_", rep "-u=", rep "--a",
     rep "\"a\":", rep "\\\"x_token\\\":", rep "X-Api-Key", rep "://a", rep "a b ", rep "\\\\\\",
-    rep "TOKEN = ", rep "-u a", rep "\"api_key\": \"", rep "mysql -p"]
+    rep "TOKEN = ", rep "-u a", rep "\"api_key\": \"", rep "mysql -p", rep "--api-key=$",
+    rep "--auth=$", rep "--api-key=-", "mysql " ++ rep "-p$", "mysql " ++ rep "-p-"]
   for line in lines do
     let t0 ← IO.monoMsNow
     let out ← IO.lazyPure fun _ => Redact.scrubPatterns line

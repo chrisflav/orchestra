@@ -268,8 +268,12 @@ private def optionValue (cs : Array Char) (vs : Nat) : Option (Nat × Nat × Str
     | some ve => if ve > vs + q.length then some (vs + q.length, ve + q.length, q) else none
     | none => none
   | none =>
-    let ve := spanFrom cs isBareChar vs
-    if ve > vs && cs[vs]! != '-' && cs[vs]! != '$' then some (vs, ve, "") else none
+    -- Refused before the run is read, not after: a refusal consumes nothing, and the next
+    -- option inside the run (`--api-key=$--api-key=$…`) would read it again.
+    if vs ≥ cs.size || cs[vs]! == '-' || cs[vs]! == '$' then none
+    else
+      let ve := spanFrom cs isBareChar vs
+      if ve > vs then some (vs, ve, "") else none
 
 /-- Take credential-shaped text out of `s`: see the module docstring.
 
