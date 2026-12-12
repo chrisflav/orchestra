@@ -122,6 +122,53 @@ def aResidentBlockMayNameItsImage : Test := do
     | .ok _ => TestM.fail s!"{body} should be refused"
     | .error e => TestM.assert (mentions e "execution_image") (msg := s!"{body}: {e}")
 
+/-- A configuration whose `claude` backend has the accounts `labels`. -/
+private def appWith (labels : List String) : AppConfig :=
+  { appId := 1, privateKeyPath := ""
+    agentAuthConfigs := #[{ name := "claude"
+                            authSources := labels.toArray.map fun l =>
+                              { label := l, kind := .oauthToken "t" } }] }
+
+@[test]
+def aResidentBlockMayNameItsOwnAccounts : Test := do
+  let body := "{\"auth_sources\": [\"lana\", \"kitsune\", \"lana\"], \"auth_mode\": \"distribute\"}"
+  match Json.parse body >>= Identity.parseResidentSpec "identity 'lana-manager'" with
+  | .error e => TestM.fail e
+  | .ok spec =>
+    let s := spec.settings {}
+    TestM.assertEqual s.authSources ["lana", "kitsune"] (msg := "the list, without repeats")
+    TestM.assert (s.authMode == some .distribute) (msg := "and its mode")
+    TestM.assertEqual (Identity.sessionAuthRequest (some s)).1 ["lana", "kitsune"]
+      (msg := "what its session asks the resolver for")
+    TestM.assertEqual (s.unknownAuthSources (appWith ["personal", "lana", "kitsune"])) []
+      (msg := "both are the backend's")
+    TestM.assertEqual (s.unknownAuthSources (appWith ["personal", "lana"])) ["kitsune"]
+      (msg := "one the backend does not configure is named, and the resident is not taken up")
+    TestM.assertEqual (s.unknownAuthSources {appId := 1, privateKeyPath := ""}) ["lana", "kitsune"]
+      (msg := "with no accounts configured at all, none is known")
+  -- Without the field: the default account(s), as before.
+  match Json.parse "{}" >>= Identity.parseResidentSpec "identity 'x'" with
+  | .error e => TestM.fail e
+  | .ok spec =>
+    let s := spec.settings {}
+    TestM.assert (s.authSources.isEmpty && s.authMode.isNone) (msg := "nothing named")
+    TestM.assert (Identity.sessionAuthRequest (some s) == ([], none))
+      (msg := "so its session asks for the default, as a chat's does")
+    TestM.assertEqual (s.unknownAuthSources (appWith [])) [] (msg := "and nothing is unknown")
+
+@[test]
+def aResidentsAccountsAreReadStrictly : Test := do
+  for (body, needle) in
+      [ ("{\"auth_sources\": []}", "empty")
+      , ("{\"auth_sources\": \"lana\"}", "list")
+      , ("{\"auth_sources\": [\"lana\", 3]}", "list")
+      , ("{\"auth_sources\": [\"\"]}", "empty label")
+      , ("{\"auth_sources\": [\"lana\"], \"auth_mode\": \"random\"}", "auth_mode")
+      , ("{\"auth_source\": \"lana\"}", "auth_source") ] do
+    match Json.parse body >>= Identity.parseResidentSpec "identity 'x'" with
+    | .ok _ => TestM.fail s!"{body} should be refused"
+    | .error e => TestM.assert (mentions e needle) (msg := s!"{body}: {e}")
+
 @[test]
 def anIdentityFileCarriesItsResidentBlock : Test := do
   let (plain, resident) ← withIdentities do

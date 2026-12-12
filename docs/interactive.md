@@ -262,7 +262,8 @@ Every field is optional and falls back to the `residents` block of `config.json`
 `turn_timeout_seconds` (`1800`, or a span; config only, below),
 `max_schedules` (`50`; config only, below), `min_schedule_interval` (`"5m"`, or seconds; config
 only, below) and `volume_size` (the backend's own size when absent). The block
-may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `execution_image` and
+may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `auth_sources` and
+`auth_mode` (below), `execution_image` and
 `timezone` (the zone its scheduled wake-ups default to; `residents.timezone` when absent);
 it may not carry `upstream` or `fork`. `execution_image` is the image its pod runs in on the
 `kubernetes` backend, for a resident whose work needs tools the default agent image lacks: with no
@@ -274,6 +275,29 @@ pod, as a task file's do ([several nodes](kubernetes.md#several-nodes)): for a r
 is only on one node, or that should not take the cpu request a task's pod is given. A resident is
 reached through its inbox: its feeds, the chat, and listeners
 with `deliver_to`.
+
+**Its own accounts.** `auth_sources` names the accounts the resident's own conversation runs on,
+by the labels of its backend's `auth_sources`, and `auth_mode` (`"ordered"` or `"distribute"`) how
+they are chosen between:
+
+```json
+"resident": { "agent": "claude", "auth_sources": ["lana", "kitsune"], "auth_mode": "distribute" }
+```
+
+Every agent process of the session — a cold wake, a warm one, a token cycle — picks among exactly
+these, against their usage, as a queued task that names its own `auth_sources` does; without
+`auth_mode` they are tried in order, as for such a task. It never falls back to another account:
+with every listed one at its limit, the wake is backed off as for a full cluster and tried again,
+without counting as a failure. A conversation resumed on another of them goes on where it was —
+it is the session's own files, not the account's. Without `auth_sources` the resident runs on the
+backend's default account(s) (`default_auth_source`), as before; `auth_mode` alone applies to
+that pool. The list must not be empty, and every label must be one the backend configures: a
+resident naming another is not taken up, and the daemon's log says which label, once. A session
+already awake keeps the accounts it was woken with: a change to the block reaches it at its next
+cold wake, after it has idled out. What the resident
+**queues** is not bound by this: a queued task's accounts are its spawn policy's
+(`auth_sources`, [queue-task.md](queue-task.md)) or its API client's to decide. `budget_per_day`
+is counted as before, whichever account a turn ran on.
 
 **Queueing work.** With a `spawn_policy` ([queue-task.md](queue-task.md)) a resident is offered
 `queue_task`. What it queues is not the resident: the task runs under no identity, so it has
