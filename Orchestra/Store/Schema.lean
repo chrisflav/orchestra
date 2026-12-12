@@ -18,6 +18,7 @@ import Orchestra.Store.Migrations.QueueNotBefore
 import Orchestra.Store.Migrations.QueueEntryNotify
 import Orchestra.Store.Migrations.QueueNotifyCursor
 import Orchestra.Store.Migrations.RecordNumbers
+import Orchestra.Store.Migrations.RecordNumberUnique
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -181,8 +182,10 @@ structure QueueEntryRow where
     out, `id` the number, `record_id` the long id of the task or entry it went to and `kind` which
     of the two that is. One sequence for both, so `orchestra#1234` names one record of either
     kind. The column on `task` and `queue_entry` is what readers use; this table is the counter,
-    and the ledger of what it handed out (a number a lost race allocated and nobody kept is a gap,
-    not a second name). See `Orchestra.RecordNumber`. -/
+    and the ledger of what it handed out. `(kind, record_id)` is unique, so a record is handed
+    at most one number however many first writes of it race (`Store.recordNumberFor`); a number
+    the sequence skipped on such a race is a gap, not a second name. See
+    `Orchestra.RecordNumber`. -/
 @[model (dbName := "record_number") orchestra]
 structure RecordNumberRow where
   id : AutoKey
@@ -470,6 +473,9 @@ def target : DatabaseRecipe :=
            keys := [{ column := .api_client }, { column := .external_id }],
            unique := true },
          { name := "idx_queue_entry_number", keys := [{ column := .number }], unique := true }])
+    |>.withIndexes "record_number" (tableIndexes RecordNumberRowIndex
+        [{ name := "idx_record_number_kind_record_id",
+           keys := [{ column := .kind }, { column := .record_id }], unique := true }])
     |>.withIndexes "queue_entry_event" (tableIndexes QueueEntryEventRowIndex
         [{ name := "idx_queue_entry_event_entry_id", keys := [{ column := .entry_id }] }])
     |>.withIndexes "concert_run" (tableIndexes ConcertRunRowIndex
@@ -522,6 +528,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0018_drop_project_fields,
    Orchestra.Store.Migrations.migration_0019_queue_entry_notify,
    Orchestra.Store.Migrations.migration_0020_queue_notify_cursor,
-   Orchestra.Store.Migrations.migration_0021_record_numbers]
+   Orchestra.Store.Migrations.migration_0021_record_numbers,
+   Orchestra.Store.Migrations.migration_0022_record_number_unique]
 
 end Orchestra.Store

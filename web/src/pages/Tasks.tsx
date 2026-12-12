@@ -52,7 +52,9 @@ export function TaskDetail() {
         <>
           <Facts
             items={[
-              { key: "Number", value: data.label, data: true },
+              // The run's number, whichever of its names the URL used. An entry that has not
+              // become a run yet has only its own, which the "Queue entry" row shows.
+              ...(data.taskId !== null ? [{ key: "Number", value: data.label, data: true }] : []),
               {
                 key: "Status",
                 // The one control on the page, and it sits here rather than in a toolbar
@@ -67,10 +69,9 @@ export function TaskDetail() {
               },
               { key: "Fork", value: repoLabel(data.fork), data: true },
               { key: "Started", value: <Time iso={data.createdAt} />, data: true },
-              // Only when the two differ: a queue entry and the run it became are numbered
-              // separately, and the run's id is what names its log, its session and its record.
-              ...(data.taskId !== null && data.taskId !== data.id
-                ? [{ key: "Run", value: data.taskId, data: true }]
+              // The queue entry the run came from, which has a number of its own.
+              ...(data.entryLabel !== null
+                ? [{ key: "Queue entry", value: data.entryLabel, data: true }]
                 : []),
               { key: "Log events", value: data.logTotal, data: true },
             ]}

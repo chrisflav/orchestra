@@ -1163,35 +1163,50 @@ private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
     | .error _ => out := out.push (Json.mkObj [("type", "unknown"), ("event_type", "parse_error")])
   return (out, total)
 
-/-- One task, addressed by either of the two ids it answers to.
+/-- One task, addressed by either of the two ids it answers to, or by either number.
 
     A queue entry and the task it becomes are numbered separately (see the TODO in
     `TaskRunner.runIOTask`), and the log is written under the *task's* id — so an entry read by
     its own id has to be followed to its run before the log can be found. `taskId` reports where
     that landed: the record's own id when the caller named a task, the entry's run when it named
     an entry that has one, and null for an entry with no run — one still waiting for a worker, or
-    one that failed before it could start. Either way, null means there is no trace to read. -/
+    one that failed before it could start. Either way, null means there is no trace to read.
+
+    The page is the run's, however it was reached: `id`, `number` and `label` are the run's when
+    there is one, so a run shows under one name whether the URL named it or its entry. Only an
+    entry with no run is named as the entry. The entry stays reachable as `entryId`, `entryNumber`
+    and `entryLabel`, null when the run came from no queue entry. -/
 private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := do
   let record  ← TaskStore.resolveTask id
   let qEntry  ← Queue.findEntry id
-  let infoOpt : Option (Option RepoPair × String × String × String × Option String × Option Nat) :=
+  let infoOpt : Option (Option RepoPair × String × String × String × Option String) :=
     match record with
-    | some r => some (r.repo, tStText r.status, r.createdAt, r.prompt, some r.id, r.number)
+    | some r => some (r.repo, tStText r.status, r.createdAt, r.prompt, some r.id)
     | none =>
       match qEntry with
-      | some q => some (q.repo, qStText q.status, q.createdAt, q.prompt, q.taskId, q.number)
+      | some q => some (q.repo, qStText q.status, q.createdAt, q.prompt, q.taskId)
       | none   => none
   match infoOpt with
   | none => return none
-  | some (repo, st, createdAt, prompt, taskId, number) =>
+  | some (repo, st, createdAt, prompt, taskId) =>
+    -- Who the page names: the run when there is one, else the entry. One of `record` and
+    -- `qEntry` is there, or `infoOpt` would be `none`.
+    let (ownId, number) ← match record, taskId, qEntry with
+      | some r, _, _ => pure (r.id, r.number)
+      | none, some tid, _ => pure (tid, (← TaskStore.loadTask tid).bind (·.number))
+      | none, none, some q => pure (q.id, q.number)
+      | none, none, none => pure (id, none)
     let (log, total) ← match taskId with
       | some tid => loadTaskLog repo tid logLimit
       | none     => pure (#[], 0)
     return some (Json.mkObj [
-      ("id",           id),
+      ("id",           ownId),
       ("number",       optNum number),
-      ("label",        RecordNumber.label id number),
+      ("label",        RecordNumber.label ownId number),
       ("taskId",       optStr taskId),
+      ("entryId",      optStr (qEntry.map (·.id))),
+      ("entryNumber",  optNum (qEntry.bind (·.number))),
+      ("entryLabel",   optStr (qEntry.map fun q => RecordNumber.label q.id q.number)),
       ("status",       st),
       ("fork",         optStr (repo.map (·.fork.toString))),
       ("createdAt",    normIso createdAt),

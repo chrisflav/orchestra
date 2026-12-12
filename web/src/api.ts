@@ -209,11 +209,17 @@ export interface LogEvent {
 }
 
 export interface TaskDetail {
+  /** The run's id, whichever of its names the URL used; the entry's for an entry with no run. */
   id: string;
-  /** The short number people call it by, `null` before its first write. */
+  /** The short number people call it by (the run's, as `id`), `null` before its first write. */
   number: number | null;
   /** How it is shown to people: `orchestra#1234`, or the id while it has no number. */
   label: string;
+  /** The queue entry the run came from; `null` for a run that came from no entry. */
+  entryId: string | null;
+  entryNumber: number | null;
+  /** The entry's own `orchestra#1234`, as `label` is the run's. */
+  entryLabel: string | null;
   /**
    * The run `log` was read under. A queue entry and the task it becomes carry separate ids, so
    * an entry addressed by its own id resolves to this one; `null` means the entry has no run —
