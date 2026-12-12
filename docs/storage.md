@@ -187,7 +187,8 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   (listener_name), (number, unique).
 - `record_number` — **id** (`AutoKey`), record_id, kind, allocated_at. The sequence the `number`
   of `task` and `queue_entry` is drawn from (migration 0021): one for both, so `orchestra#1234`
-  names one record of either kind. See "record numbers" below.
+  names one record of either kind. Index: (kind, record_id, unique; migration 0022). See "record
+  numbers" below.
 - `concert_run` — **id**, started_at, status, name?, workflow_file?, finished_at?.
   Index: (started_at desc, id desc).
 - `interactive_session` — **id**, status, created_at, last_activity_at, ended_at?, upstream,
@@ -289,16 +290,23 @@ queue entry also has a **number**, written `orchestra#1234` (`Orchestra.RecordNu
 stays the primary key and the thing every other table, file and log refers to; the number is
 what the CLI, the API's `label` fields, the dashboard, completion notices and pull request
 banners show, and what every command and endpoint that takes an entry or a task accepts beside
-the id (`orchestra#1234`, `#1234` or `1234`; the id is tried first).
+the id (`orchestra#1234`, `#1234` or `1234`; the id is tried first). At most eighteen digits are
+read as a number, so a reference never names a value outside the `bigint` column's range.
 
 Numbers come from `record_number`, an `AutoKey` table that is the sequence: the store's write
 (`saveQueueEntryRow`, `saveTaskRow`) reads the row on record, keeps its number if it has one,
-else the number the written row carries, else inserts into `record_number` and takes the id it
-gets back. A number is therefore given on a record's first write and never changed by a later
-one — writes are made from snapshots, and a snapshot without the number keeps it rather than
-clearing it. Tasks and entries share the sequence, so a number names one record of either kind,
-and a record written later has a larger number. Migration 0021 numbered the records already there
-in creation order (`created_at`, then id). Records brought in later by the legacy import are left
+else the number the written row carries, else allocates: `INSERT … ON CONFLICT DO NOTHING` into
+`record_number`, then a `SELECT` of the row for that `(kind, record_id)`. The row is then written
+with an upsert that sets `number = COALESCE(<table>.number, EXCLUDED.number)`
+(`Store.saveKeepingNumber`). A number is therefore given on a record's first write and never
+changed by a later one — writes are made from snapshots, and a snapshot without the number keeps
+it rather than clearing it. Reading the row and writing it are separate statements, so two first
+writes of one record can both find no number; the unique `(kind, record_id)` makes them read back
+the same one, and the `COALESCE` keeps whatever number the row already has. (Migration 0022 added
+that index, first deleting the extra rows such a race could have left: a record keeps the row its
+`number` names, else its smallest.) Tasks and entries share the sequence, so a number names one
+record of either kind, and a record written later has a larger number. Migration 0021 numbered the
+records already there in creation order (`created_at`, then id). Records brought in later by the legacy import are left
 without one and are shown by their id until they are next written.
 
 ## the legacy import

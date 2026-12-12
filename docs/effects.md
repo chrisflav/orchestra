@@ -437,8 +437,10 @@ fails `mergePr_aBlockedPrIsRefusedWithTheReasonAndNotMerged` and
 - **Record numbers are the store's.** A record's number (`orchestra#1234`, `docs/storage.md`) is
   given on its first write, so it is part of `saveQueueEntryRow` and `saveTaskRow` rather than an
   operation of its own: the `IO` instance reads the row on record and keeps its number, or takes
-  the next from `record_number` on the same connection (`Store.recordNumberFor`); the fake keeps a
-  counter (`World.recordNumbers`) by the same rule. Lookups by number are `byNumber` cases of
+  the one `record_number` holds for it, allocating it if there is none, on the same connection
+  (`Store.recordNumberFor`), and writes with an upsert that keeps a number already on the row
+  (`Store.saveKeepingNumber`); the fake keeps a counter (`World.recordNumbers`) and the rows
+  (`World.recordNumberRows`) by the same rule. Lookups by number are `byNumber` cases of
   `QueueEntryQuery` and `TaskQuery`.
 - **Generic.** `saveEntry`, `entryHistory`, `loadEntry`, `loadAllEntries`, `clientEntriesPage`,
   `pendingEntries`, `activeEntries`, `runningEntries`, `runningPerAuthSource`, `entryForTask`,

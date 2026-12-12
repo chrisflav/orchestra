@@ -28,12 +28,20 @@ def label (id : String) (number : Option Nat) : String :=
   | some n => format n
   | none   => id
 
+/-- The most digits a number is read with: every eighteen-digit number fits a PostgreSQL `bigint`
+    (`< 2^63 ≈ 9.2 * 10^18`), and no number the sequence hands out is longer. -/
+def maxDigits : Nat := 18
+
 /-- The number `ref` spells, if it spells one: `orchestra#1234`, `#1234`, or plain `1234`.
 
     Plain digits are read as a number only when there are fewer than twenty of them: a long id is
     twenty hex digits, and one that happens to be all decimal must still be read as an id. Callers
     try `ref` as a long id first anyway (`Queue.resolveEntry`), so the rule only matters for a
-    reference that names nothing either way. -/
+    reference that names nothing either way.
+
+    At most eighteen digits are read as a number, however it is written: the column is a
+    PostgreSQL `bigint`, and a longer number could be out of its range, which the lookup would
+    report as a database error rather than as a reference that names nothing. -/
 def parse? (ref : String) : Option Nat :=
   let s := ref.trimAscii.toString
   let digits? : Option String :=
@@ -42,7 +50,8 @@ def parse? (ref : String) : Option Nat :=
     else if s.length < 20 then some s
     else none
   match digits? with
-  | some d => if !d.isEmpty && d.all Char.isDigit then d.toNat? else none
+  | some d =>
+    if !d.isEmpty && d.length ≤ maxDigits && d.all Char.isDigit then d.toNat? else none
   | none   => none
 
 end Orchestra.RecordNumber

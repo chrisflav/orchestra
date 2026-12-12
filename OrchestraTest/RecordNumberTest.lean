@@ -40,6 +40,12 @@ def aReferenceReadsAsANumberOnlyWhenItSpellsOne : Test := do
   TestM.assertEqual (RecordNumber.parse? "4756257945906700000d") none (msg := "a long id")
   TestM.assertEqual (RecordNumber.parse? "47562579459067000000") none
     (msg := "a long id that happens to be all digits is still an id")
+  TestM.assertEqual (RecordNumber.parse? "999999999999999999") (some 999999999999999999)
+    (msg := "eighteen digits fit a bigint")
+  TestM.assertEqual (RecordNumber.parse? "orchestra#9999999999999999999") none
+    (msg := "nineteen do not always, so they are no number")
+  TestM.assertEqual (RecordNumber.parse? "#99999999999999999999") none
+  TestM.assertEqual (RecordNumber.parse? "9999999999999999999") none
   TestM.assertEqual (RecordNumber.format 1234) "orchestra#1234"
   TestM.assertEqual (RecordNumber.label "abc" (some 5)) "orchestra#5"
   TestM.assertEqual (RecordNumber.label "abc" none) "abc" (msg := "no number yet: the id")
@@ -115,6 +121,132 @@ def theMigrationNumbersExistingRecordsInCreationOrder : Test := do
     pure [← e "q-early", ← t "t-mid", ← t "t-tie-a", ← t "t-tie-b", ← e "q-late", ← e "q-new"]
   TestM.assertEqual numbers [some 1, some 2, some 3, some 4, some 5, some 6]
 
+/-- Two first writes of one record race: each reads the row before the other has written it, so
+    each finds no number and allocates one. Both get the same one, and a write never replaces a
+    number already on the row. The interleaving is spelled out step by step on the real store
+    (`Store.recordNumberFor`, then `Store.saveKeepingNumber`), because two writes started at once
+    meet in that window only by luck; `firstWritesRacingEachOtherKeepOneNumber` runs them at once
+    as well. -/
+@[test]
+def twoFirstWritesOfOneRecordKeepOneNumber : Test := do
+  let (a, b, kept, other) ← withTempData do
+    let now := "2026-12-12T10:00:00Z"
+    -- Both read the row before either wrote it: nothing recorded, nothing carried.
+    let a ← Store.run <| Store.recordNumberFor "t-1" "task" now none none
+    let b ← Store.run <| Store.recordNumberFor "t-1" "task" now none none
+    Store.run <| Store.saveKeepingNumber { (task "t-1").toRow with number := a }
+    -- A write bringing some other number, as a lost race that allocated before the index could:
+    -- the number on the row stays.
+    Store.run <| Store.saveKeepingNumber
+      { { task "t-1" with status := .completed }.toRow with number := some 99 }
+    let other ← Store.run <| Store.recordNumberFor "q-1" "queue_entry" now none none
+    pure (a, b, (← TaskStore.loadTask "t-1").map (fun t => (t.number, t.status == .completed)),
+          other)
+  TestM.assertEqual (a, b) (some 1, some 1) (msg := "both allocations read back one number")
+  TestM.assertEqual kept (some (some 1, true))
+    (msg := "the row keeps it; the rest of the write lands")
+  -- Not necessarily 2: the insert that found the row already there still drew from the
+  -- sequence, which leaves a gap.
+  TestM.assert (other.getD 0 > 1) s!"another record gets a later number: {other}"
+
+/-- The same race with the writes really started at once: however they interleave, the record
+    ends with one number, the one `record_number` holds for it. -/
+@[test]
+def firstWritesRacingEachOtherKeepOneNumber : Test := do
+  let (numbers, ledger) ← withTempData do
+    let writes ← (List.range 8).mapM fun k =>
+      IO.asTask (TaskStore.saveTask { task "t-race" with prompt := s!"write {k}" })
+    for w in writes do
+      if let .error e := w.get then throw e
+    let ledger ← Store.run <| HasModel.fetch (QuerySet.all (α := Store.RecordNumberRow))
+    pure ((← TaskStore.loadTask "t-race").bind (·.number), ledger.map fun r => (r.id : Int))
+  -- Which number it is depends on the interleaving: an insert that lost the race still drew
+  -- from the sequence.
+  TestM.assertEqual ledger.size 1 (msg := s!"one number handed out: {ledger}")
+  TestM.assertEqual (numbers.map Int.ofNat) ledger[0]?
+    (msg := "and it is the one the record carries")
+
+/-- `0022_record_number_unique` clears what races before it left: of a record's several rows it
+    keeps the one its `task` or `queue_entry` row carries, else the smallest. -/
+@[test]
+def theUniqueMigrationKeepsTheNumberARecordCarries : Test := do
+  let rows ← withTempData do
+    Store.run <| PostgreSQL.execIgnoring "DROP INDEX idx_record_number_kind_record_id"
+    let n (id kind : String) : Store.RecordNumberRow :=
+      { id := 0, record_id := id, kind, allocated_at := "2026-12-12T10:00:00Z" }
+    Store.run do
+      for r in [n "t-1" "task", n "t-1" "task", n "q-1" "queue_entry", n "q-1" "queue_entry",
+                n "t-2" "task"] do
+        HasModel.insert r
+      -- t-1 carries the second of its two (2); q-1 has no row at all, so keeps its smallest (3).
+      HasModel.insert ({ (task "t-1").toRow with number := some 2 })
+    for step in Store.Migrations.migration_0022_record_number_unique.steps do
+      if let .rawSql stmt := step then
+        Store.run <| PostgreSQL.execIgnoring (stmt .postgres)
+    Store.run <| PostgreSQL.execIgnoring
+      "CREATE UNIQUE INDEX idx_record_number_kind_record_id ON record_number (kind, record_id)"
+    let rows ← Store.run <| HasModel.fetch (QuerySet.all (α := Store.RecordNumberRow))
+    pure (rows.map (fun r => ((r.id : Int), r.record_id)) |>.qsort (·.1 < ·.1)).toList
+  TestM.assertEqual rows [(2, "t-1"), (3, "q-1"), (5, "t-2")]
+
+/-! ## Numbers over HTTP -/
+
+private def pmTok : String := "pm-token-0123456789abcdef0123456789"
+private def otherTok : String := "other-token-0123456789abcdef01234567"
+
+private def clientFile (secret : String) : String :=
+  "{\"token\": \"{{" ++ secret ++ "}}\", \"backend\": \"claude\", \"model\": \"sonnet\",
+    \"queue_policy\": {\"repos\": [\"acme/widgets\"], \"models\": [\"sonnet\"], \"max_budget\": 3.0}}"
+
+/-- `GET /api/v1/queue/orchestra%23N` against a running server: a client reads its own entry by
+    number in every spelling; another client's entry by number, a number no record has and one
+    past the range of the column are all a `404`, never a `500`. -/
+@[test]
+def aClientReachesItsOwnEntryByNumberOverHttpAndNoOneElses : Test := do
+  let got : List (String × String) ← withTempData do
+    let dir ← IO.FS.createTempDir
+    ApiClient.setClientsDirOverride (some dir)
+    setSecretsOverride (some [("pm_token", pmTok), ("other_token", otherTok)])
+    try
+      IO.FS.writeFile (dir / "pm.json") (clientFile "pm_token")
+      IO.FS.writeFile (dir / "other.json") (clientFile "other_token")
+      Queue.saveEntry { entry "q-own" with apiClient := some "pm" }
+      Queue.saveEntry { entry "q-other" with apiClient := some "other" }
+      let ((port : UInt16), (stop : IO Unit)) ←
+        Dashboard.serve { password := "operator-password-0123456789", port := 0 }
+      -- The status, and the label the answer gives, if any.
+      let get (path : String) : IO (String × String) := do
+        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-w", "\n%{http_code}",
+          "-m", "5", "-H", s!"Authorization: Bearer {pmTok}", s!"http://127.0.0.1:{port}{path}"] }
+        let lines := out.stdout.trimAscii.toString.splitOn "\n"
+        let code := lines.getLast?.getD ""
+        let body := "\n".intercalate lines.dropLast
+        let label := match Json.parse body with
+          | .ok j => (j.getObjValAs? String "label").toOption.getD ""
+          | .error _ => ""
+        pure (code, label)
+      tryFinally (["/api/v1/queue/orchestra%231", "/api/v1/queue/%231", "/api/v1/queue/1",
+          "/api/v1/queue/orchestra%232", "/api/v1/queue/orchestra%2377",
+          "/api/v1/queue/orchestra%239999999999999999999", "/api/v1/queue/9999999999999999999",
+          "/api/v1/queue/orchestra%2399999999999999999999/log"].mapM get) stop
+    finally
+      ApiClient.setClientsDirOverride none
+      setSecretsOverride none
+  TestM.assertEqual got
+    [("200", "orchestra#1"), ("200", "orchestra#1"), ("200", "orchestra#1"),
+     ("404", ""), ("404", ""), ("404", ""), ("404", ""), ("404", "")]
+
+/-- A number past what the column holds names nothing, wherever it is looked up. -/
+@[test]
+def aNumberPastTheColumnsRangeNamesNothing : Test := do
+  let r ← withTempData do
+    Queue.saveEntry (entry "q-1")
+    TaskStore.saveTask (task "t-1")
+    pure ((← Queue.resolveEntry "orchestra#9223372036854775808").map (·.id),
+          (← Queue.findEntry "99999999999999999999").map (·.id),
+          (← TaskStore.resolveTask "#10000000000000000000").map (·.id))
+  TestM.assertEqual r (none, none, none)
+
 /-! ## In the fake store -/
 
 @[test]
@@ -126,7 +258,10 @@ def theFakeStoreNumbersAsTheRealOneDoes : Test := do
     pure ((← Queue.loadEntry "q-1").bind (·.number), (← TaskStore.loadTask "t-1").bind (·.number),
           (← Queue.resolveEntry "orchestra#1").map (·.id))
   match Fake.run x {} with
-  | (.ok r, _) => TestM.assertEqual r (some 1, some 2, some "q-1")
+  | (.ok r, w) =>
+    TestM.assertEqual r (some 1, some 2, some "q-1")
+    TestM.assertEqual w.recordNumberRows.toList [("queue_entry", "q-1", 1), ("task", "t-1", 2)]
+      (msg := "one row per record in the fake's record_number")
   | (.error e, _) => TestM.fail s!"the fake run threw: {e}"
 
 /-! ## What people see -/

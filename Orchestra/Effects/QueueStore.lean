@@ -279,7 +279,7 @@ instance : MonadQueueStore IO where
       let number ← Store.recordNumberFor row.id "queue_entry" now
         (prev[0]?.bind (·.number)) row.number
       let row := { row with number }
-      HasModel.save row
+      Store.saveKeepingNumber row
       if let some t := change (prev[0]?.map (·.status)) then
         HasModel.insert ({ id := 0, entry_id := row.id, changed_at := now, status := row.status
                            actor := t.actor, reason := t.reason } : Store.QueueEntryEventRow)
