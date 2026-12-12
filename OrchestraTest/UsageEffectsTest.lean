@@ -264,4 +264,52 @@ def markUsed_distributeRoundRobinsWithinOneSecond : Test := do
   let (r, _) ← runFake (List.range 6 |>.mapM fun _ => claim) (worldAt)
   TestM.assertEqual r (some ["a", "b", "c", "a", "b", "c"])
 
+/-! ## A resident's own accounts -/
+
+/-- What a resident's session process resolves to, by the request its settings make
+    (`Identity.sessionAuthRequest`), in a backend whose default pool is every account. -/
+private def residentResolves (resident : Option Identity.ResidentSettings) :
+    Fake.M (Except String (Option String)) :=
+  let (sources, mode) := Identity.sessionAuthRequest resident
+  resolveLabel (cfgWith ["personal", "lana", "kitsune"]) "claude" sources none mode none
+    (refresh := false)
+
+private def lanasResident : Identity.ResidentSettings :=
+  { ((({} : Identity.ResidentSpec).settings {})) with authSources := ["lana", "kitsune"] }
+
+@[test]
+def resolveLabel_aResidentRunsOnlyOnItsOwnAccounts : Test := do
+  let x : Fake.M (List (Except String (Option String))) := do
+    let first ← residentResolves (some lanasResident)
+    markLimited "claude" "lana" none "hit"
+    let afterLana ← residentResolves (some lanasResident)
+    markLimited "claude" "kitsune" none "hit"
+    let afterBoth ← residentResolves (some lanasResident)
+    -- The default pool still has `personal` free, and a resident naming nothing gets it.
+    let plain ← residentResolves (some ((({} : Identity.ResidentSpec).settings {})))
+    let session ← residentResolves none
+    return [first, afterLana, afterBoth, plain, session]
+  let (r, _) ← runFake x (worldAt)
+  match r with
+  | some [first, afterLana, afterBoth, plain, session] =>
+    TestM.assertEqual first.toOption (some (some "lana")) (msg := "its first account, in order")
+    TestM.assertEqual afterLana.toOption (some (some "kitsune")) (msg := "then its second")
+    TestM.assert (match afterBoth with | .error _ => true | .ok _ => false)
+      (msg := "with both spent it waits, rather than taking the free default account")
+    TestM.assertEqual plain.toOption (some (some "personal"))
+      (msg := "a resident without the field runs on the default pool, as before")
+    TestM.assertEqual session.toOption (some (some "personal")) (msg := "and so does a chat")
+  | _ => TestM.fail "expected five resolutions"
+
+@[test]
+def resolveLabel_aResidentsModeIsHonoured : Test := do
+  let distributing := { lanasResident with authMode := some .distribute }
+  let claim : Fake.M String := do
+    match ← residentResolves (some distributing) with
+    | .ok (some l) => markUsed "claude" l; return l
+    | _            => return "?"
+  let (r, _) ← runFake (List.range 4 |>.mapM fun _ => claim) (worldAt)
+  TestM.assertEqual r (some ["lana", "kitsune", "lana", "kitsune"])
+    (msg := "distribute spreads its turns over its accounts, and never onto another")
+
 end OrchestraTest.UsageEffects
