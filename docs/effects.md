@@ -785,6 +785,28 @@ at `PollT IO`, and `Daemon.c` does not change. `Listener` compiles 0.7 s slower 
 reason. `Daemon`'s 3 s is noise in the other direction (§6.3 saw it move 3 s up). The binaries
 grow by 40 KB.
 
+### 6.5 Phase 5
+
+Measured the same way on another sandbox (16 cores, Lean v4.31.0), master and this branch side
+by side.
+
+| | master | phase 5 |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 103 s | 100 s |
+| `lean -c Orchestra/Listener.lean` alone (best of 3) | 3.9 s | 3.7 s |
+| `Orchestra/Daemon.lean` alone (best of 3) | 43.3 s | 43.5 s |
+| `Orchestra/TaskRunner.lean` / `GitHub.lean` alone | 5.2 s / 1.2 s | 5.3 s / 1.2 s |
+| new `Orchestra.Fork` | — | 0.5 s |
+| generated C of `GitHub` / `Effects.GitHubApp` / new `Fork` | 0.63 / 0.02 / — MB | 0.60 / 0.06 / 0.06 MB |
+| generated C of `Daemon` / `TaskRunner` / `Listener` | 2.36 / 2.28 / 2.84 MB | 2.43 / 2.36 / 2.85 MB (+3% / +4% / +0.3%) |
+| generated C of all of `Orchestra/` | 45.89 MB | 46.13 MB (+0.5%) |
+| `orchestrad` binary | 137,128,160 B | 137,156,712 B (+0.02%) |
+| `orchestra` binary | 132,100,360 B | 132,117,480 B (+0.01%) |
+
+The smallest phase so far. Compile times did not move beyond noise. `Daemon.c` and `TaskRunner.c`
+each hold `buildRoleEntry` or the merger specialised at `AppT IO`, and the fork decision moved
+from `GitHub.c` to `Fork.c`. The binaries grow by under 30 KB.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
