@@ -975,6 +975,30 @@ phases 3 and 4 (§6.2, §6.3): the identity and client functions are generic wit
 their callers (`TaskRunner`, `Interactive`, `Dashboard`, `Daemon`, `Listener`, `Resident.Zulip`)
 each hold an `IO` specialisation of the few functions they call.
 
+### 6.8 Phase 5d
+
+Measured the same way on another sandbox (16 cores, under load from other jobs, Lean v4.31.0),
+master (after #263) and this branch side by side, each cold build twice, alternating.
+
+| | master | phase 5d |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 87 s / 88 s | 92 s / 89 s |
+| `lean -c Orchestra/TaskRunner.lean` alone (best of 3) | 5.2 s | 5.2 s |
+| `Orchestra/Resident/Zulip.lean` alone (best of 3) | 2.9 s | 3.0 s |
+| `Orchestra/Kleis.lean` / `Effects/Kleis.lean` alone (best of 3) | 1.7 s / 1.0 s | 1.5 s / 1.1 s |
+| generated C of `TaskRunner` / `Resident.Zulip` | 2.06 / 0.68 MB | 2.17 / 0.80 MB (+5% / +18%) |
+| generated C of `Kleis` / `Effects.Kleis` / new `Effects.MemoryDirs` | 0.64 / 0.06 / — MB | 0.59 / 0.12 / 0.04 MB |
+| generated C of `Daemon` / `Interactive` / `Server` | 2.24 / 1.99 / 1.52 MB | unchanged within 0.1% |
+| generated C of all of `Orchestra/` | 42.76 MB | 43.04 MB (+0.6%) |
+| `orchestrad` binary | 135,531,032 B | 135,537,768 B (+0.005%) |
+| `orchestra` binary | 130,582,936 B | 130,564,968 B (−0.01%) |
+
+The pattern of phases 4b and 5b (§6.4, §6.6): the generic steps have one caller each, next to
+them, so `TaskRunner.c` and `Zulip.c` hold the generic functions and their specialisations at `IO`
+and `KleisT IO`, and no other module's C moves. The bundle code moved from `Kleis.c` to
+`Effects/Kleis.c`. Compile times did not move beyond noise, and the binaries are within 20 KB of
+master's.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
