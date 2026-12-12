@@ -712,6 +712,26 @@ inductive ToolCall where
   | unknown (name : String)
   | parseError (msg : String)
 
+/-- The name of a tool that acts on GitHub — `refresh_token`, `create_pr`, `merge_pr`,
+    `label_issue`, `create_repository`, `get_pr_comments`, `comment` — or `none` for any other.
+
+    The one list of them. `evalToolCall` refuses exactly these when the task reaches GitHub through
+    kleis and hands exactly these to `evalGitHubTool`, which serves nothing else; so a GitHub tool
+    added later is either listed here, and gated, or not served at all. -/
+def ToolCall.gitHubToolName? : ToolCall → Option String
+  | .refreshToken => some "refresh_token"
+  | .createPr .. => some "create_pr"
+  | .mergePr .. => some "merge_pr"
+  | .labelIssue .. => some "label_issue"
+  | .createRepository .. => some "create_repository"
+  | .getPrComments .. => some "get_pr_comments"
+  | .comment _ => some "comment"
+  | _ => none
+
+/-- Whether `call` is one of the tools that act on GitHub (`gitHubToolName?`). -/
+def ToolCall.isGitHubTool (call : ToolCall) : Bool :=
+  call.gitHubToolName?.isSome
+
 /-- A parsed JSON-RPC request or notification. -/
 inductive Request where
   | initialize (id : Json)
@@ -920,9 +940,12 @@ def State.gitHubScope (state : State) : GitHubToolScope :=
 
     Generic in its monad: in production `evalToolCall` runs it under `withApp` and `withPat`, so
     it acts on GitHub exactly as before; a test runs it in a fake world that records the pull
-    requests and comments instead of creating them. Any other call is refused. -/
+    requests and comments instead of creating them. Any other call is refused, and so is one that
+    `ToolCall.isGitHubTool` does not list, which is what the kleis gate goes by. -/
 def evalGitHubTool {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
     [MonadGitHubPat m] [MonadGitHubApp m] (scope : GitHubToolScope) (call : ToolCall) : m Json := do
+  unless call.isGitHubTool do
+    return toolContent "not a GitHub tool" (isError := true)
   let log (msg : String) : m Unit := logLine s!"[mcp] {msg}"
   -- The refusal a repository-scoped tool gets when the task has no repository. Reaching it
   -- means a task file granted the tool by name: `TaskRunner` drops these from a
@@ -1171,27 +1194,17 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
   -- With kleis these are done through the proxy, on the task's own token and under the grants
   -- configured there. Served here they would be a second way to do the same things on the PAT,
   -- past those grants.
-  let replacedByKleis : Option String := match call with
-    | .refreshToken => some "refresh_token"
-    | .createPr .. => some "create_pr"
-    | .mergePr .. => some "merge_pr"
-    | .labelIssue .. => some "label_issue"
-    | .getPrComments .. => some "get_pr_comments"
-    | .comment _ => some "comment"
-    | .createRepository .. => some "create_repository"
-    | _ => none
-  if let (some _, some tool) := (state.kleis, replacedByKleis) then
+  if let (some _, some tool) := (state.kleis, call.gitHubToolName?) then
     log s!"tool {tool}: denied (GitHub is reached through kleis)"
     return toolContent s!"{tool} is not offered here: this task reaches GitHub through a proxy, \
 with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isError := true)
+  if call.isGitHubTool then
+    return ← withApp state.appId state.privateKeyPath <| withPat state.pat <|
+      evalGitHubTool state.gitHubScope call
   match call with
   | .health =>
     log "tool health"
     return toolContent "ok"
-  | .refreshToken | .createPr .. | .mergePr .. | .labelIssue .. | .createRepository ..
-  | .getPrComments .. | .comment _ =>
-    withApp state.appId state.privateKeyPath <| withPat state.pat <|
-      evalGitHubTool state.gitHubScope call
   | .getTaskInput =>
     log "tool get_task_input"
     match state.inputJson with
@@ -1244,6 +1257,8 @@ with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isE
   | .parseError msg =>
     log s!"tool call error: {msg}"
     return toolContent msg (isError := true)
+  -- The GitHub tools (`ToolCall.isGitHubTool`), served above.
+  | _ => return toolContent "not a tool this server serves" (isError := true)
 
 /-- Evaluate a parsed JSON-RPC request. Returns `some` response, or `none` for notifications. -/
 private def evalRequest (state : State) (req : Request) : IO (Option Json) := do

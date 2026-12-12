@@ -3,7 +3,7 @@
 Tracking issue: chrisflav/orchestra#88. This document has a survey of where orchestra's effects
 happen, the design of the classes that replace `IO`, the rules for new code, and a phased
 migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
-#253) and the GitHub PR path (phase 2).
+#253), the GitHub PR path (phase 2, #254) and the queue store (phase 3).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -13,7 +13,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path](#5-the-slices-usage-tracking-the-pr-path)
+5. [The slices: usage tracking, the PR path, the queue](#5-the-slices-usage-tracking-the-pr-path-the-queue)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -189,6 +189,7 @@ preserved by construction. For the slice:
 | `MonadUsageProbe` | `Orchestra/Effects/UsageProbe.lean` | `Utils.Http.postBearerFull` |
 | `MonadGitHubPat` | `Orchestra/Effects/GitHubPat.lean` | the `GitHub` `gh` helpers, called with the PAT from `PatT`'s reader |
 | `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, with the App id and key path from `AppT`'s reader |
+| `MonadQueueRead`, `MonadQueueStore` | `Orchestra/Effects/QueueStore.lean` | the `query%` / `HasModel` statements formerly in `Queue.lean`, one per `QueueEntryQuery` case, and the reads and writes of the interrupted list |
 
 ### 3.6 Test instances: a fake world
 
@@ -197,13 +198,16 @@ preserved by construction. For the slice:
 
 - **clock**: a field (`epoch`), moved with `Fake.advance secs`;
 - **logger**: lines appended to `log`;
-- **stores**: arrays of rows, and ids assigned on insert as the database does;
+- **stores**: arrays of rows, and ids assigned on insert as the database does. A read that selects
+  rows (`QueueEntryQuery`) is a filter the fake implements from the case's documentation
+  (`QueueEntryQuery.selects`), and answers newest first;
 - **remote calls**: a **script** of answers consumed in order (`probeAnswers`), and a **record**
   of every request (`probeCalls`). This is the "PR stack" the issue asks for. Phase 2 added
   GitHub in the same way: `prsOpened`, `merges`, `comments`, `tokensMinted`, `reposCreated` record
   what was asked for, `prViews`, `repoLabels`, `issueLabels`, `reviewCommentPrs` are what GitHub
   answers with;
-- **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`).
+- **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`,
+  `failInterruptedWrites`).
 
 `EStateM` rather than `StateT World (Except IO.Error)`: in `EStateM` a thrown error keeps the
 state it was thrown in. That matches `IO`, where a write made before a later failure stays made,
@@ -282,7 +286,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path
+## 5. The slices: usage tracking, the PR path, the queue
 
 ### 5.1 Why `Usage`
 
@@ -385,6 +389,72 @@ As a check, removing the `mergeBlockedReason` refusal from the generic `GitHub.m
 fails `mergePr_aBlockedPrIsRefusedWithTheReasonAndNotMerged` and
 `mergePullRequest_throwsIOErrorThroughAnExceptTOfItsOwn`, and nothing else.
 
+### 5.4 Phase 3: the queue store
+
+- **Classes.** `MonadQueueRead` (entry rows by query, counts, a page, an entry's status history,
+  concert runs, the interrupted list) and `MonadQueueStore`, which extends it with the writes (an
+  entry row with its status change, a concert run row, the interrupted list). One class pair for
+  the three tables and the file, because they are one authority: the queue's records. The pid
+  file and the socket stay `IO` (§9). `MonadQueueStore` extends `MonadQueueRead` rather than
+  standing beside it, so that a writer lists one class; that is the read/write split of §3.2, not
+  a bundle of unrelated authorities.
+- **Queries as a value.** `Queue` made eleven different `SELECT`s on `queue_entry`. Rather than
+  eleven operations, a read takes a `QueueEntryQuery`, with one case per statement, and the `IO`
+  instance has the statements exactly as they were (`QueueEntryQuery.querySet`). Rows, counts and
+  pages share that one definition, as the database statements did. Each case documents its order,
+  including the three that have none (`pendingEntries` sorts its rows itself, by `claimOrder`), so
+  no statement gained an `ORDER BY`. `countByStatus`'s six counts are still one connection
+  (`countQueueEntries` takes an array).
+- **The status-change decision stays generic.** `saveEntry` read the status on record and wrote
+  the entry and, when the status changed, an event, on one connection. That is now one operation,
+  `saveQueueEntryRow row change`, where `change` is the pure function from the previous status
+  to the event to record. So the instance keeps the statement order and the connection, and the
+  fake runs `Queue`'s rule (first write as the submitter, a change as its writer, no event for an
+  unchanged status) instead of its own. The event's timestamp is the instance's: `IO` still runs
+  `TaskStore.currentIso8601`, the fake uses its clock.
+- **Generic.** `saveEntry`, `entryHistory`, `loadEntry`, `loadAllEntries`, `clientEntriesPage`,
+  `pendingEntries`, `activeEntries`, `runningEntries`, `runningPerAuthSource`, `entryForTask`,
+  `carriedForContinuation`, `findEntry`, `countSpawnedBy`, `findByExternalId`, `continuationOf`,
+  `countActiveOfClient`, `entriesOfConcert`, `countByStatus`, `entriesPage`,
+  `hasActiveEntryForListener`, `cancelIfStillPending`, `cancelDependents`, the interrupted list,
+  `markStaleRunningAsUnfinished`, `cancelStaleConcertEntries` and the concert-run functions. The
+  bodies are unchanged except for the class operations, `IO.eprintln` → `logLine`, and
+  `catch e : IO.Error` (§4.2). `queueDir` and `interruptedFile` moved to `Effects/QueueStore.lean`,
+  still in `Orchestra.Queue`.
+- **No caller changed.** About 200 call sites in `Daemon`, `Dashboard`, `Server`, `Listener`,
+  `Interactive`, `Project/*`, `Concert/*`, `Main` and the tests elaborate with `m := IO`, or
+  through the lift instances in the CLI's and tests' stacks. The `withTempData` tests of the store
+  (`QueryTest`, `QueueInspectTest`, `ReattachTest`, `StaleTaskTest`, …) still run the `IO`
+  instance against PostgreSQL, unchanged.
+- **Tests.** `QueueEffectsTest` has nine tests in `Fake.M`: which writes record a status change,
+  as whom and when; an entry put back three times while its node is away being held for 20
+  minutes *as read back from its row*, passed over until then and claimable in its age order
+  after, and a busy put-back clearing the hold; pending entries in claim order whatever order the
+  store answers in; the cancel cascade following a chain of continuations and leaving a running
+  one alone; the startup sweep appending to the interrupted list before writing the entries,
+  keeping adopted entries, and still sweeping (and logging why nothing will be resumed) when the
+  list cannot be written; stale concert steps and runs cancelled on startup and nothing else; an
+  unreadable row logged and left out; and `findEntry`, `countByStatus`, `entriesPage`'s window and
+  total, `runningPerAuthSource`, `carriedForContinuation` against one small queue.
+- **Left for later.** The functions that also read or write task records stay `IO` and move with
+  `MonadTaskStore` in phase 4: `markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`,
+  `sessionOwner`/`sessionFor` and `resumeInterrupted` (which also reloads a config and prints to
+  standard output). They call the generic queue functions at `IO`. `claimDecision` keeps its
+  `IO` callbacks (`ClaimContext.resolveAuth`, `predecessorOf`, `slotOccupant`); it is the daemon's
+  claim, and moves with it in phase 6. The in-memory `cancelNotes` belong to the skeleton (§4.3).
+- **The phase-2 tool list.** The seven GitHub tools were listed in three places in `Server`
+  (`replacedByKleis`, the dispatch in `evalToolCall`, `evalGitHubTool`) and a fourth in
+  `kleisReplacedTools`. `ToolCall.gitHubToolName?` is now the one list: the kleis gate and the
+  dispatch use it, `evalGitHubTool` refuses anything it does not name, so a GitHub tool added
+  later is gated or not served. `gitHubTools_theGateTheDispatchAndTheToolAgree` runs one call of
+  every `ToolCall` kind (an exhaustive match makes a new kind fail to compile until it is added)
+  through all three and checks `kleisReplacedTools` against the list.
+
+As a check, removing the `try … catch` around the write of the interrupted list in
+`markStaleRunningAsUnfinished` (so that a full disk stops the startup sweep) fails
+`markStale_sweepsEvenWhenTheListCannotBeWritten`, and nothing else: no test before could make
+that write fail.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -453,6 +523,32 @@ modules add about four seconds spread over parallel jobs. The whole-build wall t
 byte-identical: `MonadExceptOf IO.Error` at `IO` compiles to the same code as `MonadExcept
 IO.Error` did. The binaries grow by 16 KB at most.
 
+### 6.2 Phase 3
+
+Measured the same way on another sandbox (16 cores, Lean v4.31.0), master and this branch side
+by side.
+
+| | master | phase 3 |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 103 s | 105 s |
+| `lean -c Orchestra/Queue.lean` alone (best of 3) | 3.6 s | 3.5 s |
+| `Orchestra/Daemon.lean` alone (best of 3) | 41.6 s | 41.4 s |
+| `Orchestra/Dashboard.lean` alone (best of 3) | 5.1 s | 5.2 s |
+| new `Effects.QueueStore` | — | 2.1 s |
+| generated C of `Queue` | 1.71 MB | 1.50 MB (−12%) |
+| generated C of `Daemon` / `Dashboard` / `Main` | 1.91 / 4.21 / 2.70 MB | 2.16 / 4.48 / 2.82 MB (+13% / +6% / +4%) |
+| generated C of all of `Orchestra/` | 43.43 MB | 44.18 MB (+1.7%) |
+| `orchestrad` binary | 136,723,224 B | 136,832,208 B (+0.08%) |
+| `orchestra` binary | 131,855,112 B | 131,924,480 B (+0.05%) |
+
+The same pattern again. Elaboration is neutral: the statements moved from `Queue` to
+`Effects.QueueStore`, and no downstream module's compile time moved beyond noise. The C grows
+where the callers are: `Daemon`, `Dashboard` and `Main` each hold their own `IO` specialisation of
+the queue functions they call, and `Queue.c` shrinks by what moved out. The queue functions have
+more callers than `Usage` or the PR tools did, so the growth is larger than in phases 1 and 2,
+and the binaries still grow by about 0.1 MB. A monomorphic entry point (§6) is not worth it at
+that size.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -462,14 +558,14 @@ them. Each phase must leave the full suite green with no behaviour change.
 | Phase | Scope | New classes | Tests it enables |
 |---|---|---|---|
 | **1** (done, #253) | design; usage-limit tracking | `MonadClock`, `MonadLogger`, `MonadUsageStore`, `MonadUsageProbe` | polling, backoff, block recording and resolution end to end |
-| **2** (done, this PR) | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label/`refresh_token`/`create_repository` tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons (§5.3) |
-| **3** | the queue store and claiming: `Queue`'s load/save/claim/put-back/cancel cascade | `MonadQueueRead`, `MonadQueueStore` | claim ordering, put-back delays, `cancelDependents`, reattach/stale-running reaping without PostgreSQL, against a fake clock |
-| **4** | tasks, run state, listener state; the listener's dispatch | `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore`, `MonadTaxis` | a listener seeing scripted GitHub/taxis events and dispatching, deduplication across restarts, rate limits |
+| **2** (done, #254) | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label/`refresh_token`/`create_repository` tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons (§5.3) |
+| **3** (done, this PR) | the queue store: `Queue`'s load/save/put-back/cancel cascade, the startup sweep, concert runs | `MonadQueueRead`, `MonadQueueStore` | put-back holds through the row, claim order, `cancelDependents`, the stale-running sweep and its interrupted list, status history, without PostgreSQL, against a fake clock (§5.4) |
+| **4** | tasks, run state, listener state; the listener's dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`, `resumeInterrupted`) | `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore`, `MonadTaxis` | a listener seeing scripted GitHub/taxis events and dispatching, deduplication across restarts, rate limits |
 | **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including fork resolution and the installation fallback | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen`; `MonadGitHubApp` grows the fork/probe operations | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
-| **6** | the daemon's decisions (`resolve`, claim, finish, put back), config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
+| **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
-Ordering rationale: phase 2 is next because the PR path is the main example in the issue
+Ordering rationale (as of phase 1): phase 2 is next because the PR path is the main example in the issue
 and its fakes, the "PR stack", are the most reusable. It also settles the credential-carrying design
 (§7.1) before the bigger phases depend on it. The queue (3) comes before tasks and listeners (4)
 because the listener writes into the queue. `TaskRunner` and `Daemon` come late (5, 6): they are

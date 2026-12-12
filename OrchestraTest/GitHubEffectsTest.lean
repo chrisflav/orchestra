@@ -259,4 +259,63 @@ def mergePullRequest_throwsIOErrorThroughAnExceptTOfItsOwn : Test := do
     TestM.assert w.merges.isEmpty "not merged"
   | _ => TestM.fail "expected the refusal to be caught as an IO.Error"
 
+/-! ## One list of GitHub tools
+
+`ToolCall.gitHubToolName?` is the only list of the tools that act on GitHub. The kleis gate in
+`evalToolCall`, its dispatch to `evalGitHubTool`, `evalGitHubTool` itself and the names
+`toolsList` withholds behind kleis (`kleisReplacedTools`) must all agree with it, or a GitHub tool
+could be served past the proxy's grants. -/
+
+/-- A number per kind of `ToolCall`. Exhaustive without a wildcard, so that a new kind of call does
+    not compile until it is added here and to `everyKindOfCall`. -/
+private def kindOf : ToolCall → Nat
+  | .health => 0 | .refreshToken => 1 | .createPr .. => 2 | .mergePr .. => 3
+  | .labelIssue .. => 4 | .createRepository .. => 5 | .getPrComments .. => 6 | .comment _ => 7
+  | .getTaskInput => 8 | .submitTaskOutput _ => 9 | .project _ => 10 | .resident .. => 11
+  | .unknown _ => 12 | .parseError _ => 13
+
+/-- One call of every kind. -/
+private def everyKindOfCall : List ToolCall :=
+  [.health, .refreshToken, .createPr "t" "b" "h" "" .upstream, .mergePr 1 .squash false,
+   .labelIssue 7 ["bug"] [], .createRepository "r" "" false false, .getPrComments 1 false false,
+   .comment (.issue "hi"), .getTaskInput, .submitTaskOutput Json.null, .project .listProjects,
+   .resident "watch" Json.null, .unknown "nope", .parseError "bad"]
+
+/-- The text and error flag of a tool answer. -/
+private def answer (j : Json) : String × Bool :=
+  (j.getObjVal? "content" |>.toOption |>.bind (·.getArr? |>.toOption)
+      |>.bind (·[0]?) |>.bind (·.getObjValAs? String "text" |>.toOption) |>.getD "",
+   j.getObjValAs? Bool "isError" |>.toOption |>.getD false)
+
+/-- A server state that grants nothing and has no repository or installation, so that every
+    GitHub tool is refused before it could reach GitHub. -/
+private def bareState (kleis : Option KleisConfig) : State :=
+  { repo := none, allowedTools := [], appId := 0, privateKeyPath := "", installationId := none
+    pat := "", kleis }
+
+@[test]
+def gitHubTools_theGateTheDispatchAndTheToolAgree : Test := do
+  TestM.assertEqual ((everyKindOfCall.map kindOf).eraseDups.length) 14
+    (msg := "the sample has one call of every kind")
+  let kleis : KleisConfig := { url := "http://127.0.0.1:8080/", issuerToken := "issuer" }
+  for c in everyKindOfCall do
+    let isGitHub := c.isGitHubTool
+    let name := (c.gitHubToolName?).getD s!"kind {kindOf c}"
+    -- The kleis gate turns away exactly the GitHub tools.
+    let (gated, _) := answer (← evalToolCall (bareState (some kleis)) c)
+    TestM.assertEqual (gated.contains "is not offered here") isGitHub
+      (msg := s!"{name}: refused behind kleis exactly when it is a GitHub tool")
+    -- Without kleis, `evalToolCall` hands exactly the GitHub tools to `evalGitHubTool`.
+    let (direct, _) := answer (← evalToolCall (bareState none) c)
+    TestM.assert (!direct.contains "not a GitHub tool" && !direct.contains "not a tool this server")
+      s!"{name}: served by its own arm or by evalGitHubTool, not dropped: {direct}"
+    -- `evalGitHubTool` serves exactly the GitHub tools.
+    let (served, _, _) ← call (scope []) c
+    TestM.assertEqual (served == "not a GitHub tool") (!isGitHub)
+      (msg := s!"{name}: evalGitHubTool serves it exactly when it is a GitHub tool")
+  let names := everyKindOfCall.filterMap (·.gitHubToolName?)
+  TestM.assert (names.length == kleisReplacedTools.length
+      && names.all kleisReplacedTools.contains && kleisReplacedTools.all names.contains)
+    s!"tools/list withholds exactly the GitHub tools behind kleis: {names} vs {kleisReplacedTools}"
+
 end OrchestraTest.GitHubEffects
