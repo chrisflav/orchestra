@@ -463,8 +463,7 @@ def redactPaths (msg : String) : String :=
     `orchestra interactive --tools all` grants, and for the same reason: a person sitting in
     front of the agent is expected to be able to ask it for anything a task could do. -/
 def allOptionalTools : List String :=
-  ["create_pr", "merge_pr", "label_issue", "comment", "manage_issues", "work_issues",
-   "review_issues"]
+  ["create_pr", "merge_pr", "label_issue", "comment"]
 
 def Manager.new (cfg : Config)
     (reserveSlot : Repository → IO (Option Nat))
@@ -806,7 +805,7 @@ without a repository ({e}); starting it without one"
                    repoPath false pluginDirs identityMemory.toArray
                    ++ (kleisBundle.map Kleis.bundleGrant).toArray
       label   := record.id
-      -- The upstream, not the fork: an operator pinning an image writes the name the project is
+      -- The upstream, not the fork: an operator pinning an image writes the name the repository is
       -- known by, and the fork is per-bot. Same key as the queue path and the merger.
       repo    := record.upstream.map (·.toString)
       image   := repoConfig.image

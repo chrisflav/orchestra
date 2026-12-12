@@ -2,7 +2,7 @@ import Lean.Data.Json
 import Orchestra.Backend
 import Orchestra.Dirs
 import Orchestra.Exec.Spec
-import Orchestra.Taxis
+import Orchestra.RemovedProjects
 import Std.Sync
 
 open Lean (Json FromJson ToJson)
@@ -352,12 +352,16 @@ instance : FromJson AuthMode where
       | none   => .error s!"expected \"ordered\" or \"distribute\", got \"{s}\""
     | j => .error s!"expected auth mode string, got {j}"
 
+/-- The optional tools a configuration may grant a task or a spawn policy: the names `tools` takes
+    beyond the always-available ones. The one list every grant is checked against. -/
+def knownTools : List String := ["create_pr", "comment", "label_issue"]
+
 /-- What a task may queue, and how much of it, through the `queue_task` MCP tool. Absent from a
     task's config means the task cannot queue anything: `queue_task` is not offered at all,
     rather than offered and always refused.
 
     Lives here rather than beside the tool for the same reason `AuthMode` does — tasks, queue
-    entries, listener actions and roles all carry one. `Orchestra.Spawn` holds the rules it
+    entries and listener actions all carry one. `Orchestra.Spawn` holds the rules it
     states and the module doc that explains them.
 
     Every list is a *widening*: it says what the agent may name instead of inheriting the
@@ -371,9 +375,9 @@ structure SpawnPolicy where
       Not checked against the backend — orchestra does not hold a model list per backend, and a
       policy that named one would go stale on the vendor's schedule rather than the operator's.
       A model the backend does not know fails when the task runs, the same way it does when a
-      role names one. -/
+      task file names one. -/
   models        : List String := []
-  /-- Tools a queued task may be granted, by the same names a role's `permissions` uses. Empty:
+  /-- Tools a queued task may be granted, by the same names a task's `tools` uses. Empty:
       only the tools the spawning task itself holds.
 
       May exceed what the spawning task holds — see the module docs; that is the operator's call
@@ -393,12 +397,6 @@ structure SpawnPolicy where
       failure of a too-generous default is a queue full of work nobody asked for; the failure of
       a too-strict one is a refusal with the number in it, which the operator can raise. -/
   maxTasks      : Nat := 1
-  /-- Whether the tool may claim the issue it binds, for the task it queues.
-
-      Off by default. A claim takes an issue out of every dispatcher's candidate set until the
-      task that holds it ends, which is exactly what you want when the queued task is the one
-      that should do the work — and exactly what you do not want by accident. -/
-  allowPreClaim : Bool := false
   /-- Ceiling on a queued task's budget in USD, and the budget it gets when the agent names none.
 
       Both halves matter: without the default, a policy capping the budget at 2.0 would still
@@ -410,8 +408,8 @@ structure SpawnPolicy where
   /-- Whether the queued task's workspace is mounted read-only. Absent inherits the queueing
       task's own answer, which is what stops an empty policy from handing a read-only reviewer a
       read-write child — the one way "queue a copy of itself" could have granted more than the
-      task had. Set it explicitly for the case the tool exists for: a read-only planner queueing
-      an implementor that has to write. -/
+      task had. Set it explicitly for the case the tool exists for: a read-only reviewer queueing
+      a task that has to write. -/
   readOnly      : Option Bool := none
   /-- Images a queued task may be run in (`execution_image`). Empty: only the spawning task's
       own, which for most tasks is none — so the queued task runs wherever its repository and the
@@ -464,7 +462,6 @@ instance : ToJson SpawnPolicy where
     let f := if p.requireNode then f ++ [("require_node", Json.bool true)] else f
     let f := if p.requireAuthSources then f ++ [("require_auth_sources", Json.bool true)] else f
     let f := f ++ [("max_tasks", Json.num p.maxTasks)]
-    let f := if p.allowPreClaim then f ++ [("allow_pre_claim", Json.bool true)] else f
     let f := match p.maxBudget with
       | some b => f ++ [("max_budget", ToJson.toJson b)]
       | none   => f
@@ -487,6 +484,7 @@ instance : FromJson SpawnPolicy where
     let backends ← (← listOr "backends").mapM checkBackend
     let models   ← listOr "models"
     let tools    ← listOr "tools"
+    checkNoProjectTools "the spawn policy" tools
     let images   ← listOr "images"
     let nodes    ← listOr "nodes"
     let authSources ← listOr "auth_sources"
@@ -494,7 +492,8 @@ instance : FromJson SpawnPolicy where
       | .error _ => pure []
       | .ok v    => (FromJson.fromJson? v : Except String (List Repository))
     let maxTasks      := j.getObjValAs? Nat   "max_tasks"       |>.toOption |>.getD 1
-    let allowPreClaim := j.getObjValAs? Bool  "allow_pre_claim" |>.toOption |>.getD false
+    if (j.getObjVal? "allow_pre_claim").toOption.isSome then
+      throw (projectsRemoved "'allow_pre_claim' from the spawn policy")
     let maxBudget     := j.getObjValAs? Float "max_budget"      |>.toOption
     let priority      := j.getObjValAs? Nat   "priority"        |>.toOption |>.getD 10
     let readOnly      := j.getObjValAs? Bool  "read_only"       |>.toOption
@@ -507,7 +506,7 @@ instance : FromJson SpawnPolicy where
       | .ok _ => .error s!"'{key}' must be true or false"
     let requireNode ← flag "require_node"
     let requireAuthSources ← flag "require_auth_sources"
-    return { backends, models, tools, repos, maxTasks, allowPreClaim, maxBudget, priority,
+    return { backends, models, tools, repos, maxTasks, maxBudget, priority,
              readOnly, images, nodes, authSources, requireNode, requireAuthSources }
 
 /-- Read a `spawn_policy` out of the object `j`.
@@ -524,12 +523,8 @@ def parseSpawnPolicy? (j : Json) : Except String (Option SpawnPolicy) :=
   | .ok v     => (FromJson.fromJson? v : Except String SpawnPolicy).map some
 
 /-- Whether `p` names only tools that exist, given the vocabulary the caller validates against
-    (`Project.Role.knownPermissions`, which is also what a role's `permissions` are checked
-    against — the tool must not be a way to hand a task something a role could not be given).
-
-    Taken as a parameter because the list lives with the roles, which are defined above this
-    module rather than below it — and because keeping one list is what stops the two checks from
-    disagreeing about what a task may be granted. -/
+    (`knownTools`, the one list every tool grant is checked against). Taken as a parameter so a
+    caller that is validating a narrower vocabulary can pass it. -/
 def SpawnPolicy.validate (p : SpawnPolicy) (knownTools : List String) : Except String Unit := do
   let unknown := p.tools.filter (fun t => !knownTools.contains t)
   unless unknown.isEmpty do
@@ -576,8 +571,8 @@ def secretRefKey? (ref : String) : Option String :=
     A task names its token as a `{{secret}}` reference, never as the token itself: a task is kept
     in the queue and the task store, which are listed over the API and shown on the dashboard, and
     a bearer token written there is held by everyone who can read them. The reference is resolved
-    from `secrets.json` at launch (`Kleis.resolveTokenRef`), as an identity's `taxis_token` is
-    when its record is read. -/
+    from `secrets.json` at launch (`Kleis.resolveTokenRef`), .
+    -/
 def kleisTokenRefError? (ref : String) : Option String :=
   match secretRefKey? ref with
   | some _ => none
@@ -829,14 +824,12 @@ structure IOTask (i o : ResultType) where
       Such a task runs in the sandbox like any other, but with nothing checked out: instead of a
       clone slot it gets an empty scratch workspace, and the tools that name a repository —
       `create_pr`, `merge_pr`, `label_issue`, `comment`, `get_pr_comments` — are withheld. It is
-      the shape meta-work takes: coordinating issues across projects on the taxis tracker,
-      maintenance that belongs to no single repository, where cloning one repository would mean
+      the shape meta-work takes: maintenance that belongs to no single repository, where cloning one repository would mean
       picking an arbitrary one of the several the task is about.
 
       Withholding those tools is a guardrail, not an isolation boundary. Where the config names an
       installation the task still holds a GitHub App token in its sandbox, and a task granted
-      `review_issues` can still approve an issue, which queues a merger against whatever pull
-      request that issue carries. What it cannot do is act on a repository *this task* named,
+      `merge_pr` can still merge a pull request by number. What it cannot do is act on a repository *this task* named,
       because it named none. -/
   repo : Option RepoPair
   /-- Legacy mode field (deprecated). Use `tools` instead.
@@ -848,10 +841,8 @@ structure IOTask (i o : ResultType) where
   /-- Condition the run is held to: the agent must not stop before it holds, and a second model
       call — not the agent itself — decides whether it does.
 
-      Deliberately not derived from `prompt`. A task launched for an orchestra issue gets the
-      issue's own `goal` field and nothing else; the prompt around it is the role template with
-      the issue body and its comment thread rendered in, which is the wrong thing entirely to
-      judge "is this done?" against. Backends with no goal mechanism ignore it (see
+      Deliberately not derived from `prompt`. The prompt may carry a whole thread of
+      context, which is the wrong thing to judge "is this done?" against. Backends with no goal mechanism ignore it (see
       `AgentDef.goalArgs`). -/
   goal : Option String := none
   agent : Option String := none
@@ -866,7 +857,7 @@ structure IOTask (i o : ResultType) where
   /-- Which memory directories to make available to the agent. Defaults to `both`. -/
   memory : MemoryMode := .both
   /-- The identity this task is performed under, by name (`Orchestra.Identity`). `none` — the
-      default — runs the task as the instance itself: orchestra's own taxis token, and no memory
+      default — runs the task as the instance itself: and no memory
       beyond the shared ones `memory` selects.
 
       Naming one that is not configured fails the task rather than falling back to `none`: the
@@ -881,13 +872,13 @@ structure IOTask (i o : ResultType) where
   kleisToken : Option String := none
   /-- The kleis spec this task's token is derived from, when the task names one itself. -/
   kleisSpec : Option String := none
-  /-- The spec of the role this task was dispatched for, or else of the listener action that
-      queued it: consulted after the task's own source and its identity's (`Kleis.choose`), so
-      a task run under an identity keeps that identity's access whatever role it fills. Written
-      when the entry is built, since neither the role nor the action is at hand at launch. -/
+  /-- The spec of the listener action that queued this task: consulted after the task's own
+      source and its identity's (`Kleis.choose`), so a task run under an identity keeps that
+      identity's access whatever action queued it. Written when the entry is built, since the
+      action is not at hand at launch. -/
   kleisRoleSpec : Option String := none
   /-- Narrowings of this task's kleis token (`mail: only read`), accumulated from every level
-      that set one — the task's own, its role's, its listener action's, the task that queued it
+      that set one — the task's own, its listener action's, the task that queued it
       — and, at launch, its identity's. Each is applied, so the result is their intersection. -/
   kleisNarrow : List String := []
   /-- Label of the authentication source to use for this task.
@@ -912,7 +903,7 @@ structure IOTask (i o : ResultType) where
   authMode : Option AuthMode := none
   /-- Optional tools to enable beyond the always-available ones (health, refresh_token,
       get_pr_comments): `"create_pr"`, `"merge_pr"`, `"label_issue"`, `"comment"`,
-      `"create_repository"`, and the project/issue permission groups.
+      `"create_repository"`.
       When absent, the allowed tools are derived from `mode` for backwards compatibility. -/
   tools : Option (List String) := none
   /-- If true, the project folder is mounted read-only in the sandbox.
@@ -926,16 +917,6 @@ structure IOTask (i o : ResultType) where
   /-- Issue or PR number this task was launched from.
       When set, enables the `comment` tool to post to that issue/PR. -/
   issueNumber : Option Nat := none
-  /-- Orchestra project this task belongs to (optional).
-      Distinct from `issueNumber`, which is a GitHub issue number. -/
-  projectId : Option Taxis.IssueId := none
-  /-- Orchestra issue this task is working on (optional).
-      Set by `claim_issue`; release on terminal status flips it back to `.open`. -/
-  issueId : Option Taxis.IssueId := none
-  /-- Optional role name this task was spawned for (e.g. "implementor"). Used
-      by the project-dispatcher to count active per-role tasks unambiguously,
-      avoiding fragile `tools` list comparisons. -/
-  role : Option String := none
   /-- Labels to automatically apply to every pull request created by `create_pr` during this task.
       Labels that do not exist on the target repository are created automatically. -/
   prLabels : List String := []
@@ -949,12 +930,6 @@ structure IOTask (i o : ResultType) where
       Never set on a task that was itself queued by that tool: see `Orchestra.Spawn` for why the
       fan-out is bounded by a rule rather than by a depth counter. -/
   spawnPolicy : Option SpawnPolicy := none
-  /-- The issue this task may write at or below, when something other than the task's own issue
-      and project decides it. Set only on a task queued by `queue_task`, where it carries the
-      *queueing* task's scope: without it the child re-derives its own from the issue it was
-      bound to (`Project.projectRootOf`), which walks up to the nearest project anchor and can
-      land above the scope the task that queued it was held to — see `writeScopeRoot`. -/
-  scopeRoot : Option Taxis.IssueId := none
   /-- The image this task runs in, on a backend that runs tasks in images (`kubernetes`).
 
       A property of the *task*, where the image a repository asks for is a property of the
@@ -966,7 +941,7 @@ structure IOTask (i o : ResultType) where
       order). A backend that runs tasks on this machine
       cannot change images; it says so once and runs the task as usual (`Exec.SessionSpec`).
 
-      Set by whatever describes the task: a task file, a role, a listener action, a workflow step.
+      Set by whatever describes the task: a task file, a listener action, a workflow step.
       An agent's `queue_task` and an API client's request may name one only from their policy's
       `images` (`Orchestra.Spawn`). -/
   executionImage : Option String := none
@@ -1058,7 +1033,7 @@ structure AgentAuthConfig where
   /-- The sources a task that names none of its own runs on.
 
       Written as a single label to pin one account, or as a list to pool several. A pool is what
-      lets accounts be kept level without every listener, role and workflow step naming them
+      lets accounts be kept level without every listener and workflow step naming them
       itself — which matters because several dispatch paths have no field to name them in:
       `Listener.buildRoleEntry` sets no candidates on a dispatched role, and a concert step's
       YAML has nowhere to write them. Both arrive here with nothing named and take the pool.
@@ -1135,6 +1110,7 @@ deriving Repr, Inhabited
 
 instance : FromJson Task where
   fromJson? j := do
+    checkNoProjectFields "a task file" j
     let i          := j.getObjValAs? ResultType "input_type"  |>.toOption |>.getD .unit
     let o          := j.getObjValAs? ResultType "output_type" |>.toOption |>.getD .unit
     let repo       ← parseRepoPair? j
@@ -1153,20 +1129,17 @@ instance : FromJson Task where
     let authSources := j.getObjValAs? (List String) "auth_sources" |>.toOption |>.getD []
     let authMode   := j.getObjValAs? AuthMode "auth_mode"    |>.toOption
     let tools      := j.getObjValAs? (List String) "tools"   |>.toOption
+    if let some ts := tools then checkNoProjectTools "'tools'" ts
     let readOnly   := j.getObjValAs? Bool "read_only"        |>.toOption |>.getD false
     let series      := j.getObjValAs? String "series"          |>.toOption
     let priority    := j.getObjValAs? Nat "priority"           |>.toOption |>.getD 10
     let issueNumber := j.getObjValAs? Nat "issue_number" |>.toOption
-    let projectId   := j.getObjValAs? Taxis.IssueId "project_id" |>.toOption
-    let issueId     := j.getObjValAs? Taxis.IssueId   "issue_id"   |>.toOption
-    let role        := j.getObjValAs? String    "role"       |>.toOption
     let prLabels          := j.getObjValAs? (List String) "pr_labels"           |>.toOption |>.getD []
     let triageAddLabels    := j.getObjValAs? (List String) "triage_add_labels"    |>.toOption |>.getD []
     let triageRemoveLabels := j.getObjValAs? (List String) "triage_remove_labels" |>.toOption |>.getD []
     -- Strict, unlike the fields above: a policy that fails to parse leaves the task unable to
     -- queue anything, and nothing on the way says the field was why.
     let spawnPolicy ← parseSpawnPolicy? j
-    let scopeRoot := j.getObjValAs? Taxis.IssueId "scope_root" |>.toOption
     -- Strict, like the spawn policy: each of these decides what the task's token reaches.
     let kleisToken ← parseKleisTokenRef? j
     let kleisSpec ← parseKleisSpec? j
@@ -1185,8 +1158,8 @@ instance : FromJson Task where
                                 budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec,
                                 kleisNarrow, authSource, authSources, authMode, tools, readOnly,
                                 series, priority,
-                                issueNumber, projectId, issueId, role, prLabels,
-                                triageAddLabels, triageRemoveLabels, spawnPolicy, scopeRoot,
+                                issueNumber, prLabels,
+                                triageAddLabels, triageRemoveLabels, spawnPolicy,
                                 executionImage, checkout, resources, nodeSelector } }
 
 /-- Filesystem paths to expose inside the landrun sandbox. -/
@@ -1735,15 +1708,11 @@ structure AppConfig where
       Useful for granting rw access to directories like `.cache`. -/
   additionalSandboxPaths : SandboxPaths := {}
   /-- Organisation under which orchestra may create repositories, i.e. where it forks a
-      target repository the GitHub App cannot push to. Used by every project/role-based task:
+      target repository the GitHub App cannot push to. Used by every task with a repository:
       when the App has no write access to a task's target repo, the target is forked into this
       org and the fork is what the agent pushes to. `none` disables forking — a task whose
       target is not writable is then skipped rather than dispatched at a repo it cannot push to. -/
   defaultOrganization : Option String := none
-  /-- taxis instance backing the project/issue/claim subsystem (`Orchestra.Project`). `none`
-      disables it — any project/issue/claim operation then fails with a clear "not configured"
-      error rather than falling back to the old file-based storage. -/
-  taxis : Option Taxis.Config := none
   /-- Queue daemon concurrency. Read only by `orchestra queue start`. -/
   queue : QueueConfig := {}
   /-- Which execution backend runs this instance's agents. -/
@@ -1797,7 +1766,8 @@ unique"
       | .error _ => pure #[]
       | .ok v    => (FromJson.fromJson? v : Except String (Array AgentAuthConfig))
     let additionalSandboxPaths := j.getObjValAs? SandboxPaths "additional_sandbox_paths" |>.toOption |>.getD {}
-    let taxis := j.getObjValAs? Taxis.Config "taxis" |>.toOption
+    if (j.getObjVal? "taxis").toOption.isSome then
+      throw (projectsRemoved "the 'taxis' section from config.json")
     let queue := j.getObjValAs? QueueConfig "queue" |>.toOption |>.getD {}
     let execution := j.getObjValAs? ExecutionConfig "execution" |>.toOption |>.getD {}
     let interactive := j.getObjValAs? InteractiveConfig "interactive" |>.toOption |>.getD {}
@@ -1814,7 +1784,7 @@ unique"
     let attribution := j.getObjValAs? AttributionConfig "attribution" |>.toOption |>.getD {}
     return { appId, privateKeyPath, installationId, pat, patEntries, pluginDirs,
              claudeToken, anthropicApiKey, anthropicBaseUrl, anthropicAuthToken, authorizedUsers,
-             agentAuthConfigs, additionalSandboxPaths, taxis, queue, execution, interactive,
+             agentAuthConfigs, additionalSandboxPaths, queue, execution, interactive,
              residents, defaultOrganization, kleis, attribution }
 
 /-- The configured PAT source covering `repo`, or `none` when only the global `github.pat` does.

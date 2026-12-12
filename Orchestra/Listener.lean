@@ -4,7 +4,6 @@ import Orchestra.Config
 import Orchestra.Workflow
 import Orchestra.TaskStore
 import Orchestra.Queue
-import Orchestra.Project
 import Orchestra.GitHub
 import Orchestra.Utils.Files
 import Orchestra.Usage
@@ -12,8 +11,6 @@ import Orchestra.Identity
 import Orchestra.Resident.Feed
 import Orchestra.Effects.ListenerStore
 import Orchestra.Effects.GitHubPoll
-import Orchestra.Effects.TaxisRead
-import Orchestra.Effects.RoleConfig
 import Orchestra.Effects.IdGen
 import Orchestra.Fork
 
@@ -58,37 +55,6 @@ inductive SourceConfig where
   | githubComments  (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   | shell             (command : String) (args : List String)
-  /-- Auto-dispatch project work using role templates.
-      `caps` maps role name → maximum concurrent active tasks of that role.
-      Each tick the dispatcher counts active per-role queue entries and emits
-      a synthetic event per role that is below its cap and whose trigger holds. -/
-  | projectDispatcher (projectId : Taxis.IssueId) (caps : List (String × Nat))
-  /-- Auto-dispatch across *every* project: work on any taxis issue in scope for `label`,
-      wherever it lives in the tracker. Same role templates and `caps` semantics as
-      `projectDispatcher`; the difference is only where the issue set and the target come from.
-
-      In scope means the issue *or any ancestor* carries the label, so labelling a project opts
-      its whole subtree in; and only leaves are dispatched, since an issue with children has been
-      decomposed and those children are the work (`Project.dispatchCandidates`).
-
-      With no project behind these issues there is no `defaultTarget` to inherit, so each issue's
-      repository and branch are read off `repository` / `github-branch` artifacts on it or an
-      ancestor (`Project.artifactTarget`). An issue missing either is reported and skipped —
-      dispatching an agent at a guessed repository is worse than not dispatching.
-
-      `limitUnclaimed` bounds the caps of roles that do **not** pre-claim by the work in scope,
-      and takes the issues an agent is already on out of the tick's selection, so a cap of three
-      against one open issue dispatches one agent rather than three onto the same piece of work —
-      see `limitBoundCaps` / `limitUnboundCaps` for the cap rule and why pre-claiming roles keep
-      theirs, and `unattendedIssues` for the selection half. Off by default: it lowers configured
-      caps, which is not something to start doing to an existing listener without being asked.
-
-      `excludeRoots` says the labelled issues are epics rather than units of work: they leave the
-      workable set and the per-root counts, and only what inherited the label is dispatched onto
-      (`Project.dispatchCandidates`, `Project.openIssuesByRoot`). They stay roots — an unbound
-      role is still placed on them — and a root carrying a pull request is still reviewed. -/
-  | labelDispatcher   (label : String) (caps : List (String × Nat)) (limitUnclaimed : Bool)
-                      (excludeRoots : Bool)
   /-- Fires whenever the number of open issues or pull requests with the given
       labels on a repository is strictly below `max`.  Emits at most one task per
       tick; the tick is skipped while a task from this listener is already pending
@@ -137,18 +103,6 @@ instance : ToJson SourceConfig where
     | .shell cmd args =>
         Json.mkObj [("type", "shell"), ("command", cmd),
                     ("args", ToJson.toJson args)]
-    | .projectDispatcher pid caps =>
-        Json.mkObj [("type", "project-dispatcher"),
-                    ("project_id", ToJson.toJson pid),
-                    ("caps", Json.mkObj
-                       (caps.map (fun (n, c) => (n, Json.num c))))]
-    | .labelDispatcher label caps limitUnclaimed excludeRoots =>
-        Json.mkObj [("type", "label-dispatcher"),
-                    ("label", Json.str label),
-                    ("caps", Json.mkObj
-                       (caps.map (fun (n, c) => (n, Json.num c)))),
-                    ("limit_unclaimed_to_open_issues", Json.bool limitUnclaimed),
-                    ("exclude_root_issues", Json.bool excludeRoots)]
     | .githubLabelCount repos labels max kind =>
         Json.mkObj [("type", "github-label-count"),
                     ("repos", ToJson.toJson repos),
@@ -204,23 +158,9 @@ instance : FromJson SourceConfig where
         let args  := j.getObjValAs? (List String) "args" |>.toOption |>.getD []
         return .shell cmd args
     | "project-dispatcher" =>
-        let pid  ← j.getObjValAs? Taxis.IssueId "project_id"
-        let capsObj := j.getObjVal? "caps" |>.toOption |>.getD (Json.mkObj [])
-        let pairs := capsObj.getObj? |>.toOption |>.map (·.toList) |>.getD []
-        let caps : List (String × Nat) := pairs.filterMap fun (k, n) =>
-          n.getNat?.toOption.map (k, ·)
-        return .projectDispatcher pid caps
+        .error (projectsRemoved "the listener (source type 'project-dispatcher')")
     | "label-dispatcher" =>
-        let label ← j.getObjValAs? String "label"
-        let capsObj := j.getObjVal? "caps" |>.toOption |>.getD (Json.mkObj [])
-        let pairs := capsObj.getObj? |>.toOption |>.map (·.toList) |>.getD []
-        let caps : List (String × Nat) := pairs.filterMap fun (k, n) =>
-          n.getNat?.toOption.map (k, ·)
-        let limitUnclaimed :=
-          j.getObjValAs? Bool "limit_unclaimed_to_open_issues" |>.toOption |>.getD false
-        let excludeRoots :=
-          j.getObjValAs? Bool "exclude_root_issues" |>.toOption |>.getD false
-        return .labelDispatcher label caps limitUnclaimed excludeRoots
+        .error (projectsRemoved "the listener (source type 'label-dispatcher')")
     | "github-label-count" =>
         let repos  ← parseRepos j
         let labels  := j.getObjValAs? (List String) "labels" |>.toOption |>.getD []
@@ -266,15 +206,10 @@ structure ActionConfig where
   /-- Which memory directories to make available to the agent. Defaults to `both`. -/
   memory         : MemoryMode    := .both
   /-- The identity tasks queued by this listener are performed under, by name
-      (`Orchestra.Identity`). `none` runs them as the instance itself.
-
-      Not read by the two dispatcher sources, which build their entries from a role rather than
-      from this block (`buildRoleEntry`) and take the identity off the role — an identity belongs
-      with what the agent *is*, and for a dispatched role that is the role. -/
+      (`Orchestra.Identity`). `none` runs them as the instance itself. -/
   identity       : Option String := none
   /-- The kleis spec tasks queued by this listener run under when neither the task nor its
-      identity names a source (`Kleis.choose`). Not read by the two dispatcher sources, which take
-      it off the role, as they do the identity. -/
+      identity names a source (`Kleis.choose`). -/
   kleisSpec      : Option String := none
   /-- Narrowings every task this listener queues carries. -/
   kleisNarrow    : List String := []
@@ -293,7 +228,7 @@ structure ActionConfig where
   /-- Optional tools to enable beyond the always-available ones.
       When absent, allowed tools are derived from `mode` for backwards compatibility. -/
   tools          : Option (List String) := none
-  /-- If true, the project folder is mounted read-only in the sandbox. -/
+  /-- If true, the workspace is mounted read-only in the sandbox. -/
   readOnly       : Bool := false
   /-- Priority of the queue entry. Defaults to 10. -/
   priority       : Nat  := 10
@@ -308,17 +243,10 @@ structure ActionConfig where
   /-- Labels to apply automatically to every PR created via `create_pr` during this task. -/
   prLabels       : List String   := []
   /-- What the tasks this listener queues may themselves put on the queue (`Orchestra.Spawn`).
-      `none` — the default — means nothing, and they are not offered the `queue_task` tool.
-
-      Not read by the two dispatcher sources: they build their entries from a role rather than
-      from this block (`buildRoleEntry`), so a dispatched role takes its policy from its own
-      `spawn_policy` field. -/
+      `none` — the default — means nothing, and they are not offered the `queue_task` tool. -/
   spawnPolicy    : Option SpawnPolicy := none
   /-- The image the tasks this listener queues run in (`Config.IOTask.executionImage`), and the
-      tasks of the workflow it starts, for the steps that name none of their own.
-
-      Not read by the two dispatcher sources, which take it off the role (`buildRoleEntry`), as
-      they do the identity and the kleis spec. -/
+      tasks of the workflow it starts, for the steps that name none of their own. -/
   executionImage : Option String := none
   /-- Hand each event to this resident's inbox instead of queueing a task
       (`docs/design/resident-sessions.md` §5.5): the rendered `prompt_template` becomes an inbox
@@ -407,6 +335,7 @@ def resolveWorkflowPath (configDir : System.FilePath) (path : String) : IO Syste
 
 instance : FromJson ActionConfig where
   fromJson? j := do
+    checkNoProjectFields "the listener action" j
     let upstream       := j.getObjValAs? String "upstream" |>.toOption |>.getD ""
     let fork           := j.getObjValAs? String "fork"     |>.toOption |>.getD ""
     -- Absent is fine — a listener that queues repository-independent tasks has no answer for a
@@ -434,6 +363,7 @@ instance : FromJson ActionConfig where
     let authSources := j.getObjValAs? (List String) "auth_sources" |>.toOption |>.getD []
     let authMode := j.getObjValAs? AuthMode "auth_mode" |>.toOption
     let tools := j.getObjValAs? (List String) "tools" |>.toOption
+    if let some ts := tools then checkNoProjectTools "the listener action's 'tools'" ts
     let readOnly := j.getObjValAs? Bool "read_only" |>.toOption |>.getD false
     let priority     := j.getObjValAs? Nat    "priority"      |>.toOption |>.getD 10
     let workflowPath := j.getObjValAs? String "workflow_path" |>.toOption
@@ -574,7 +504,7 @@ def pruneDispatches (limits : List RateLimit) (dispatches : Array String) (now :
 
     `github-comments` asks GitHub for the comments updated `since` the last check, so the slice
     of time it has not read *is* its candidate set. Every other source asks for a state of the
-    world — open issues, labelled items, a project's issues, a command's output — and filters
+    world — open issues, labelled items, a command's output — and filters
     what comes back against `processedIds`.
 
     That difference is what a *held* event costs. A source that re-derives offers a held event
@@ -745,8 +675,7 @@ def ListenerState.ofRow? (row : Store.ListenerStateRow) : Except String Listener
 
 -- Directories
 
-/-- Optional override for the listener config directory (tests redirect this, as
-    `Project.globalRolesDirOverride` does for roles). -/
+/-- Optional override for the listener config directory (tests redirect this). -/
 initialize listenersConfigDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
 
 def setListenersConfigDirOverride (p : Option System.FilePath) : IO Unit :=
@@ -915,10 +844,10 @@ would spin against its source as fast as the network allows"
   if cfg.rateLimits.any (·.max == 0) then
     return .error "a rate limit of 0 dispatches would stop this listener from ever firing; \
 to switch one off, use 'orchestra listener disable' instead"
-  -- Against the vocabulary a role's permissions are checked against, so that what a listener may
-  -- hand to a task it queues is bounded by the same list — see `Project.Role.knownPermissions`.
+  -- Against the vocabulary a task's `tools` are checked against, so that what a listener may
+  -- hand to a task it queues is bounded by the same list — see `knownTools`.
   if let some sp := cfg.action.spawnPolicy then
-    if let .error e := sp.validate Project.Role.knownPermissions then
+    if let .error e := sp.validate knownTools then
       return .error e
   return .ok cfg
 
@@ -1238,439 +1167,9 @@ private def effectiveAllowed (sourceUsers globalUsers : List String) : List Stri
 private def isAuthorized (allowed : List String) (author : String) : Bool :=
   allowed.isEmpty || allowed.contains author
 
--- Dispatcher decision (pure on its inputs, so it's easy to test).
-
-/-- Inputs to one tick of the project-dispatcher: the active per-role tally
-    that the daemon already keeps, the project's current issues, and the
-    user-configured caps. Outputs the role spawns (≤1 per role per tick) the
-    dispatcher wants to enqueue. -/
-structure DispatcherInput where
-  /-- Currently active queue entries (status pending|running) for this project,
-      grouped by role name. Only roles that appear in `caps` need to be counted. -/
-  activeByRole : Std.HashMap String Nat := {}
-  /-- Issues a worker may be dispatched onto: already narrowed by `Project.workableIssues` /
-      `Project.dispatchCandidates` to those that are open with no open children and no open
-      dependencies. The narrowing happens in the caller because it needs the state of issues that
-      are *not* workable — children and dependencies that have closed — which this set by
-      definition does not contain. -/
-  issues       : Array Project.Issue
-  /-- Issues awaiting review: open, with an unmerged pull request attached. Kept separate from
-      `issues` because the two sets differ — a container with children is not work, but it can
-      still have a pull request of its own that needs reviewing, and merge state is resolved by
-      the caller since it costs a GitHub call. -/
-  reviewable   : Array Project.Issue := #[]
-  /-- Caps from the listener config: role name → maximum concurrent. -/
-  caps         : List (String × Nat)
-  /-- Roles available for this project (project files override globals).
-      Roles without a `dispatch` policy are skipped. -/
-  roles        : Array Project.Role
-  /-- The project's anchor issue is completed or closed (`Project.isFinished`): nothing is
-      dispatched for it, whatever the trigger. -/
-  projectFinished : Bool := false
-
-/-- A single role to spawn this tick. `issueId` is set when the role's
-    trigger is `hasOpenIssues` and we picked a specific issue to bind to. -/
-structure RoleSpawn where
-  roleName : String
-  issueId  : Option Taxis.IssueId := none
-deriving Repr, Inhabited
-
-/-- Why a role was or was not dispatched this tick. Carried out of the decision logic rather than
-    logged inside it, so the reasoning is available to the caller without making the decision
-    impure — and so the log lines and the behaviour cannot drift apart. -/
-inductive DispatchOutcome where
-  /-- Dispatched, bound to this issue when the trigger picks one. -/
-  | spawn (issueId : Option Taxis.IssueId)
-  /-- No cap configured for the role, or it is zero, so auto-dispatch is off. -/
-  | notEnabled
-  /-- At or over the configured cap. -/
-  | atCap (active cap : Nat)
-  /-- The listener names a role that no role file defines. -/
-  | roleMissing
-  /-- The role file has no `dispatch` block, so it is manual-spawn only. -/
-  | noDispatchPolicy
-  /-- Trigger is `has_open_issues`, but nothing is workable — or everything workable was already
-      taken by another role this tick. -/
-  | noWorkableIssue (workable alreadyTaken : Nat)
-  /-- Trigger is `has_in_review_issues`, but nothing is awaiting review. -/
-  | nothingToReview
-  /-- Trigger is `idle`, but there is still work or review outstanding. -/
-  | notIdle (workable reviewable : Nat)
-  /-- The project is completed or closed, so no role is dispatched for it. -/
-  | projectFinished
-deriving Repr, Inhabited
-
-structure RoleDecision where
-  roleName : String
-  trigger  : Option Project.RoleTrigger
-  outcome  : DispatchOutcome
-deriving Repr, Inhabited
-
-private def triggerName : Project.RoleTrigger → String
-  | .hasOpenIssues     => "has_open_issues"
-  | .hasInReviewIssues => "has_in_review_issues"
-  | .idle              => "idle"
-  | .always            => "always"
-
-/-- One log line explaining what was checked for a role and what was decided. -/
-def renderDecision (d : RoleDecision) : String :=
-  let trig := d.trigger.map (fun t => s!" ({triggerName t})") |>.getD ""
-  let verdict := match d.outcome with
-    | .spawn (some iid) => s!"DISPATCH, bound to issue {iid.toString}"
-    | .spawn none       => "DISPATCH (no issue bound)"
-    | .notEnabled       => "skip: no cap configured for this role (auto-dispatch is opt-in)"
-    | .atCap active cap => s!"skip: {active} active, cap {cap}"
-    | .roleMissing      => "skip: named in caps but no role file defines it"
-    | .noDispatchPolicy => "skip: role has no dispatch policy, so it is manual-spawn only"
-    | .noWorkableIssue workable taken =>
-        s!"skip: no workable issue ({workable} workable, {taken} already taken this tick)"
-    | .nothingToReview  => "skip: nothing awaiting review"
-    | .notIdle workable reviewable =>
-        s!"skip: not idle ({workable} workable, {reviewable} awaiting review)"
-    | .projectFinished  => "skip: the project is completed or closed"
-  s!"  role '{d.roleName}'{trig}: {verdict}"
-
-/-- Pure decision logic, reporting a verdict for every role the listener names. Spawns at most one
-    of each role per tick to avoid bursts; if you want N at once across consecutive ticks, set the
-    cap and the dispatcher will fill up gradually. -/
-def dispatcherDecisions (input : DispatcherInput) : Array RoleDecision := Id.run do
-  let mut decisions : Array RoleDecision := #[]
-  let mut taken : Array String := #[]
-  for (roleName, cap) in input.caps do
-    let role? := input.roles.find? (·.name == roleName)
-    let trigger := role?.bind (·.dispatch.map (·.trigger))
-    let record (o : DispatchOutcome) : RoleDecision := { roleName, trigger, outcome := o }
-    if cap == 0 then
-      decisions := decisions.push (record .notEnabled); continue
-    let some role := role? | decisions := decisions.push (record .roleMissing); continue
-    let some dispatch := role.dispatch
-      | decisions := decisions.push (record .noDispatchPolicy); continue
-    if input.projectFinished then
-      decisions := decisions.push (record .projectFinished); continue
-    let active := input.activeByRole.getD roleName 0
-    if active >= cap then
-      decisions := decisions.push (record (.atCap active cap)); continue
-    match dispatch.trigger with
-    | .hasOpenIssues =>
-      -- Everything in `issues` is already workable, so the only thing left to avoid is spawning
-      -- two workers onto the same issue in one tick.
-      match input.issues.find? (fun i => !taken.contains i.id.toString) with
-      | none =>
-        decisions := decisions.push
-          (record (.noWorkableIssue input.issues.size taken.size))
-      | some issue =>
-        taken := taken.push issue.id.toString
-        decisions := decisions.push (record (.spawn (some issue.id)))
-    | .hasInReviewIssues =>
-      -- Bound to the issue being reviewed, like `hasOpenIssues` binds the one being worked. Safe
-      -- for the claim protocol because reviewer roles set `pre_claim: false`; nothing claims it.
-      -- Drawn from `reviewable` rather than `issues`, so a container with a pull request of its
-      -- own still gets reviewed even though no worker would be dispatched onto it.
-      match input.reviewable.find? (fun i => !taken.contains i.id.toString) with
-      | none => decisions := decisions.push (record .nothingToReview)
-      | some issue =>
-        taken := taken.push issue.id.toString
-        decisions := decisions.push (record (.spawn (some issue.id)))
-    | .idle =>
-      if input.issues.isEmpty && input.reviewable.isEmpty then
-        decisions := decisions.push (record (.spawn none))
-      else
-        decisions := decisions.push
-          (record (.notIdle input.issues.size input.reviewable.size))
-    | .always =>
-      -- Unbound on purpose, so nothing is added to `taken`: this role picks its own work and
-      -- claims it through the daemon's claim manager, which is what keeps two of them off the
-      -- same issue. The dispatcher has no issue to reserve on its behalf and no reason to keep
-      -- one out of another role's set — see `splitForDispatch`, which this trigger bypasses.
-      decisions := decisions.push (record (.spawn none))
-  return decisions
-
-/-- The spawns among `dispatcherDecisions`. -/
-def dispatcherTick (input : DispatcherInput) : Array RoleSpawn :=
-  (dispatcherDecisions input).filterMap fun d =>
-    match d.outcome with
-    | .spawn issueId => some { roleName := d.roleName, issueId }
-    | _ => none
-
-/-! ### Bound and unbound roles in one `caps` block
-
-The label-dispatcher places issue-bound roles and `always` roles by different rules — the former
-per issue, the latter per labelled root — so a single `caps` block has to be split before either
-can be counted. Both halves are pure so the cap arithmetic, which is what stops a runaway, can be
-tested without a tracker. -/
-
-/-- Partition `caps` into (issue-bound roles, unbound `always` roles). A capped name that no role
-    defines stays on the bound side, where `dispatcherDecisions` reports it as `roleMissing`
-    rather than dropping it silently. -/
-def splitCapsByBinding (roles : Array Project.Role) (caps : List (String × Nat)) :
-    List (String × Nat) × List (String × Nat) :=
-  let isUnbound (roleName : String) : Bool :=
-    match (roles.find? (·.name == roleName)).bind (·.dispatch) with
-    | some d => d.trigger == .always
-    | none   => false
-  (caps.filter (fun (n, _) => !isUnbound n), caps.filter (fun (n, _) => isUnbound n))
-
-/-- Per-role tally of the active unbound entries scoped to `root`.
-
-    Counts entries with **no** `issueId` and `projectId == root`, which is exactly how
-    `buildRoleEntry` stamps an unbound spawn. The issue-bound tally cannot be reused: it keys on
-    `issueId` being in the labelled set, so every unbound entry falls through it, leaving the
-    role's cap permanently unreached and spawning a fresh one on every single tick. -/
-def unboundActiveByRole (entries : Array Queue.QueueEntry) (root : Taxis.IssueId) :
-    Std.HashMap String Nat := Id.run do
-  let mut active : Std.HashMap String Nat := {}
-  for e in entries do
-    if !(e.status == .pending || e.status == .running) then continue
-    if e.issueId.isSome then continue
-    if e.projectId != some root then continue
-    if let some r := e.role then
-      active := active.insert r ((active.getD r 0) + 1)
-  return active
-
-/-! ### Bounding the roles that do not pre-claim
-
-A role that pre-claims cannot be dispatched twice onto one issue: the second dispatch takes the
-daemon's claim mutex, finds the issue already claimed and is dropped, so its cap is really a cap
-on *concurrent issues* and the tracker enforces it. Nothing arbitrates for a role that does not
-pre-claim. A reviewer is handed whatever is awaiting review — including, on the next tick, the
-issue a reviewer is already on — and an `always` role is handed no issue at all and picks its own.
-Against one open issue, a cap of three is then three agents doing the same piece of work.
-
-`limit_unclaimed_to_open_issues` bounds those caps by the work actually in scope. The two halves
-below are the arithmetic, kept pure and separate because the bound differs with the binding: an
-issue-bound role draws from the label-wide candidate set, an unbound one from the issues its own
-root owns. -/
-
-/-- A cap lowered to the work available to it.
-
-    Never lowered below 1: at zero the trigger's own verdict (`noWorkableIssue`,
-    `nothingToReview`) already says why nothing was dispatched, and that is a better log line than
-    a cap of zero, which `dispatcherDecisions` reports as "auto-dispatch is off". A configured cap
-    of zero stays zero — that one really is off. -/
-def capToAvailable (cap available : Nat) : Nat := min cap (max 1 available)
-
-/-- `caps` for issue-bound roles, each lowered to the issues its trigger may draw from.
-
-    Roles that pre-claim keep their cap: the claim is what stops two of them meeting on one issue,
-    and it does so per issue rather than per tick. `idle` roles keep theirs too — they are bound
-    to nothing and are not dispatched by this dispatcher anyway. -/
-def limitBoundCaps (roles : Array Project.Role) (caps : List (String × Nat))
-    (workable reviewable : Nat) : List (String × Nat) :=
-  caps.map fun (name, cap) =>
-    match (roles.find? (·.name == name)).bind (·.dispatch) with
-    | none   => (name, cap)
-    | some d =>
-      if d.preClaim then (name, cap)
-      else match d.trigger with
-        | .hasOpenIssues     => (name, capToAvailable cap workable)
-        | .hasInReviewIssues => (name, capToAvailable cap reviewable)
-        | .idle | .always    => (name, cap)
-
-/-- `caps` for unbound roles at one root, each lowered to the open issues that root owns
-    (`Project.LabelDispatchSets.openUnder`). Unbound roles never pre-claim — there is no issue at
-    spawn time to claim — so the limit applies to all of them.
-
-    Counted over the open issues in scope rather than the dispatch candidates, because an unbound
-    role picks its own work and is not held to the leaf rule: a decomposed container can still
-    need planning or carry a pull request of its own, and a dependency-blocked issue can still be
-    the thing to look at. The cost is that a container counts as one issue like anything else, so
-    a deep tree bounds higher than the work at its leaves. -/
-def limitUnboundCaps (caps : List (String × Nat)) (openUnderRoot : Nat) : List (String × Nat) :=
-  caps.map fun (name, cap) => (name, capToAvailable cap openUnderRoot)
-
-/-- Those of `issues` that no active queue entry is already bound to.
-
-    The cap says how many agents may run; this says which issues are still worth offering them.
-    `dispatcherDecisions` keeps two roles off one issue within a tick (`taken`), but that array is
-    fresh every tick, and for a role that does not pre-claim nothing outlives the tick — so the
-    issue an agent is already on is offered again on the next one. Applied to the candidate sets
-    and not to the tally the caps are counted against: an agent at work is still one agent. -/
-def unattendedIssues (issues : Array Project.Issue) (activeEntries : Array Queue.QueueEntry) :
-    Array Project.Issue :=
-  let busy := activeEntries.filterMap (·.issueId.map (·.val))
-  issues.filter fun i => !busy.contains i.id.val
-
-/-- The caps a limit actually lowered, as (role, configured, effective). Reported by the caller
-    rather than applied silently: a cap that does not do what the config file says is exactly the
-    thing to say out loud. -/
-def loweredCaps (before after : List (String × Nat)) : List (String × Nat × Nat) :=
-  before.filterMap fun (name, cap) =>
-    match after.lookup name with
-    | some cap' => if cap' < cap then some (name, cap, cap') else none
-    | none      => none
-
-/-! ## Review routing
-
-An open issue carrying a pull request belongs to exactly one role, and which one is derived
-rather than stored. Before the taxis migration an `.inReview` status kept the reviewer's set and
-the implementor's set apart by construction; the migration made "awaiting review" derived
-(`classifyReview` below) but left `Project.workableIssues` filtering on bare `.open`, so the two
-sets silently started to overlap. Whichever role a dispatcher happens to evaluate first — which
-is alphabetical, since `caps` is parsed from a sorted `Json.obj` — then takes the issue and the
-other never sees it. `splitForDispatch` is what re-establishes the split. -/
-
-/-- What has to happen next on an open issue that carries pull requests, and therefore which
-    role should pick it up. -/
-inductive ReviewDisposition where
-  /-- An unmerged pull request with no outstanding change request: a reviewer decides. -/
-  | awaitingReview
-  /-- The latest review verdict asked for changes, so the ball is back with an implementor.
-      Deliberately *not* reviewable: sending it to a reviewer again would loop it between
-      reviewers forever while the requested changes were never made. -/
-  | changesRequested
-  /-- Every attached pull request has landed. Merging is not completing — that is a separate
-      `decide_issue complete` call — so this is still a reviewer's move, not an implementor's.
-      Leaving it out of both sets is what let a merged issue fall back to an implementor and be
-      worked a second time. -/
-  | merged
-  /-- A worker proposed the issue complete without a pull request (`propose_complete`): a
-      reviewer decides, as for a pull request. Takes precedence over any pull request on the
-      issue, since the proposal is the newer claim about it. -/
-  | proposedComplete
-deriving Repr, BEq, DecidableEq, Inhabited
-
-/-- The disposition implied by the two facts that cost a network call to establish. Pure, so the
-    routing table is testable without GitHub or taxis. -/
-def dispositionOf (anyUnmerged requestsChanges : Bool) : ReviewDisposition :=
-  if !anyUnmerged then .merged
-  else if requestsChanges then .changesRequested
-  else .awaitingReview
-
 section Poll
 
 variable {m : Type → Type}
-
-/-- Whether the most recent review verdict on `iid` asked for changes.
-
-    taxis returns comments ordered by id, so the last one carrying a verdict is the current one;
-    a plain comment posted afterwards does not clear a rejection, only a later verdict does.
-    Answers `false` when the thread cannot be read, which routes the issue to a reviewer — the
-    same direction `isPrMerged` fails in, and the one that cannot silently drop work. -/
-def latestReviewRequestsChanges [Monad m] [MonadExceptOf IO.Error m] [MonadTaxisRead m]
-    (iid : Taxis.IssueId) : m Bool := do
-  try
-    let comments ← taxisComments iid
-    return (comments.filterMap (·.review)).back? == some .requestChanges
-  catch _ : IO.Error => return false
-
-/-- Classify those of `issues` (whose `attachedPRs` must already be populated) that carry a pull
-    request or a proposal to complete them without one (`Project.Issue.awaitsReviewer`). Other
-    issues are absent from the result: nothing about review applies to them, and they are an
-    implementor's on the structural test alone. A proposal costs no network call.
-
-    Costs a GitHub call per pull request and a taxis call per issue per tick, which is why this
-    lives here rather than in the pure selection. `isPrMerged` answers `false` when it cannot
-    tell, so an unreachable GitHub queues a reviewer that finds nothing to do rather than
-    silently dropping review of real work. -/
-def classifyReview [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubPoll m] [MonadTaxisRead m]
-    (issues : Array Project.Issue) : m (Array (Project.Issue × ReviewDisposition)) := do
-  let mut out : Array (Project.Issue × ReviewDisposition) := #[]
-  for i in issues do
-    if !i.awaitsReviewer then continue
-    if i.proposedComplete then
-      out := out.push (i, .proposedComplete); continue
-    let mut anyUnmerged := false
-    for pr in i.attachedPRs do
-      unless anyUnmerged do
-        -- Per pull request, not per call: the label dispatcher classifies across every project on
-        -- the tracker, so two PRs in one batch can sit in different accounts. The instance reads
-        -- each with its own repository's PAT.
-        unless ← prMerged pr.repo pr.number do anyUnmerged := true
-    let requestsChanges ← if anyUnmerged then latestReviewRequestsChanges i.id else pure false
-    out := out.push (i, dispositionOf anyUnmerged requestsChanges)
-  return out
-
-/-- Split the dispatcher's two candidate sets so that no issue is offered to both roles.
-
-    `structuralWorkable` is what `Project.workableIssues` (or the label dispatcher's `work` set)
-    produced knowing only the issue tree — open, no open children, nothing blocking. `classified`
-    adds what only a network call can say. An issue a reviewer owns is removed from the
-    implementor's set; one sent back for changes stays there, which is the whole point of
-    distinguishing it. -/
-def splitForDispatch (structuralWorkable : Array Project.Issue)
-    (classified : Array (Project.Issue × ReviewDisposition)) :
-    Array Project.Issue × Array Project.Issue :=
-  let reviewable := classified.filterMap fun (i, d) =>
-    match d with
-    | .awaitingReview | .merged | .proposedComplete => some i
-    | .changesRequested                            => none
-  let reviewableIds := reviewable.map (·.id.val)
-  let workable := structuralWorkable.filter (fun i => !reviewableIds.contains i.id.val)
-  (workable, reviewable)
-
-/-- Re-fetch `issues` with their attached pull requests. `Project.loadIssues` leaves `attachedPRs`
-    empty for speed, so the review path has to ask for detail; only open issues are worth it. -/
-def withAttachedPRs [Monad m] [MonadTaxisRead m] (pid : Taxis.IssueId)
-    (issues : Array Project.Issue) : m (Array Project.Issue) := do
-  let mut out : Array Project.Issue := #[]
-  for i in issues do
-    if i.status != .open then continue
-    if let some full ← taxisIssue pid i.id then out := out.push full
-  return out
-
-/-- Build a queue entry for a role spawn. Returns `none` if the role refers
-    to a missing target (multi-org project where neither the role's bound
-    issue nor the project default sets one).
-
-    `targetOverride` is used by the project-independent dispatcher, whose target comes from taxis
-    artifacts rather than from the project or the issue's own override — see
-    `Project.artifactTarget`. It wins over both; `none` keeps the ordinary resolution.
-
-    Run as the GitHub App, which decides where the task pushes (`GitHub.resolveForkWith`); the
-    daemon calls it under `withApp`. -/
-def buildRoleEntry [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m] [MonadLogger m]
-    [MonadIdGen m] [MonadClock m] [MonadTaxisRead m]
-    (appConfig : AppConfig) (project : Project.Project) (role : Project.Role)
-    (issue? : Option Project.Issue) (instructions : String := "")
-    (targetOverride : Option Project.RepoTarget := none) :
-    m (Option Queue.QueueEntry) := do
-  let target := targetOverride
-            <|> issue?.bind (Project.effectiveTarget project ·)
-            <|> project.defaultTarget
-  let some target' := target | return none
-  -- The agent pushes to `fork`; PRs land in `upstream` (= the target repo). When the App can push
-  -- to the target directly the fork is the target itself, otherwise it is a fork in the configured
-  -- default organisation. `none` means the task cannot be dispatched (nothing writable to push to).
-  let some fork ← GitHub.resolveForkWith appConfig.defaultOrganization target'.repo
-    | return none
-  let id ← freshId
-  -- `TaskStore.currentIso8601` was `date -u` in the format `secsToIso8601` writes, of the same
-  -- clock.
-  let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
-  -- Two extra fetches per dispatch (not per tick) so the thread and the context notes land in
-  -- the prompt: a worker picking up a rejected issue, or one an earlier worker already learned
-  -- something about, would otherwise have to know to ask for either.
-  let comments ← match issue? with
-    | some i => taxisCommentThread i.id
-    | none   => pure none
-  let context ← match issue? with
-    | some i => taxisContextNotes i.id
-    | none   => pure none
-  let vars   := Project.renderVarsFor project issue? instructions targetOverride comments context
-  let prompt := Project.render role.promptTemplate vars
-  return some
-    { id, createdAt
-    , repo          := some { upstream := target'.repo, fork }
-    , mode          := .pr
-    , prompt
-    , goal          := Project.goalFor issue?
-    , backend       := role.backend
-    , model         := role.model
-    , systemPrompt  := role.systemPrompt
-    , prependPrompt := role.prependPrompt
-    , budget        := role.budget
-    , priority      := role.priority
-    , readOnly      := role.readOnly
-    , tools         := some role.permissions
-    , projectId     := some project.id
-    , issueId       := issue?.map (·.id)
-    , spawnPolicy   := role.spawnPolicy
-    , identity      := role.identity
-    -- The role's spec, consulted after the identity's (`Kleis.choose`); its narrowings always.
-    , kleisRoleSpec := role.kleisSpec
-    , kleisNarrow   := role.kleisNarrow
-    , executionImage := role.executionImage
-    , role          := some role.name }
 
 -- Source polling
 
@@ -1696,7 +1195,7 @@ token, so splitting a source across two raises its ceiling as well as its reach.
 `shell` source's command with its arguments and answers what it printed.
 -/
 def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHubPoll m]
-    [MonadTaxisRead m] [MonadRoleConfig m] [MonadQueueRead m]
+    [MonadQueueRead m]
     (source : SourceConfig) (state : ListenerState) (say : String → m Unit)
     (shell : String → List String → m String) (globalAuthorizedUsers : List String := [])
     : m (Array (String × List (String × String)) × Option (Array String)) := do
@@ -1904,190 +1403,6 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     if trimmed.isEmpty then return (#[], none)
     return (#[("", [("output", trimmed)])], none)
 
-  | .projectDispatcher pid caps => do
-    let some project ← taxisProject pid
-      | logLine s!"[dispatcher] project {pid.toString} not found; skipping"; return (#[], none)
-    -- Settled before the issues are read: a finished project needs neither the taxis reads nor
-    -- the GitHub calls below, and each role still gets its line saying why it was skipped.
-    if project.isFinished then
-      let roles ← projectRoles pid
-      say s!"[dispatcher] project {pid.toString}: completed or closed; dispatching nothing"
-      for d in dispatcherDecisions { issues := #[], caps, roles, projectFinished := true } do
-        say s!"[dispatcher] {renderDecision d}"
-      return (#[], none)
-    let issues ← taxisIssues pid
-    let roles  ← projectRoles pid
-    -- Count active per-role queue entries scoped to this project.
-    let mut active : Std.HashMap String Nat := {}
-    for e in ← Queue.activeEntries do
-      if e.projectId != some pid then continue
-      if let some r := e.role then
-        active := active.insert r ((active.getD r 0) + 1)
-    let classified ← classifyReview (← withAttachedPRs pid issues)
-    -- Narrowed here, where every issue in the project is in hand: whether a child or dependency
-    -- has closed cannot be told from the workable set itself. The review split then takes the
-    -- reviewer's issues back out of it, so no issue is offered to two roles in one tick.
-    let (workable, reviewable) := splitForDispatch (Project.workableIssues issues) classified
-    let reworking := classified.filter (·.2 == .changesRequested) |>.size
-    say s!"[dispatcher] project {pid.toString}: {issues.size} issues, \
-      {workable.size} workable (of which {reworking} sent back for changes), \
-      {reviewable.size} awaiting review; roles available: \
-      {String.intercalate ", " (roles.map (·.name)).toList}"
-    let input : DispatcherInput :=
-      { activeByRole := active, issues := workable, reviewable, caps, roles }
-    let decisions := dispatcherDecisions input
-    if decisions.isEmpty then
-      say "[dispatcher] no roles named in caps, so nothing to check"
-    for d in decisions do
-      say s!"[dispatcher] {renderDecision d}"
-    let spawns := dispatcherTick input
-    -- Emit synthetic events. eventId is empty so the listener-state dedup
-    -- doesn't accumulate (each tick is fresh; the cap is the dedup mechanism).
-    return (spawns.map fun s =>
-      let baseVars : List (String × String) := [("role_name", s.roleName)]
-      let vars := match s.issueId with
-        | some iid => baseVars ++ [("issue_id", iid.toString)]
-        | none     => baseVars
-      ("", vars), none)
-
-  | .labelDispatcher label caps limitUnclaimed excludeRoots => do
-    let some sets ← taxisLabelSets label excludeRoots
-      | logLine s!"[dispatcher] label '{label}' does not exist on the taxis instance; \
-          skipping"; return (#[], none)
-    let gaps := sets.gaps
-    -- Report unroutable issues every tick rather than once: the fix is to attach an artifact in
-    -- taxis, and a line that scrolled past on daemon start is not going to prompt that.
-    for (iid, gap) in gaps do
-      match gap with
-      | .noRepository =>
-        logLine s!"[dispatcher] issue {iid.toString} is in scope for '{label}' but has no \
-          repository artifact on it or any ancestor; skipping"
-      | .noBranch repo =>
-        logLine s!"[dispatcher] issue {iid.toString} is in scope for '{label}' and \
-          resolves to {repo} but has no github-branch artifact on it or any ancestor; skipping"
-    let issues := sets.work.map (·.1)
-    -- What happens next to an issue carrying a PR needs a GitHub call per PR and a taxis call
-    -- per issue, so it is settled here rather than in the selection. `issuesWithLabel` builds
-    -- `work` and `reviewable` from two independent tests, so an issue that is both a dispatch
-    -- candidate and carries a PR appears in both; the split below is what keeps one role from
-    -- taking it out from under the other.
-    let classified ← classifyReview (sets.reviewable.map (·.1))
-    let (issues, reviewable) := splitForDispatch issues classified
-    let reworking := classified.filter (·.2 == .changesRequested) |>.size
-    let roles ← globalRoles
-    -- Named in the tick's own line rather than once at startup: "nothing workable" on a tracker
-    -- whose only labelled issue is the root is otherwise indistinguishable from a broken config.
-    -- Says what the option did, not what it prevented: a root with children was never workable
-    -- anyway, so claiming each one as work held back would overstate it.
-    let rootNote :=
-      if excludeRoots then
-        s!", {sets.roots.size} labelled root(s) treated as epics by exclude_root_issues \
-          (neither dispatched onto nor counted)"
-      else ""
-    say s!"[dispatcher] label '{label}': {issues.size} workable \
-      (of which {reworking} sent back for changes), {sets.reviewable.size} with a PR attached \
-      of which {reviewable.size} await a reviewer, \
-      {gaps.size} skipped for want of a target{rootNote}; roles available: \
-      {String.intercalate ", " (roles.map (·.name)).toList}"
-    -- Roles that bind an issue and roles that don't are dispatched by different rules here, so
-    -- they are counted and decided separately. An `always` role has no issue to bind, so it is
-    -- scoped to a labelled root instead (one spawn set per root) — see below.
-    let (configuredBound, unboundCaps) := splitCapsByBinding roles caps
-    -- Cap counting is scoped to the labelled set, so the caps bound concurrent work *on labelled
-    -- issues* rather than colliding with per-project dispatchers running the same role names.
-    let labelled : Array Taxis.IssueId := issues.map (·.id) ++ reviewable.map (·.id)
-    let activeEntries ← Queue.activeEntries
-    let mut active : Std.HashMap String Nat := {}
-    for e in activeEntries do
-      let some eIid := e.issueId | continue
-      if !labelled.contains eIid then continue
-      if let some r := e.role then
-        active := active.insert r ((active.getD r 0) + 1)
-    -- Bound roles that do not pre-claim draw from the label-wide candidate sets, so that is what
-    -- their cap is lowered to — the sets *before* the busy issues come out of them, since the
-    -- agents on those are exactly the ones the cap is counting. Unbound roles are lowered per
-    -- root, below, where the root is known.
-    let boundCaps :=
-      if limitUnclaimed then limitBoundCaps roles configuredBound issues.size reviewable.size
-      else configuredBound
-    for (n, cap, cap') in loweredCaps configuredBound boundCaps do
-      say s!"[dispatcher] cap for '{n}' lowered from {cap} to {cap'} by \
-        limit_unclaimed_to_open_issues: it does not pre-claim, so it is bounded by the issues in \
-        scope for its trigger (counted above)"
-    -- An issue an agent is already on is out of this tick's selection, so the cap is spent on
-    -- work nobody is doing (`unattendedIssues`). Under the limit only: it lowers what would
-    -- otherwise dispatch, which is the option's whole business.
-    let free (is : Array Project.Issue) : Array Project.Issue :=
-      if limitUnclaimed then unattendedIssues is activeEntries else is
-    let (freeIssues, freeReviewable) := (free issues, free reviewable)
-    let held := (issues.size - freeIssues.size) + (reviewable.size - freeReviewable.size)
-    if held > 0 then
-      say s!"[dispatcher] {held} issue(s) left out of this tick's selection by \
-        limit_unclaimed_to_open_issues: an agent is on them already"
-    let input : DispatcherInput :=
-      { activeByRole := active, issues := freeIssues, reviewable := freeReviewable
-      , caps := boundCaps, roles }
-    let decisions := dispatcherDecisions input
-    if decisions.isEmpty then
-      say "[dispatcher] no roles named in caps, so nothing to check"
-    for d in decisions do
-      say s!"[dispatcher] {renderDecision d}"
-    let spawns := dispatcherTick input
-    -- Report rather than silently drop: an entry's repository and branch come from the issue's
-    -- own artifacts, so a role that binds no issue has no target here — unless it is `always`,
-    -- which is scoped to a labelled root below and never reaches this loop. `idle` roles
-    -- (planners) still cannot run here: they bind nothing *and* have no root to stand in for it.
-    for s in spawns do
-      if s.issueId.isNone then
-        logLine s!"[dispatcher] role '{s.roleName}' was due but binds to no issue, and this \
-          dispatcher takes its target from the issue; not dispatched. Use a project-dispatcher \
-          for roles with the 'idle' trigger, or the 'always' trigger to run one per labelled root."
-    let boundEvents := spawns.filterMap fun s =>
-      match s.issueId with
-      | none => none
-      | some iid =>
-        match (sets.work ++ sets.reviewable).find? (fun (i, _) => i.id == iid) with
-        | none => none
-        | some (issue, target) =>
-          some ("", [ ("role_name",     s.roleName)
-                    , ("issue_id",      iid.toString)
-                    , ("project_id",    issue.projectId.toString)
-                    , ("target_repo",   target.repo.toString)
-                    , ("target_branch", target.branch) ])
-    -- Unbound roles, one decision set per labelled root. The root is the scope: it supplies the
-    -- target and stands in as the project, and its own id is what the cap is counted against —
-    -- the tally above keys on `issueId`, which an unbound entry does not have, so counting these
-    -- there would leave their cap permanently unreached and spawn one every tick.
-    let mut unboundEvents : Array (String × List (String × String)) := #[]
-    if !unboundCaps.isEmpty then
-      if sets.roots.isEmpty then
-        logLine s!"[dispatcher] label '{label}' has unbound roles configured \
-          ({String.intercalate ", " (unboundCaps.map (·.1))}) but no open issue carries the label \
-          directly, so there is no root to scope them to; not dispatched"
-      for (root, target) in sets.roots do
-        -- Per root, because the cap is: filling one root's cap leaves the others alone, and the
-        -- work that bounds it is the work that root owns. A root counts itself, so this is never
-        -- zero — a root with an empty subtree still gets the one agent that would plan it.
-        let openHere := sets.openUnder root.id
-        let rootCaps := if limitUnclaimed then limitUnboundCaps unboundCaps openHere
-                        else unboundCaps
-        for (n, cap, cap') in loweredCaps unboundCaps rootCaps do
-          say s!"[dispatcher] root {root.id.toString}: cap for '{n}' lowered from {cap} \
-            to {cap'} by limit_unclaimed_to_open_issues: it claims nothing at spawn, and this \
-            root has {openHere} open issue(s) in scope"
-        let rootInput : DispatcherInput :=
-          { activeByRole := unboundActiveByRole activeEntries root.id
-          , issues := #[], reviewable := #[], caps := rootCaps, roles }
-        for d in dispatcherDecisions rootInput do
-          say s!"[dispatcher] root {root.id.toString} \"{root.title}\": {renderDecision d}"
-        for s in dispatcherTick rootInput do
-          unboundEvents := unboundEvents.push
-            ("", [ ("role_name",     s.roleName)
-                 , ("project_id",    root.id.toString)
-                 , ("target_repo",   target.repo.toString)
-                 , ("target_branch", target.branch) ])
-    return (boundEvents ++ unboundEvents, none)
-
   | .githubLabelCount repos labels max kind => do
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
@@ -2208,7 +1523,7 @@ def runShellSource (cmd : String) (args : List String) : IO String := do
   return out
 
 /-- `pollSource` as the daemon runs it: each repository read with its PAT from `patFor`, a `shell`
-    source's command run as a process, and the dispatchers' lines on standard output. -/
+    source's command run as a process, and the shell's lines on standard output. -/
 def pollSourceIO (source : SourceConfig) (state : ListenerState) (patFor : Repository → String)
     (globalAuthorizedUsers : List String := []) :
     IO (Array (String × List (String × String)) × Option (Array String)) :=

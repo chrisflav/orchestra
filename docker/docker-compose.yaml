@@ -9,14 +9,6 @@ x-orchestra-env: &orchestra-env
   # service below is what this points at out of the box; point it elsewhere to use a server you
   # already run, in which case you can remove that service and its volume.
   ORCHESTRA_DATABASE_URL: ${ORCHESTRA_DATABASE_URL:-postgresql://orchestra:orchestra@db:5432/orchestra}
-  # taxis instance backing projects/issues/claims. Required — every project, issue and claim
-  # operation fails without it. This compose file expects taxis to be running elsewhere; point
-  # the URL at it. If taxis runs in its own compose project on the same host, use its
-  # container name plus a shared network, or the host gateway (see docker/README.md).
-  # (Left unset-tolerant so `docker compose build` works without a .env; the entrypoint fails
-  # with a clear message at start-up if it's still empty and no config.json is mounted.)
-  ORCHESTRA_TAXIS_URL: ${ORCHESTRA_TAXIS_URL:-}
-  ORCHESTRA_TAXIS_TOKEN: ${ORCHESTRA_TAXIS_TOKEN:-}
   # GitHub auth: a PAT is the simple path; the GitHub App fields are the alternative and need
   # the private key mounted at the path given.
   ORCHESTRA_GITHUB_PAT: ${ORCHESTRA_GITHUB_PAT:-}
@@ -67,9 +59,9 @@ services:
       #
       # ./config/orchestra/config.json is generated on first start from the environment above.
       # Edit it in place afterwards — it is then used as-is and the environment is ignored. The
-      # same directory holds listeners/, roles/, prompts/ and secrets.json.
+      # same directory holds listeners/, prompts/ and secrets.json.
       - ./config:/config
-      # Cloned repos, task logs, per-project roles, the dashboard secret. The records themselves
+      # Cloned repos, task logs, the dashboard secret. The records themselves
       # are not here any more — they are rows in the `db` service — but this still has to be the
       # same directory the dashboard mounts, because the dashboard serves task logs out of it and
       # reaches the daemon's control socket through it.
@@ -89,7 +81,7 @@ services:
   # for a single-host install and the wrong one here.)
   #
   # Nothing here dispatches work. It reads the records the daemon writes — rows of the `db`
-  # service — and it writes the configuration files the daemon reads, listeners, roles and skills,
+  # service — and it writes the configuration files the daemon reads, listeners and skills,
   # which the daemon picks up without a restart. It can also ask the daemon to cancel one running
   # task, which travels over the daemon's control socket in /data rather than over any port.
   #
@@ -128,16 +120,13 @@ services:
       - "${ORCHESTRA_DASHBOARD_BIND:-127.0.0.1}:${ORCHESTRA_DASHBOARD_PORT:-8080}:8080"
     # Deliberately *not* `<<: *orchestra-env`. This is the one container reachable from outside,
     # and it needs none of the daemon's credentials: it dispatches nothing, opens no PR, and
-    # runs no agent. Only taxis is here, because the projects and issues pages read it. The
-    # entrypoint also skips rendering config.json in this container precisely because it does
-    # not hold the rest (see docker/entrypoint.sh).
+    # runs no agent. The entrypoint also skips rendering config.json in this container precisely
+    # because it does not hold those credentials (see docker/entrypoint.sh).
     environment:
       # The exception to the paragraph above, and not a credential the daemon holds: this
       # container's whole job is reading the records, so it needs the database the records are
       # in. The same URL as the daemon's, because it is the same database.
       ORCHESTRA_DATABASE_URL: ${ORCHESTRA_DATABASE_URL:-postgresql://orchestra:orchestra@db:5432/orchestra}
-      ORCHESTRA_TAXIS_URL: ${ORCHESTRA_TAXIS_URL:-}
-      ORCHESTRA_TAXIS_TOKEN: ${ORCHESTRA_TAXIS_TOKEN:-}
       # The password the dashboard asks for. Leave it unset to have one generated and persisted
       # to data/orchestra/dashboard.secret on first start — the container prints it, so
       # `docker compose logs dashboard` is the quickest way to read it.
@@ -164,8 +153,8 @@ services:
       db:
         condition: service_healthy
     volumes:
-      # Read-write since taxis #433: the API this container serves is how listeners, roles and
-      # skills are edited, and those live under /config. It still never writes config.json itself
+      # Read-write since taxis #433: the API this container serves is how listeners and skills
+      # are edited, and those live under /config. It still never writes config.json itself
       # — the entrypoint skips rendering one here precisely because this container is not given
       # the credentials that would go in it.
       - ./config:/config

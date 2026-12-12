@@ -286,7 +286,7 @@ webhook endpoint fit the same shape. None is in this proposal.
 
 Any listener action may name `"deliver_to": "<resident>"` instead of queueing a task: its event
 becomes an inbox item (source `listener:<name>`, the listener's event id, `trusted` as the action
-says). Every existing source — GitHub, taxis, shell — can reach a resident with no new code.
+says). Every existing source — GitHub, shell — can reach a resident with no new code.
 
 ## 6. Watches
 

@@ -50,8 +50,7 @@ deriving Repr, Inhabited
 
 /-! ## Filesystem layout -/
 
-/-- Optional override for the skills plugin directory (tests redirect this, exactly as
-    `Project.globalRolesDirOverride` does for roles). -/
+/-- Optional override for the skills plugin directory (tests redirect this). -/
 initialize skillsDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
 
 def setSkillsDirOverride (p : Option System.FilePath) : IO Unit :=

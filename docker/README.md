@@ -11,7 +11,7 @@ NixOS/Incus. Both install the same dependency set; keep them in sync.
 
 ```sh
 cd docker
-cp .env.example .env      # fill in at least ORCHESTRA_TAXIS_URL and a token
+cp .env.example .env      # fill in at least the GitHub App and an agent token
 docker compose up --build
 ```
 
@@ -31,7 +31,7 @@ Two containers come up: `orchestra` (the queue daemon) and `dashboard` (the web 
 | `openssl` | Signs the GitHub App JWT (`Orchestra/GitHub.lean`). |
 | `elan` + `build-essential` | Agent tasks build the Lean projects they work on, so the toolchain is needed at runtime, not just to build orchestra. |
 | `jq` | Used by the entrypoint to render `config.json`. |
-| Claude Code CLI | The default agent backend (`role.backend.getD "claude"`). |
+| Claude Code CLI | The default agent backend. |
 | `/opt/orchestra/dashboard-site` | The dashboard's React front-end, built by the Dockerfile's Node stage and served by the `dashboard` container. |
 
 Only the Claude backend is installed. `pi` and `vibe` exist in `Orchestra/Agents/`
@@ -45,8 +45,8 @@ Three host directories are bind-mounted, all gitignored and created on first `up
 
 | Host | Container | Holds |
 | --- | --- | --- |
-| `docker/config/` | `/config` | `orchestra/config.json`, `listeners/`, `roles/`, `prompts/`, `secrets.json` |
-| `docker/data/` | `/data` | `orchestra/orchestra.db` (the record database), cloned repos, task logs, per-project roles |
+| `docker/config/` | `/config` | `orchestra/config.json`, `listeners/`, `prompts/`, `secrets.json` |
+| `docker/data/` | `/data` | `orchestra/orchestra.db` (the record database), cloned repos, task logs |
 | `docker/secrets/` | `/secrets` (read-only) | GitHub App private key |
 
 Plain directories rather than named volumes, so you can read and edit everything without
@@ -54,9 +54,9 @@ Plain directories rather than named volumes, so you can read and edit everything
 hence `config/orchestra/config.json`.
 
 The entrypoint writes `config/orchestra/config.json` from environment variables on first start,
-covering taxis, GitHub auth and Claude auth. **Once that file exists it is used as-is and the
+covering GitHub auth and Claude auth. **Once that file exists it is used as-is and the
 environment is ignored** — so edit it in place for anything the environment can't express
-(listeners, roles, agent auth blocks, `additional_sandbox_paths`), and restart. To regenerate
+(listeners, agent auth blocks, `additional_sandbox_paths`), and restart. To regenerate
 from the environment instead, delete the file.
 
 ### Parallelism
@@ -199,7 +199,7 @@ provider login ends in the same in-memory session as the password, so a restart 
 out as well.
 
 What it shows: the queue and concert runs, listeners and their last check, task history with the
-full structured log of each run, projects with their issue dependency graph, and **Auth** — every
+full structured log of each run, and **Auth** — every
 configured authentication source with the usage limits last reported for it. That last page is
 the one to open when the queue has pending work but nothing is running: it names the limit that
 is binding and when it lifts. It reads the usage store the daemon refreshes rather than polling
@@ -218,8 +218,7 @@ A few deliberate choices:
   socket lives in `/data` too, which is how cancelling a task works across the container
   boundary.
 - **Narrower credentials than the daemon.** This is the only container reachable from outside,
-  and its environment carries no GitHub PAT and no agent tokens — only the taxis URL and token,
-  which the projects and issues pages need. It mounts `/config` read-only and never renders
+  and its environment carries no GitHub PAT and no agent tokens. It mounts `/config` read-only and never renders
   `config.json`; the daemon's container does that (see `entrypoint.sh`).
 - **One port for the UI and the JSON.** The image builds the React front-end in a Node stage and
   bakes it in at `/opt/orchestra/dashboard-site`; `--site` serves it next to the API. One origin
@@ -235,34 +234,6 @@ A few deliberate choices:
   ```
 
 To run without it, `docker compose up orchestra` starts the daemon alone.
-
-## Reaching taxis
-
-taxis is expected to be running already; this compose file does not start one. `localhost` inside
-the container is the container, so a taxis on the host needs one of:
-
-```yaml
-# 1. host gateway
-services:
-  orchestra:
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-# then ORCHESTRA_TAXIS_URL=http://host.docker.internal:8080
-```
-
-```yaml
-# 2. shared network with taxis's own compose project
-services:
-  orchestra:
-    networks: [taxis_default]
-networks:
-  taxis_default:
-    external: true
-# then ORCHESTRA_TAXIS_URL=http://taxis:8080
-```
-
-The token must belong to a taxis **admin** actor: orchestra creates the `t-project` and `o-*`
-labels on first use, and label creation is admin-only.
 
 ## Landlock
 
@@ -366,6 +337,6 @@ starts a new one. `docker compose stop` marks the container as deliberately stop
 The image's `CMD` is `queue start`; override it for one-off commands against the same volumes:
 
 ```sh
-docker compose run --rm orchestra project list
+docker compose run --rm orchestra listener list
 docker compose run --rm orchestra queue status
 ```

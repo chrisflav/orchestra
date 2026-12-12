@@ -16,6 +16,7 @@ import Orchestra.Store.Migrations.ResidentSchedules
 import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
 import Orchestra.Store.Migrations.QueueEntryEvents
+import Orchestra.Store.Migrations.DropProjectFields
 
 /-!
 # The shape of orchestra's database
@@ -69,9 +70,6 @@ structure TaskRow where
   prepend_prompt : Option String
   budget : Option Float
   priority : Int
-  project_id : Option String
-  issue_id : Option String
-  role : Option String
   identity : Option String
   /-- The task's kleis source and narrowings (`IOTask.kleisToken` and the rest), so that a
       continuation built from this record runs under the same access. The token column holds the
@@ -132,16 +130,12 @@ structure QueueEntryRow where
   input_json : Option String
   output_json : Option String
   issue_number : Option Int
-  project_id : Option String
-  issue_id : Option String
-  role : Option String
   pr_labels : String
   triage_add_labels : String
   triage_remove_labels : String
   listener_name : Option String
   spawn_policy : Option String
   spawned_by : Option String
-  scope_root : Option String
   /-- The source the daemon chose for this entry when it claimed it. Kept apart from `auth_source`,
       which is what whoever queued the entry asked for: with one column for both, an entry revived
       after a failed run read the account that run happened to land on as a pin. -/
@@ -427,8 +421,7 @@ def target : DatabaseRecipe :=
            keys := [{ column := .created_at, direction := .desc },
                     { column := .id, direction := .desc }] },
          { name := "idx_task_status", keys := [{ column := .status }] },
-         { name := "idx_task_series", keys := [{ column := .series }] },
-         { name := "idx_task_issue_id", keys := [{ column := .issue_id }] }])
+         { name := "idx_task_series", keys := [{ column := .series }] }])
     |>.withIndexes "queue_entry" (tableIndexes QueueEntryRowIndex
         [{ name := "idx_queue_entry_created_at_id",
            keys := [{ column := .created_at, direction := .desc },
@@ -438,8 +431,6 @@ def target : DatabaseRecipe :=
          { name := "idx_queue_entry_concert_id", keys := [{ column := .concert_id }] },
          { name := "idx_queue_entry_spawned_by", keys := [{ column := .spawned_by }] },
          { name := "idx_queue_entry_listener_name", keys := [{ column := .listener_name }] },
-         { name := "idx_queue_entry_project_id", keys := [{ column := .project_id }] },
-         { name := "idx_queue_entry_issue_id", keys := [{ column := .issue_id }] },
          { name := "idx_queue_entry_client_external_id",
            keys := [{ column := .api_client }, { column := .external_id }],
            unique := true }])
@@ -491,6 +482,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0014_resident_schedules,
    Orchestra.Store.Migrations.migration_0015_task_node_selector,
    Orchestra.Store.Migrations.migration_0016_queue_not_before,
-   Orchestra.Store.Migrations.migration_0017_queue_entry_events]
+   Orchestra.Store.Migrations.migration_0017_queue_entry_events,
+   Orchestra.Store.Migrations.migration_0018_drop_project_fields]
 
 end Orchestra.Store

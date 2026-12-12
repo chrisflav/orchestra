@@ -26,8 +26,6 @@ inductive TaskQuery where
   | all
   /-- The record with this id: at most one row. -/
   | byId (id : String)
-  /-- The records against this issue (the decimal form of its taxis id), newest first. -/
-  | issue (issueId : String)
   /-- The records of the series with this name, newest first. -/
   | series (name : String)
 deriving Repr, Inhabited
@@ -71,12 +69,6 @@ private def TaskQuery.querySet : TaskQuery → QuerySet Store.TaskRow
     let t ← from Store.TaskRow
     guard t.id = id
     select t
-  | .issue wanted => query% do
-    let t ← from Store.TaskRow
-    guard t.issue_id = some wanted
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id
   | .series seriesName => query% do
     let t ← from Store.TaskRow
     guard t.series = some seriesName

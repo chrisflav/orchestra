@@ -38,10 +38,9 @@ twenty task records out of five thousand takes about 3 ms.
 | listener state | `<data>/listeners/state/<name>.json` | `listener_state` |
 
 **Still files** (not records, or not orchestra's to reshape): configuration under `<config>/`
-(config.json, listeners, roles, prompts, skills, identities, secrets), task logs (`<data>/logs`,
+(config.json, listeners, prompts, skills, identities, secrets), task logs (`<data>/logs`,
 streamed text), clones and workspaces (`<data>/repos`, `<data>/workspaces`), agent memory
-directories (`<data>/memory`, `<data>/identities/<name>/memory`), per-project role overrides
-(`<data>/projects/<pid>/roles`, explicitly config), `dashboard.secret`, and the daemon's pid,
+directories (`<data>/memory`, `<data>/identities/<name>/memory`), `dashboard.secret`, and the daemon's pid,
 socket and log files under `<data>/queue/`.
 
 ## the database
@@ -95,7 +94,7 @@ the suite rather than the deployment.
   per table, the indexes those tables carry (`target`), and `migrations`.
 - `Orchestra/Store/Migrations/Initial.lean` — the generated `0001_initial`.
 - `Orchestra/Store/Convert.lean` — the conversions between a record's types and a column's:
-  enumerations, repository pairs, taxis ids, JSON columns, the `since` bound, and
+  enumerations, repository pairs, JSON columns, the `since` bound, and
   `keepConvertible`, which is how a listing reports and skips a row it cannot read.
 - `Orchestra/Store/Connection.lean` — `path`, `run`, `transaction`, schema initialisation.
 - `Orchestra/Store.lean` — re-exports the three.
@@ -123,7 +122,6 @@ The mapping:
   percentages, epochs), `.toNat` on the way out.
 - `Repository` is `"owner/name"`; an `Option RepoPair` is two nullable columns, `upstream` and
   `fork`. Both or neither — a row holding half a pair is one `repoOfColumns?` refuses.
-- `Taxis.IssueId` is its decimal string.
 - Anything structured with no scalar form — `List String` (`tools`, `auth_sources`, `pr_labels`,
   …), `ResultType`, `SpawnPolicy`, `inputJson`/`outputJson`, the usage `limits` and `blocks`
   arrays, listener `processed_ids` and `dispatches` — is a `text` column holding
@@ -162,16 +160,16 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
 
 - `task` — **id**, created_at, upstream?, fork?, mode, prompt, goal?, session_id?, status,
   continues_from?, series?, backend?, model?, agent?, system_prompt?, prepend_prompt?,
-  budget float?, priority int, project_id?, issue_id?, role?, identity?.
-  Indexes: (created_at desc, id desc), (status), (series), (issue_id).
+  budget float?, priority int, identity?.
+  Indexes: (created_at desc, id desc), (status), (series).
 - `series` — **name**, latest_task_id.
 - `queue_entry` — **id**, created_at, status, upstream?, fork?, mode, prompt, goal?, agent?,
   system_prompt?, prepend_prompt?, backend?, model?, continues_from?, series?, task_id?,
   slot int?, config_path?, budget float?, memory, identity?, auth_source?, auth_sources json,
   auth_mode?, tools json?, read_only bool, priority int, concert_step_key?, concert_id?,
   input_type json, output_type json, input_json json?, output_json json?, issue_number int?,
-  project_id?, issue_id?, role?, pr_labels json, triage_add_labels json,
-  triage_remove_labels json, listener_name?, spawn_policy json?, spawned_by?, scope_root?,
+  pr_labels json, triage_add_labels json,
+  triage_remove_labels json, listener_name?, spawn_policy json?, spawned_by?,
   resolved_auth_source?, kleis_token?, kleis_spec?, kleis_role_spec?, kleis_narrow json?,
   api_client?, external_id?, execution_image?, checkout json?, resources json?,
   node_selector json?, not_before int?, put_backs int?. `auth_source` is
@@ -184,7 +182,7 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   because its node is away is not claimed again, and `put_backs` how many times in a row it has
   been (0016).
   Indexes: (created_at desc, id desc), (status), (task_id), (concert_id), (spawned_by),
-  (listener_name), (project_id), (issue_id).
+  (listener_name).
 - `concert_run` — **id**, started_at, status, name?, workflow_file?, finished_at?.
   Index: (started_at desc, id desc).
 - `interactive_session` — **id**, status, created_at, last_activity_at, ended_at?, upstream,

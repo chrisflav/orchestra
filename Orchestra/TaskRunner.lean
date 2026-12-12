@@ -13,7 +13,6 @@ import Orchestra.Kleis
 import Orchestra.Repo
 import Orchestra.RepoConfig
 import Orchestra.Sandbox
-import Orchestra.Project
 import Orchestra.Queue
 import Orchestra.Server
 import Orchestra.StreamFormat
@@ -26,96 +25,12 @@ open Orchestra
 
 namespace Orchestra.TaskRunner
 
-/-- Process-wide claim manager. The Std.BaseMutex inside it serialises
-    intra-process claim acquisition; on-disk files survive restarts. -/
-initialize globalClaimManager : Project.ClaimManager ← Project.ClaimManager.new
-
-/-- Enqueue a merger task for `pr` so the queue daemon will merge it later.
-    Used by `decide_issue approve` via the `enqueueMerger` hook. Returns the
-    new queue entry's ID on success, or an error when the GitHub App has no
-    write access to `pr.repo` and therefore could not merge it. Run as the App, which is asked
-    whether it can push there; the hook runs it under `withApp`. -/
-def enqueueMergerImpl [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m] [MonadIdGen m]
-    [MonadClock m] [MonadQueueStore m] (pid : Taxis.IssueId) (iid : Taxis.IssueId)
-    (pr : Project.PRRef) : m (Except String String) := do
-  try
-    -- The merger is the one role-based task that cannot be served by a fork. It merges with
-    -- `gh pr merge --repo <pr.repo>` using the App's installation token, so it needs write access
-    -- to the PR's own repository; a fork would only give it somewhere else to push. If the App
-    -- cannot push to `pr.repo` the merger is disabled rather than dispatched at a merge it cannot
-    -- perform. An inconclusive probe is treated the same way — retried, then refused.
-    let writable ← canPush pr.repo
-    if writable != some true then
-      let why := if writable == some false then "cannot push to" else "could not determine \
-        whether it can push to"
-      return .error s!"no merger was queued: the GitHub App {why} {pr.repo}, and merging requires \
-        write access to the pull request's own repository (forking does not help). Merge \
-        {pr.repo}#{pr.number} manually or grant the App write access."
-    let id ← freshId
-    -- `TaskStore.currentIso8601` was `date -u` in this format, of the same clock.
-    let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
-    let entry : Queue.QueueEntry :=
-      { id, createdAt
-      -- Both sides are the PR's repo: the merger works directly in it, never in a fork.
-      , repo := some { upstream := pr.repo, fork := pr.repo }
-      , mode := .pr
-      , prompt := s!"merge {pr.repo}#{pr.number}"
-      , backend := some "merger"
-      , projectId := some pid
-      , issueId := some iid
-      , priority := 100 }
-    Queue.saveEntry entry
-      { actor := "daemon", reason := some s!"merge of {pr.repo}#{pr.number}, approved on issue {iid.toString}" }
-    return .ok id
-  catch e : IO.Error =>
-    return .error (toString e)
-
-/-- Render the reviewer prompt template with the PR / issue context. -/
-private def renderReviewerPrompt (tmpl : String) (pr : Project.PRRef) (iid : Taxis.IssueId)
-    : String :=
-  tmpl.replace "{{repo}}"      pr.repo.toString
-    |>.replace "{{pr_number}}" (toString pr.number)
-    |>.replace "{{branch}}"    pr.branch
-    |>.replace "{{issue_id}}"  iid.toString
-
-/-- Enqueue a reviewer task for `pr` against `tmpl`. Used by `attach_pr` via
-    the `enqueueReviewer` hook when a project has a `reviewer` template. -/
-def enqueueReviewerImpl [Monad m] [MonadExceptOf IO.Error m] [MonadIdGen m] [MonadClock m]
-    [MonadQueueStore m] (project : Project.Project) (iid : Taxis.IssueId)
-    (pr : Project.PRRef) (tmpl : Project.ReviewerTemplate) : m (Except String String) := do
-  try
-    let id ← freshId
-    let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
-    let entry : Queue.QueueEntry :=
-      { id, createdAt
-      -- Both sides are the PR's repo, and no fork is resolved: the reviewer is `readOnly` with
-      -- `review_issues`/`comment`/`get_pr_comments` below and no `create_pr`, so it never pushes
-      -- anything. It needs a readable checkout, which the PR's own repo already is. Forking to
-      -- give it one would create a repository per reviewed upstream for nothing.
-      , repo := some { upstream := pr.repo, fork := pr.repo }
-      , mode := .pr
-      , prompt := renderReviewerPrompt tmpl.promptTemplate pr iid
-      , backend := tmpl.backend
-      , projectId := some project.id
-      , issueId := some iid
-      -- The reviewer needs review tools but should also be able to comment / read PRs.
-      , tools := some ["review_issues", "comment", "get_pr_comments"]
-      , readOnly := true
-      , issueNumber := some pr.number
-      , priority := 50 }
-    Queue.saveEntry entry
-      { actor := "daemon", reason := some s!"review of {pr.repo}#{pr.number}, attached to issue {iid.toString}" }
-    return .ok id
-  catch e : IO.Error =>
-    return .error (toString e)
-
 /-- Put a spawn the policy has already approved (`SpawnPolicy.resolve`) on the queue. Used by the
     `queue_task` tool via the `enqueueTask` hook; `spawnerTaskId` is the task making the call,
     recorded on the entry as `spawned_by`.
 
     Everything here needs something the pure resolution cannot reach: the queue, to count what
-    this task has already spawned; GitHub, to resolve a fork for the repository; and taxis, to
-    find the bound issue's project and to claim it. -/
+    this task has already spawned; and GitHub, to resolve a fork for the repository. -/
 def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
     IO (Except String String) := do
   -- Sources the agent named are chosen between in the backend's mode: it has no field for one.
@@ -140,45 +55,8 @@ spawn policy allows ({resolved.maxTasks})"
         | none => return .error s!"no task was queued: the GitHub App cannot push to \
 {upstream} and could not fork it (see [fork] logs)"
         | some fork => pure (some ({ upstream, fork } : RepoPair))
-    -- The bound issue's own project, not the spawning task's: an issue below this task's subtree
-    -- can still sit under a different project anchor, and the claim is taken against the anchor
-    -- taxis knows about.
-    let (projectId, issue?) ← match resolved.issueId with
-      | none => pure (resolved.projectId, none)
-      | some iid =>
-        match ← Project.findIssue iid with
-        | none => return .error s!"no task was queued: issue {iid.toString} was not found"
-        | some (project, issue) =>
-          -- Refused whether or not the spawn asked to claim it, and whoever holds it — this task
-          -- included. A queued task's id is written over the claim on the issue it is bound to
-          -- when it starts (`updateClaimTaskId` below) and the claim is released when it ends,
-          -- neither of which checks who held it: binding a claimed issue therefore takes the
-          -- claim off its holder and hands the issue back to the open pool underneath an agent
-          -- still working it. `tryClaim` refuses the same case under the mutex a moment later;
-          -- this is what makes the unclaimed path refuse it too.
-          match ← Project.loadClaim issue.id with
-          | some held =>
-            return .error s!"no task was queued: issue {issue.id.toString} is claimed by task \
-{held.taskId}, and binding it to another task would take the claim off it. Release it first if \
-it is yours to release."
-          | none => pure (some project.id, some issue)
     let id ← TaskStore.generateId
     let createdAt ← TaskStore.currentIso8601
-    -- Claimed before the entry is saved, and nothing is queued if the claim fails: an entry
-    -- queued against an issue somebody else holds is a second agent walking into occupied work.
-    let mut claimed : Option (Taxis.IssueId × Taxis.IssueId) := none
-    if resolved.preClaim then
-      match projectId, issue? with
-      | some pid, some issue =>
-        let now ← TaskStore.currentIso8601
-        let agent := resolved.backend.getD "claude"
-        match ← Project.tryClaim globalClaimManager pid issue.id id agent now with
-        | .acquired _ => claimed := some (pid, issue.id)
-        | .alreadyClaimed e =>
-          return .error s!"no task was queued: issue {issue.id.toString} is already claimed \
-by task {e.taskId}"
-        | .invalid r => return .error s!"no task was queued: {r}"
-      | _, _ => return .error "no task was queued: pre_claim needs a bound issue"
     let entry : Queue.QueueEntry :=
       { id, createdAt
       , repo := repo?
@@ -193,8 +71,6 @@ by task {e.taskId}"
       , budget := resolved.budget
       , readOnly := resolved.readOnly
       , priority := resolved.priority
-      , projectId
-      , issueId := resolved.issueId
       -- Never a policy of its own: `queue_task` is one level deep, always (`Orchestra.Spawn`).
       , spawnPolicy := none
       -- The spawning task's identity, which `SpawnPolicy.resolve` took from the context rather
@@ -206,8 +82,6 @@ by task {e.taskId}"
       , kleisToken := resolved.kleisToken
       , kleisNarrow := resolved.kleisNarrow
       , spawnedBy := some spawnerTaskId
-      -- The queueing task's scope, not one derived from the bound issue (`Tools.writeScopeRoot`).
-      , scopeRoot := resolved.scopeRoot
       -- The spawning task's image, or one the policy's `images` lists.
       , executionImage := resolved.executionImage
       -- What the agent asked for, already checked to name a commit (`parseCheckout?`); that it is
@@ -219,125 +93,13 @@ by task {e.taskId}"
       , authSources := resolved.authSources
       -- Chosen between in the backend's `default_auth_mode` (`withDefaultAuthMode`, above).
       , authMode := resolved.authMode }
-    -- A claim taken for an entry that then failed to be written is held by an id no entry has,
-    -- and nothing downstream would ever release it: the daemon releases on behalf of the entry
-    -- it is running, and there would be none.
     try
       Queue.saveEntry entry
     catch e =>
-      if let some (pid, iid) := claimed then
-        let now ← TaskStore.currentIso8601
-        let _ ← Project.release globalClaimManager pid iid .open now
       return .error s!"no task was queued: {e}"
     return .ok id
   catch e =>
     return .error (toString e)
-
-/-- Run a merger task: checkout the PR branch, run the validation script, then shell out to
-    `gh pr merge`. If validation fails the PR is not merged and the reason is recorded as a
-    request-changes review on the issue, which returns to the open pool. Skips the entire agent /
-    sandbox / MCP path. Used when `ioTask.backend = some "merger"`. -/
-private def runMerger {i o : ResultType} (execBackend : Exec.Backend) (token : String)
-    (ioTask : IOTask i o)
-    (repoPath : System.FilePath) (initialRecord : TaskStore.TaskRecord)
-    (identity : Option Identity.Identity) (configRoot : Option System.FilePath)
-    (scriptGrants : Array Exec.PathGrant) : IO Unit := do
-  IO.println "  [merger] merge backend"
-  -- Bound only to be validated: the merger reaches the issue through `findIssue` below, but a
-  -- task arriving here without a project is malformed and should say so rather than fail later
-  -- on something less obvious.
-  let some _pid := ioTask.projectId
-    | throw (.userError "merger task missing project_id")
-  let some iid := ioTask.issueId
-    | throw (.userError "merger task missing issue_id")
-  let some (_, issue) ← Project.findIssue iid
-    | throw (.userError s!"merger: issue {iid.toString} not found")
-  let some pr := issue.attachedPRs.toList.reverse.head?
-    | throw (.userError s!"merger: issue {iid.toString} has no attached PRs")
-  let prRef := s!"{pr.repo}#{pr.number}"
-  -- Checkout the PR branch in the shared repo clone.
-  IO.println s!"  [merger] gh pr checkout {pr.number}"
-  let coChild ← IO.Process.spawn
-    { cmd := "gh"
-      args := #["pr", "checkout", toString pr.number, "--repo", pr.repo.toString]
-      cwd  := repoPath
-      -- This task's own token, not whatever `gh` last had logged in globally; and the git it
-      -- runs in a clone an agent has had is pinned like the daemon's own (`Repo.hardeningEnv`).
-      env  := (← Repo.hardeningEnv (some repoPath)) ++
-        #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
-      stdout := .piped
-      stderr := .piped }
-  let _ ← coChild.stdout.readToEnd
-  let coStderr ← coChild.stderr.readToEnd
-  let coExit ← coChild.wait
-  if coExit != 0 then
-    IO.eprintln s!"  [merger] pr checkout failed:\n{coStderr}"
-    throw (.userError "pr checkout failed")
-  -- Run the validation script before merging.
-  IO.println "  [merger] running validation script"
-  -- The environment is opened *after* the checkout, not before it: a backend that runs things
-  -- elsewhere copies the tree at that moment, and a copy taken before `gh pr checkout` would be
-  -- of the branch the merger is not merging.
-  -- The default branch's `validation.sh` and configuration (`Repo.prepareScripts`), copied before
-  -- the checkout: the pull request being merged does not get to decide how it is validated.
-  let repoConfig ← RepoConfig.loadRepoConfig configRoot
-  let session ← execBackend.openSession {
-    workdir := repoPath
-    grants  := #[{ path := repoPath.toString, access := .rwx, required := true
-                 , from_ := .orchestra }] ++ scriptGrants
-    label   := initialRecord.id
-    repo    := some pr.repo.toString
-    image   := repoConfig.image
-    taskImage := ioTask.executionImage
-    resources := ioTask.resources
-    nodeSelector := ioTask.nodeSelector }
-  let (valid, validOutput) ← try
-      RepoConfig.runValidation session repoPath configRoot
-    finally
-      session.close
-  if !validOutput.isEmpty then
-    IO.println s!"  [merger] validation output:\n{validOutput}"
-  if !valid then
-    IO.eprintln s!"  [merger] validation failed for {prRef}, requesting changes"
-    -- Recorded as a request-changes review rather than a status. The issue goes back to the open
-    -- pool carrying the reason, so the next worker sees what failed instead of finding an issue
-    -- parked in a state nothing dispatches. Failing to record must not swallow the failure
-    -- itself, hence the catch.
-    try
-      -- Under the merger's own identity when it was given one. A merger dispatched by
-      -- `enqueueMergerImpl` never has one — orchestra queues that task itself, and the verdict is
-      -- orchestra's — but a merger a task file or a role names an identity for is that identity's
-      -- verdict, and it should be signed as such.
-      Project.addComment iid
-        s!"Validation failed for {prRef}, so it was not merged.\n\n```\n{validOutput}\n```"
-        (review := some .requestChanges) (asToken := identity.bind (·.taxisToken))
-    catch e => IO.eprintln s!"  [merger] could not record the validation failure: {e}"
-    let _ ← Project.forceRelease globalClaimManager iid
-    TaskStore.saveTask { initialRecord with status := .failed }
-    throw (.userError s!"validation failed for {prRef}")
-  -- Validation passed: merge the PR.
-  IO.println s!"  [merger] gh pr merge {prRef}"
-  let mergeChild ← IO.Process.spawn
-    { cmd := "gh"
-      args := #["pr", "merge", toString pr.number, "--repo", pr.repo.toString, "--squash", "--delete-branch"]
-      env  := (← Repo.hardeningEnv) ++ #[("GH_TOKEN", some token), ("GITHUB_TOKEN", some token)]
-      stdout := .piped
-      stderr := .piped }
-  let mergeOut ← mergeChild.stdout.readToEnd
-  let mergeErr ← mergeChild.stderr.readToEnd
-  let mergeExit ← mergeChild.wait
-  if mergeExit != 0 then
-    IO.eprintln s!"  [merger] gh pr merge failed (exit {mergeExit}):\n{mergeErr}"
-    -- Leave the issue in .inReview so the reviewer can rerun the merger or re-decide.
-    TaskStore.saveTask { initialRecord with status := .failed }
-    throw (.userError s!"gh pr merge {prRef} failed")
-  IO.println s!"  [merger] merged {prRef}\n{mergeOut}"
-  -- Merging a pull request does not finish the issue. An issue can carry several PRs, and
-  -- approving one says "this should land", not "the work is done" — completing is a separate
-  -- decision a reviewer makes with `decide_issue complete`. The issue stays open, and since its
-  -- PR is now merged the dispatcher stops queueing reviewers for it.
-  let _ ← Project.forceRelease globalClaimManager iid
-  TaskStore.saveTask { initialRecord with status := .completed }
 
 /-- Run a triage task: add and/or remove labels on a GitHub issue or pull request.
     Skips the entire agent / sandbox / MCP path.
@@ -376,16 +138,16 @@ def agentDefOfBackend (backend : Option String) : AgentDef :=
   | _           => AgentDef.claude
 
 /-- Whether a queue entry's backend tolerates another task running beside it.
-    The non-agent backends (`merger`, `triage`) never launch a sandbox at all, so they are
+    The one non-agent backend, `triage`, never launches a sandbox at all, so it is
     unconditionally safe rather than falling through to claude's answer. -/
 def backendIsParallelSafe (backend : Option String) : Bool :=
   match backend with
-  | some "merger" | some "triage" => true
-  | _                             => (agentDefOfBackend backend).parallelSafe
+  | some "triage" => true
+  | _              => (agentDefOfBackend backend).parallelSafe
 
 /-- `plugin_dirs` from the config, with orchestra's own skills directory prepended when it
     exists (`Dirs.skillsDir`). The skills tell an agent to reach for the MCP tools rather than
-    `gh` for anything touching pull requests or taxis issues, which it has no way to know
+    `gh` for anything touching pull requests, which it has no way to know
     otherwise. Silently skipped when not installed. -/
 def defaultPluginDirs (appConfig : AppConfig) : IO (Array String) := do
   let skills ← Dirs.skillsDir
@@ -460,14 +222,7 @@ def identitySystemPrompt (idn : Identity.Identity) (memoryDir : Option String) :
 the memory directories below, and the one directory there that belongs to this identity alone. \
 It is where the last run as this identity left what it learned, and the only memory that will \
 still be here the next time you run as it. Read it before you start."
-  -- Only when the identity has a token of its own. Without one the writes go out on orchestra's
-  -- token like any other task's, and telling the agent its name is on them would not be true.
-  let remote := if idn.taxisToken.isSome then
-      s!"\n\nWhat you write on the taxis tracker — comments, reviews, issues and context notes \
-— is recorded as coming from {idn.name}, not from orchestra. Write as somebody who will be \
-answering for it the next time this identity picks the work up."
-    else ""
-  s!"## Identity\n\n{who}{memory}{remote}"
+  s!"## Identity\n\n{who}{memory}"
 
 /-- The identity's own `AGENTS.md`, as a system-prompt section, or `none` when it has none.
 
@@ -564,7 +319,7 @@ def resolveAuthEnv (appConfig : AppConfig) (agentDef : AgentDef)
       let vars := agentDef.envVarsOfAuthSource src
       return vars.map fun (k, value) => (k, some value)
 
-/-- Read back the status an agent-less backend (`merger`, `triage`) wrote for itself.
+/-- Read back the status an agent-less backend (`triage`) wrote for itself.
 
     Those two save their own task record and return before the agent loop, so this is how their
     outcome reaches the caller — without it the queue would record every merge, successful or
@@ -622,7 +377,7 @@ def resumeAttempt (recorded maxAttempts : Nat) : Nat :=
     (`TaskGitHubAuth.decide`).
 
     Two tokens rather than one, because there are two different consumers. `appToken` is what the
-    run hands on: the agent's `GH_TOKEN` (without kleis), the merger's `gh`, and — through
+    run hands on: the agent's `GH_TOKEN` (without kleis) and — through
     `installationId` — the MCP server's `refresh_token` and `create_pr target=fork`. `fetchToken`
     is what orchestra's own git presents while it prepares the workspace (the clone, the slot's
     fetch, a checkout's fetch of its commit and `fetch_ref`), on the daemon's side and nowhere else:
@@ -643,10 +398,9 @@ structure TaskGitHubAuth where
   deriving Inhabited
 
 /-- Whether a task writes to GitHub through what it is given at the start: a task that is not
-    `read_only`, or a backend that is nothing but a write — the merger (`gh pr merge`) and triage
-    (labels). Such a task needs the App's installation and is refused without one. -/
+    `read_only`, or a backend that is nothing but a write — triage (labels). Such a task needs the App's installation and is refused without one. -/
 def TaskGitHubAuth.writes (readOnly : Bool) (backend : Option String) : Bool :=
-  !readOnly || backend == some "merger" || backend == some "triage"
+  !readOnly || backend == some "triage"
 
 /-- Whether the operator named `upstream` as a repository the PAT may be spent reading for a task
     with no App installation behind it: a `github.pats` entry covers it (`AppConfig.patSourceFor`;
@@ -654,7 +408,7 @@ def TaskGitHubAuth.writes (readOnly : Bool) (backend : Option String) : Bool :=
     names it — in `queue_policy.repos`, or as the repository its requests default to.
 
     Without this, the repository a read-only task is checked out from would be anyone's choice who
-    can queue one: an agent's `attach_pr` queues a reviewer on whatever repository it names, and the
+    can queue one: an agent's `queue_task` can name a repository, and the
     daemon would read any private repository the PAT's owner can. Such a task is fetched
     anonymously instead, which still works for a public repository. -/
 def TaskGitHubAuth.patVouchedFor (cfg : AppConfig) (upstream : Repository)
@@ -841,8 +595,7 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
   -- Record this run in the task store
   -- TODO: unify queue entry IDs and task IDs. Currently the queue entry gets
-  -- one ID at enqueue time and the task gets a second ID here at run time,
-  -- requiring the pre-claim retag in `updateClaimTaskId`. The fix is to
+  -- one ID at enqueue time and the task gets a second ID here at run time. The fix is to
   -- pre-assign the task ID on the queue entry and pass it in instead of
   -- generating a new one, making `entry.taskId : Option String` redundant.
   -- A picked-up task is the run it was: same id, same record, already `running` — and the session
@@ -859,9 +612,6 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
         backend := ioTask.backend, model := ioTask.model, agent := ioTask.agent
         systemPrompt := ioTask.systemPrompt, budget := ioTask.budget
         priority := ioTask.priority
-        projectId := ioTask.projectId
-        issueId   := ioTask.issueId
-        role      := ioTask.role
         identity  := ioTask.identity
         kleisToken    := ioTask.kleisToken
         kleisSpec     := ioTask.kleisSpec
@@ -873,11 +623,6 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   if reattach.isSome then
     IO.println s!"  Picking up task {taskId} where the previous daemon left it"
   onStart taskId
-  -- If this task was pre-claimed (daemon wrote the claim with the queue-entry
-  -- ID before we ran), retag the claim with the real generated taskId so that
-  -- ownership checks in attach_pr / split_issue pass.
-  if let some iid := ioTask.issueId then
-    Project.updateClaimTaskId globalClaimManager iid taskId
   -- Resolve initial resume session from the continued task: its own session, or — for a restart
   -- resume killed before its agent named one — the conversation that resume was itself picking up
   -- (`Queue.sessionOwner`), together with the run that conversation belongs to. And whether the
@@ -895,23 +640,10 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
         let owner ← Queue.sessionOwner prevId
         pure (owner.map (·.2), owner.map (·.1), prev.status != .running)
   -- Diagnostic block: surface the context the agent is starting with so the
-  -- daemon log shows project/issue/series/resume info without having to grep
+  -- daemon log shows series/resume info without having to grep
   -- the per-task .log file. Kept compact: prompt is dumped verbatim, but the
   -- prepend-prompt is shown by name only (its body is loaded later).
   IO.println s!"  Task ID: {taskId}"
-  match ioTask.projectId with
-  | none     => pure ()
-  | some pid =>
-    match ← Project.loadProject pid with
-    | some pr => IO.println s!"  Project: {pid.toString} ({pr.name})"
-    | none    => IO.println s!"  Project: {pid.toString} (not found)"
-  match ioTask.issueId, ioTask.projectId with
-  | some iid, some pid =>
-    match ← Project.loadIssue pid iid with
-    | some i => IO.println s!"  Issue:   {iid.toString} ({i.title})"
-    | none   => IO.println s!"  Issue:   {iid.toString} (not found)"
-  | some iid, none => IO.println s!"  Issue:   {iid.toString}"
-  | none,     _    => pure ()
   match continuesFrom, initialResume with
   | some prevId, some sid =>
       IO.println s!"  Resuming task {prevId} (session {sid})"
@@ -929,8 +661,8 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   | none   => pure ()
   -- Resolved here, before a token is minted or a clone slot prepared, because a task naming an
   -- identity that is not configured has to fail rather than fall through to running as the
-  -- instance — with orchestra's own tracker token and none of the memory the run was for
-  -- (`Orchestra.Identity`). Failing early also keeps a misconfigured role from spending a slot.
+  -- instance — with none of the memory the run was for
+  -- (`Orchestra.Identity`). Failing early also keeps a misconfigured task from spending a slot.
   let identity : Option Identity.Identity ← match ioTask.identity with
     | none      => pure none
     | some name => some <$> Identity.requireIdentity name
@@ -1000,7 +732,7 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
     | none, some e => throw e
     | none, none => throw (IO.userError "could not mint the task's GitHub token")
   let installationId := auth.installationId
-  -- What the run is given: the agent, the merger, the MCP server. Never the fallback's PAT, which
+  -- What the run is given: the agent, the MCP server. Never the fallback's PAT, which
   -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared below.
   let token := auth.appToken
   let fetchToken := auth.fetchToken
@@ -1021,11 +753,6 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   if ioTask.backend == some "triage" then
     runTriage appConfig ioTask initialRecord
     return ((taskId, ← finalStatusOf taskId), none, none)
-  -- Checked before anything is provisioned: the merger needs a checkout of the pull request's
-  -- own repository, so a repository-independent one cannot be served by the scratch workspace
-  -- below and should say so rather than have one created for it.
-  if ioTask.backend == some "merger" && ioTask.repo.isNone then
-    throw (.userError "merger task has no repository; it merges a pull request on one")
   -- The execution backend, resolved before the workspace because it decides what kind of workspace
   -- to prepare: one that keeps each task's workspace itself (`Backend.persistentWorkspaces`) needs
   -- a fresh checkout per task to fill a new one from, not a pooled slot whose tree it would never
@@ -1036,17 +763,15 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
     | .error e =>
       -- Recorded and then thrown, rather than returned as a failed status: this is a setup
       -- failure like a clone that cannot be created or a token that cannot be minted, and those
-      -- all leave through the same door. The queue daemon's handler is what releases the issue
-      -- claim this task is holding, and a task that returned normally would keep it.
+      -- all leave through the same door.
       -- Not for a picked-up task, which falls back to being resumed and must stay `running` until
       -- the daemon has decided that (`Daemon.run`).
       if reattach.isNone then TaskStore.saveTask { initialRecord with status := .failed }
       throw (IO.userError s!"cannot run the agent: {e}")
   -- Such a backend gets a checkout per task, made for this task and removed after it, and no slot
-  -- is ever prepared. The merger is the one task on it that keeps nothing: it validates a pull
-  -- request on that checkout and is done, so its session gets no volume (`persistent`).
+  -- is ever prepared.
   let taskCheckout := execBackend.persistentWorkspaces
-  let persistent := taskCheckout && ioTask.backend != some "merger"
+  let persistent := taskCheckout
   -- 2. Prepare the workspace: the task slot, or the shared repo clone when running outside the
   -- queue — and for a repository-independent task, an empty scratch directory in place of either.
   -- On a backend that keeps workspaces, a checkout of its own for this task instead.
@@ -1177,8 +902,6 @@ toolchain file say runs as the daemon's user."
   -- what makes validation answer a question about the tree the agent actually worked on.
   --
   -- The backend was resolved before the workspace (see there); the session is opened on it here,
-  -- before the merger, which validates a pull request and so needs the same environment for the
-  -- same reason.
   -- Where the MCP server has to listen for this backend's agents, on which ports, and the secret
   -- they present. Loopback, any port and no secret unless the agent runs off this machine.
   -- A picked-up task keeps the token its agent already holds: the agent's relay presents it on
@@ -1188,9 +911,6 @@ toolchain file say runs as the daemon's user."
     pure (bind, ports, match reattach with
       | some r => r.state.mcpToken
       | none => minted)
-  -- Merger: checkout the PR branch, run validation, then merge. Shares auth + workspace setup
-  -- with all other backends but skips the MCP server and the agent — and opens its own
-  -- environment for the validation script, once the branch it is merging is checked out.
   -- The repository's scripts are read from the daemon's copy, which a backend that runs them
   -- elsewhere has to carry there. Only where the hooks run somewhere else: on this machine they
   -- read it in place, and the agent has no business seeing it.
@@ -1198,10 +918,6 @@ toolchain file say runs as the daemon's user."
     if appConfig.execution.scriptsRunOnHost then #[] else
       (configRoot.map fun p =>
         ({ path := p.toString, access := .rox, from_ := .orchestra } : Exec.PathGrant)).toArray
-  if ioTask.backend == some "merger" then
-    try runMerger execBackend token ioTask repoPath initialRecord identity configRoot scriptGrants
-    finally removeTaskCheckout
-    return ((taskId, ← finalStatusOf taskId), none, none)
   -- What the session is opened with. The grants are the same ones the agent's own launch will be
   -- built from (`Sandbox.grantsFor`): a backend running the agent elsewhere reads them to know
   -- what to carry there — the workspace, the plugin directories, the memories — and one running
@@ -1251,8 +967,8 @@ toolchain file say runs as the daemon's user."
     identity := identity.map (·.name), pushPrefix := appConfig.kleis.bind (·.pushPrefix)
     org := appConfig.defaultOrganization }
   let kleisFacts : Option Kleis.TaskFacts := appConfig.kleis.map fun _ => facts
-  -- Every level's narrowing, applied together: the task's own (which already carries its role's,
-  -- its listener action's and the task that queued it), and its identity's.
+  -- Every level's narrowing, applied together: the task's own (which already carries its listener
+  -- action's and the task that queued it), and its identity's.
   let kleisNarrow :=
     (ioTask.kleisNarrow ++ (identity.map (·.kleisNarrow)).getD []).eraseDups
   let kleisLevels : Kleis.SourceLevels := {
@@ -1312,10 +1028,10 @@ toolchain file say runs as the daemon's user."
                  ++ (kleisBundle.map Kleis.bundleGrant).toArray
                  ++ scriptGrants
     label   := taskId
-    -- The upstream, not the fork: what a repository runs in is a property of the project, and an
-    -- operator writing `execution.options.images` writes down the name the project is known by.
+    -- The upstream, not the fork: what a repository runs in is a property of the repository, and an
+    -- operator writing `execution.options.images` writes down the name the repository is known by.
     -- The fork is per-bot and appears nowhere a person would think to configure. Keyed the same
-    -- way as `resolveMemoryDirs` just above, and as `runMerger`.
+    -- way as `resolveMemoryDirs` just above.
     repo    := ioTask.repo.map (·.upstream.toString)
     image   := repoConfig.image
     -- What kind of work this is, which beats what the repository asked for (`Kubernetes.imageFor`).
@@ -1412,19 +1128,8 @@ of its own.")
       inputJson
       outputRef := some outputRef
       issueNumber := ioTask.issueNumber
-      claimManager := some globalClaimManager
       taskId := some taskId
-      agentBackend := ioTask.backend.getD "claude"
-      series
-      projectId := ioTask.projectId
-      issueId   := ioTask.issueId
-      enqueueMerger   := some fun pid iid pr =>
-        withApp appConfig.appId appConfig.privateKeyPath (enqueueMergerImpl pid iid pr)
-      enqueueReviewer := some enqueueReviewerImpl
       spawnPolicy  := ioTask.spawnPolicy
-      -- What makes the issue tools write as this identity rather than as the instance. Resolved
-      -- above; the server holds the record so every tool call it serves reaches taxis the same way.
-      identity
       -- What an omitted field in a `queue_task` call inherits. `allowedTools` rather than the
       -- task's raw `tools`: it is the list the server actually granted, after the repository-scoped
       -- ones were withheld from a repository-independent task, so a queued task cannot inherit a
@@ -1434,14 +1139,12 @@ of its own.")
                       , repo    := ioTask.repo.map (·.upstream)
                       , tools   := allowedTools
                       , readOnly := ioTask.readOnly
-                      , projectId := ioTask.projectId
                       , identity := ioTask.identity
                       , kleisSpec := inheritedSpec, kleisToken := inheritedToken
                       , kleisNarrow
                       -- A follow-up of the same kind of work needs the same tools.
                       , executionImage := ioTask.executionImage }
       enqueueTask  := some (enqueueTaskImpl appConfig)
-      scopeRoot    := ioTask.scopeRoot
       prLabels  := ioTask.prLabels
       defaultOrganization := appConfig.defaultOrganization
       authToken := mcpToken
@@ -1619,8 +1322,7 @@ handed to the next daemon"
     -- close the `finally` would make.
     recordStep .closing lastAttempt
     -- A close that fails is logged and the task goes on to its verdict, as it did when the close
-    -- was only in the `finally`: the claim on the issue is released and the status written either
-    -- way.
+    -- was only in the `finally`: the status is written either way.
     try closeOnce catch e =>
       IO.eprintln s!"  Warning: closing the task's environment failed: {e}"
     -- 8. Persist final task state. Decided by the loop alone: a cancel that arrives from here on,
@@ -1633,30 +1335,6 @@ handed to the next daemon"
       if let some label := authLabel then
         Usage.markOk (ioTask.backend.getD "claude") label ioTask.model
     TaskStore.saveTask { initialRecord with sessionId, status := finalStatus }
-    -- Release the orchestra-issue claim on terminal status. A worker that succeeded and attached a
-    -- PR leaves the issue awaiting review, so only drop the lock (forceRelease) and leave its
-    -- status alone; anything else hands the issue back to the open pool for another worker.
-    let releaseIssue (iid : Taxis.IssueId) : IO Unit := do
-      match ← Project.findIssue iid with
-      | none => pure ()
-      | some (project, issue) =>
-        let now ← TaskStore.currentIso8601
-        let succeeded := finalStatus matches .completed
-        if succeeded && !issue.attachedPRs.isEmpty then
-          let _ ← Project.forceRelease globalClaimManager iid
-        else
-          let _ ← Project.release globalClaimManager project.id iid .open now
-    match ioTask.projectId, ioTask.issueId with
-    | some _pid, some iid => releaseIssue iid
-    | some pid, none =>
-      -- An unbound role (`always` trigger) was handed no issue to release, but it may have claimed
-      -- any number of them itself via `claim_issue`. Those claims carry this task's id, and the
-      -- branch above — the only thing that normally releases a claim at task end — never fires for
-      -- them, so without this sweep they would stay `.claimed` for good. One `GET /issues/:id` per
-      -- issue in the project (`loadClaims`), paid once at teardown of an unbound task only.
-      for (iid, claim) in ← Project.loadClaims pid do
-        if claim.taskId == taskId then releaseIssue iid
-    | none, _ => pure ()
     if let some seriesName := series then
       TaskStore.updateSeriesPointer seriesName taskId
     IO.println s!"=== Task {idx} done ===\n"

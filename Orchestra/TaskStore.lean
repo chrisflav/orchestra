@@ -78,12 +78,6 @@ structure TaskRecord where
   budget        : Option Float  := none
   /-- Priority used for queue ordering. Defaults to 10. -/
   priority      : Nat           := 10
-  /-- Orchestra project this task belongs to (optional). -/
-  projectId     : Option Taxis.IssueId := none
-  /-- Orchestra issue this task is/was working on (optional). -/
-  issueId       : Option Taxis.IssueId   := none
-  /-- Optional role name. -/
-  role          : Option String    := none
   /-- The identity this run was performed under (`Orchestra.Identity`). Inherited by
       continuations, which is what it is here for: a continuation built from this record is the
       same work picked up again, and it has to be picked up by the same somebody. Also the only
@@ -120,9 +114,6 @@ instance : ToJson TaskRecord where
     let fields := if let some s := r.prependPrompt   then fields ++ [("prepend_prompt",  Json.str s)]     else fields
     let fields := if let some b := r.budget        then fields ++ [("budget",         ToJson.toJson b)] else fields
     let fields := if r.priority != 10           then fields ++ [("priority",         Json.num r.priority)] else fields
-    let fields := if let some p := r.projectId   then fields ++ [("project_id",       ToJson.toJson p)]    else fields
-    let fields := if let some i := r.issueId     then fields ++ [("issue_id",         ToJson.toJson i)]    else fields
-    let fields := if let some s := r.role        then fields ++ [("role",             Json.str s)]         else fields
     let fields := if let some s := r.identity    then fields ++ [("identity",         Json.str s)]         else fields
     let fields := if let some s := r.kleisToken  then fields ++ [("kleis_token",      Json.str s)]         else fields
     let fields := if let some s := r.kleisSpec   then fields ++ [("kleis_spec",       Json.str s)]         else fields
@@ -149,9 +140,6 @@ instance : FromJson TaskRecord where
     let prependPrompt   := j.getObjValAs? String "prepend_prompt"  |>.toOption
     let budget        := j.getObjValAs? Float  "budget"         |>.toOption
     let priority      := j.getObjValAs? Nat   "priority"      |>.toOption |>.getD 10
-    let projectId     := j.getObjValAs? Taxis.IssueId "project_id" |>.toOption
-    let issueId       := j.getObjValAs? Taxis.IssueId   "issue_id"   |>.toOption
-    let role          := j.getObjValAs? String    "role"       |>.toOption
     let identity      := j.getObjValAs? String    "identity"   |>.toOption
     let kleisToken    := j.getObjValAs? String    "kleis_token"     |>.toOption
     let kleisSpec     := j.getObjValAs? String    "kleis_spec"      |>.toOption
@@ -159,7 +147,7 @@ instance : FromJson TaskRecord where
     let kleisNarrow   := j.getObjValAs? (List String) "kleis_narrow" |>.toOption |>.getD []
     return { id, createdAt, repo, mode, prompt, goal, status, sessionId,
              continuesFrom, series, backend, model, agent, systemPrompt, prependPrompt, budget, priority,
-             projectId, issueId, role, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow }
+             identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow }
 
 -- Directories
 
@@ -201,8 +189,7 @@ def currentIso8601 : IO String := do
 /-- The record as a row of the `task` table.
 
     Total: every field of the record has a column, and the ones that are not scalars go through
-    the spelling their JSON instances already use — the status name, `"owner/repo"`, the decimal
-    form of a taxis id — so that a row is readable and the legacy import can build one out of a
+    the spelling their JSON instances already use — the status name, `"owner/repo"` — so that a row is readable and the legacy import can build one out of a
     file it has parsed without going through the record at all. -/
 def TaskRecord.toRow (r : TaskRecord) : Store.TaskRow :=
   let (upstream, fork) := Store.repoColumns r.repo
@@ -225,9 +212,6 @@ def TaskRecord.toRow (r : TaskRecord) : Store.TaskRow :=
     -- NaN and the infinities have no SQL literal; an unusable budget is stored as no budget.
     budget         := Store.optFloatColumn r.budget
     priority       := Int.ofNat r.priority
-    project_id     := Store.issueIdColumn r.projectId
-    issue_id       := Store.issueIdColumn r.issueId
-    role           := r.role
     identity       := r.identity
     kleis_token    := r.kleisToken
     kleis_spec     := r.kleisSpec
@@ -243,8 +227,6 @@ def TaskRecord.ofRow? (row : Store.TaskRow) : Except String TaskRecord := do
   let repo      ← Store.repoOfColumns? row.upstream row.fork
   let mode      ← Store.enumOfColumn? "mode" row.mode
   let status    ← Store.enumOfColumn? "status" row.status
-  let projectId ← Store.issueIdOfColumn? "project_id" row.project_id
-  let issueId   ← Store.issueIdOfColumn? "issue_id" row.issue_id
   let kleisNarrow ← (row.kleis_narrow.mapM fun s =>
     Store.jsonOfColumn? (α := List String) "kleis_narrow" s).map (·.getD [])
   return { id            := row.id
@@ -264,9 +246,6 @@ def TaskRecord.ofRow? (row : Store.TaskRow) : Except String TaskRecord := do
            prependPrompt := row.prepend_prompt
            budget        := row.budget
            priority      := row.priority.toNat
-           projectId     := projectId
-           issueId       := issueId
-           role          := row.role
            identity      := row.identity
            kleisToken    := row.kleis_token
            kleisSpec     := row.kleis_spec
@@ -325,15 +304,6 @@ def page [Monad m] [MonadLogger m] [MonadTaskRead m] (since? : Option Int) (skip
   let bound := Store.sinceBound since?
   let (rows, total) ← taskPage bound skip take
   return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows, total)
-
-/-- Every task recorded against an issue, newest first.
-
-    The issue detail and `orchestra issue tasks` both want exactly this, and an issue's tasks are
-    a handful out of a history of thousands. -/
-def tasksForIssue [Monad m] [MonadLogger m] [MonadTaskRead m] (issueId : Taxis.IssueId) :
-    m (Array TaskRecord) := do
-  let rows ← taskRows (.issue issueId.toString)
-  Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows
 
 /-- Every task in a named series, newest first. -/
 def tasksInSeries [Monad m] [MonadLogger m] [MonadTaskRead m] (seriesName : String) :
