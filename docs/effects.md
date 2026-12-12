@@ -618,6 +618,33 @@ more callers than `Usage` or the PR tools did, so the growth is larger than in p
 and the binaries still grow by about 0.1 MB. A monomorphic entry point (§6) is not worth it at
 that size.
 
+### 6.3 Phase 4
+
+Measured the same way on another sandbox (16 cores, Lean v4.31.0), master and this branch side
+by side.
+
+| | master | phase 4 |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 109 s | 116 s |
+| `lean -c Orchestra/Listener.lean` alone (best of 3) | 4.5 s | 4.7 s |
+| `Orchestra/TaskStore.lean` / `RunState.lean` alone | 2.2 s / 1.9 s | 2.0 s / 1.9 s |
+| `Orchestra/Queue.lean` alone | 3.3 s | 3.6 s |
+| `Orchestra/Daemon.lean` alone | 45.3 s | 48.6 s |
+| `Orchestra/Dashboard.lean` alone | 5.0 s | 5.5 s |
+| new `Effects.TaskStore` + `Effects.RunStateStore` + `Effects.ListenerStore` | — | 1.9 s + 1.8 s + 1.9 s |
+| generated C of `TaskStore` / `RunState` | 0.58 / 0.23 MB | 0.33 / 0.13 MB (−44%) |
+| generated C of `Daemon` / `TaskRunner` / `Dashboard` / `Main` | 2.17 / 2.02 / 4.48 / 2.83 MB | 2.36 / 2.28 / 4.65 / 2.89 MB (+9% / +13% / +4% / +2%) |
+| generated C of all of `Orchestra/` | 44.27 MB | 45.09 MB (+1.9%) |
+| `orchestrad` binary | 136,938,512 B | 137,089,528 B (+0.11%) |
+| `orchestra` binary | 132,027,112 B | 132,096,392 B (+0.05%) |
+
+The pattern of phase 3. The statements moved out of `TaskStore` and `RunState`, whose C shrinks;
+the callers that save and load task records (`TaskRunner`, `Daemon`, `Dashboard`, `Main`) each
+hold their own `IO` specialisation, and `Daemon` also holds `runTick` specialised at `IO` and its
+dispatch at `StateT TickState IO`. `Daemon`'s compile time is up 7% (3 s). That may be noise, but the
+direction is plausible: the dispatch now elaborates in a `StateT`. The whole build is 7 s slower, within noise. The binaries grow by 0.15 MB at most; a
+monomorphic entry point (§6) is still not worth it.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
