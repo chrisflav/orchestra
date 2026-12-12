@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Config
+import Orchestra.Effects.IdentityStore
+import Orchestra.Effects.Logger
 import Orchestra.Dirs
 import Orchestra.Utils.Files
 import Orchestra.Resident.Feed
@@ -307,32 +309,10 @@ one source"
       | .ok v    => some <$> parseResidentSpec s!"identity '{name}'" v
     return { name, description, kleisSpec, kleisToken, kleisNarrow, resident }
 
-/-! ## Filesystem layout -/
+/-! ## Filesystem layout
 
-/-- Optional override for the identities directory (tests redirect this). -/
-initialize identitiesDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
-
-def setIdentitiesDirOverride (p : Option System.FilePath) : IO Unit :=
-  identitiesDirOverride.set p
-
-/-- Where the identities live: `<config>/identities`. -/
-def identitiesDir : IO System.FilePath := do
-  match ← identitiesDirOverride.get with
-  | some p => return p
-  | none   => return (← Dirs.configBase) / "identities"
-
-/-- One identity's directory: `<config>/identities/<name>`. -/
-def identityDir (name : String) : IO System.FilePath := do
-  Utils.ensureConfigName "identity" name
-  return (← identitiesDir) / name
-
-def identityFile (name : String) : IO System.FilePath := do
-  return (← identityDir name) / "identity.json"
-
-/-- The identity's standing instructions. Absent is fine — an identity is a memory and a name
-    before it is a set of instructions. -/
-def agentsFile (name : String) : IO System.FilePath := do
-  return (← identityDir name) / "AGENTS.md"
+The record's directory (`identitiesDir`, `identityFile`, `agentsFile`) is in
+`Orchestra.Effects.IdentityStore`, with the store that reads it. -/
 
 /-- The root of one identity's own data: `<data>/identities/<name>`. -/
 def identityDataDir (name : String) : IO System.FilePath := do
@@ -351,52 +331,46 @@ def ensureMemoryDir (name : String) : IO System.FilePath := do
 
 /-! ## Reading -/
 
+variable {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadIdentityStore m]
+
 /-- Read one identity. `none` when no record of that name exists.
 
     A file that exists and cannot be read is an error rather than a `none`, since an identity that
     answered `none` would leave the task it belongs to looking exactly like a task that named no
     identity at all — against no memory, with the run's whole point silently dropped.
 
-    `{{secret}}` substitution is applied first, so the `kleis_token` can be held in
-    `secrets.json` with the record naming it rather than holding it. -/
-def loadIdentity (name : String) : IO (Option Identity) := do
-  let path ← identityFile name
-  if !(← path.pathExists) then return none
-  let secrets ← loadSecrets
-  let identity ← loadJsonFileWithSecrets Identity path secrets
+    `{{secret}}` substitution is applied first (`identityRecord`), so the `kleis_token` can be held
+    in `secrets.json` with the record naming it rather than holding it. -/
+def loadIdentity (name : String) : m (Option Identity) := do
+  if let .error e := Utils.checkConfigName "identity" name then throwThe IO.Error (.userError e)
+  let some (path, contents) ← identityRecord name | return none
+  let identity ← match decodeJsonFile Identity path contents with
+    | .ok i => pure i
+    | .error e => throwThe IO.Error (.userError e)
   -- The directory name is what every other surface names it by, so a record whose `name`
   -- disagrees would be reachable under one spelling and print itself under another.
   unless identity.name == name do
-    throw (.userError s!"{path}: this record names the identity '{identity.name}', but it is \
-stored as '{name}'")
+    throwThe IO.Error (.userError s!"{path}: this record names the identity '{identity.name}', \
+but it is stored as '{name}'")
   -- Read as-is, with no substitution and no validation. It is prose for an agent, and the one
   -- thing orchestra could check about it — that it is not empty — is worth saying rather than
   -- refusing over, since a half-written file is still what its author meant to be there.
-  let agentsPath ← agentsFile name
-  let agents ← if ← agentsPath.pathExists then some <$> IO.FS.readFile agentsPath else pure none
+  let agents ← identityAgents name
   return some { identity with agents }
 
 /-- Every configured identity, ordered by name so a listing is stable across calls.
 
-    Unreadable records are reported on stderr and skipped rather than failing the listing: this
+    Unreadable records are reported (`logLine`) and skipped rather than failing the listing: this
     is what answers "which identities are there?", and one broken file should not stop it
     answering. The task path uses `requireIdentity`, which does fail. -/
-def loadAllIdentities : IO (Array Identity) := do
-  let dir ← identitiesDir
-  if !(← dir.pathExists) then return #[]
-  let mut names : Array String := #[]
-  for entry in ← System.FilePath.readDir dir do
-    -- A directory holding a record. Anything else under `identities/` — a stray file, a
-    -- directory somebody made and did not finish — is not an identity and is passed over in
-    -- silence, the way the skill store passes over a directory with no `SKILL.md`.
-    if !Utils.validConfigName entry.fileName then continue
-    if ← (entry.path / "identity.json").pathExists then names := names.push entry.fileName
+def loadAllIdentities [MonadLogger m] : m (Array Identity) := do
+  let names ← identityNames
   let mut out : Array Identity := #[]
   for name in names.qsort (· < ·) do
     try
       if let some i ← loadIdentity name then out := out.push i
-    catch e =>
-      IO.eprintln s!"[identity] {name}: not a usable identity record, so it is being skipped: {e}"
+    catch e : IO.Error =>
+      logLine s!"[identity] {name}: not a usable identity record, so it is being skipped: {e}"
   return out
 
 /-- Resolve the identity a task names, or fail saying which ones exist.
@@ -404,14 +378,14 @@ def loadAllIdentities : IO (Array Identity) := do
     Every path that runs a task as somebody goes through this. A name with no record behind it is
     a configuration mistake with no safe reading: running the task anyway would run it as the
     instance, against a memory the identity never sees, and it would look like it had worked. -/
-def requireIdentity (name : String) : IO Identity := do
+def requireIdentity [MonadLogger m] (name : String) : m Identity := do
   match ← loadIdentity name with
   | some i => return i
   | none   =>
     let known := (← loadAllIdentities).map (·.name)
     let listed := if known.isEmpty then "none are configured"
                   else String.intercalate ", " known.toList
-    let dir ← identitiesDir
-    throw (.userError s!"no identity named '{name}' is configured in {dir} ({listed})")
+    let dir ← identitiesLocation
+    throwThe IO.Error (.userError s!"no identity named '{name}' is configured in {dir} ({listed})")
 
 end Orchestra.Identity

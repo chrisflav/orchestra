@@ -501,7 +501,7 @@ def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
   let codes : List String ← withTempData do
     let dir ← IO.FS.createTempDir
     ApiClient.setClientsDirOverride (some dir)
-    ApiClient.secretsOverride.set (some [("pm_token", pmTok), ("other_token", otherTok)])
+    setSecretsOverride (some [("pm_token", pmTok), ("other_token", otherTok)])
     try
       IO.FS.writeFile (dir / "pm.json") (clientFile "pm_token")
       IO.FS.writeFile (dir / "other.json") (clientFile "other_token")
@@ -521,7 +521,7 @@ def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
       pure codes
     finally
       ApiClient.setClientsDirOverride none
-      ApiClient.secretsOverride.set none
+      setSecretsOverride none
   TestM.assertEqual codes ["404", "404", "200"]
     (msg := "another client is told there is nothing there, over HTTP and SSE; the owner reads it")
 

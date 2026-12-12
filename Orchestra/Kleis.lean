@@ -113,12 +113,12 @@ private def errorOf (body : String) : String :=
   | .error _ => body.trimAscii.toString
 
 /-- Mint a token for a task. -/
-def mintWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : KleisConfig)
-    (t : TaskFacts) : m Minted := do
+def mintWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (t : TaskFacts) : m Minted := do
+  let terms ← kleisTerms
   let body := Json.mkObj [
-    ("grants", .arr (cfg.grants.map Json.str).toArray),
+    ("grants", .arr (terms.grants.map Json.str).toArray),
     ("bearer", .str s!"orchestra:{t.taskId}"),
-    ("ttl", .str cfg.ttl),
+    ("ttl", .str terms.ttl),
     ("facts", .arr t.toFacts.toArray)]
   let (status, out) ← kleisPost "/.kleis/v1/tokens" body.compress
   if status != 200 then
@@ -141,7 +141,7 @@ def mintWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : KleisCon
 
 /-- `mintWith`, against the kleis `cfg` configures. -/
 def mint (cfg : KleisConfig) (t : TaskFacts) : IO Minted :=
-  withKleis cfg (mintWith cfg t)
+  withKleis cfg (mintWith t)
 
 /-- Revoke a token by its revocation id. A token kleis no longer knows is already as good as
     revoked. -/
@@ -445,20 +445,20 @@ def resolve [Monad m] [MonadExceptOf IO.Error m] [MonadSecrets m] (c : Choice)
 /-- The body of a `/.kleis/v1/derive` request. From a spec: the spec, the task's facts, its bearer;
     from a token: the token and the bearer, no facts. Either way the TTL and the narrowings —
     omitted when there are none. -/
-def deriveBody (cfg : KleisConfig) (src : Source) (facts : TaskFacts) (narrow : List String)
+def deriveBody (terms : KleisTerms) (src : Source) (facts : TaskFacts) (narrow : List String)
     (ttl : Option String := none) : Json :=
-  let cfg := { cfg with ttl := ttl.getD cfg.ttl }
+  let ttl := ttl.getD terms.ttl
   let narrowField : List (String × Json) :=
     if narrow.isEmpty then [] else [("narrow", .arr (narrow.map Json.str).toArray)]
   match src with
   | .spec s => Json.mkObj ([
       ("spec", .str s),
-      ("ttl", .str cfg.ttl),
+      ("ttl", .str ttl),
       ("bearer", .str s!"orchestra:{facts.taskId}"),
       ("facts", .arr facts.toFacts.toArray)] ++ narrowField)
   -- `bearer` here is kept in kleis's issued record only (A.7.3), so the audit log can be read
   -- against orchestra's task; it adds no fact to the token.
-  | .token t => Json.mkObj ([("token", .str t), ("ttl", .str cfg.ttl),
+  | .token t => Json.mkObj ([("token", .str t), ("ttl", .str ttl),
       ("bearer", .str s!"orchestra:{facts.taskId}")] ++ narrowField)
 
 /-- The token in a derive answer. `revocation_id` is one id (A.7.2); a list is taken too, as long
@@ -480,11 +480,10 @@ def parseDerived (body : String) : Except String Minted := do
 
 /-- Derive a task token (`POST /.kleis/v1/derive`, with the issuer credential). `ttl` overrides
     `kleis.ttl`, for a token that is renewed rather than held for a task's life. -/
-def deriveWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : KleisConfig)
-    (src : Source) (facts : TaskFacts) (narrow : List String) (ttl : Option String := none) :
-    m Minted := do
+def deriveWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (src : Source)
+    (facts : TaskFacts) (narrow : List String) (ttl : Option String := none) : m Minted := do
   let (status, out) ← kleisPost "/.kleis/v1/derive"
-    (deriveBody cfg src facts narrow ttl).compress
+    (deriveBody (← kleisTerms) src facts narrow ttl).compress
   if status != 200 then
     let what := match src with
       | .spec s => s!"from spec '{s}'"
@@ -498,7 +497,7 @@ def deriveWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : KleisC
 /-- `deriveWith`, against the kleis `cfg` configures. -/
 def derive (cfg : KleisConfig) (src : Source) (facts : TaskFacts) (narrow : List String)
     (ttl : Option String := none) : IO Minted :=
-  withKleis cfg (deriveWith cfg src facts narrow ttl)
+  withKleis cfg (deriveWith src facts narrow ttl)
 
 /-! ## `setup` and the card (A.8, A.9) -/
 
@@ -630,10 +629,9 @@ structure Prepared where
 
 /-- Derive a token from `src` and fetch its setup. The token is revoked before this throws, so
     a caller holding nothing has nothing to clean up. -/
-def prepareWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : KleisConfig)
-    (choice : Choice) (src : Source) (facts : TaskFacts) (narrow : List String) :
-    m Prepared := do
-  let minted ← deriveWith cfg src facts narrow
+def prepareWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (choice : Choice)
+    (src : Source) (facts : TaskFacts) (narrow : List String) : m Prepared := do
+  let minted ← deriveWith src facts narrow
   try
     let setup ← fetchSetupWith minted.token
     let card ← match setup.card <|> minted.card with
@@ -647,7 +645,7 @@ def prepareWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (cfg : Kleis
 /-- `prepareWith`, against the kleis `cfg` configures. -/
 def prepare (cfg : KleisConfig) (choice : Choice) (src : Source) (facts : TaskFacts)
     (narrow : List String) : IO Prepared :=
-  withKleis cfg (prepareWith cfg choice src facts narrow)
+  withKleis cfg (prepareWith choice src facts narrow)
 
 /-- Which kleis a task's token comes from, and from what, given the levels of its source:
     `none` when there is no source, either no kleis at all or the legacy mint. An error when a
@@ -672,10 +670,10 @@ and the legacy mint (kleis.grants) cannot narrow; set kleis.default_spec or a kl
 /-- The token for a task whose source `planSource` chose: `c` resolved (`resolve`), then derived
     and prepared (`prepareWith`). `none` when `c` resolves to no source. -/
 def prepareChosen [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] [MonadSecrets m]
-    (cfg : KleisConfig) (c : Choice) (identityToken : Option String) (facts : TaskFacts)
-    (narrow : List String) : m (Option Prepared) := do
+    (c : Choice) (identityToken : Option String) (facts : TaskFacts) (narrow : List String) :
+    m (Option Prepared) := do
   let some src ← resolve c identityToken | return none
-  some <$> prepareWith cfg c src facts narrow
+  some <$> prepareWith c src facts narrow
 
 /-- Everything a launch site needs to know to get a task its token, given the levels of its
     source: `planSource`, then `prepareChosen` against the kleis it chose. `none` when there is no
@@ -684,7 +682,7 @@ def prepareFor (kleis : Option KleisConfig) (levels : SourceLevels)
     (identityToken : Option String) (facts : TaskFacts) (narrow : List String)
     : IO (Option Prepared) := do
   let some (cfg, c) ← IO.ofExcept (planSource kleis levels narrow) | return none
-  withKleis cfg (prepareChosen cfg c identityToken facts narrow)
+  withKleis cfg (prepareChosen c identityToken facts narrow)
 
 /-- The bundle a derived token's sandbox trusts: the system's roots and the CA its setup named,
     else the one `ca_file` or the daemon gives. -/

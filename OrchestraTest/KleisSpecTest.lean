@@ -233,7 +233,7 @@ def spawn_inheritsTheSourceAndMayOnlyNarrow : Test := do
 @[test]
 def deriveBody_fromASpecCarriesTheTaskFacts : Test := do
   let facts : Kleis.TaskFacts := { taskId := "t-5678", identity := some "secretary" }
-  let body := Kleis.deriveBody { cfg with ttl := "6h" } (.spec "secretary") facts ["mail: only read"]
+  let body := Kleis.deriveBody ({ cfg with ttl := "6h" } : KleisConfig).terms (.spec "secretary") facts ["mail: only read"]
   TestM.assertEqual (body.getObjValAs? String "spec" |>.toOption) (some "secretary")
   TestM.assertEqual (body.getObjValAs? String "bearer" |>.toOption) (some "orchestra:t-5678")
   TestM.assertEqual (body.getObjValAs? String "ttl" |>.toOption) (some "6h")
@@ -244,7 +244,7 @@ def deriveBody_fromASpecCarriesTheTaskFacts : Test := do
 
 @[test]
 def deriveBody_fromATokenCarriesNoFacts : Test := do
-  let body := Kleis.deriveBody cfg (.token "En0K-src") { taskId := "t" } []
+  let body := Kleis.deriveBody cfg.terms (.token "En0K-src") { taskId := "t" } []
   TestM.assertEqual (body.getObjValAs? String "token" |>.toOption) (some "En0K-src")
   TestM.assert (body.getObjVal? "facts" |>.toOption |>.isNone) "no facts: kleis adds checks only"
   TestM.assert (body.getObjVal? "spec" |>.toOption |>.isNone) "no spec"
@@ -392,7 +392,7 @@ def installFiles_grantsExecuteToAnExecutable : Test := do
 
 @[test]
 def deriveBody_fromATokenNamesTheBearer : Test := do
-  let body := Kleis.deriveBody cfg (.token "En0K-src") { taskId := "t-9" } []
+  let body := Kleis.deriveBody cfg.terms (.token "En0K-src") { taskId := "t-9" } []
   TestM.assertEqual (body.getObjValAs? String "bearer" |>.toOption) (some "orchestra:t-9")
     (msg := "for kleis's issued record and audit log")
 

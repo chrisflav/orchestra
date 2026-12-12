@@ -189,6 +189,17 @@ structure World where
   kleisAnswers : List ProbeAnswer := []
   /-- Every request kleis was sent, oldest first. -/
   kleisCalls : Array KleisCall := #[]
+  /-- The grants and TTL of the kleis being talked to (`kleisTerms`). -/
+  kleisTerms : KleisTerms := { grants := ["orchestra-github"], ttl := "12h" }
+  /-- The identity records, by name: `identity.json`'s text, before its `{{key}}` references are
+      replaced, and the `AGENTS.md`, if there is one. Listed in this order. -/
+  identities : List (String × String × Option String) := []
+  /-- The API client files, by name, as text. Listed in this order. -/
+  clients : List (String × String) := []
+  /-- The App's installations, by the account they are on. -/
+  installations : List (String × Nat) := []
+  /-- Every installation looked up for a task's token, oldest first. -/
+  installationLookups : Array InstallationLookup := #[]
   /-- `secrets.json`'s pairs. -/
   secrets : List (String × String) := []
 
@@ -308,6 +319,23 @@ instance : MonadGitHubApp M where
     return { owner := org, name := target.name }
   rememberedFork target := return (← get).knownForks.find? (·.1 == target) |>.map (·.2)
   rememberFork target fork := modify fun w => { w with knownForks := w.knownForks.push (target, fork) }
+  installationFor lookup := do
+    gitHubRequest
+    modify fun w => { w with installationLookups := w.installationLookups.push lookup }
+    let w ← get
+    let installationId ← match lookup with
+      | .configured id => pure (some id)
+      | .owner login => pure (w.installations.lookup login)
+      | .organisation org =>
+        match w.installations.lookup org with
+        | some id => pure (some id)
+        | none => throw (IO.userError s!"no installation found for owner '{org}'")
+      | .noLookup => pure none
+    match installationId with
+    | none => return none
+    | some id =>
+      modify fun w => { w with tokensMinted := w.tokensMinted.push id }
+      return some (id, s!"ghs-fake-{id}-{(← get).tokensMinted.size}")
 
 instance : MonadIdGen M where
   freshId := modifyGet fun w => (s!"id-{100001 + w.idsMinted}", { w with idsMinted := w.idsMinted + 1 })
@@ -501,9 +529,25 @@ private def kleisAnswer (call : KleisCall) : M (Nat × String) := do
 instance : MonadKleis M where
   kleisPost path body := kleisAnswer (.post path ((Json.parse body).toOption.getD (.str body)))
   kleisGet path token := kleisAnswer (.get path token)
+  kleisTerms := return (← get).kleisTerms
 
 instance : MonadSecrets M where
   secretValues := return (← get).secrets
+
+/-! ### Identities and API clients -/
+
+instance : MonadIdentityStore M where
+  identitiesLocation := return "identities"
+  identityNames := return ((← get).identities.map (·.1)).toArray
+  identityRecord name := do
+    let w ← get
+    return (w.identities.lookup name).map fun (text, _) =>
+      (s!"identities/{name}/identity.json", applySecrets w.secrets text)
+  identityAgents name := return ((← get).identities.lookup name).bind (·.2)
+
+instance : MonadApiClientStore M where
+  clientNames := return ((← get).clients.map (·.1)).toArray
+  clientRecord name := return ((← get).clients.lookup name).map (s!"clients/{name}.json", ·)
 
 /-! ### A listener's GitHub -/
 

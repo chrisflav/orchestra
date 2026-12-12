@@ -5,8 +5,9 @@ happen, the design of the classes that replace `IO`, the rules for new code, and
 migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
 #253), the GitHub PR path (phase 2, #254), the queue store (phase 3, #255), the task, run-state
 and listener stores with the listener's tick (phase 4, #256), the listener's polling (phase 4b,
-#257), where a task pushes, with the entries a dispatch queues (phase 5, #258), and kleis with
-the secrets file (phase 5b).
+#257), where a task pushes, with the entries a dispatch queues (phase 5, #258), kleis with
+the secrets file (phase 5b, #262), and who a task runs as: its identity, the API client that queued
+it and the App installation its token comes from (phase 5c).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -16,7 +17,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -189,15 +190,17 @@ preserved by construction. For the slice:
 | `MonadUsageStore` | `Orchestra/Effects/UsageStore.lean` | the `query%` / `HasModel` statements formerly in `Usage.lean` |
 | `MonadUsageProbe` | `Orchestra/Effects/UsageProbe.lean` | `Utils.Http.postBearerFull` |
 | `MonadGitHubPat` | `Orchestra/Effects/GitHubPat.lean` | the `GitHub` `gh` helpers, called with the PAT from `PatT`'s reader |
-| `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, `probeWriteAccessRetrying`, `forkRepo`, with the App id and key path from `AppT`'s reader; and the `forkResolutions` ref |
+| `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, `probeWriteAccessRetrying`, `forkRepo`, and `TaskRunner`'s installation lookup (`getInstallationId?`/`getInstallationId`), with the App id and key path from `AppT`'s reader; and the `forkResolutions` ref |
 | `MonadQueueRead`, `MonadQueueStore` | `Orchestra/Effects/QueueStore.lean` | the `query%` / `HasModel` statements formerly in `Queue.lean`, one per `QueueEntryQuery` case, and the reads and writes of the interrupted list |
 | `MonadTaskRead`, `MonadTaskStore` | `Orchestra/Effects/TaskStore.lean` | the statements formerly in `TaskStore.lean`, one per `TaskQuery` case, and the series pointers |
 | `MonadRunStateStore` | `Orchestra/Effects/RunStateStore.lean` | the statements formerly in `RunState.lean`, with `TaskStore.currentIso8601` stamping a write |
 | `MonadListenerStore` | `Orchestra/Effects/ListenerStore.lean` | the statements formerly in `Listener.lean`, and `listenerStateLock` around the read-modify-write |
 | `MonadGitHubPoll` | `Orchestra/Effects/GitHubPoll.lean` | `Listener`'s `runGhApi` and `reactToComment`, with each repository's PAT from `PollT`'s reader |
 | `MonadIdGen` | `Orchestra/Effects/IdGen.lean` | `uniqueToken`, which `TaskStore.generateId` is |
-| `MonadKleis` | `Orchestra/Effects/Kleis.lean` | `Kleis`'s `postAdmin` and `getAsBearer` (`curl` straight to kleis, the issuer credential read each time), with the `KleisConfig` from `KleisT`'s reader |
+| `MonadKleis` | `Orchestra/Effects/Kleis.lean` | `Kleis`'s `postAdmin` and `getAsBearer` (`curl` straight to kleis, the issuer credential read each time; private to the module again), with the `KleisConfig` from `KleisT`'s reader, which also answers its grants and TTL (`kleisTerms`) |
 | `MonadSecrets` | `Orchestra/Effects/Secrets.lean` | `loadSecrets` |
+| `MonadIdentityStore` | `Orchestra/Effects/IdentityStore.lean` | `Identity`'s reads of `<config>/identities` (the listing, a record with its secrets filled in, its `AGENTS.md`), with the directory layout they use |
+| `MonadApiClientStore` | `Orchestra/Effects/ApiClientStore.lean` | `ApiClient`'s reads of `<config>/clients` (the listing, a file's text), with `clientsDir` |
 
 ### 3.6 Test instances: a fake world
 
@@ -217,7 +220,9 @@ preserved by construction. For the slice:
   `gitHubGets` and `reactions` record them. Phase 5 added the App's say on forks: `pushAccess` answers,
   `pushProbes`, `forksMade` and `knownForks` record. Phase 5b added kleis: `kleisAnswers` is a
   script of answers in request order, `kleisCalls` records every request with its JSON body, and
-  `secrets` is the secrets file;
+  `secrets` is the secrets file. Phase 5c added the configuration directories: `identities` and
+  `clients` hold the records as text, and the App answers `installationFor` from `installations`
+  and records each lookup in `installationLookups`;
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -303,7 +308,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities
 
 ### 5.1 Why `Usage`
 
@@ -657,6 +662,58 @@ As a check, swapping the two lines of `dispatchEntry` fails
 `dispatchEntry_aStampThatCannotBeWrittenQueuesNothingTwice`, and removing the revoke from
 `prepareWith`'s `catch` fails `prepare_revokesWhatItDerivedBeforeThrowing`.
 
+Two things from the review of this phase were fixed in phase 5c. The generic functions took a
+`KleisConfig` for the grants and the TTL *and* ran in a `KleisT` holding one, so a caller could
+shape a request by one configuration and send it to another. They now take no configuration:
+`MonadKleis` answers the grants and TTL of the kleis it talks to (`kleisTerms`, `KleisTerms`), and
+`deriveBody` takes those. And `postAdmin` and `getAsBearer`, which phase 5b had made public when
+it moved them, are private to `Effects.Kleis` again, so nothing outside it can reach kleis around
+the class. `base`, the URL without its trailing slash, stays public: `Kleis` takes the proxy's
+address and the CA from it, and it sends nothing.
+
+### 5.9 Phase 5c: who a task runs as
+
+The doc's phase 5c listed identities, API clients, the installation fallback, `TaskRunner`'s
+preparation, `enqueueTaskImpl` and `Resident.Zulip`'s renewal. Split once more: this phase does the
+three lookups that decide who a task runs as. The preparation that uses them, `enqueueTaskImpl` and
+the renewal are phase 5d (§7).
+
+- **Classes.** `MonadIdentityStore` reads `<config>/identities`: the names with a record
+  (`identityNames`), a record (`identityRecord`), its `AGENTS.md` (`identityAgents`), and where the
+  directory is, for the message that names it. `MonadApiClientStore` reads `<config>/clients`
+  (`clientNames`, `clientRecord`). Both answer text, as the stores answer rows (§3.2): parsing,
+  the check that a record is stored under its own name, and what a listing does with a file that
+  does not parse are generic. The directory layout (`identitiesDir`, `identityFile`, `agentsFile`,
+  `clientsDir` and their overrides) moved into the two modules with the `IO` instances.
+- **Where the secrets are filled in.** An identity's `{{key}}` references are replaced before
+  its JSON is parsed, and `loadIdentity` read `secrets.json` only when the record exists, before
+  reading it. `identityRecord` keeps that order by answering the text with the secrets already
+  filled in. A client's token is resolved after its JSON is parsed, so `loadClient` reads the
+  secrets itself through `MonadSecrets`, after the parse, as before.
+- **The installation, one operation.** `TaskRunner`'s `mint` signed one JWT, looked up the
+  installation with it (the configured one, the fork owner's, or `default_organization`'s, or
+  none) and minted a token from it with the same JWT. `MonadGitHubApp` grows `installationFor`,
+  which does exactly that for an `InstallationLookup`; which lookup a task gets is the pure
+  `TaskGitHubAuth.lookup`. A lookup of `.noLookup` still signs a JWT, as `mint` did, so a key that
+  cannot sign still fails a task that would not use it. Splitting the operation into a lookup and
+  `installationToken` would have signed twice. `TaskGitHubAuth.mint` is the rest of the closure,
+  generic: the client file read only when there is no installation, and `decide`.
+- **Generic, with no `IO` wrappers.** `Identity.loadIdentity`, `loadAllIdentities`,
+  `requireIdentity`, `ApiClient.loadClient`, `loadAllClients`, `forResident` and `authenticate`
+  are generic, and their callers (`TaskRunner`, `Interactive`, `Listener`, `Daemon`, `Dashboard`,
+  `Resident.Zulip`) compiled unchanged at `m := IO`. Their stderr lines go through `MonadLogger`,
+  whose `IO` instance is the `IO.eprintln` they called.
+- **Tests.** `IdentityEffectsTest` (11): an identity's secret filled in and its instructions read,
+  a record stored under another name or an unusable name refused, a listing that sorts and skips a
+  broken record saying so, `requireIdentity`'s message naming the identities there are; clients
+  whose token names no secret left out of a listing, a token two clients share naming neither,
+  `forResident` taking the first of two; and the installation a task's token comes from: the fork
+  owner's unless one is configured, the organisation's or none for a task without a repository,
+  an organisation without one refused, a writing task refused and a read-only one run without a
+  token, the queuing client's file vouching for the PAT and a broken one vouching for nothing.
+  Before, the identity tests needed a directory per case and the installation could not be tested
+  short of a real App (`InstallationFallbackTest` checks only the pure `decide`).
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -846,6 +903,17 @@ move. `Kleis.c` holds the generic functions and their specialisation at `KleisT 
 other. The whole-build difference is this machine's noise (master was built first, with colder
 caches); the per-module times did not move beyond it. The binaries grow by under 6 KB.
 
+### 6.7 Phase 5c
+
+Not measured to completion. The sandbox was badly overloaded: `lake build Orchestra` from an empty
+`.lake/build` took 2566 s on master (about 15 times §6.6's 165 s), and the branch's build did not
+finish within the session. The master side for a later comparison: generated C of all of
+`Orchestra/` 40.38 MB; `Identity` / `ApiClient` / `TaskRunner` / `Kleis` 0.31 / 0.34 / 1.94 /
+0.64 MB; `orchestrad` 135,019,256 B, `orchestra` 130,257,848 B. The expected shape is that of
+phases 3 and 4 (§6.2, §6.3): the identity and client functions are generic with no `IO` wrapper, so
+their callers (`TaskRunner`, `Interactive`, `Dashboard`, `Daemon`, `Listener`, `Resident.Zulip`)
+each hold an `IO` specialisation of the few functions they call.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -860,8 +928,9 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **4** (done, #256) | tasks, run state, listener state; the listener's tick around poll and dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`) | `MonadTaskRead`, `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore` | deduplication across restarts, rate limits holding and releasing events, the cursor of a time-paged source, a tick dying mid-way, the startup repair of task records, session lookup along a resume chain (§5.5) |
 | **4b** (done, #257) | the listener's polling: `pollSource`'s GitHub reads and reactions | `MonadGitHubPoll` (a PAT per repository, in `PollT`) | a listener seeing scripted GitHub events: authorisation, triggers, labels, reactions (§5.6) |
 | **5** (done, #258) | where a task pushes: fork resolution and its memory; the concert run recorded after the count | `MonadIdGen`; `MonadGitHubApp` grows `canPush`, `forkInto` and the fork memory | fork resolution against a fake App, without `resolveForkWith`'s `IO` callbacks (§5.7) |
-| **5b** (done, this PR) | kleis: minting, deriving, setup and card, revoking, the choice of source; the secrets file; the daemon's single-task dispatch counted first | `MonadKleis` (in `KleisT`), `MonadSecrets` | which token a task gets and what kleis is asked for it, refusals, the revoke when a preparation fails, without kleis (§5.8) |
-| **5c** | the rest of a task's credentials: identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including the installation fallback and `enqueueTaskImpl`; `Resident.Zulip`'s token renewal on top of 5b | `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows the installation lookup | which identity and client a task runs as, without files; installation fallback (`InstallationFallbackTest` without a real App) |
+| **5b** (done, #262) | kleis: minting, deriving, setup and card, revoking, the choice of source; the secrets file; the daemon's single-task dispatch counted first | `MonadKleis` (in `KleisT`), `MonadSecrets` | which token a task gets and what kleis is asked for it, refusals, the revoke when a preparation fails, without kleis (§5.8) |
+| **5c** (done, this PR) | who a task runs as: identities, API clients, the App installation a task's token comes from (`TaskRunner`'s installation fallback); the phase 5b review's two kleis fixes | `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows `installationFor`; `MonadKleis` grows `kleisTerms` | which identity and client a task runs as, without files; which installation a task's token comes from, and the fallback, without a real App (§5.9) |
+| **5d** | `TaskRunner`'s preparation up to the sandbox launch on top of 5b and 5c (the token retries, the kleis launch, the memory directories), `enqueueTaskImpl`; `Resident.Zulip`'s token renewal | — (the classes are there; `MonadIdentityStore` may grow the memory directory) | a task's preparation end to end against fakes: what it is launched with, what is revoked when a step fails |
 | **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), `Queue.resumeInterrupted`, config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
@@ -872,9 +941,10 @@ because the listener writes into the queue. `TaskRunner` and `Daemon` come late 
 the most concurrent modules, and their decision logic should only move once the stores it calls
 are already generic.
 
-After phase 5b a task's push target and its kleis token are decided against fakes. Phase 5c is
-next: the identity and API client a task runs as, and `TaskRunner`'s preparation, which now finds
-fork resolution, id minting and kleis already generic.
+After phase 5c a task's push target, its kleis token, its identity, the client that queued it and
+its GitHub installation are decided against fakes. Phase 5d is next: `TaskRunner`'s preparation,
+which now finds every lookup it makes already generic, `enqueueTaskImpl`, and the resident's token
+renewal.
 
 The projects subsystem that #261 removed (roles, the project and label dispatchers, the taxis issue
 tools, `RoleConfig`, `TaxisRead`) is gone from this plan with it; #261 updated this document, and
@@ -910,8 +980,9 @@ What it costs and what it does not settle:
   credential: it is a choice the caller makes, and the server makes it per call.
 - Tokens the App mints and hands on (`refresh_token`'s answer, `create_repository`'s push token)
   are plain strings once minted, as before. Using them is the agent's business, not orchestra's.
-- `TaskRunner` still calls the `GitHub` helpers with a token argument in `IO` to prepare a task.
-  Those calls move in phase 5b.
+- `TaskRunner` called the `GitHub` helpers with a JWT argument in `IO` to find a task's
+  installation. Phase 5c moved that into `MonadGitHubApp` (`installationFor`); what is left of the
+  preparation in `IO` is phase 5d.
 
 ## 8. Rules for new code
 

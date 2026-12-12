@@ -1870,16 +1870,23 @@ def loadSecrets : IO (List (String × String)) := do
 def applySecrets (secrets : List (String × String)) (text : String) : String :=
   secrets.foldl (fun acc (k, v) => acc.replace ("{{" ++ k ++ "}}") v) text
 
+/-- `contents`, the text of the file at `path`, as an `α`; the error names `path`. -/
+def decodeJsonFile (α : Type) [FromJson α] (path : System.FilePath) (contents : String) :
+    Except String α :=
+  match Json.parse contents with
+  | .error e => .error s!"{path}: JSON parse error: {e}"
+  | .ok j =>
+    match FromJson.fromJson? j with
+    | .error e => .error s!"{path}: {e}"
+    | .ok v => .ok v
+
 /-- Like `loadJsonFile` but substitutes `{{key}}` patterns from `secrets` before parsing. -/
 def loadJsonFileWithSecrets (α : Type) [FromJson α] (path : System.FilePath)
     (secrets : List (String × String)) : IO α := do
   let contents := applySecrets secrets (← IO.FS.readFile path)
-  match Json.parse contents with
-  | .error e => throw (.userError s!"{path}: JSON parse error: {e}")
-  | .ok j =>
-    match FromJson.fromJson? j with
-    | .error e => throw (.userError s!"{path}: {e}")
-    | .ok v => return v
+  match decodeJsonFile α path contents with
+  | .error e => throw (.userError e)
+  | .ok v => return v
 
 def loadAppConfig (path : Option System.FilePath := none) : IO AppConfig := do
   let configPath : System.FilePath ← match path with
