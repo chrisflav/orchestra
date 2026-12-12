@@ -4,7 +4,8 @@ Tracking issue: chrisflav/orchestra#88. This document has a survey of where orch
 happen, the design of the classes that replace `IO`, the rules for new code, and a phased
 migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
 #253), the GitHub PR path (phase 2, #254), the queue store (phase 3, #255), the task, run-state
-and listener stores with the listener's tick (phase 4, #256) and the listener's polling (phase 4b).
+and listener stores with the listener's tick (phase 4, #256), the listener's polling (phase 4b,
+#257) and where a task pushes, with the entries a dispatch queues (phase 5).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -14,7 +15,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -189,13 +190,14 @@ preserved by construction. For the slice:
 | `MonadUsageStore` | `Orchestra/Effects/UsageStore.lean` | the `query%` / `HasModel` statements formerly in `Usage.lean` |
 | `MonadUsageProbe` | `Orchestra/Effects/UsageProbe.lean` | `Utils.Http.postBearerFull` |
 | `MonadGitHubPat` | `Orchestra/Effects/GitHubPat.lean` | the `GitHub` `gh` helpers, called with the PAT from `PatT`'s reader |
-| `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, with the App id and key path from `AppT`'s reader |
+| `MonadGitHubApp` | `Orchestra/Effects/GitHubApp.lean` | `createJWT`, `createInstallationToken`, `createPullRequestOnRepo`, `createRepoInOrg`, `probeWriteAccessRetrying`, `forkRepo`, with the App id and key path from `AppT`'s reader; and the `forkResolutions` ref |
 | `MonadQueueRead`, `MonadQueueStore` | `Orchestra/Effects/QueueStore.lean` | the `query%` / `HasModel` statements formerly in `Queue.lean`, one per `QueueEntryQuery` case, and the reads and writes of the interrupted list |
 | `MonadTaskRead`, `MonadTaskStore` | `Orchestra/Effects/TaskStore.lean` | the statements formerly in `TaskStore.lean`, one per `TaskQuery` case, and the series pointers |
 | `MonadRunStateStore` | `Orchestra/Effects/RunStateStore.lean` | the statements formerly in `RunState.lean`, with `TaskStore.currentIso8601` stamping a write |
 | `MonadListenerStore` | `Orchestra/Effects/ListenerStore.lean` | the statements formerly in `Listener.lean`, and `listenerStateLock` around the read-modify-write |
 | `MonadGitHubPoll` | `Orchestra/Effects/GitHubPoll.lean` | `Listener`'s `runGhApi` and `reactToComment` and `GitHub.isPrMerged`, with each repository's PAT from `PollT`'s reader |
-| `MonadTaxisRead` | `Orchestra/Effects/TaxisRead.lean` | `Project.loadProject`, `loadIssues`, `loadIssue`, `loadComments`, `issuesWithLabel` |
+| `MonadTaxisRead` | `Orchestra/Effects/TaxisRead.lean` | `Project.loadProject`, `loadIssues`, `loadIssue`, `loadComments`, `issuesWithLabel`, `renderCommentThread`, `renderContextNotesForPrompt` |
+| `MonadIdGen` | `Orchestra/Effects/IdGen.lean` | `uniqueToken`, which `TaskStore.generateId` is |
 | `MonadRoleConfig` | `Orchestra/Effects/RoleConfig.lean` | `Project.loadAllRoles`, `loadGlobalRoles` |
 
 ### 3.6 Test instances: a fake world
@@ -214,12 +216,14 @@ preserved by construction. For the slice:
   what was asked for, `prViews`, `repoLabels`, `issueLabels`, `reviewCommentPrs` are what GitHub
   answers with. Phase 4b added a listener's view: `gitHubPages` answers reads by endpoint,
   `gitHubGets` and `reactions` record them, `mergedPrs`, and taxis as `projects`, `issues`,
-  `issueComments` and `labelSets`;
+  `issueComments` and `labelSets`. Phase 5 added the App's say on forks: `pushAccess` answers,
+  `pushProbes`, `forksMade` and `knownForks` record;
+- **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
   that logs what it was handed;
 - **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`,
-  `failInterruptedWrites`, `reactionFailure`), or a count of the next writes that fail
+  `failInterruptedWrites`, `reactionFailure`, `forkFailure`), or a count of the next writes that fail
   (`failListenerWrites`), for a store that comes back.
 
 `EStateM` rather than `StateT World (Except IO.Error)`: in `EStateM` a thrown error keeps the
@@ -299,7 +303,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks
 
 ### 5.1 Why `Usage`
 
@@ -580,6 +584,63 @@ As a check, making `runTick` advance `lastChecked` even when it held an event fa
 As a check, putting `noteDispatch` back inside the `try` of `dispatchPrepared` fails
 `dispatchPrepared_aStampThatCannotBeWrittenLosesNoEvent`, and nothing else.
 
+### 5.7 Phase 5: where a task pushes, and the entries a dispatch queues
+
+The doc's phase 5 listed the credentials for a task (kleis, identities, API clients), `TaskRunner`'s
+preparation and fork resolution. That is three subsystems, so it is split like phase 4: this
+phase does fork resolution and the entries the dispatchers queue; phase 5b does the credentials
+and `TaskRunner`'s preparation (§7).
+
+- **Classes.** `MonadGitHubApp` grows `canPush` (`GitHub.probeWriteAccessRetrying`, retries and
+  all, so the retry's sleeps stay in `IO`), `forkInto` (`GitHub.forkRepo`) and the process's
+  memory of resolutions (`rememberedFork`, `rememberFork`, over the `forkResolutions` ref they
+  already were). The memory is an operation, as the listener lock is in §5.5: it is process state
+  that the decision reads and writes, and a test needs to see both. `MonadIdGen` mints a record's
+  id (`uniqueToken`). `MonadTaxisRead` grows the two renderings a role's prompt carries, the
+  comment thread and the context notes, at the level the dispatcher called them (§5.6).
+- **The App key reaches fork resolution through `AppT`.** `probeWriteAccess`,
+  `probeWriteAccessRetrying` and `forkRepo` took the whole `AppConfig` and read the App id and key
+  path out of it; they take those two now, as `orgInstallation` already did, so the `AppT`
+  instance can call them. `GitHub.resolveForkWith` is the decision (memory, probe, fork into
+  `default_organization`, every branch logged), generic over `MonadGitHubApp` and `MonadLogger`,
+  where it took the probe and the fork step as `IO` callbacks before. `GitHub.resolveFork
+  appConfig` keeps its type and is `withApp` around it, so its callers (`Daemon`'s request,
+  `Project.Cli`, `TaskRunner.enqueueTaskImpl`) did not change. It moved to a module of its own,
+  `Orchestra.Fork`, because it sits above `Effects.GitHubApp`.
+- **Generic.** `Listener.buildRoleEntry`, `TaskRunner.enqueueMergerImpl` (which asks `canPush`)
+  and `enqueueReviewerImpl`. The daemon builds a role entry under `withApp`, and the merger hook
+  is `withApp` around the generic merger. One line is not moved verbatim, as in §5.5: the entries'
+  `createdAt` was `TaskStore.currentIso8601`, which runs `date -u`, and is now `secsToIso8601`
+  of the clock, which is the same string.
+- **The concert run is recorded with the start.** Phase 4b's review found that the daemon's
+  concert dispatch recorded its `ConcertRun` while preparing, before `dispatchPrepared` counted
+  the dispatch. When the count's write failed, the tick ended with a run marked `running` that
+  nothing would start or finish, and the event, offered again, recorded another each time.
+  `Listener.dispatchConcert` takes the run and its launch from the preparation and records the run
+  in the start, after the count. If the record itself fails, the dispatch is counted and the tick
+  ends, as for a failed write of any other dispatch, and the event is offered again.
+- **`PollT`'s PATs are tested.** `MonadGitHubPoll`'s instance on `PollT` is built by
+  `GitHub.PollCommands.instPoll` from the three `gh` commands, each taking the token it runs
+  with; the `IO` instance passes the commands it called before. A test passes commands that echo
+  the token and sees each repository read with its own PAT, and one with none read with none.
+- **Tests.** `ForkResolveTest`'s branch table runs against the fake App, where it ran against
+  `IO` stubs before, and gains a test of the memory: a success is remembered and asks GitHub
+  nothing the second time, a failure is asked again. `DispatchEffectsTest` has six: a role entry
+  on a writable target (its id, stamp, prompt with the thread and the notes, and nothing forked
+  or queued), on an unwritable one (forked into the organisation), with nothing to push to (no id
+  spent, no taxis read) or no target (GitHub not asked), and unbound (no thread read); the merger
+  queued only where the App can push, refused with the reason otherwise; the reviewer's
+  read-only entry. `ListenerPollTest` has two more: a concert whose count fails leaves no run
+  behind (the old shape, kept in the test, left one `running`), and `PollT`'s PAT per repository.
+- **Left for later (5b).** Kleis minting, identities, API clients, and `TaskRunner`'s preparation
+  of a task: the installation fallback (`TaskGitHubAuth`'s inputs are read in `runIOTask`) and
+  `enqueueTaskImpl`, which also claims through the in-process `ClaimManager`.
+
+As a check, moving `Queue.saveConcertRun` back ahead of the count in `dispatchConcert` fails
+`dispatchConcert_aStampThatCannotBeWrittenLeavesNoRunBehind`, and nothing else; and dropping
+`rememberFork` from `resolveForkWith` fails `resolve_successIsRememberedAndFailureIsNot`, and
+nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -724,6 +785,28 @@ at `PollT IO`, and `Daemon.c` does not change. `Listener` compiles 0.7 s slower 
 reason. `Daemon`'s 3 s is noise in the other direction (§6.3 saw it move 3 s up). The binaries
 grow by 40 KB.
 
+### 6.5 Phase 5
+
+Measured the same way on another sandbox (16 cores, Lean v4.31.0), master and this branch side
+by side.
+
+| | master | phase 5 |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 103 s | 100 s |
+| `lean -c Orchestra/Listener.lean` alone (best of 3) | 3.9 s | 3.7 s |
+| `Orchestra/Daemon.lean` alone (best of 3) | 43.3 s | 43.5 s |
+| `Orchestra/TaskRunner.lean` / `GitHub.lean` alone | 5.2 s / 1.2 s | 5.3 s / 1.2 s |
+| new `Orchestra.Fork` | — | 0.5 s |
+| generated C of `GitHub` / `Effects.GitHubApp` / new `Fork` | 0.63 / 0.02 / — MB | 0.60 / 0.06 / 0.06 MB |
+| generated C of `Daemon` / `TaskRunner` / `Listener` | 2.36 / 2.28 / 2.84 MB | 2.43 / 2.36 / 2.85 MB (+3% / +4% / +0.3%) |
+| generated C of all of `Orchestra/` | 45.89 MB | 46.13 MB (+0.5%) |
+| `orchestrad` binary | 137,128,160 B | 137,156,712 B (+0.02%) |
+| `orchestra` binary | 132,100,360 B | 132,117,480 B (+0.01%) |
+
+The smallest phase so far. Compile times did not move beyond noise. `Daemon.c` and `TaskRunner.c`
+each hold `buildRoleEntry` or the merger specialised at `AppT IO`, and the fork decision moved
+from `GitHub.c` to `Fork.c`. The binaries grow by under 30 KB.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -736,8 +819,9 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **2** (done, #254) | the GitHub PR path: `Server`'s `create_pr`/`merge_pr`/comment/label/`refresh_token`/`create_repository` tools and the `GitHub` functions behind them | `MonadGitHubPat`, `MonadGitHubApp` | PR creation recorded on a stack: head/base/fork rules, label rules, the refusal paths, merge-blocked reasons (§5.3) |
 | **3** (done, #255) | the queue store: `Queue`'s load/save/put-back/cancel cascade, the startup sweep, concert runs | `MonadQueueRead`, `MonadQueueStore` | put-back holds through the row, claim order, `cancelDependents`, the stale-running sweep and its interrupted list, status history, without PostgreSQL, against a fake clock (§5.4) |
 | **4** (done, #256) | tasks, run state, listener state; the listener's tick around poll and dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`) | `MonadTaskRead`, `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore` | deduplication across restarts, rate limits holding and releasing events, the cursor of a time-paged source, a tick dying mid-way, the startup repair of task records, session lookup along a resume chain (§5.5) |
-| **4b** (done, this PR) | the listener's polling: `pollSource`'s GitHub reads and reactions, the dispatchers' taxis and role reads, `classifyReview`'s `isPrMerged` | `MonadGitHubPoll` (a PAT per repository, in `PollT`), `MonadTaxisRead`, `MonadRoleConfig` | a listener seeing scripted GitHub/taxis events: authorisation, triggers, labels, reactions, the dispatchers' review split and caps (§5.6) |
-| **5** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including fork resolution and the installation fallback | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`, `MonadIdGen`; `MonadGitHubApp` grows the fork/probe operations | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App), fork resolution without `resolveForkWith`'s ad hoc callbacks |
+| **4b** (done, #257) | the listener's polling: `pollSource`'s GitHub reads and reactions, the dispatchers' taxis and role reads, `classifyReview`'s `isPrMerged` | `MonadGitHubPoll` (a PAT per repository, in `PollT`), `MonadTaxisRead`, `MonadRoleConfig` | a listener seeing scripted GitHub/taxis events: authorisation, triggers, labels, reactions, the dispatchers' review split and caps (§5.6) |
+| **5** (done, this PR) | where a task pushes: fork resolution and its memory; the entries the dispatchers queue (`buildRoleEntry`, the merger, the reviewer); the concert run recorded after the count | `MonadIdGen`; `MonadGitHubApp` grows `canPush`, `forkInto` and the fork memory; `MonadTaxisRead` grows the prompt's thread and notes | fork resolution against a fake App, without `resolveForkWith`'s `IO` callbacks; a role entry's fork, id, stamp and prompt; the merger refused where the App cannot push (§5.7) |
+| **5b** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including the installation fallback and `enqueueTaskImpl` | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows the installation lookup | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App) |
 | **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), `Queue.resumeInterrupted`, config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
@@ -748,10 +832,10 @@ because the listener writes into the queue. `TaskRunner` and `Daemon` come late 
 the most concurrent modules, and their decision logic should only move once the stores it calls
 are already generic.
 
-After phase 4b the listener is generic but for its dispatch's entry building. Phase 5 is next: the
-dispatchers' `buildRoleEntry` resolves a fork and mints an id, which are phase 5's
-`MonadGitHubApp` fork operations and `MonadIdGen`, so it moves there with `TaskRunner`'s
-preparation.
+After phase 5 the listener's dispatchers are generic up to the claim and the queue write the
+daemon makes around them, and a task's push target is decided against a fake App. Phase 5b is
+next: the credentials a task is launched with, and `TaskRunner`'s preparation, which now finds
+fork resolution and id minting already generic.
 
 ### 7.1 Where the credential lives (decided in phase 2)
 
@@ -783,8 +867,8 @@ What it costs and what it does not settle:
   credential: it is a choice the caller makes, and the server makes it per call.
 - Tokens the App mints and hands on (`refresh_token`'s answer, `create_repository`'s push token)
   are plain strings once minted, as before. Using them is the agent's business, not orchestra's.
-- `TaskRunner` still calls the `GitHub` helpers with a token argument in `IO`. Its calls move in
-  phases 4 and 5.
+- `TaskRunner` still calls the `GitHub` helpers with a token argument in `IO` to prepare a task.
+  Those calls move in phase 5b; its merger hook asks `canPush` since phase 5.
 
 ## 8. Rules for new code
 

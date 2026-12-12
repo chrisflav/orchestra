@@ -8,7 +8,7 @@ import Orchestra.Effects
 that the clock is a field, the store is two arrays, the probe answers from a script and records
 what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
 for instead of making them, the queue is three arrays and a list, the task records, run states and listener states are
-arrays too, and a logged line is kept rather than printed. Nothing here touches the
+arrays too, ids are counted, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -179,6 +179,22 @@ structure World where
   projectRoles : List (Int64 × Array Project.Role) := []
   /-- The global roles. -/
   globalRoles : Array Project.Role := #[]
+  /-- Each issue's context notes as rendered for a prompt. An issue not listed has none. -/
+  contextNotes : List (Int64 × String) := []
+  /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
+      answers `none`, could not tell, while `gitHubFailure` is set. -/
+  pushAccess : List (Repository × Option Bool) := []
+  /-- Every repository the App was asked whether it can push to, oldest first. -/
+  pushProbes : Array Repository := #[]
+  /-- Every fork asked for, oldest first: the repository and the organisation. A fork is
+      `org/{name}`. -/
+  forksMade : Array (Repository × String) := #[]
+  /-- When set, every fork fails with this message and records nothing. -/
+  forkFailure : Option String := none
+  /-- The process's memory of fork resolutions (`rememberFork`), oldest first. -/
+  knownForks : Array (Repository × Repository) := #[]
+  /-- How many ids have been minted; the next is `id-{100001 + idsMinted}`. -/
+  idsMinted : Nat := 0
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -284,6 +300,21 @@ instance : MonadGitHubApp M where
     modify fun w => { w with
       reposCreated := w.reposCreated.push { org, name, description, isPrivate, autoInit } }
     return ({ owner := org, name }, .ok s!"ghs-push-{name}")
+  canPush target := do
+    modify fun w => { w with pushProbes := w.pushProbes.push target }
+    let w ← get
+    if w.gitHubFailure.isSome then return none
+    return (w.pushAccess.lookup target).getD (some false)
+  forkInto target org := do
+    gitHubRequest
+    if let some msg := (← get).forkFailure then throw (IO.userError msg)
+    modify fun w => { w with forksMade := w.forksMade.push (target, org) }
+    return { owner := org, name := target.name }
+  rememberedFork target := return (← get).knownForks.find? (·.1 == target) |>.map (·.2)
+  rememberFork target fork := modify fun w => { w with knownForks := w.knownForks.push (target, fork) }
+
+instance : MonadIdGen M where
+  freshId := modifyGet fun w => (s!"id-{100001 + w.idsMinted}", { w with idsMinted := w.idsMinted + 1 })
 
 private def windowId (r : Store.UsageWindowRow) : Int := r.id
 
@@ -497,6 +528,16 @@ instance : MonadTaxisRead M where
   taxisLabelSets label _ := do
     taxisRead "labelSets"
     return (← get).labelSets.lookup label
+  taxisCommentThread iid := do
+    taxisRead "commentThread"
+    match (← get).issueComments.lookup iid.val with
+    | none => throw (IO.userError s!"fake taxis: no thread for issue {iid.val}")
+    | some #[] => return none
+    | some cs => return some ("\n".intercalate
+        (cs.toList.map fun c => s!"{c.authorName.getD "(unknown)"}: {c.body}"))
+  taxisContextNotes iid := do
+    taxisRead "contextNotes"
+    return (← get).contextNotes.lookup iid.val
 
 instance : MonadRoleConfig M where
   projectRoles pid := do

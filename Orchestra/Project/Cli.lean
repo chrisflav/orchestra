@@ -1,6 +1,7 @@
 import Cli
 import Orchestra.Config
 import Orchestra.GitHub
+import Orchestra.Fork
 import Orchestra.Queue
 import Orchestra.DaemonRequest
 import Orchestra.TaskStore

@@ -337,9 +337,10 @@ def installationWriteDecision (status : Nat) (body : String) : Option Bool :=
     and the point here is whether the installation reaching *this repository* grants write. One
     request under the App JWT settles it — no installation token is minted, because the token's
     permissions are exactly what the installation object already reports. -/
-def probeWriteAccess (appConfig : AppConfig) (target : Repository) : IO (Option Bool) := do
+def probeWriteAccess (appId : Nat) (privateKeyPath : String) (target : Repository) :
+    IO (Option Bool) := do
   try
-    let jwt ← createJWT appConfig.appId appConfig.privateKeyPath
+    let jwt ← createJWT appId privateKeyPath
     let (status, body) ← githubAppGet jwt
       s!"https://api.github.com/repos/{target.owner}/{target.name}/installation"
     return installationWriteDecision status body
@@ -352,12 +353,12 @@ def probeWriteAccess (appConfig : AppConfig) (target : Repository) : IO (Option 
     the last attempt. The pause doubles between tries, so the common case of one blip costs a
     second while a rate limit — which `installationWriteDecision` reports as inconclusive — gets a
     little longer to clear. -/
-def probeWriteAccessRetrying (appConfig : AppConfig) (target : Repository)
+def probeWriteAccessRetrying (appId : Nat) (privateKeyPath : String) (target : Repository)
     (attempts : Nat := 3) : IO (Option Bool) := do
   let mut result : Option Bool := none
   let mut pause : UInt32 := 1000
   for i in [0:attempts] do
-    result ← probeWriteAccess appConfig target
+    result ← probeWriteAccess appId privateKeyPath target
     if result.isSome then return result
     if i + 1 < attempts then
       IO.sleep pause
@@ -458,8 +459,9 @@ def existingForkDecision (status : Nat) (body : String) (org : String) (target :
     point the poll — and then the agent — at whatever unrelated repository happens to sit at the
     guessed path. A response that does not identify the fork is an error, which `resolveFork` turns
     into a skip; that is the safe direction to fail in. -/
-def forkRepo (appConfig : AppConfig) (target : Repository) (org : String) : IO Repository := do
-  let token ← orgInstallationToken appConfig.appId appConfig.privateKeyPath org
+def forkRepo (appId : Nat) (privateKeyPath : String) (target : Repository) (org : String) :
+    IO Repository := do
+  let token ← orgInstallationToken appId privateKeyPath org
     s!"cannot fork {target} into '{org}'"
   -- The fork's own side first: this is the request that works with the App installed on `org`
   -- alone, and in the steady state it is the only one needed. A repository that is not a fork of
@@ -606,69 +608,6 @@ def createRepoInOrg (appId : Nat) (privateKeyPath : String) (org name : String)
     return (repo, .ok (← createInstallationToken jwt instId [repo.name]))
   catch e =>
     return (repo, .error (toString e))
-
-/-- The decision half of `resolveFork`, over an injected `probe` and `mkFork`. Split out so the
-    branch table below can be exercised against stubs, without a network:
-
-    - `probe` says the App can push to `target` → `some target` (work on it directly, no fork).
-    - cannot push, `defaultOrganization` set → `mkFork` it into that org and return the fork.
-    - cannot push, no `defaultOrganization` → `none` (nothing to fork into).
-    - `probe` could not tell → `none`.
-
-    Never throws: a `mkFork` that fails is logged and yields `none` like the other skip cases, so
-    the caller has a single "cannot dispatch" branch to handle. Every branch logs its reason, all
-    to stderr, so `[fork]` is one stream to go looking in. -/
-def resolveForkWith (probe : Repository → IO (Option Bool))
-    (mkFork : Repository → String → IO Repository)
-    (defaultOrganization : Option String) (target : Repository) : IO (Option Repository) := do
-  match ← probe target with
-  | some true =>
-    return some target
-  | some false =>
-    match defaultOrganization with
-    | some org =>
-      try
-        IO.eprintln s!"[fork] the GitHub App cannot push to {target}; forking into '{org}'"
-        let fork ← mkFork target org
-        IO.eprintln s!"[fork] using fork {fork} (upstream {target})"
-        return some fork
-      catch e =>
-        IO.eprintln s!"[fork] could not fork {target} into '{org}': {e}; skipping"
-        return none
-    | none =>
-      IO.eprintln s!"[fork] the GitHub App cannot push to {target} and no default_organization \
-        is configured to fork into; skipping"
-      return none
-  | none =>
-    IO.eprintln s!"[fork] could not determine whether the GitHub App can push to {target} after \
-      retrying; skipping"
-    return none
-
-/-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
-
-    Resolving costs a JWT (four subprocesses) plus up to three HTTPS round trips, and
-    `Listener.buildRoleEntry` pays it on *every* dispatch — including the ordinary case where the
-    App can push to the target and the answer is "itself". Whether the App can push to a given
-    repository does not change over a daemon's lifetime in any way worth chasing, so the answer is
-    kept.
-
-    Only successes are cached, deliberately: a target that could not be resolved because GitHub was
-    briefly unreachable must be retried on the next dispatch rather than being written off for the
-    life of the process. Racing writers can duplicate a probe, which costs a redundant round trip
-    and an idempotent fork request — cheaper than holding a lock across the network call. -/
-initialize forkResolutions : IO.Ref (Array (Repository × Repository)) ← IO.mkRef #[]
-
-/-- Resolve which repository a project/role-based task should push to, given `target` as its
-    upstream / pull-request destination. Returns `none` when the task cannot be dispatched; see
-    `resolveForkWith` for the branch table, and `forkResolutions` for what is remembered. -/
-def resolveFork (appConfig : AppConfig) (target : Repository) : IO (Option Repository) := do
-  if let some (_, fork) := (← forkResolutions.get).find? (·.1 == target) then
-    return some fork
-  let resolved ← resolveForkWith (probeWriteAccessRetrying appConfig ·) (forkRepo appConfig)
-    appConfig.defaultOrganization target
-  if let some fork := resolved then
-    forkResolutions.modify (·.push (target, fork))
-  return resolved
 
 /-- Configure `gh` CLI to use the given token, by writing it to `~/.config/gh/hosts.yml`.
 

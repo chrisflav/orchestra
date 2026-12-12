@@ -14,6 +14,8 @@ import Orchestra.Effects.ListenerStore
 import Orchestra.Effects.GitHubPoll
 import Orchestra.Effects.TaxisRead
 import Orchestra.Effects.RoleConfig
+import Orchestra.Effects.IdGen
+import Orchestra.Fork
 
 open Lean (Json FromJson ToJson)
 
@@ -1056,6 +1058,21 @@ def dispatchPrepared [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadL
   noteDispatch name limits
   start
 
+/-- The daemon's concert dispatch: `dispatchPrepared`, where `prepare` answers the run to record
+    and what launches the concert. The run is recorded as part of the start, after the dispatch
+    is counted. Recorded during the preparation, a run whose count then failed to be written
+    stayed `running` for ever, since nothing would start it, and the event, offered again on the
+    next tick, recorded another. -/
+def dispatchConcert [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadListenerStore m] [MonadQueueStore m] (name : String) (limits : List RateLimit)
+    (prepare : m (Option (Queue.ConcertRun × m Unit))) (onError : IO.Error → m Unit) :
+    StateT TickState m Unit :=
+  dispatchPrepared name limits (onError := onError) (prepare := do
+    let some (run, launch) ← prepare | return none
+    return some do
+      Queue.saveConcertRun run
+      launch)
+
 /-- One tick of listener `name` with configuration `cfg`: `poll` the source for events, and hand
     each to `dispatch`, which calls `noteDispatch` for every dispatch it makes. Then record what
     the tick saw. `say` reports to whoever runs the daemon (its standard output).
@@ -1597,11 +1614,16 @@ def withAttachedPRs [Monad m] [MonadTaxisRead m] (pid : Taxis.IssueId)
 
     `targetOverride` is used by the project-independent dispatcher, whose target comes from taxis
     artifacts rather than from the project or the issue's own override — see
-    `Project.artifactTarget`. It wins over both; `none` keeps the ordinary resolution. -/
-def buildRoleEntry (appConfig : AppConfig) (project : Project.Project) (role : Project.Role)
+    `Project.artifactTarget`. It wins over both; `none` keeps the ordinary resolution.
+
+    Run as the GitHub App, which decides where the task pushes (`GitHub.resolveForkWith`); the
+    daemon calls it under `withApp`. -/
+def buildRoleEntry [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m] [MonadLogger m]
+    [MonadIdGen m] [MonadClock m] [MonadTaxisRead m]
+    (appConfig : AppConfig) (project : Project.Project) (role : Project.Role)
     (issue? : Option Project.Issue) (instructions : String := "")
     (targetOverride : Option Project.RepoTarget := none) :
-    IO (Option Queue.QueueEntry) := do
+    m (Option Queue.QueueEntry) := do
   let target := targetOverride
             <|> issue?.bind (Project.effectiveTarget project ·)
             <|> project.defaultTarget
@@ -1609,17 +1631,20 @@ def buildRoleEntry (appConfig : AppConfig) (project : Project.Project) (role : P
   -- The agent pushes to `fork`; PRs land in `upstream` (= the target repo). When the App can push
   -- to the target directly the fork is the target itself, otherwise it is a fork in the configured
   -- default organisation. `none` means the task cannot be dispatched (nothing writable to push to).
-  let some fork ← GitHub.resolveFork appConfig target'.repo | return none
-  let id ← TaskStore.generateId
-  let createdAt ← TaskStore.currentIso8601
+  let some fork ← GitHub.resolveForkWith appConfig.defaultOrganization target'.repo
+    | return none
+  let id ← freshId
+  -- `TaskStore.currentIso8601` was `date -u` in the format `secsToIso8601` writes, of the same
+  -- clock.
+  let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
   -- Two extra fetches per dispatch (not per tick) so the thread and the context notes land in
   -- the prompt: a worker picking up a rejected issue, or one an earlier worker already learned
   -- something about, would otherwise have to know to ask for either.
   let comments ← match issue? with
-    | some i => Project.renderCommentThread i.id
+    | some i => taxisCommentThread i.id
     | none   => pure none
   let context ← match issue? with
-    | some i => Project.renderContextNotesForPrompt i.id
+    | some i => taxisContextNotes i.id
     | none   => pure none
   let vars   := Project.renderVarsFor project issue? instructions targetOverride comments context
   let prompt := Project.render role.promptTemplate vars

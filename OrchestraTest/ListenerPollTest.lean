@@ -335,4 +335,70 @@ def dispatchPrepared_aFailedPreparationIsReportedAndNotCounted : Test := do
   TestM.assertEqual (stateIn w).processedIds #["bad", "a"]
     (msg := "a workflow that cannot be loaded is not offered again; the held event is")
 
+/-- The concert dispatch as the daemon makes it since the run is recorded with the start
+    (`dispatchConcert`). -/
+private def recordedConcertDispatch (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit :=
+  dispatchConcert name oneAnHour
+    (prepare := return some ({ id := s!"run-{eventId}", startedAt := "" },
+      logLine s!"started {eventId}"))
+    (onError := fun e => logLine s!"failed to load workflow: {e}")
+
+/-- The shape it had before: the run recorded while preparing, ahead of the count. -/
+private def recordedWhilePreparing (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit :=
+  dispatchPrepared name oneAnHour
+    (prepare := do
+      Queue.saveConcertRun { id := s!"run-{eventId}", startedAt := "" }
+      return some (logLine s!"started {eventId}"))
+    (onError := fun e => logLine s!"failed to load workflow: {e}")
+
+@[test]
+def dispatchConcert_aStampThatCannotBeWrittenLeavesNoRunBehind : Test := do
+  let w : Fake.World := { epoch := t0, failListenerWrites := 1 }
+  let (_, w1) := Fake.run (runTick name cfg say (pollOf ["a"]) recordedConcertDispatch) w
+  TestM.assertEqual w1.concertRuns.size 0 (msg := "nothing recorded that was not started")
+  let (_, w2) ← runFake (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) recordedConcertDispatch)
+    { w1 with log := #[] }
+  TestM.assertEqual (w2.concertRuns.map (·.id)) #["run-a"] (msg := "the next tick records it")
+  TestM.assertEqual (w2.concertRuns.map (·.status)) #["running"]
+  TestM.assertEqual (started w2) ["a"]
+  -- Before: the run was recorded, the count failed, and nothing ever started it.
+  let (_, old) := Fake.run (runTick name cfg say (pollOf ["a"]) recordedWhilePreparing) w
+  TestM.assertEqual (old.concertRuns.map (·.status)) #["running"]
+  TestM.assertEqual (started old) [] (msg := "the old shape left a run nobody would finish")
+
+/-! ## `PollT`: a PAT per repository -/
+
+/-- Commands that answer with the token they were handed, and log it. -/
+private def echoing : GitHub.PollCommands Fake.M where
+  get endpoint token := do
+    logLine s!"get {endpoint} as {token}"
+    return some (Json.str token)
+  react repo commentId token _ := logLine s!"react {repo} {commentId} as {token}"
+  merged token repo number := do
+    logLine s!"merged {repo}#{number} as {token}"
+    return token == "pat-b"
+
+@[test]
+def pollT_eachRepositoryIsReadWithItsOwnPat : Test := do
+  let patFor (r : Repository) : String :=
+    if r == repoA then "pat-a" else if r == repoB then "pat-b" else ""
+  let reads : PollT Fake.M (Option Json × Bool × Bool) :=
+    letI := echoing.instPoll
+    do
+      let got ← gitHubGet repoA "/repos/o/a/issues"
+      reactRocket repoB 5 false
+      let mergedA ← prMerged repoA 1
+      let mergedB ← prMerged repoB 2
+      let _ ← gitHubGet { owner := "x", name := "y" } "/repos/x/y/issues"
+      return (got, mergedA, mergedB)
+  let (r, w) ← runFake (withPats patFor reads)
+  TestM.assert (r.map (·.1) == some (some (Json.str "pat-a"))) "repoA is read with its PAT"
+  TestM.assert (r.map (·.2) == some (false, true)) "each merge is asked with its own PAT"
+  TestM.assertEqual w.log.toList
+    ["get /repos/o/a/issues as pat-a", "react o/b 5 as pat-b", "merged o/a#1 as pat-a",
+     "merged o/b#2 as pat-b", "get /repos/x/y/issues as "]
+    (msg := "a repository with no PAT is read with none")
+
 end OrchestraTest.ListenerPoll
