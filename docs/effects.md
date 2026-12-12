@@ -666,10 +666,10 @@ Two things from the review of this phase were fixed in phase 5c. The generic fun
 `KleisConfig` for the grants and the TTL *and* ran in a `KleisT` holding one, so a caller could
 shape a request by one configuration and send it to another. They now take no configuration:
 `MonadKleis` answers the grants and TTL of the kleis it talks to (`kleisTerms`, `KleisTerms`), and
-`deriveBody` takes those. And `base`, `postAdmin` and `getAsBearer`, which phase 5b had made
-public when it moved them, are private to `Effects.Kleis` again, so nothing outside it can reach
-kleis around the class. `Kleis` has its own private `base` for the proxy's address and the CA, as
-before phase 5b.
+`deriveBody` takes those. And `postAdmin` and `getAsBearer`, which phase 5b had made public when
+it moved them, are private to `Effects.Kleis` again, so nothing outside it can reach kleis around
+the class. `base`, the URL without its trailing slash, stays public: `Kleis` takes the proxy's
+address and the CA from it, and it sends nothing.
 
 ### 5.9 Phase 5c: who a task runs as
 

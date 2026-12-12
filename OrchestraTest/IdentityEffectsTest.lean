@@ -97,6 +97,26 @@ def loadAllClients_resolvesTokensAndLeavesOutABrokenFile : Test := do
     s!"a token naming no secret: {w.log}"
 
 @[test]
+def loadClient_refusesAnUnusableNameAndSoDoesTheRealStore : Test := do
+  let (e, _) := errorOf (ApiClient.loadClient "../ci")
+    { clients := [("../ci", clientFile "ci_token")], secrets := [("ci_token", longToken 'a')] }
+  TestM.assert (mentions e "is not a usable client name") s!"refused before the store: {e}"
+  -- The real store refuses as well, rather than read a file next to the clients directory.
+  let dir ← IO.FS.createTempDir
+  IO.FS.createDirAll (dir / "clients")
+  IO.FS.writeFile (dir / "ci.json") (clientFile "ci_token")
+  ApiClient.setClientsDirOverride (some (dir / "clients"))
+  let e ← try
+      match ← (clientRecord "../ci" : IO (Option (System.FilePath × String))) with
+      | some (p, _) => pure s!"read {p}"
+      | none => pure "no error"
+    catch e => pure (toString e)
+    finally
+      ApiClient.setClientsDirOverride none
+      IO.FS.removeDirAll dir
+  TestM.assert (mentions e "is not a usable client name") s!"the IO store refused: {e}"
+
+@[test]
 def authenticate_aTokenTwoClientsShareNamesNeither : Test := do
   let w : Fake.World :=
     { clients := [("one", clientFile "shared"), ("two", clientFile "shared"),

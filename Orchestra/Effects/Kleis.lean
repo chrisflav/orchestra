@@ -59,10 +59,9 @@ export MonadKleis (kleisPost kleisGet kleisTerms)
 
 namespace Kleis
 
-/-- `url` without a trailing slash. Private, as the two requests below are: anything outside this
-    module reaches kleis through `MonadKleis`. `Orchestra.Kleis` has its own copy for the proxy's
-    address and the CA. -/
-private def base (cfg : KleisConfig) : String :=
+/-- `url` without a trailing slash: what the requests below go to, and what `Orchestra.Kleis`
+    takes the proxy's address and the CA from. -/
+def base (cfg : KleisConfig) : String :=
   if cfg.url.endsWith "/" then (cfg.url.dropEnd 1).toString else cfg.url
 
 /-- The issuer credential: from {name}`KleisConfig.issuerTokenFile` when there is one, read each

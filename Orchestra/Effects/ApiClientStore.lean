@@ -58,6 +58,7 @@ instance : MonadApiClientStore IO where
       out := out.push name
     return out
   clientRecord name := do
+    Utils.ensureConfigName "client" name
     let path := (← ApiClient.clientsDir) / s!"{name}.json"
     if !(← path.pathExists) then return none
     return some (path, ← IO.FS.readFile path)

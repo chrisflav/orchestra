@@ -171,10 +171,6 @@ def revokeWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (minted : Min
 def revoke (cfg : KleisConfig) (minted : Minted) : IO Unit :=
   withKleis cfg (revokeWith minted)
 
-/-- `url` without a trailing slash. -/
-private def base (cfg : KleisConfig) : String :=
-  if cfg.url.endsWith "/" then (cfg.url.dropEnd 1).toString else cfg.url
-
 /-- The `host:port` sandboxes reach the proxy at: `proxy` if configured, else `url`'s. -/
 def proxyAuthority (cfg : KleisConfig) : String :=
   match cfg.proxy with
