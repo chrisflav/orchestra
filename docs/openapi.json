@@ -4,7 +4,7 @@
     "title": "orchestra dashboard API",
     "version": "1.0.0",
     "summary": "HTTP API over a running orchestra backend: reads everything it knows, and changes what it is configured with.",
-    "description": "Everything the daemon knows about its queue, task history, listeners, projects and authentication sources, as JSON. Every read is also available as a Server-Sent Events stream at the same path under `/sse/v1/`, pushed every two seconds and only when the payload has changed.\n\nThree resources are configuration and are writable: **listeners**, **roles** and **skills**. Everything else — the queue, task history, concerts, projects, authentication sources — is a record of something that already happened or is owned by another system, and is read-only here. The operator's credential enqueues nothing; that is the daemon's control socket. `POST /api/v1/queue/{id}/cancel` stops one task the daemon is running \u2014 it writes nothing, and forwards a single message naming that entry to the socket, which stays off the network itself. `POST /api/v1/queue` puts a task on the queue for an **API client**: a system with a token of its own, held to the policy in its client file, and reaching its own entries and nothing else.\n\n## Writing\n\n- Every route that is not a `GET` requires a credential. `POST /api/login` is the only exception, since it is how one is obtained. (The login through an OpenID Connect provider, `GET /api/oidc/login` and `GET /api/oidc/callback`, is uncredentialed for the same reason.)\n- Every write must be sent as `application/json`. A request without that content type is a `415`. This is the second of the two locks on a cookie-authenticated write: the session cookie is `SameSite=Strict`, so a cross-site request carries no credential, and an HTML form cannot send JSON, so it cannot form the request at all.\n- `POST` to a collection creates and refuses to overwrite (`409`), taking the name from the body. `PUT` to a member creates or replaces, taking the name from the path; a body naming a different one is a `400`. Listeners are the exception and have no `POST`: a listener config carries no name of its own — its file names it — so `PUT /api/v1/listeners/{name}` is both how one is created and how it is replaced.\n- `DELETE` answers `204`, or `404` when there was nothing there.\n- A rejected body changes nothing on disk: validation runs to completion before anything is written, and every write is a write-and-rename, so a reader never sees a partial file.\n- Listener configs and roles are stored **verbatim**, not re-serialised. That is what keeps `{{secret}}` placeholders — and any field a client does not know about — intact across an edit. Fetch the `config` field of a detail response, change it, and `PUT` it back.\n\n## Conventions\n\n- Instants are RFC 3339 in UTC (`2026-07-23T10:04:11Z`) and live in a field named `...At`.\n- Durations are integer seconds, in a field named `...Seconds`.\n- An absent value is `null`, never an empty string.\n- Enumerations are the lower-case names the daemon itself uses.\n- Collections answer in a common envelope (`items`, `total`, `limit`, `offset`) and accept `limit`, `offset` and — where the collection is ordered by time — `since`.\n- A parameter that is malformed, or that the collection cannot honour, is a `400`. Parameters this version does not define are ignored.",
+    "description": "Everything the daemon knows about its queue, task history, listeners and authentication sources, as JSON. Every read is also available as a Server-Sent Events stream at the same path under `/sse/v1/`, pushed every two seconds and only when the payload has changed.\n\nThree resources are configuration and are writable: **listeners** and **skills**. Everything else — the queue, task history, concerts, authentication sources — is a record of something that already happened or is owned by another system, and is read-only here. The operator's credential enqueues nothing; that is the daemon's control socket. `POST /api/v1/queue/{id}/cancel` stops one task the daemon is running \u2014 it writes nothing, and forwards a single message naming that entry to the socket, which stays off the network itself. `POST /api/v1/queue` puts a task on the queue for an **API client**: a system with a token of its own, held to the policy in its client file, and reaching its own entries and nothing else.\n\n## Writing\n\n- Every route that is not a `GET` requires a credential. `POST /api/login` is the only exception, since it is how one is obtained. (The login through an OpenID Connect provider, `GET /api/oidc/login` and `GET /api/oidc/callback`, is uncredentialed for the same reason.)\n- Every write must be sent as `application/json`. A request without that content type is a `415`. This is the second of the two locks on a cookie-authenticated write: the session cookie is `SameSite=Strict`, so a cross-site request carries no credential, and an HTML form cannot send JSON, so it cannot form the request at all.\n- `POST` to a collection creates and refuses to overwrite (`409`), taking the name from the body. `PUT` to a member creates or replaces, taking the name from the path; a body naming a different one is a `400`. Listeners are the exception and have no `POST`: a listener config carries no name of its own — its file names it — so `PUT /api/v1/listeners/{name}` is both how one is created and how it is replaced.\n- `DELETE` answers `204`, or `404` when there was nothing there.\n- A rejected body changes nothing on disk: validation runs to completion before anything is written, and every write is a write-and-rename, so a reader never sees a partial file.\n- Listener configs are stored **verbatim**, not re-serialised. That is what keeps `{{secret}}` placeholders — and any field a client does not know about — intact across an edit. Fetch the `config` field of a detail response, change it, and `PUT` it back.\n\n## Conventions\n\n- Instants are RFC 3339 in UTC (`2026-07-23T10:04:11Z`) and live in a field named `...At`.\n- Durations are integer seconds, in a field named `...Seconds`.\n- An absent value is `null`, never an empty string.\n- Enumerations are the lower-case names the daemon itself uses.\n- Collections answer in a common envelope (`items`, `total`, `limit`, `offset`) and accept `limit`, `offset` and — where the collection is ordered by time — `since`.\n- A parameter that is malformed, or that the collection cannot honour, is a `400`. Parameters this version does not define are ignored.",
     "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" }
   },
   "servers": [
@@ -21,9 +21,7 @@
     { "name": "queue", "description": "Work waiting, running, and the concerts it belongs to." },
     { "name": "tasks", "description": "Runs that happened, and their logs." },
     { "name": "listeners", "description": "Event sources that enqueue work." },
-    { "name": "roles", "description": "Reusable task templates the dispatcher spawns from." },
     { "name": "skills", "description": "Markdown handed to every agent this instance launches." },
-    { "name": "projects", "description": "Taxis-backed projects and their issue graphs." },
     { "name": "auth", "description": "Configured credentials, the usage limits they are under, and what they have spent." }
   ],
   "paths": {
@@ -1646,104 +1644,6 @@
         }
       }
     },
-    "/api/v1/roles": {
-      "get": {
-        "tags": ["roles"],
-        "summary": "Global roles",
-        "description": "The roles in `<config>/roles/`. A project may shadow one by name under its own directory; that copy belongs to the project and is not served or written here.\n\nConfiguration rather than events, so this collection has no time order and does not accept `since`.",
-        "operationId": "listRoles",
-        "parameters": [
-          { "$ref": "#/components/parameters/limit" },
-          { "$ref": "#/components/parameters/offset" }
-        ],
-        "responses": {
-          "200": {
-            "description": "A page of roles, ordered by name.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    { "$ref": "#/components/schemas/Collection" },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/Role" } }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
-        }
-      },
-      "post": {
-        "tags": ["roles"],
-        "summary": "Create a role",
-        "description": "The body is the role document itself, and the name comes from its `name` field. Refuses to overwrite.\n\n`permissions` is checked against the tool groups the sandbox actually grants (`create_pr`, `comment`, `label_issue`, `manage_issues`, `work_issues`, `review_issues`); a typo there is otherwise invisible until a dispatched agent finds itself without the tool it was told to use.\n\nA `spawn_policy`, if present, is checked against the same list: what a role may hand to a task it queues is bounded by what a role may itself be granted, so `queue_task` cannot become a way around this check.",
-        "operationId": "createRole",
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoleConfig" } } }
-        },
-        "responses": {
-          "201": { "$ref": "#/components/responses/RoleWritten" },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
-        }
-      }
-    },
-    "/api/v1/roles/{name}": {
-      "get": {
-        "tags": ["roles"],
-        "summary": "One role, with its prompt template and the document behind it",
-        "description": "A role file that exists but does not parse still answers, with `parseError` set and the derived fields absent \u2014 the point of a configuration API is to show the operator the file that needs fixing, not a `404` for something plainly there.",
-        "operationId": "getRole",
-        "parameters": [{ "$ref": "#/components/parameters/name" }],
-        "responses": {
-          "200": {
-            "description": "The role.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoleDetail" } } }
-          },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
-        }
-      },
-      "put": {
-        "tags": ["roles"],
-        "summary": "Create or replace a role",
-        "description": "The body is the role document itself; its `name` must equal the path component. Takes effect on the dispatcher's next tick \u2014 roles are read per dispatch, not cached.",
-        "operationId": "putRole",
-        "parameters": [{ "$ref": "#/components/parameters/name" }],
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoleConfig" } } }
-        },
-        "responses": {
-          "200": { "$ref": "#/components/responses/RoleWritten" },
-          "201": { "$ref": "#/components/responses/RoleWritten" },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
-        }
-      },
-      "delete": {
-        "tags": ["roles"],
-        "summary": "Delete a global role",
-        "description": "A project-scoped role of the same name is left alone: it shadows the global one rather than extending it, so removing the global file does not remove the role from that project.",
-        "operationId": "deleteRole",
-        "parameters": [{ "$ref": "#/components/parameters/name" }],
-        "responses": {
-          "204": { "$ref": "#/components/responses/Deleted" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
-        }
-      }
-    },
     "/api/v1/skills": {
       "get": {
         "tags": ["skills"],
@@ -1836,79 +1736,6 @@
         "parameters": [{ "$ref": "#/components/parameters/name" }],
         "responses": {
           "204": { "$ref": "#/components/responses/Deleted" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
-        }
-      }
-    },
-    "/api/v1/projects": {
-      "get": {
-        "tags": ["projects"],
-        "summary": "Projects in the taxis tracker",
-        "description": "Configuration rather than events, so this collection does not accept `since`.",
-        "operationId": "listProjects",
-        "parameters": [
-          { "$ref": "#/components/parameters/limit" },
-          { "$ref": "#/components/parameters/offset" }
-        ],
-        "responses": {
-          "200": {
-            "description": "A page of projects.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    { "$ref": "#/components/schemas/Collection" },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/Project" } }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "500": {
-            "description": "The tracker could not be reached. The body carries what went wrong.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
-          }
-        }
-      }
-    },
-    "/api/v1/projects/{id}": {
-      "get": {
-        "tags": ["projects"],
-        "summary": "One project and its issue dependency graph",
-        "operationId": "getProject",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "Taxis project id. An id that is not an integer is not found rather than looked up.",
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The project.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": ["project", "issues"],
-                  "properties": {
-                    "project": { "$ref": "#/components/schemas/Project" },
-                    "issues": { "type": "array", "items": { "$ref": "#/components/schemas/Issue" } }
-                  }
-                }
-              }
-            }
-          },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
@@ -2039,10 +1866,6 @@
         "description": "The listener as `GET /api/v1/listeners/{name}` would return it.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListenerDetail" } } }
       },
-      "RoleWritten": {
-        "description": "The role as `GET /api/v1/roles/{name}` would return it.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoleDetail" } } }
-      },
       "SkillWritten": {
         "description": "The skill as `GET /api/v1/skills/{name}` would return it.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SkillDetail" } } }
@@ -2083,7 +1906,7 @@
         "properties": {
           "identity": {
             "type": ["string", "null"],
-            "description": "The identity this session is held under: the name of a directory under `<config>/identities/`. Its memory is mounted for the agent, and where the record carries a taxis token, the session's tracker writes are recorded as coming from it rather than from orchestra."
+            "description": "The identity this session is held under: the name of a directory under `<config>/identities/`. Its memory is mounted for the agent."
           },
           "id": {
             "type": "string"
@@ -2177,7 +2000,7 @@
         "properties": {
           "identity": {
             "type": ["string", "null"],
-            "description": "The identity this session is held under: the name of a directory under `<config>/identities/`. Its memory is mounted for the agent, and where the record carries a taxis token, the session's tracker writes are recorded as coming from it rather than from orchestra."
+            "description": "The identity this session is held under: the name of a directory under `<config>/identities/`. Its memory is mounted for the agent."
           },
           "id": {
             "type": "string"
@@ -2310,7 +2133,7 @@
           },
           "identity": {
             "type": "string",
-            "description": "Hold the session under this identity: the name of a directory under `<config>/identities/`. Its memory is mounted read-write for the agent, and where the record carries a taxis token, the session's tracker writes are recorded as coming from it. One that is not configured is a `400` naming the identities that are."
+            "description": "Hold the session under this identity: the name of a directory under `<config>/identities/`. Its memory is mounted read-write for the agent. One that is not configured is a `400` naming the identities that are."
           }
         }
       },
@@ -2412,7 +2235,6 @@
         "enum": ["running", "completed", "failed", "unfinished", "cancelled"]
       },
       "ConcertStatus": { "type": "string", "enum": ["running", "done", "failed", "cancelled"] },
-      "IssueStatus": { "type": "string", "enum": ["open", "claimed", "completed", "abandoned"] },
       "QueueEntry": {
         "type": "object",
         "description": "Work waiting or running. Becomes a Task when it is claimed; `taskId` is that run.",
@@ -2444,7 +2266,7 @@
           "concertId": { "type": ["string", "null"] },
           "concertStepKey": { "type": ["string", "null"] },
           "spawnedBy": { "type": ["string", "null"], "description": "The task that queued this entry with the `queue_task` tool, when one did. Without it an entry that appeared out of a running agent's turn is indistinguishable from one a person added." },
-          "identity": { "type": ["string", "null"], "description": "The identity this entry is performed under: the name of a directory under `<config>/identities/`. It gives the run a memory of its own and, where the record carries a taxis token, makes the run's tracker writes come from that identity rather than from orchestra." },
+          "identity": { "type": ["string", "null"], "description": "The identity this entry is performed under: the name of a directory under `<config>/identities/`. It gives the run a memory of its own." },
           "apiClient": { "type": ["string", "null"], "description": "The API client that queued this entry over HTTP (`POST /api/v1/queue`), when one did." },
           "externalId": { "type": ["string", "null"], "description": "The client's own id for this entry, unique per client." },
           "checkout": { "oneOf": [{ "$ref": "#/components/schemas/Checkout" }, { "type": "null" }], "description": "The commit the entry's task is checked out at instead of the default branch, when whatever queued it named one." },
@@ -2689,7 +2511,7 @@
         "required": ["source", "action"],
         "description": "A listener config document, exactly as stored at `<config>/listeners/<name>.json`. It carries no name of its own: the file names the listener, and that spelling keys its state, its routes here and every line the daemon logs about it. Stored verbatim rather than re-serialised, so `{{secret}}` placeholders and fields this version does not model both survive an edit; it is validated after secret substitution, which is how the daemon reads it. The `source` union and the `action` template are documented in the repository README under \"Listeners\".",
         "properties": {
-          "source": { "type": "object", "description": "What to watch. `type` selects the variant: `github-issues`, `github-pr-reviews`, `github-comments`, `github-labels`, `github-label-count`, `shell`, `project-dispatcher`, `label-dispatcher`." },
+          "source": { "type": "object", "description": "What to watch. `type` selects the variant: `github-issues`, `github-pr-reviews`, `github-comments`, `github-labels`, `github-label-count` or `shell`." },
           "action": { "type": "object", "description": "The task to enqueue when it fires. `mode` and `prompt_template` are required." },
           "interval_seconds": { "type": "integer", "minimum": 1, "default": 60, "description": "Poll interval. Zero is rejected: a listener polling zero seconds apart would spin against its source as fast as the network allows." },
           "rate_limits": {
@@ -2708,41 +2530,6 @@
           }
         },
         "additionalProperties": true
-      },
-      "RoleConfig": {
-        "type": "object",
-        "required": ["name", "permissions", "prompt_template"],
-        "description": "A role document, exactly as stored at `<config>/roles/<name>.json`. Stored verbatim.",
-        "properties": {
-          "name": { "type": "string", "description": "Must equal the name it is stored under." },
-          "permissions": {
-            "type": "array",
-            "items": { "type": "string", "enum": ["create_pr", "comment", "label_issue", "manage_issues", "work_issues", "review_issues"] },
-            "description": "Optional tool groups the agent is granted. The always-available tools are not listed here; naming them grants nothing."
-          },
-          "prompt_template": { "type": "string", "description": "The prompt body. Must not be empty \u2014 a role with nothing to say dispatches an agent with an empty prompt." },
-          "backend": { "type": "string" },
-          "model": { "type": "string" },
-          "system_prompt": { "type": "string" },
-          "prepend_prompt": { "type": "string" },
-          "read_only": { "type": "boolean", "default": false },
-          "priority": { "type": "integer", "default": 10 },
-          "budget": { "type": "number", "description": "Maximum spend in USD." },
-          "dispatch": { "$ref": "#/components/schemas/DispatchPolicy" },
-          "spawn_policy": { "$ref": "#/components/schemas/SpawnPolicy" }
-        },
-        "additionalProperties": true
-      },
-      "DispatchPolicy": {
-        "type": "object",
-        "nullable": true,
-        "required": ["trigger", "max", "preClaim"],
-        "description": "When the dispatcher may spawn this role automatically. Absent (`null`) means manual-spawn only.",
-        "properties": {
-          "trigger": { "type": "string", "enum": ["has_open_issues", "has_in_review_issues", "idle", "always"] },
-          "max": { "type": "integer", "description": "Default cap when a dispatcher config omits one. `0` means auto-spawn is opt-in." },
-          "preClaim": { "type": "boolean", "description": "For `has_open_issues` roles: claim the issue at spawn time." }
-        }
       },
       "Checkout": {
         "type": "object",
@@ -2764,12 +2551,11 @@
           "models": { "type": "array", "items": { "type": "string" }, "description": "Models a queued task may be put on. Empty: only the queueing task's own. Not checked against the backend \u2014 orchestra holds no per-backend model list, and one written here would go stale on the vendor's schedule." },
           "tools": {
             "type": "array",
-            "items": { "type": "string", "enum": ["create_pr", "comment", "label_issue", "manage_issues", "work_issues", "review_issues"] },
-            "description": "Tools a queued task may be granted, validated against the same vocabulary as a role's `permissions`. May name tools the queueing task does not hold \u2014 a read-only planner queueing an implementor that can open a pull request is the case this exists for \u2014 and what that task already holds is grantable without being listed."
+            "items": { "type": "string", "enum": ["create_pr", "comment", "label_issue"] },
+            "description": "Tools a queued task may be granted, validated against the vocabulary of tool groups the sandbox grants. May name tools the queueing task does not hold \u2014 a read-only task queueing one that can open a pull request is the case this exists for \u2014 and what that task already holds is grantable without being listed."
           },
           "repos": { "type": "array", "items": { "type": "string" }, "description": "Upstream repositories (`owner/name`, or `owner/*` for every repository of that owner) a queued task may run against. Empty: only the queueing task's own. The fork is never named here; it is resolved when the task is queued, by the rule every other dispatch path uses." },
           "max_tasks": { "type": "integer", "default": 1, "description": "How many tasks one task may queue over its whole run, counted over the queue rather than in memory so a daemon restart cannot reset it. Terminal entries count: the ceiling is on work created, not work still running." },
-          "allow_pre_claim": { "type": "boolean", "default": false, "description": "Whether the tool may claim the issue it binds, taking it out of every dispatcher's candidate set until the queued task ends." },
           "max_budget": { "type": "number", "description": "Ceiling in USD, and the budget a queued task gets when the agent names none. A budget over it is refused with the ceiling in it rather than silently lowered. Absent means the agent may not name a budget at all \u2014 closed like every other field \u2014 and a queued task takes orchestra's own default." },
           "priority": { "type": "integer", "default": 10, "description": "Priority of the queued task. Operator-set; the agent has no say, since a priority is only meaningful against every other entry in the queue." },
           "read_only": { "type": "boolean", "description": "Whether the queued task's workspace is mounted read-only. Absent inherits the queueing task's own answer, so an empty policy cannot hand a read-only task a read-write child." },
@@ -2779,38 +2565,6 @@
           "require_node": { "type": "boolean", "default": false, "description": "Whether a request must name a `node`: one that names none is refused, with `nodes` in the message. Without it `nodes` only bounds what may be named. Refused when `nodes` is empty, which would refuse every request." },
           "require_auth_sources": { "type": "boolean", "default": false, "description": "Whether a request must name `auth_sources`: one that names none is refused, with `auth_sources` in the message, rather than run on the backend's default source. Refused when `auth_sources` is empty, which would refuse every request." }
         }
-      },
-      "Role": {
-        "type": "object",
-        "required": ["name", "permissions", "backend", "model", "priority", "readOnly", "budgetUsd", "dispatch", "spawnPolicy", "executionImage"],
-        "description": "A global role, as the API renders it.",
-        "properties": {
-          "name": { "type": "string" },
-          "permissions": { "type": "array", "items": { "type": "string" } },
-          "backend": { "type": ["string", "null"] },
-          "model": { "type": ["string", "null"] },
-          "priority": { "type": "integer" },
-          "readOnly": { "type": "boolean" },
-          "budgetUsd": { "type": ["number", "null"] },
-          "dispatch": { "$ref": "#/components/schemas/DispatchPolicy" },
-          "spawnPolicy": { "$ref": "#/components/schemas/SpawnPolicy" },
-          "executionImage": { "type": ["string", "null"], "description": "The image every task dispatched for this role runs in." }
-        }
-      },
-      "RoleDetail": {
-        "allOf": [
-          { "$ref": "#/components/schemas/Role" },
-          {
-            "type": "object",
-            "properties": {
-              "parseError": { "type": ["string", "null"], "description": "Set when the file exists but is not a role. The derived fields above are then absent and only `name` and `config` are meaningful." },
-              "systemPrompt": { "type": ["string", "null"] },
-              "prependPrompt": { "type": ["string", "null"] },
-              "promptTemplate": { "type": "string" },
-              "config": { "description": "The document as stored. This is what to edit and `PUT` back.", "$ref": "#/components/schemas/RoleConfig" }
-            }
-          }
-        ]
       },
       "Skill": {
         "type": "object",
@@ -2897,44 +2651,6 @@
           "promptTemplate": { "type": "string" },
           "spawnPolicy": { "$ref": "#/components/schemas/SpawnPolicy" },
           "executionImage": { "type": ["string", "null"], "description": "The image the tasks this listener queues run in, and its workflow's steps that name none." }
-        }
-      },
-      "IssueCounts": {
-        "type": "object",
-        "required": ["open", "claimed", "completed", "abandoned"],
-        "properties": {
-          "open": { "type": "integer" },
-          "claimed": { "type": "integer" },
-          "completed": { "type": "integer" },
-          "abandoned": { "type": "integer" }
-        }
-      },
-      "Project": {
-        "type": "object",
-        "required": ["id", "name", "description", "createdAt", "defaultTarget", "issueCount", "counts"],
-        "properties": {
-          "id": { "type": "string", "description": "Taxis id, as a string so it can be compared and put in a URL without numeric coercion." },
-          "name": { "type": "string" },
-          "description": { "type": ["string", "null"] },
-          "createdAt": { "type": "string", "format": "date-time" },
-          "defaultTarget": { "type": ["string", "null"], "description": "`owner/repo@branch` work lands on by default." },
-          "issueCount": { "type": "integer" },
-          "counts": { "$ref": "#/components/schemas/IssueCounts" }
-        }
-      },
-      "Issue": {
-        "type": "object",
-        "description": "One node of a project's dependency graph.",
-        "required": ["id", "title", "status", "parentId", "dependencies", "prCount", "claimedBy", "updatedAt"],
-        "properties": {
-          "id": { "type": "string" },
-          "title": { "type": "string" },
-          "status": { "$ref": "#/components/schemas/IssueStatus" },
-          "parentId": { "type": ["string", "null"] },
-          "dependencies": { "type": "array", "items": { "type": "string" }, "description": "Issue ids that must finish first." },
-          "prCount": { "type": "integer" },
-          "claimedBy": { "type": ["string", "null"], "description": "Agent currently holding the claim." },
-          "updatedAt": { "type": "string", "format": "date-time" }
         }
       },
       "UsageLimit": {
@@ -3058,13 +2774,9 @@
       },
       "Overview": {
         "type": "object",
-        "required": ["counts", "activeQueue", "recentTasks", "taxisUrl"],
+        "required": ["counts", "activeQueue", "recentTasks"],
         "properties": {
           "counts": { "$ref": "#/components/schemas/OverviewCounts" },
-          "taxisUrl": {
-            "type": ["string", "null"],
-            "description": "Base URL of the configured taxis tracker, or `null` if none is configured. Projects live in taxis and are its business to display; this is what a client links out to instead of rendering them, and `null` means there is nothing to link to."
-          },
           "activeQueue": {
             "type": "array",
             "description": "Running and pending entries. Not paged; use `/api/v1/queue` for the full list.",

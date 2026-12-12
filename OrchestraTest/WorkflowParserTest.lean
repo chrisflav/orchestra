@@ -1,5 +1,4 @@
 import OrchestraTest.TestM
-import Orchestra.Project.Role
 import Orchestra.WorkflowParser
 import Orchestra.Concert.Evaluation
 
@@ -174,7 +173,7 @@ steps:
       prompt: \"b\"
       tools:
         - create_pr
-        - work_issues
+        - label_issue
   unset:
     task:
       prompt: \"c\"
@@ -192,7 +191,7 @@ steps:
       | .task spec => spec.tools
       | _          => none
     TestM.assert
-      (tools == [some ["comment"], some ["create_pr", "work_issues"], none, some []])
+      (tools == [some ["comment"], some ["create_pr", "label_issue"], none, some []])
       s!"tools: got {tools}"
 
 /-- A tool name that is not in `TaskSpec.knownTools` fails the workflow rather than being
@@ -216,15 +215,14 @@ steps:
     TestM.assert ((e.splitOn "post_review").length == 2) s!"error names the tool: {e}"
     TestM.assert ((e.splitOn "comment").length == 2) s!"error lists the known tools: {e}"
 
-/-- `knownTools` is the role permission set plus the two tools a role may not carry: `merge_pr`
-    and `create_repository`. Pinned because the lists are written out separately: a permission
-    group added to one and not the other turns a workflow that names it into a parse failure. -/
+/-- A step's `knownTools` is the grantable set (`Orchestra.knownTools`) plus `merge_pr` and
+    `create_repository`, which only a step written for one job may ask for. -/
 @[test]
-def knownToolsMatchesRolePermissions : Test := do
-  let expected := Project.Role.knownPermissions ++ ["merge_pr", "create_repository"]
+def knownToolsIsTheGrantableSetPlusTwo : Test := do
+  let expected := Orchestra.knownTools ++ ["merge_pr", "create_repository"]
   TestM.assert
     (TaskSpec.knownTools.all expected.contains && expected.all TaskSpec.knownTools.contains)
-    s!"knownTools {TaskSpec.knownTools} vs role permissions + merge_pr, create_repository \
+    s!"knownTools {TaskSpec.knownTools} vs grantable tools + merge_pr, create_repository \
       {expected}"
 
 /-- `issue-number` is rejected rather than dropped when no event supplies the variable it names:

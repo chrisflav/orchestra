@@ -291,8 +291,8 @@ does. Give it an [API client](../README.md#queueing-over-http) whose file names 
 
 ```json
 {
-  "token": "{{planner_api_token}}",
-  "resident": "planner",
+  "token": "{{steward_api_token}}",
+  "resident": "steward",
   "backend": "claude", "model": "sonnet",
   "queue_policy": { "repos": ["acme/widgets"], "models": ["opus", "sonnet"],
                     "tools": ["create_pr", "comment"], "max_budget": 8.0 },
@@ -313,14 +313,14 @@ orchestra queue log <id>                         # its final answer, or the last
 orchestra queue log <id> --follow --tail 10      # live until it ends
 orchestra queue withdraw <id>
 
-orchestra resident show planner                  # awake or asleep, turns, spend today, inbox
-orchestra resident watches planner
-orchestra resident watch planner releases "v2 plan" --until 3d --note "…"
-orchestra resident unwatch planner releases "v2 plan"
-orchestra resident schedules planner
-orchestra resident schedule planner --cron "0 9 * * 1-5" --tz Europe/Berlin --prompt-file digest.md
-orchestra resident schedule planner --at 24h --prompt "Has acme/widgets#12 been answered? Chase it if not."
-orchestra resident unschedule planner 3
+orchestra resident show steward                  # awake or asleep, turns, spend today, inbox
+orchestra resident watches steward
+orchestra resident watch steward releases "v2 plan" --until 3d --note "…"
+orchestra resident unwatch steward releases "v2 plan"
+orchestra resident schedules steward
+orchestra resident schedule steward --cron "0 9 * * 1-5" --tz Europe/Berlin --prompt-file digest.md
+orchestra resident schedule steward --at 24h --prompt "Has acme/widgets#12 been answered? Chase it if not."
+orchestra resident unschedule steward 3
 ```
 
 When an entry the resident queued ends, the resident is told in its inbox (source `queue`): the

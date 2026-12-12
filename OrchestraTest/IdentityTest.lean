@@ -5,12 +5,7 @@ open Lean (Json FromJson ToJson)
 open Orchestra
 open Orchestra.Identity
 
-/-! Identities: the record, where its memory lives, and the two things a task carries it for.
-
-    Nothing here talks to taxis. What an identity does to a tracker write is swap one bearer
-    token for another (`Taxis.getConfigAs`), which is worth pinning as the pure fact it is; that
-    taxis then attributes the write to that token's actor is taxis's own behaviour and is tested
-    where the rest of the tracker integration is, against a real instance. -/
+/-! Identities: the record, where its memory lives, and the two things a task carries it for. -/
 
 namespace OrchestraTest.Identities
 
@@ -36,13 +31,6 @@ private def writeIdentity (name : String) (json : String) (agents : Option Strin
     about, without pinning the whole sentence. -/
 private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
 
-/-- Run `act` against `cfg` as the active taxis configuration, restoring whatever was there. -/
-private def withTaxisConfig (cfg : Taxis.Config) (act : IO α) : IO α := do
-  let previous ← Orchestra.Taxis.configRef.get
-  Orchestra.Taxis.setConfig (some cfg)
-  try act
-  finally Orchestra.Taxis.setConfig previous
-
 /-- Run `act`, returning either its result or the message it threw. -/
 private def outcomeOf (act : IO String) : IO String := do
   try act catch e => return toString e
@@ -51,22 +39,11 @@ private def outcomeOf (act : IO String) : IO String := do
 def loadsTheRecordAsConfigured : Test := do
   let got ← (withIdentities do
     writeIdentity "maintainer"
-      r#"{"name":"maintainer","description":"Keeps the tracker tidy.","taxis_token":"t-123"}"#
+      r#"{"name":"maintainer","description":"Keeps the tracker tidy."}"#
     let record ← loadIdentity "maintainer"
-    return record.map fun r => (r.name, r.description, r.taxisToken))
-  TestM.assertEqual got (some ("maintainer", some "Keeps the tracker tidy.", some "t-123"))
-    (msg := "name, description and token as written")
-
-/-- A record with nothing but a name is a usable identity: one with a memory of its own that
-    writes to the tracker on orchestra's token like any other task. The token is what makes its
-    tracker writes its own, and it is optional. -/
-@[test]
-def aTokenIsOptional : Test := do
-  let got ← (withIdentities do
-    writeIdentity "archivist" r#"{"name":"archivist"}"#
-    let record ← loadIdentity "archivist"
-    return record.map fun r => (r.name, r.taxisToken))
-  TestM.assertEqual got (some ("archivist", none)) (msg := "an identity without a taxis token")
+    return record.map fun r => (r.name, r.description))
+  TestM.assertEqual got (some ("maintainer", some "Keeps the tracker tidy."))
+    (msg := "name and description as written")
 
 @[test]
 def anAbsentIdentityIsNone : Test := do
@@ -76,7 +53,7 @@ def anAbsentIdentityIsNone : Test := do
   TestM.assertEqual got none (msg := "no record, no identity")
 
 /-- A record stored under a name it does not agree with is refused rather than loaded under
-    either. Every other surface — a task, a role, a listener action — names an identity by the
+    either. Every other surface — a task, a listener action, a workflow step — names an identity by the
     filename, so a disagreement makes the identity reachable under one spelling and self-describing
     under another. -/
 @[test]
@@ -128,7 +105,7 @@ def listingSkipsWhatItCannotRead : Test := do
 def serializingAnIdentityLeavesTheTokenBehind : Test := do
   let idn : Identity :=
     { name := "maintainer", description := some "Keeps the tracker tidy."
-    , taxisToken := some "t-secret", agents := some "instructions" }
+    , kleisToken := some "t-secret", agents := some "instructions" }
   let rendered := (ToJson.toJson idn).compress
   TestM.assert (!mentions rendered "t-secret")
     (msg := s!"the token must not be serialized, got: {rendered}")
@@ -138,36 +115,10 @@ def serializingAnIdentityLeavesTheTokenBehind : Test := do
 /-- Same property for `repr`, which is the other way a record reaches a log. -/
 @[test]
 def printingAnIdentityLeavesTheTokenBehind : Test := do
-  let idn : Identity := { name := "maintainer", taxisToken := some "t-secret" }
+  let idn : Identity := { name := "maintainer", kleisToken := some "t-secret" }
   let printed := toString (repr idn)
   TestM.assert (!mentions printed "t-secret")
     (msg := s!"repr must not print the token, got: {printed}")
-
-/-- A token that is present but unusable is refused when the record is read, not discovered at the
-    far end of a paid-for run when taxis answers 401 — and, for the two cases that read as *no
-    token*, not never. -/
-@[test]
-def anUnusableTokenIsRefused : Test := do
-  let refusalFor (record : String) : IO String := withIdentities do
-    writeIdentity "maintainer" record
-    outcomeOf do
-      let _ ← loadIdentity "maintainer"
-      return "loaded"
-  -- Reads as no token, and an identity with no token authors everything as orchestra: the run
-  -- succeeds and only the tracker shows anything is wrong.
-  let notAString ← refusalFor r#"{"name":"maintainer","taxis_token":12345}"#
-  TestM.assert (mentions notAString "must be a string")
-    (msg := s!"a non-string token should be refused, got: {notAString}")
-  -- The camelCase spelling the Lean field carries, which is the likely typo.
-  let misspelled ← refusalFor r#"{"name":"maintainer","taxisToken":"t-123"}"#
-  TestM.assertEqual misspelled "loaded"
-    (msg := "an unknown key is not a token; this one is simply an identity without one")
-  let blank ← refusalFor r#"{"name":"maintainer","taxis_token":"  "}"#
-  TestM.assert (mentions blank "empty")
-    (msg := s!"a blank token should be refused, got: {blank}")
-  let placeholder ← refusalFor r#"{"name":"maintainer","taxis_token":"{{taxis_token}}"}"#
-  TestM.assert (mentions placeholder "unsubstituted placeholder")
-    (msg := s!"an undefined secret should be refused, got: {placeholder}")
 
 /-! ## The standing instructions -/
 
@@ -267,18 +218,6 @@ def aQueueEntryRoundTripsTheIdentity : Test := do
   | .ok back  =>
     TestM.assertEqual back.identity (some "maintainer") (msg := "identity survives the queue")
 
-@[test]
-def aRoleCarriesTheIdentityItDispatchesUnder : Test := do
-  let fixture :=
-    r#"{"name":"reviewer","permissions":["review_issues"],"prompt_template":"R",
-        "identity":"maintainer"}"#
-  match Json.parse fixture with
-  | .error e => TestM.fail s!"fixture is not JSON: {e}"
-  | .ok j =>
-    match (FromJson.fromJson? j : Except String Project.Role) with
-    | .error e => TestM.fail s!"role did not decode: {e}"
-    | .ok r    => TestM.assertEqual r.identity (some "maintainer") (msg := "identity on the role")
-
 /-- `queue_task` has no identity field, so the only identity a queued task can get is the one the
     task queueing it is already running under. This is what stops an agent putting on somebody
     else's — an identity carries a memory and a tracker token the operator handed to a
@@ -340,21 +279,5 @@ def aTaskRecordRoundTripsTheIdentity : Test := do
   | .ok back =>
     TestM.assertEqual back.identity (some "maintainer")
       (msg := "identity survives the task store")
-
-/-! ## Acting on the tracker as the identity -/
-
-/-- The one thing running under an identity changes about a tracker write: the bearer token, and
-    nothing else about where the write goes. -/
-@[test]
-def actingAsAnIdentitySwapsOnlyTheToken : Test := do
-  let (asInstance, asIdentity) ←
-    withTaxisConfig { url := "http://taxis.example", token := some "instance-token" } do
-      let a ← Orchestra.Taxis.getConfigAs none
-      let b ← Orchestra.Taxis.getConfigAs (some "identity-token")
-      return ((a.url, a.token), (b.url, b.token))
-  TestM.assertEqual asInstance ("http://taxis.example", some "instance-token")
-    (msg := "no identity: orchestra's own token")
-  TestM.assertEqual asIdentity ("http://taxis.example", some "identity-token")
-    (msg := "same instance, the identity's token")
 
 end OrchestraTest.Identities
