@@ -196,6 +196,15 @@ def specFor (agentDef : AgentDef) (repoPath : System.FilePath) (mcp : McpEndpoin
 
 /-! ## Supervising a run -/
 
+/-- The complete lines of a log file's text, and how many there are: everything up to and
+    including its last newline. One event is one line, so a run replayed after a restart skips
+    that many events rather than writing them again (`launchAgent`). -/
+def completeLines (raw : String) : String × Nat :=
+  let parts := raw.splitOn "\n"
+  let complete := parts.dropLast
+  if complete.isEmpty then ("", 0)
+  else ("\n".intercalate complete ++ "\n", complete.length)
+
 /-- Whether the run ended because someone cancelled it, as opposed to any other reason the token
     may have been signalled for. -/
 private def endedCancelled (cancelToken : Option Std.CancellationToken) : IO Bool := do
@@ -307,7 +316,10 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     -- What the execution backend should call this run if its runs outlive the daemon
     -- (`RunSpec.runId`): the task runner's `agent-<attempt>`, so that a daemon picking the task up
     -- after a restart follows the agent that is already running instead of starting another.
-    (runId : Option String := none) : IO LaunchResult := do
+    (runId : Option String := none)
+    -- Called with the credentials this run was handed (`Redact.runSecrets`), before it starts
+    -- writing its log: the task runner scrubs its validation's output with them as well.
+    (onSecrets : List String → IO Unit := fun _ => pure ()) : IO LaunchResult := do
   -- Where the agent reaches the MCP server: loopback for a backend that runs it on this machine,
   -- and whatever a remote one says instead. Resolved before `setupMcp`, which writes it into the
   -- agent's config file.
@@ -388,18 +400,30 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
       | some path => some <$> IO.FS.Handle.mk path .write
     -- The credentials this run is handed, taken out of every line before it is written: the log
     -- outlives the run, and an API client may read it (`Orchestra.Redact`).
-    let logSecrets : List String :=
-      ([ghToken] ++ mcpToken.toList).filter
-        (·.length ≥ Redact.minSecretLength) ++
-      Redact.secretsOfEnv (extraEnv.filterMap fun (k, v) => v.map (k, ·)) ++
-      (kleis.map fun l => Redact.secretsOfEnv l.env).getD []
-    -- Open the structured JSON log file (one per task, always created when path is given)
+    -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
+    -- kleis's.
+    let logSecrets := Redact.runSecrets ghToken mcpToken spec.env
+    try onSecrets logSecrets
+    catch e => IO.eprintln s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
+    -- Open the structured JSON log file (one per task, always created when path is given).
+    -- A run picked up after a restart is replayed from its beginning (below); the lines the daemon
+    -- before wrote are kept rather than written again, so the file only ever grows and every item
+    -- a client following it (`TaskLog`) has seen keeps its number. A last line cut off mid-write
+    -- is dropped first: no reader has counted it (`TaskLog.readLines`).
+    let skipLines ← IO.mkRef (0 : Nat)
     let logHandle : Option IO.FS.Handle ← match logFile with
       | none      => pure none
       | some path =>
         if let some dir := path.parent then
           IO.FS.createDirAll dir
-        some <$> IO.FS.Handle.mk path .write
+        if handle.replayBytes > 0 && (← path.pathExists) then
+          let raw ← IO.FS.readFile path
+          let (kept, lines) := completeLines raw
+          if kept.length != raw.length then IO.FS.writeFile path kept
+          skipLines.set lines
+          some <$> IO.FS.Handle.mk path .append
+        else
+          some <$> IO.FS.Handle.mk path .write
     -- Stream stdout, parse events and format for display; capture session ID if emitted
     let sessionIdRef    ← IO.mkRef (none : Option String)
     let resultSubtypeRef ← IO.mkRef (none : Option StreamFormat.ResultSubtype)
@@ -466,8 +490,10 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
             saidRef.modify (StreamFormat.spokenAfter · event)
             -- Write the parsed event as a JSON line to the structured log
             if let some h := logHandle then
-              h.putStrLn (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
-              h.flush
+              if (← skipLines.get) > 0 then skipLines.modify (· - 1)
+              else
+                h.putStrLn (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
+                h.flush
 
     -- Stream stderr to console and capture it for usage-limit detection
     let stderrRef ← IO.mkRef ""

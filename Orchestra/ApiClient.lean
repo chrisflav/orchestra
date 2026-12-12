@@ -197,6 +197,9 @@ def clientsDir : IO System.FilePath := do
   | some p => return p
   | none   => return (← Dirs.configBase) / "clients"
 
+/-- Secrets to resolve client files' `{{…}}` with instead of `secrets.json`; for tests. -/
+initialize secretsOverride : IO.Ref (Option (List (String × String))) ← IO.mkRef none
+
 /-- Read client `name`. `none` when there is no such file; an error when there is one and it
     cannot be read. -/
 def loadClient (name : String) : IO (Option ApiClient) := do
@@ -206,7 +209,7 @@ def loadClient (name : String) : IO (Option ApiClient) := do
   match Json.parse (← IO.FS.readFile path) with
   | .error e => throw (.userError s!"{path}: JSON parse error: {e}")
   | .ok j =>
-    match parse name j (← loadSecrets) with
+    match parse name j ((← secretsOverride.get).getD (← loadSecrets)) with
     | .ok c    => return some c
     | .error e => throw (.userError e)
 

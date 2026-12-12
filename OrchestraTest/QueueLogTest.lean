@@ -200,7 +200,7 @@ def aResidentIsToldOfEveryFinalStatusOnce : Test := do
     -- The run of r1 left a log with an answer and a pull request.
     let dir ← TaskLog.logDir none
     IO.FS.createDirAll dir
-    IO.FS.writeFile (TaskLog.attemptFile dir "t1" 0) ("\n".intercalate run2.toList)
+    IO.FS.writeFile (TaskLog.attemptFile dir "t1" 0) ("\n".intercalate run2.toList ++ "\n")
     let cursor ← IO.mkRef 0
     let log ← QueueNotify.sweep cursor [] lookup
     let items ← Resident.ready "pm"
@@ -225,7 +225,7 @@ def aResidentIsToldOfEveryFinalStatusOnce : Test := do
 @[test]
 def severalCompletionsBecomeOneTurn : Test := do
   let mk (id : Nat) (eventId : String) : Resident.InboxItem :=
-    { id, resident := "pm", source := "queue", eventId, trusted := true
+    { id, resident := "pm", source := "queue", eventId, trusted := false
       receivedAt := "2026-12-12T10:00:0" ++ toString id ++ "Z"
       payload := Json.mkObj [("text", .str s!"Entry e{id} ended done.")] }
   let batch := #[mk 1 "e1@1", mk 2 "e2@2", mk 3 "e3@3"]
@@ -250,5 +250,172 @@ def aRequestMayOptOut : Test := do
   TestM.assertEqual (Queue.QueueEntry.ofRow? e.toRow |>.toOption |>.bind (·.notify)) (some false)
   TestM.assertEqual (QueueNotify.residentOfStamp "resident-pm@ops@2026-12-12") (some "pm@ops")
   TestM.assertEqual (QueueNotify.residentOfStamp "t-42") none
+
+/-! ## Redaction, every form -/
+
+private def scrubbed (s secret : String) : Bool :=
+  let out := Redact.scrubPatterns s
+  !has out secret && has out Redact.marker
+
+@[test]
+def quotedEscapedAndJsonSecretsAreScrubbed : Test := do
+  let tok := "kleis-tok-0123456789abcdef"
+  TestM.assert (scrubbed s!"export KLEIS_TOKEN=\"{tok}\"" tok) "a double-quoted assignment"
+  TestM.assert (scrubbed s!"FOO_TOKEN='{tok}'" tok) "a single-quoted assignment"
+  -- The same, as a command's output sits in a JSON line.
+  let line := (Json.mkObj [("type", "tool_result"),
+    ("stdout", .str s!"export KLEIS_TOKEN=\"{tok}\"\nok")]).compress
+  let out := Redact.scrubPatterns line
+  TestM.assert (!has out tok) s!"the escaped form inside a JSON line: {out}"
+  TestM.assert (Json.parse out).toOption.isSome "which still parses"
+  TestM.assert (scrubbed "{\"GEMINI_API_KEY\":\"AIzaNotAKeyButLongEnough0123\"}" "NotAKey")
+    "a JSON key naming a secret"
+  TestM.assert (scrubbed "{\"X-Api-Key\": \"plain-value-123456\"}" "plain-value-123456") "X-Api-Key in JSON"
+  let mcp := (Json.mkObj [("stdout", .str
+    "{\"mcpServers\":{\"o\":{\"headers\":{\"Authorization\":\"Bearer mcp-secret-value-1\"},\"env\":{\"GITHUB_TOKEN\":\"plain-gh-value-1\"}}}}")]).compress
+  let out := Redact.scrubPatterns mcp
+  TestM.assert (!has out "mcp-secret-value-1" && !has out "plain-gh-value-1") s!"an MCP config, escaped: {out}"
+  TestM.assert (Json.parse out).toOption.isSome "which still parses"
+  TestM.assert (scrubbed "curl -u alice:hunter2pass https://x" "hunter2pass") "curl -u"
+  TestM.assert (scrubbed "curl --user 'alice:hunter2pass' https://x" "hunter2pass") "curl --user, quoted"
+  TestM.assert (scrubbed "machine github.com login alice password hunter2pass" "hunter2pass") "netrc"
+  TestM.assert (scrubbed "machine h\n  login alice\n  password hunter2pass\n" "hunter2pass")
+    "netrc over several lines"
+  TestM.assert (scrubbed "curl -H 'X-Api-Key: abcdef123456' x" "abcdef123456") "a header"
+  TestM.assert (scrubbed "Authorization: token abcdefghijklmnopqrstuvwxyz" "abcdefghij") "a token header"
+  TestM.assert (scrubbed "Authorization: Basic YWxpY2U6aHVudGVyMg==" "YWxpY2U6aHVudGVyMg") "basic auth"
+  -- Prose is left alone.
+  for prose in ["the token abcdefghijklmnopqrstuvwxyz is mentioned in passing",
+                "Token abcdefghijklmnopqrstuvwxyz0123 refresh failed",
+                "Basic authentication is configured elsewhere",
+                "the password reset flow sends a mail",
+                "a bearer instrument"] do
+    TestM.assertEqual (Redact.scrubPatterns prose) prose (msg := "prose is not redacted")
+
+@[test]
+def theAgentsInjectedKeyIsScrubbedByValue : Test := do
+  -- `GEMINI_API_KEY` is the backend's own (`setupMcp`), not the caller's.
+  let env := Sandbox.envFor "ghs_short" #[("GEMINI_API_KEY", some "gemini-value-0123456789"),
+    ("AGY_CLI_DISABLE_AUTO_UPDATE", some "true")] #[("TMPDIR", some "/tmp/x")]
+  let ss := Redact.runSecrets "gh-token-0123456789" (some "mcp-token-0123456789") env
+  for v in ["gemini-value-0123456789", "gh-token-0123456789", "mcp-token-0123456789"] do
+    TestM.assert (ss.contains v) s!"{v} is a run secret"
+  TestM.assert (!ss.contains "/tmp/x" && !ss.contains "true") "ordinary values are not"
+  TestM.assert (!has (Redact.redact ss "echo gemini-value-0123456789") "gemini-value-0123456789")
+    "and is taken out wherever it appears"
+
+@[test]
+def validationOutputIsScrubbedWithTheRunsSecrets : Test := do
+  let raw ← withTempData do
+    TaskLog.writeValidation none "t1" 0 false "build: run-only-secret-xyz123 leaked" ["run-only-secret-xyz123"]
+    IO.FS.readFile (TaskLog.validationFile (← TaskLog.logDir none) "t1" 0)
+  TestM.assert (!has raw "run-only-secret-xyz123") "the record on disk does not hold it"
+  TestM.assert (has raw "[REDACTED]") "it is marked"
+
+/-! ## A line still being written -/
+
+@[test]
+def aPartialLastLineWaitsUntilItIsWhole : Test := do
+  TestM.assertEqual (TaskLog.completeLines "a\nb\nc").toList ["a", "b"]
+  TestM.assertEqual (TaskLog.completeLines "a\nb\n").toList ["a", "b"]
+  TestM.assertEqual (Sandbox.completeLines "a\nb\n{\"ty") ("a\nb\n", 2)
+  let (partialSeqs, wholeSeqs, again) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    let path := TaskLog.attemptFile dir "t" 0
+    let l0 := run1[0]!
+    let l1 := run1[1]!
+    IO.FS.writeFile path (l0 ++ "\n" ++ (l1.take 10).toString)
+    let a ← TaskLog.load none "t"
+    IO.FS.writeFile path (l0 ++ "\n" ++ l1 ++ "\n")
+    let b ← TaskLog.load none "t"
+    let c ← TaskLog.load none "t"
+    return (a.map (·.seq), b.map (·.seq), c.map (·.event.compress))
+  TestM.assertEqual partialSeqs.toList [1, 2] (msg := "the cut line is not an item yet")
+  TestM.assertEqual wholeSeqs.toList [1, 2, 3] (msg := "and is the next item once whole")
+  TestM.assert (!again.any (has · "parse_error")) "no torn line was ever parsed"
+
+/-! ## Completions: bounded, untrusted, and kept across a restart -/
+
+private def residentLookup (n : String) : IO (Option ApiClient.ApiClient) :=
+  pure (if n == "pm-client" then some (client "pm-client" (some "pm")) else some (client n))
+
+private def endEntry (id : String) (st : Queue.QueueStatus := .done) : IO Unit := do
+  let e := entry id (apiClient := some "pm-client")
+  Queue.saveEntry e
+  Queue.saveEntry { e with status := st }
+
+@[test]
+def theSweepCursorSurvivesARestart : Test := do
+  let (first, during, afterDown, again, trusted) ← withTempData do
+    -- Ended before notices existed: the first start does not replay it.
+    endEntry "before"
+    let c1 ← IO.mkRef (← QueueNotify.startCursor)
+    let first ← QueueNotify.sweep c1 [] residentLookup
+    endEntry "during"
+    let during ← QueueNotify.sweep c1 [] residentLookup
+    -- The daemon is down while two more end; the next one starts where this one stopped.
+    endEntry "down1"
+    endEntry "down2" .failed
+    let afterDown ← QueueNotify.sweep (← IO.mkRef (← QueueNotify.startCursor)) [] residentLookup
+    let again ← QueueNotify.sweep (← IO.mkRef (← QueueNotify.startCursor)) [] residentLookup
+    let items ← Resident.ready "pm"
+    return (first.size, during.size, afterDown.size, again.size, items.map (·.trusted))
+  TestM.assertEqual first 0 (msg := "nothing from before is replayed")
+  TestM.assertEqual during 1
+  TestM.assertEqual afterDown 2 (msg := "what ended while down is delivered")
+  TestM.assertEqual again 0 (msg := "and nothing twice")
+  TestM.assertEqual trusted.toList [false, false, false]
+    (msg := "a notice quotes the agent's text, so it is not trusted")
+
+@[test]
+def aFeedBuildsABoundedNumberOfCompletionsAtATime : Test := do
+  let n := QueueNotify.maxBuiltPerFeed + 5
+  let (firstIds, allIds) ← withTempData do
+    for k in [0:n] do endEntry s!"e{k}"
+    let c := some (client "pm-client" (some "pm"))
+    let (a, cur) ← QueueNotify.feed c 0 50
+    let (b, _) ← QueueNotify.feed c cur 50
+    return (a.map (·.entry.id), (a ++ b).map (·.entry.id))
+  TestM.assertEqual firstIds.size QueueNotify.maxBuiltPerFeed
+  TestM.assertEqual allIds.toList ((List.range n).map (s!"e{·}")) (msg := "the next call goes on from there")
+
+/-! ## Who may read it, end to end -/
+
+private def pmTok : String := "pm-token-0123456789abcdef0123456789"
+private def otherTok : String := "other-token-0123456789abcdef01234567"
+
+private def clientFile (secret : String) : String :=
+  "{\"token\": \"{{" ++ secret ++ "}}\", \"backend\": \"claude\", \"model\": \"sonnet\",
+    \"queue_policy\": {\"repos\": [\"acme/widgets\"], \"models\": [\"sonnet\"], \"max_budget\": 3.0}}"
+
+@[test]
+def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
+  let codes : List String ← withTempData do
+    let dir ← IO.FS.createTempDir
+    ApiClient.setClientsDirOverride (some dir)
+    ApiClient.secretsOverride.set (some [("pm_token", pmTok), ("other_token", otherTok)])
+    try
+      IO.FS.writeFile (dir / "pm.json") (clientFile "pm_token")
+      IO.FS.writeFile (dir / "other.json") (clientFile "other_token")
+      Queue.saveEntry (entry "q-own" (apiClient := some "pm") (taskId := some "t1"))
+      let ((port : UInt16), (stop : IO Unit)) ←
+        Dashboard.serve { password := "operator-password-0123456789", port := 0 }
+      let get (tok path : String) : IO String := do
+        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-o", "/dev/null",
+          "-w", "%{http_code}", "-m", "2", "-H", s!"Authorization: Bearer {tok}",
+          s!"http://127.0.0.1:{port}{path}"] }
+        pure out.stdout.trimAscii.toString
+      let codes : List String ← tryFinally (do
+          let a ← get otherTok "/api/v1/queue/q-own/log"
+          let b ← get otherTok "/sse/v1/queue/q-own/log"
+          let c ← get pmTok "/api/v1/queue/q-own/log"
+          pure [a, b, c]) stop
+      pure codes
+    finally
+      ApiClient.setClientsDirOverride none
+      ApiClient.secretsOverride.set none
+  TestM.assertEqual codes ["404", "404", "200"]
+    (msg := "another client is told there is nothing there, over HTTP and SSE; the owner reads it")
 
 end OrchestraTest.QueueLog

@@ -16,6 +16,7 @@ import Orchestra.Store.Migrations.ResidentSchedules
 import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
 import Orchestra.Store.Migrations.QueueEntryNotify
+import Orchestra.Store.Migrations.QueueNotifyCursor
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 
@@ -293,6 +294,14 @@ structure ResidentSpendRow where
   usd : Float
   deriving Repr
 
+/-- Where a sweep for completion notices has got to in `queue_entry_event`, by name. See
+    `Orchestra.QueueNotify.startCursor`. -/
+@[model (dbName := "queue_notify_cursor") (primaryKey := ["name"]) orchestra]
+structure QueueNotifyCursorRow where
+  name : String
+  cursor : Int
+  deriving Repr
+
 /-- What the delivery loop knows about a resident beyond its record: wake failures in a row, when
     it may be tried again (epoch seconds), when recent turns were handed over (a JSON array of
     epoch seconds), and when its agent process's kleis token expires. See
@@ -497,6 +506,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0015_task_node_selector,
    Orchestra.Store.Migrations.migration_0016_queue_not_before,
    Orchestra.Store.Migrations.migration_0017_queue_entry_events,
-   Orchestra.Store.Migrations.migration_0018_queue_entry_notify]
+   Orchestra.Store.Migrations.migration_0018_queue_entry_notify,
+   Orchestra.Store.Migrations.migration_0019_queue_notify_cursor]
 
 end Orchestra.Store

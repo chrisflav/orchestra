@@ -2976,6 +2976,48 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
     Std.Async.sleep sseIntervalMs
     sseLoop st out kind q client payload idleTicks
 
+/-! ### How many streams a client holds
+
+Every stream is a loop that reads the store every second or two for as long as it is open, and
+an API client is a program: one that opens a stream per entry it queued, or reconnects without
+closing, would otherwise hold as many as it liked. -/
+
+/-- How many streams one API client may hold open at once. The operator's are not counted. -/
+def maxStreamsPerClient : Nat := 8
+
+private initialize openStreams : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+
+/-- Take one of client `name`'s stream slots: `false` when it holds them all. -/
+def takeStreamSlot (name : String) : IO Bool :=
+  openStreams.modifyGet fun m =>
+    let n := m.getD name 0
+    if n ≥ maxStreamsPerClient then (false, m) else (true, m.insert name (n + 1))
+
+/-- Give one of client `name`'s stream slots back. -/
+def releaseStreamSlot (name : String) : IO Unit :=
+  openStreams.modify fun m =>
+    match m.get? name with
+    | some n => if n ≤ 1 then m.erase name else m.insert name (n - 1)
+    | none => m
+
+/-- A `200` event stream running `body`, held against `client`'s slots while it is open (a
+    `429` when they are all taken). A closed connection fails the next send, which ends `body`
+    and gives the slot back. -/
+private def eventStream (client : Option ApiClient.ApiClient) (body : Body.Stream → Async Unit) :
+    Async (Response Body.Any) := do
+  if let some c := client then
+    unless ← takeStreamSlot c.name do
+      return ← errorResp s!"client '{c.name}' already has {maxStreamsPerClient} streams open; \
+close one first" .tooManyRequests
+  (secured Response.ok)
+    |>.header! "Content-Type" "text/event-stream"
+    |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Accel-Buffering" "no"
+    |>.stream fun out => do
+      try body out
+      finally
+        if let some c := client then releaseStreamSlot c.name
+
 /-- The SSE response for `kind`. `X-Accel-Buffering` tells an nginx in front not to hold
     frames back; the rest is what `EventSource` requires. -/
 private def sseResponse (st : ServeState) (kind : String) (q : Query)
@@ -2992,13 +3034,9 @@ private def sseResponse (st : ServeState) (kind : String) (q : Query)
   | .error e            => errorResp e .internalServerError
   | .ok (.ok j) =>
     let first := Json.compress j
-    return ← (secured Response.ok)
-      |>.header! "Content-Type" "text/event-stream"
-      |>.header! "Cache-Control" "no-store"
-      |>.header! "X-Accel-Buffering" "no"
-      |>.stream fun out => do
-        out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
-        sseLoop st out kind q client first 0
+    eventStream client fun out => do
+      out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
+      sseLoop st out kind q client first 0
 
 
 /-! ### The one stream that carries a cursor
@@ -3217,7 +3255,8 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
     `400` before the `200`, as for the transcript. A reconnect (`Last-Event-ID`, or `?since=`)
     resumes from its cursor with an `update` rather than starting over with a `view`. -/
 private def queueLogResponse (configPath : Option System.FilePath) (kind : String) (q : Query)
-    (lastEventId : Option Nat) : Async (Option (Response Body.Any)) := do
+    (lastEventId : Option Nat) (client : Option ApiClient.ApiClient) :
+    Async (Option (Response Body.Any)) := do
   let ["queue", seg, "log"] := kind.splitOn "/" | return none
   let some id := safeSegment seg | return some (← notFoundJsonResp)
   match logQuery q with
@@ -3235,16 +3274,12 @@ private def queueLogResponse (configPath : Option System.FilePath) (kind : Strin
     let first := (queueLogView e history items view tailN since limit).setObjVal! "type" (.str "view")
     let cursor := if view == .full then (first.getObjValAs? Nat "nextSince").toOption.getD since
       else (items.back?.map (·.seq)).getD 0
-    return some <| ← (secured Response.ok)
-      |>.header! "Content-Type" "text/event-stream"
-      |>.header! "Cache-Control" "no-store"
-      |>.header! "X-Accel-Buffering" "no"
-      |>.stream fun out => do
-        if resuming then
-          queueLogLoop configPath out id view limit since 0 0
-        else
-          out.send (Chunk.ofByteArray (sseFrameWithId cursor first.compress).toUTF8)
-          queueLogLoop configPath out id view limit cursor history.size 0
+    return some <| ← eventStream client fun out => do
+      if resuming then
+        queueLogLoop configPath out id view limit since 0 0
+      else
+        out.send (Chunk.ofByteArray (sseFrameWithId cursor first.compress).toUTF8)
+        queueLogLoop configPath out id view limit cursor history.size 0
 
 /-- How often the completions stream looks, and keep-alive after this many quiet ticks (eight
     seconds). -/
@@ -3280,14 +3315,10 @@ private def completionsResponse (configPath : Option System.FilePath) (kind : St
       | none => return some (← errorResp s!"'after' must be a cursor (a number) or 'latest', \
 got '{raw}'" .badRequest)
   let after := max after (lastEventId.getD 0)
-  return some <| ← (secured Response.ok)
-    |>.header! "Content-Type" "text/event-stream"
-    |>.header! "Cache-Control" "no-store"
-    |>.header! "X-Accel-Buffering" "no"
-    |>.stream fun out => do
-      -- A comment first, so the client sees the stream open before the first completion.
-      out.send (Chunk.ofByteArray ": following completions\n\n".toUTF8)
-      completionsLoop configPath out client after 0
+  return some <| ← eventStream client fun out => do
+    -- A comment first, so the client sees the stream open before the first completion.
+    out.send (Chunk.ofByteArray ": following completions\n\n".toUTF8)
+    completionsLoop configPath out client after 0
 
 /-! ## Route dispatch -/
 
@@ -3514,7 +3545,7 @@ a resident's client its resident's watches" .forbidden
     -- `Last-Event-ID` is a request header, so it is read here where the request is.
     let lastEventId := (reqHeader req "last-event-id").bind (·.trimAscii.toString.toNat?)
     if let some r ← transcriptResponse kind query lastEventId then return r
-    if let some r ← queueLogResponse st.cfg.configPath kind query lastEventId then return r
+    if let some r ← queueLogResponse st.cfg.configPath kind query lastEventId client then return r
     if let some r ← completionsResponse st.cfg.configPath kind query lastEventId client then return r
     return ← sseResponse st kind query client
 

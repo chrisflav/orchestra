@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Std.Data.HashMap
 import Orchestra.Config
 import Orchestra.Dirs
 import Orchestra.Redact
@@ -52,9 +53,14 @@ def attemptFile (dir : System.FilePath) (id : String) (attempt : Nat) : System.F
 def validationFile (dir : System.FilePath) (id : String) (attempt : Nat) : System.FilePath :=
   dir / s!"{id}{attemptSuffix attempt}.validation.json"
 
+/-- The complete lines of `raw`: a last line with no newline after it is still being written,
+    and is left for the read that finds it whole — a follower that counted it now would count it
+    again, or skip what comes after it, once it is. -/
+def completeLines (raw : String) : Array String :=
+  ((raw.splitOn "\n").dropLast.filter (!·.trimAscii.isEmpty)).toArray
+
 private def readLines (path : System.FilePath) : IO (Array String) := do
-  let raw ← IO.FS.readFile path
-  return ((raw.splitOn "\n").filter (!·.trimAscii.isEmpty)).toArray
+  return completeLines (← IO.FS.readFile path)
 
 /-- Each attempt's lines, in order, up to the first attempt that has no file. -/
 def attemptLines (repo : Option RepoPair) (id : String) : IO (Array (Array String)) := do
@@ -83,11 +89,14 @@ def maxValidationOutput : Nat := 65536
 def textTail (s : String) (n : Nat) : String :=
   if s.length ≤ n then s else "…" ++ (s.drop (s.length - n)).toString
 
-/-- Record what attempt `attempt`'s validation said: whether it passed, and the end of its output. -/
+/-- Record what attempt `attempt`'s validation said: whether it passed, and the end of its output,
+    redacted (`Redact.redact`) with the run's own `secrets` — the credentials the run was handed,
+    which nothing that reads the record later knows. -/
 def writeValidation (repo : Option RepoPair) (id : String) (attempt : Nat) (passed : Bool)
-    (output : String) : IO Unit := do
+    (output : String) (secrets : List String := []) : IO Unit := do
   let dir ← logDir repo
   IO.FS.createDirAll dir
+  let output := Redact.redact secrets output
   let j := Json.mkObj [("type", "validation"), ("attempt", ToJson.toJson attempt),
     ("passed", Json.bool passed), ("output", Json.str (textTail output maxValidationOutput)),
     ("at", Json.str (← TaskStore.currentIso8601))]
@@ -114,38 +123,147 @@ private def parseLine (secrets : List String) (line : String) : Json :=
   | .ok j => j
   | .error _ => Json.mkObj [("type", "unknown"), ("event_type", "parse_error")]
 
-/-- Number a run's attempts (`attemptLines`) and validation records into items, redacting every
-    line. Pure, so the numbering is pinned without files. -/
-def collect (attempts : Array (Array String)) (validations : Array (Option String))
-    (secrets : List String := []) : Array Item := Id.run do
+/-- Number a run's attempts' events and validation records, already parsed and redacted, into
+    items. -/
+def collectParsed (attempts : Array (Array Json)) (validations : Array (Option Json)) :
+    Array Item := Id.run do
   let mut out : Array Item := #[]
   let mut seq := 0
   for h : k in [0:attempts.size] do
     seq := seq + 1
     out := out.push { seq, attempt := k, kind := "attempt"
                       event := Json.mkObj [("type", "attempt"), ("attempt", ToJson.toJson k)] }
-    for line in attempts[k] do
+    for ev in attempts[k] do
       seq := seq + 1
-      out := out.push { seq, attempt := k, kind := "agent", event := parseLine secrets line }
+      out := out.push { seq, attempt := k, kind := "agent", event := ev }
     if let some (some v) := validations[k]? then
       seq := seq + 1
-      out := out.push { seq, attempt := k, kind := "validation", event := parseLine secrets v }
+      out := out.push { seq, attempt := k, kind := "validation", event := v }
   return out
 
+/-- Number a run's attempts (`attemptLines`) and validation records into items, redacting every
+    line. Pure, so the numbering is pinned without files.
+
+    The numbering is stable because the files only grow: an attempt's log is appended to, a
+    restarted daemon keeps the lines the one before wrote (`Sandbox.launchAgent`), a line still
+    being written is not read (`completeLines`), and attempt `k + 1`'s file is only created after
+    attempt `k` and its validation are over. -/
+def collect (attempts : Array (Array String)) (validations : Array (Option String))
+    (secrets : List String := []) : Array Item :=
+  collectParsed (attempts.map (·.map (parseLine secrets))) (validations.map (·.map (parseLine secrets)))
+
+/-! ### Reading without redoing
+
+A follower looks at the log every second, and every follower of a run, and every completion
+summary, reads the same files. What has been read, redacted and parsed is kept: a file whose size
+and modification time have not changed is not read again, and one that has grown is read only from
+where the last read stopped. -/
+
+/-- What has been made of one file so far. -/
+private structure FileCache where
+  size : UInt64
+  mtime : IO.FS.SystemTime
+  /-- The first bytes of the file, so a file written anew from its start is not mistaken for one
+      that grew. -/
+  head : ByteArray
+  /-- Bytes made into `events`: up to and including the last newline read. -/
+  consumed : Nat
+  events : Array Json
+  secretsKey : UInt64
+
+/-- A whole run as last loaded: the size and time of each of its files, and the items. -/
+private structure RunCache where
+  stamp : Array (Option (UInt64 × IO.FS.SystemTime))
+  secretsKey : UInt64
+  items : Array Item
+
+/-- How many files and runs are kept. A follower's run stays in; a run nobody reads drops out
+    when the cache is full and is cleared. -/
+def maxCachedLogs : Nat := 64
+
+private initialize fileCache : IO.Ref (Std.HashMap String FileCache) ← IO.mkRef {}
+private initialize runCache : IO.Ref (Std.HashMap String RunCache) ← IO.mkRef {}
+
+private def headBytes : Nat := 64
+
+private def stampOf (path : System.FilePath) : IO (Option (UInt64 × IO.FS.SystemTime)) := do
+  try
+    let md ← path.metadata
+    return some (md.byteSize, md.modified)
+  catch _ => return none
+
+private def sameBytes (a b : ByteArray) : Bool :=
+  a.size == b.size && (List.range a.size).all fun i => a.get! i == b.get! i
+
+/-- The events of the file at `path`, parsed and redacted, its last line left out while it is
+    incomplete; reading only what was appended since the last call. -/
+private def readEvents (path : System.FilePath) (secrets : List String) (key : UInt64)
+    (stamp : UInt64 × IO.FS.SystemTime) : IO (Array Json) := do
+  let (size, mtime) := stamp
+  let cached := (← fileCache.get)[path.toString]?
+  if let some c := cached then
+    if c.secretsKey == key && c.size == size && c.mtime == mtime then return c.events
+  let bytes ← IO.FS.readBinFile path
+  let head := bytes.extract 0 (min headBytes bytes.size)
+  let (from_, prior) := match cached with
+    | some c =>
+      if c.secretsKey == key && c.consumed ≤ bytes.size &&
+          sameBytes (head.extract 0 (min c.head.size head.size)) c.head &&
+          c.head.size == min headBytes c.consumed then (c.consumed, c.events)
+      else (0, #[])
+    | none => (0, #[])
+  -- Up to the last newline: what follows it is a line still being written.
+  let mut lastNl := none
+  let mut j := bytes.size
+  while j > from_ do
+    j := j - 1
+    if bytes.get! j == 10 then
+      lastNl := some j
+      break
+  let (events, consumed) ← match lastNl with
+    | none => pure (prior, from_)
+    | some nl =>
+      let chunk := String.fromUTF8? (bytes.extract from_ (nl + 1)) |>.getD ""
+      let lines := (chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)
+      pure (prior ++ (lines.map (parseLine secrets)).toArray, nl + 1)
+  let entry : FileCache := { size, mtime, head := bytes.extract 0 (min headBytes consumed)
+                             consumed, events, secretsKey := key }
+  fileCache.modify fun m =>
+    (if m.size ≥ maxCachedLogs && !m.contains path.toString then {} else m).insert path.toString entry
+  return events
+
 /-- The run `id` (on `repo`) as numbered, redacted items. `secrets` are scrubbed by value as well
-    as by shape (`Redact.redact`). -/
+    as by shape (`Redact.redact`). Nothing is read again while no file of the run has changed,
+    and a log that grew is redacted only where it grew. -/
 def load (repo : Option RepoPair) (id : String) (secrets : List String := []) :
     IO (Array Item) := do
-  let attempts ← attemptLines repo id
   let dir ← logDir repo
-  let mut validations : Array (Option String) := #[]
-  for k in [0:attempts.size] do
-    let path := validationFile dir id k
-    let v ← if ← path.pathExists then pure (some (← IO.FS.readFile path).trimAscii.toString)
-      else pure none
+  let key := hash secrets
+  -- Each attempt's file and validation record, up to the first attempt that has no file.
+  let mut stamps : Array (Option (UInt64 × IO.FS.SystemTime)) := #[]
+  for attempt in [0:maxAttempts] do
+    let some st ← stampOf (attemptFile dir id attempt) | break
+    stamps := stamps.push (some st) |>.push (← stampOf (validationFile dir id attempt))
+  let runKey := (dir / id).toString
+  if let some c := (← runCache.get)[runKey]? then
+    if c.secretsKey == key && c.stamp == stamps then return c.items
+  let mut attempts : Array (Array Json) := #[]
+  let mut validations : Array (Option Json) := #[]
+  for k in [0:stamps.size / 2] do
+    let some st := stamps[2 * k]! | break
+    attempts := attempts.push (← readEvents (attemptFile dir id k) secrets key st)
+    let v ← match stamps[2 * k + 1]! with
+      | none => pure none
+      | some _ =>
+        let raw ← try IO.FS.readFile (validationFile dir id k) catch _ => pure ""
+        -- Written whole, with its newline last; anything else is a write still in progress.
+        pure (if raw.endsWith "\n" then some (parseLine secrets raw.trimAscii.toString) else none)
     validations := validations.push v
-
-  return collect attempts validations secrets
+  let items := collectParsed attempts validations
+  runCache.modify fun m =>
+    (if m.size ≥ maxCachedLogs && !m.contains runKey then {} else m).insert runKey
+      { stamp := stamps, secretsKey := key, items }
+  return items
 
 /-! ## Views -/
 

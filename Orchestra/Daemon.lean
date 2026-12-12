@@ -1548,8 +1548,8 @@ holds it. Marked unfinished."
   -- as long as starting a session does.
   let _residentLoop ← IO.asTask (prio := .dedicated) do
     let mut ticks := 0
-    -- Where the completion sweep has got to in `queue_entry_event` (`QueueNotify.sweep`); a
-    -- little way back at startup, so what ended while no daemon swept is delivered too.
+    -- Where the completion sweep has got to in `queue_entry_event` (`QueueNotify.sweep`): where
+    -- the last daemon left it, so what ended while no daemon swept is delivered too.
     let notifyCursor ← IO.mkRef 0
     let mut notifyStarted := false
     let notifySecrets := Redact.configSecrets appConfig
@@ -1570,7 +1570,7 @@ holds it. Marked unfinished."
         -- with whatever else is waiting there by the delivery below.
         try
           unless notifyStarted do
-            notifyCursor.set (← QueueNotify.initialCursor (← Usage.nowEpoch))
+            notifyCursor.set (← QueueNotify.startCursor)
             notifyStarted := true
           for line in ← QueueNotify.sweep notifyCursor notifySecrets do
             IO.println s!"  Completion notices: {line}"

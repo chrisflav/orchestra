@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Std.Data.HashMap
 import Orchestra.Queue
 import Orchestra.TaskLog
 import Orchestra.ApiClient
@@ -19,8 +20,9 @@ an id that only grows. The ones into a final status — `done`, `failed`, `unfin
   source `queue`, event `<entry>@<event id>`. The daemon's resident loop runs `sweep` every few
   seconds; the inbox's batch window (`residents.batch_window`) is what folds several completions
   close together into one turn, as it does for every other source, and its unique key is what
-  keeps a completion from being delivered twice — across a daemon restart too, since `sweep`
-  starts a little way back (`initialCursor`).
+  keeps a completion from being delivered twice. Where the sweep has got to is kept in the
+  database (`queue_notify_cursor`), so a restart, however long the daemon was down, neither loses
+  a completion nor delivers one again (`startCursor`).
 * **Any API client** reads its own completions with `GET /api/v1/queue/completions?after=<cursor>`
   (`feed`), or follows them on `/sse/v1/queue/completions`. Nothing is pushed anywhere: orchestra
   holds no URL of the client's to call, and a client that was down catches up from its cursor.
@@ -88,17 +90,31 @@ private def latestChanges (n : Nat) : IO (Array Ended) := do
 def latestCursor : IO Nat := do
   return ((← latestChanges 1)[0]?.map (·.cursor)).getD 0
 
-/-- Where a daemon's `sweep` starts: just before the first change of the last `lookback` seconds,
-    so completions recorded while no daemon was sweeping — the restart's own `unfinished`, a
-    cancel made just before it stopped — are delivered too. Already-delivered ones are not
-    delivered again: the inbox's key refuses them. -/
-def initialCursor (now : Int) (lookback : Nat := 3600) : IO Nat := do
-  let cutoff := Usage.secsToIso8601 (now - Int.ofNat lookback)
-  let recent ← latestChanges 2000
-  let mut cursor := (recent[0]?.map (·.cursor)).getD 0
-  for ev in recent do
-    if ev.changedAt ≥ cutoff then cursor := ev.cursor - 1 else break
-  return cursor
+/-- The name the residents' sweep keeps its cursor under (`queue_notify_cursor`). -/
+def residentsCursorName : String := "residents"
+
+open Db.Query.DSL in
+/-- The cursor saved under `name`, if one ever was. -/
+def loadCursor (name : String := residentsCursorName) : IO (Option Nat) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.QueueNotifyCursorRow
+    guard r.name = name
+    select r
+  return rows[0]?.map (·.cursor.toNat)
+
+/-- Save `cursor` under `name`. -/
+def saveCursor (cursor : Nat) (name : String := residentsCursorName) : IO Unit :=
+  Store.run <| HasModel.save ({ name, cursor := Int.ofNat cursor } : Store.QueueNotifyCursorRow)
+
+/-- Where a daemon's `sweep` starts: where the last one got to, saved in the database as it went,
+    so whatever ended while no daemon was sweeping — the restart's own `unfinished`, a cancel made
+    just before it stopped, a week of downtime — is delivered, and nothing twice. The very first
+    start has no cursor and starts at the end: what ended before notices existed is not news. -/
+def startCursor (name : String := residentsCursorName) : IO Nat := do
+  if let some c ← loadCursor name then return c
+  let c ← latestCursor
+  saveCursor c name
+  return c
 
 /-- The resident a `queue_task` stamp names: `resident-<name>@<day>`, where the day has no `@`
     and the name may. -/
@@ -200,6 +216,35 @@ def Completion.text (c : Completion) : String := Id.run do
   lines := lines.push s!"More: orchestra queue log {e.id} --summary | --tail N | --full"
   return "\n".intercalate lines.toList
 
+/-! ### Building a completion once
+
+A completion reads its run's whole log. It does not change once the entry has ended, so it is
+built once and kept, by its cursor; a client's feed, the stream polling it every two seconds and
+the residents' sweep share the one. -/
+
+/-- How many completions are kept. -/
+def maxCachedCompletions : Nat := 1000
+
+private initialize completionCache : IO.Ref (Std.HashMap String Completion) ← IO.mkRef {}
+
+/-- What a completion is kept under: the change and its entry, and the data root they are in — the
+    same cursor names another change in another store (a test's). -/
+private def cacheKey (ev : Ended) : IO String :=
+  return s!"{← Dirs.dataBase}|{ev.cursor}|{ev.entryId}"
+
+/-- The completion already built for the change `ev`, if there is one. -/
+def cachedCompletion? (ev : Ended) : IO (Option Completion) := do
+  return (← completionCache.get)[← cacheKey ev]?
+
+/-- `completionOf`, built at most once per change of status. -/
+def completionCached (ev : Ended) (e : QueueEntry) (secrets : List String := []) : IO Completion := do
+  if let some c ← cachedCompletion? ev then return c
+  let c ← completionOf ev e secrets
+  let key ← cacheKey ev
+  completionCache.modify fun m =>
+    (if m.size ≥ maxCachedCompletions then {} else m).insert key c
+  return c
+
 /-- The inbox item for `c`: `(eventId, payload)`. -/
 def inboxItem (c : Completion) : String × Json :=
   (s!"{c.entry.id}@{c.ended.cursor}",
@@ -232,18 +277,24 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
               | none => client n
 
             if let some resident ← residentFor lookup e then
-              let c ← completionOf ev e secrets
+              let c ← completionCached ev e secrets
               let (eventId, payload) := inboxItem c
-              -- Trusted: the notice is orchestra's own, and the agent's answer in it is quoted
-              -- like everything an item carries (`Resident.renderItem`).
-              match ← Resident.insert resident "queue" eventId true payload with
+              -- Not trusted: the notice is orchestra's, but it quotes the run's prompt and the
+              -- end of its agent's answer, and either may carry text written to look like an
+              -- instruction. Marked as any other outside text is (`Resident.renderItem`).
+              match ← Resident.insert resident "queue" eventId false payload with
               | some item =>
                 log := log.push s!"entry {e.id} ended {ev.status}; told resident {resident} \
 (inbox item {item})"
               | none => pure ()
       cursor.set ev.cursor
+    -- Kept as it goes, so a restart takes up from here (`startCursor`).
+    unless changes.isEmpty do saveCursor (← cursor.get)
     if changes.size < scanPage then break
   return log
+
+/-- How many completions one call of `feed` builds from their logs; the rest wait for the next. -/
+def maxBuiltPerFeed : Nat := 10
 
 /-- A page of client `c`'s completions after `after`: at most `limit` of them, and the cursor to
     ask from next — past every change read, so a client is not handed the same scan twice. -/
@@ -252,22 +303,35 @@ def feed (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List St
   let mut out : Array Completion := #[]
   let mut cursor := after
   let mut scanned := 0
+  let mut built := 0
+  let mut full := false
   -- Bounded, so a request from a client far behind on a busy queue answers in bounded time; the
-  -- cursor it gets back moves it on.
-  while scanned < 10 * scanPage do
+  -- cursor it gets back moves it on. Both the rows scanned and the completions built from their
+  -- logs (`maxBuiltPerFeed`): one already built costs nothing (`completionCached`).
+  while scanned < 10 * scanPage && !full do
     let changes ← changesAfter cursor
     for ev in changes do
-      if out.size ≥ limit then break
+      if out.size ≥ limit then
+        full := true
+        break
       if finalStatuses.contains ev.status then
         if let some e ← Queue.findEntry ev.entryId then
           let mine := match c with
             | some c => Queue.isClientEntry c.name c.resident e
             | none => true
           if mine && wantsNotice e then
-            out := out.push (← completionOf ev e secrets)
+            match ← cachedCompletion? ev with
+            | some done => out := out.push done
+            | none =>
+              -- Left for the next request, which starts at it.
+              if built ≥ maxBuiltPerFeed then
+                full := true
+                break
+              built := built + 1
+              out := out.push (← completionCached ev e secrets)
       cursor := ev.cursor
     scanned := scanned + changes.size
-    if out.size ≥ limit || changes.size < scanPage then break
+    if changes.size < scanPage then break
   return (out, cursor)
 
 end Orchestra.QueueNotify
