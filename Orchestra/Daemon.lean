@@ -700,7 +700,7 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
   catch e => IO.eprintln s!"Could not revoke the sessions' leftover kleis tokens: {e}"
   -- Each resident's session, created asleep if it has none (`docs/design/resident-sessions.md`
   -- §3.1), before anything can address one by name. Never at the cost of the start.
-  try interactive.refreshResidents
+  try interactive.refreshResidents appConfig
   catch e => IO.eprintln s!"Could not prepare the residents: {e}"
   -- What the last daemon left running on the execution backend — pods, for kubernetes — goes
   -- now: after the sweeps and `Interactive.reconcile`, so every run and session this database
@@ -1548,7 +1548,7 @@ holds it. Marked unfinished."
     let mut ticks := 0
     while !(← shutdownToken.isCancelled) do
       if ticks % 30 == 29 then
-        try interactive.refreshResidents
+        try interactive.refreshResidents appConfig
         catch e => IO.eprintln s!"  Resident refresh error: {e}"
       -- Every few seconds, the scheduled wake-ups that are due go into their residents' inboxes
       -- (`Resident.fireDue`), from where this same loop hands them over. Before the delivery,

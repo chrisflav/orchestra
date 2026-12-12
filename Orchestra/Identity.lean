@@ -123,6 +123,18 @@ structure ResidentSpec where
   /-- The time zone its scheduled wake-ups are read in when they name none (`Europe/Berlin`);
       `none` is `residents.timezone`. -/
   timezone : Option String := none
+  /-- The accounts its own conversation runs on (`auth_sources`), by the labels of its backend's
+      `auth_sources`: every agent process of the session — a cold wake, a warm one, a cycle —
+      picks among exactly these, against their usage as a queued task naming its own list does
+      (`Usage.resolveLabel`), and never falls back to any other. Empty: the backend's default
+      account(s), as for any session. For a resident that belongs to one owner and must spend that
+      owner's subscriptions rather than whoever's the backend defaults to. What it queues is not
+      bound by this: a queued task's accounts are its spawn policy's or its client's to decide. -/
+  authSources : List String := []
+  /-- How `authSources` are chosen between (`auth_mode`); `none` is what a task that names its
+      own list without a mode gets, `ordered`. Without `authSources` it applies to the backend's
+      default pool, as a task's `auth_mode` does. -/
+  authMode : Option AuthMode := none
 deriving Inhabited
 
 /-- `Json` has no `Repr` of its own, and `ResidentSettings` derives one; the compressed document is
@@ -145,6 +157,10 @@ structure ResidentSettings where
   nodeSelector : Option Json := none
   /-- The time zone its scheduled wake-ups default to. -/
   timezone : String := "UTC"
+  /-- The accounts its conversation runs on (`ResidentSpec.authSources`); empty for the default. -/
+  authSources : List String := []
+  /-- How they are chosen between (`ResidentSpec.authMode`). -/
+  authMode : Option AuthMode := none
 deriving Inhabited, Repr
 
 /-- The block's own values, and the configuration's where it has none. -/
@@ -158,7 +174,26 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
     spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
     resources := r.resources, nodeSelector := r.nodeSelector,
-    timezone := r.timezone.getD cfg.timezone }
+    timezone := r.timezone.getD cfg.timezone
+    authSources := r.authSources, authMode := r.authMode }
+
+/-- The labels of `s.authSources` its backend (`s.agent`) does not configure. Checked when the
+    resident is taken up (`Interactive.Manager.refreshResidents`), not when the block is read: the
+    block is read without the configuration, and the backend's accounts are the configuration's.
+    A resident naming one is not taken up, rather than run on the rest: a misspelt account would
+    otherwise drop out silently, and a list of one would leave nothing to run on. -/
+def ResidentSettings.unknownAuthSources (s : ResidentSettings) (cfg : AppConfig) : List String :=
+  let known := (cfg.agentAuthConfigs.find? (·.name == s.agent)).map
+    (·.authSources.toList.map (·.label)) |>.getD []
+  s.authSources.filter (!known.contains ·)
+
+/-- The candidates and mode a session's agent process asks the account resolver for
+    (`Usage.resolveLabel`): a resident's own `authSources` and `authMode`, and for any other
+    session — or a resident that names none — nothing, which is the backend's default account(s),
+    as before there was the field. -/
+def sessionAuthRequest : Option ResidentSettings → List String × Option AuthMode
+  | some s => (s.authSources, s.authMode)
+  | none => ([], none)
 
 /-- Read a `resident` block. Strict: a block that half-parsed would be a resident running on
     defaults nobody wrote — a hundred dollars a day instead of the five the operator asked for. -/
@@ -169,7 +204,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
     "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
-    "resources", "node_selector", "timezone"]
+    "resources", "node_selector", "timezone", "auth_sources", "auth_mode"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
       throw s!"{who}: unknown field '{k}' in 'resident' (known: {", ".intercalate known})"
@@ -211,7 +246,28 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
   -- Read by the rules a task file's are read by, so the two cannot come to mean different things.
   let resources ← parseTaskResources? j s!"{who}: resident.resources"
   let nodeSelector ← parseTaskNodeSelector? j s!"{who}: resident.node_selector"
+  -- A list, as a task file's `auth_sources` is; strictly, unlike a task file's, because a list
+  -- that half-parsed would put the resident on the default account — exactly what it was written
+  -- to keep it off. Whether the labels exist is the configuration's to say, and is checked when
+  -- the resident is taken up (`ResidentSettings.unknownAuthSources`).
+  let authSources ← match j.getObjVal? "auth_sources" with
+    | .error _ => pure []
+    | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
+      | .ok [] => throw s!"{who}: resident.auth_sources is empty, which leaves its conversation \
+nothing to run on; leave it out for the backend's default account"
+      | .ok ls =>
+        if ls.any (·.trimAscii.isEmpty) then
+          throw s!"{who}: resident.auth_sources names an empty label"
+        pure ls.eraseDups
+      | .error _ => throw s!"{who}: resident.auth_sources must be a list of auth source labels, \
+such as [\"work\", \"personal\"]"
+  let authMode ← match j.getObjVal? "auth_mode" with
+    | .error _ => pure none
+    | .ok v => match (FromJson.fromJson? v : Except String AuthMode) with
+      | .ok m => pure (some m)
+      | .error _ => throw s!"{who}: resident.auth_mode must be \"ordered\" or \"distribute\""
   return { budgetPerDay, tools, feeds, spawnPolicy, executionImage, resources, nodeSelector
+           authSources, authMode
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"
            batchWindowSeconds := ← optNat "batch_window_seconds"
