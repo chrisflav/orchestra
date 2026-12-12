@@ -117,8 +117,8 @@ structure QueueEntry where
   repo          : Option RepoPair
   mode          : TaskMode      := .fork
   prompt        : String
-  /-- Condition the run is held to (mirrors `IOTask.goal`). Set from the bound issue's taxis
-      `goal` field when the entry is built for one, so it survives enqueue → dequeue → run. -/
+  /-- Condition the run is held to (mirrors `IOTask.goal`). Carried on the entry so it
+      survives enqueue → dequeue → run. -/
   goal          : Option String := none
   agent         : Option String := none
   systemPrompt  : Option String := none
@@ -195,14 +195,6 @@ structure QueueEntry where
   outputJson    : Option Json    := none
   /-- Issue or PR number this task was launched from. Enables the `comment` tool. -/
   issueNumber : Option Nat := none
-  /-- Orchestra project this entry belongs to (optional).
-      Distinct from `issueNumber` (a GitHub issue number). -/
-  projectId : Option Taxis.IssueId := none
-  /-- Orchestra issue this entry is working on (optional). -/
-  issueId : Option Taxis.IssueId := none
-  /-- Optional role name (mirrors `IOTask.role`). Used by the dispatcher to
-      count per-role active tasks unambiguously. -/
-  role : Option String := none
   /-- Labels to apply automatically to every PR created via `create_pr`. -/
   prLabels : List String := []
   /-- Labels to add to the issue or PR when using the `triage` backend. -/
@@ -226,10 +218,6 @@ structure QueueEntry where
       counting the entries carrying a task's id rather than by a tally in memory, so a daemon
       restart mid-run cannot hand an agent its whole allowance a second time. -/
   spawnedBy : Option String := none
-  /-- The subtree this entry's task may write at or below, overriding what it would derive from
-      its own issue and project (`Config.IOTask.scopeRoot`). Set only on an entry `queue_task`
-      created, where it holds the queueing task's own scope. -/
-  scopeRoot : Option Taxis.IssueId := none
   /-- The API client (`Orchestra.ApiClient`) that queued this entry over HTTP, when one did.
 
       Provenance, and the ownership check behind the client's own routes: a client may read and
@@ -240,11 +228,11 @@ structure QueueEntry where
       request whose answer it never received cannot double the work. -/
   externalId : Option String := none
   /-- The image the entry's task runs in (`Config.IOTask.executionImage`), when whatever queued it
-      named one: a task file, a role, a listener action, a workflow step, or — bounded by their
+      named one: a task file, a listener action, a workflow step, or — bounded by their
       policy's `images` — an agent's `queue_task` and an API client's request.
 
       On the entry rather than looked up again at launch, like the rest of what decides how the
-      task runs: the role or listener it came from may have been edited by then, and a retry or a
+      task runs: the listener it came from may have been edited by then, and a retry or a
       restart resume of the same work needs the same tools as the run it continues. -/
   executionImage : Option String := none
   /-- The commit the task's workspace is checked out at (`Config.CheckoutSpec`), when whatever
@@ -323,16 +311,12 @@ instance : ToJson QueueEntry where
     let fields := if let some j := e.inputJson       then fields ++ [("input_json",          j)]                           else fields
     let fields := if let some j := e.outputJson      then fields ++ [("output_json",         j)]                           else fields
     let fields := if let some n := e.issueNumber then fields ++ [("issue_number", Json.num n)] else fields
-    let fields := if let some p := e.projectId then fields ++ [("project_id", ToJson.toJson p)] else fields
-    let fields := if let some i := e.issueId   then fields ++ [("issue_id",   ToJson.toJson i)] else fields
-    let fields := if let some r := e.role         then fields ++ [("role",          Json.str r)]      else fields
     let fields := if !e.prLabels.isEmpty          then fields ++ [("pr_labels",            ToJson.toJson e.prLabels)]         else fields
     let fields := if !e.triageAddLabels.isEmpty   then fields ++ [("triage_add_labels",    ToJson.toJson e.triageAddLabels)]   else fields
     let fields := if !e.triageRemoveLabels.isEmpty then fields ++ [("triage_remove_labels", ToJson.toJson e.triageRemoveLabels)] else fields
     let fields := if let some s := e.listenerName then fields ++ [("listener_name", Json.str s)]      else fields
     let fields := if let some p := e.spawnPolicy  then fields ++ [("spawn_policy",  ToJson.toJson p)] else fields
     let fields := if let some s := e.spawnedBy    then fields ++ [("spawned_by",    Json.str s)]      else fields
-    let fields := if let some r := e.scopeRoot    then fields ++ [("scope_root",    ToJson.toJson r)]  else fields
     let fields := if let some s := e.apiClient    then fields ++ [("api_client",    Json.str s)]      else fields
     let fields := if let some s := e.externalId   then fields ++ [("external_id",   Json.str s)]      else fields
     let fields := if let some s := e.executionImage then fields ++ [("execution_image", Json.str s)]  else fields
@@ -384,21 +368,18 @@ instance : FromJson QueueEntry where
     let inputJson        := j.getObjVal?   "input_json"          |>.toOption
     let outputJson       := j.getObjVal?   "output_json"         |>.toOption
     let issueNumber := j.getObjValAs? Nat "issue_number" |>.toOption
-    let projectId   := j.getObjValAs? Taxis.IssueId "project_id" |>.toOption
-    let issueId     := j.getObjValAs? Taxis.IssueId   "issue_id"   |>.toOption
-    let role         := j.getObjValAs? String    "role"          |>.toOption
     let prLabels          := j.getObjValAs? (List String) "pr_labels"           |>.toOption |>.getD []
     let triageAddLabels    := j.getObjValAs? (List String) "triage_add_labels"    |>.toOption |>.getD []
     let triageRemoveLabels := j.getObjValAs? (List String) "triage_remove_labels" |>.toOption |>.getD []
     let listenerName := j.getObjValAs? String "listener_name"    |>.toOption
-    -- Lenient, unlike the role and listener documents that carry the same field. Those are
-    -- written by hand, so a typo there is worth refusing; a queue entry is written by orchestra
-    -- itself, so nothing here can be typed wrong — and `loadEntry` turns *any* decode failure
-    -- into "no such entry", which for an entry holding a pre-claimed issue would mean a task
-    -- that never runs, never appears in the queue, and a claim nobody ever releases.
+    -- Lenient, unlike the listener documents that carry the same field. Those are written by
+    -- hand, so a typo there is worth refusing; a queue entry is written by orchestra itself, so
+    -- nothing here can be typed wrong — and `loadEntry` turns *any* decode failure into "no such
+    -- entry", which would mean a task that never runs and never appears in the queue.
+    -- The fields of the removed projects subsystem (`project_id`, `issue_id`, `role`,
+    -- `scope_root`) that an old entry still carries are ignored.
     let spawnPolicy  := (parseSpawnPolicy? j).toOption.getD none
     let spawnedBy    := j.getObjValAs? String "spawned_by"       |>.toOption
-    let scopeRoot    := j.getObjValAs? Taxis.IssueId "scope_root" |>.toOption
     let apiClient    := j.getObjValAs? String "api_client"       |>.toOption
     let externalId   := j.getObjValAs? String "external_id"      |>.toOption
     let executionImage := j.getObjValAs? String "execution_image" |>.toOption
@@ -420,8 +401,8 @@ instance : FromJson QueueEntry where
              budget, memory, identity, kleisToken, kleisSpec, kleisRoleSpec, kleisNarrow,
              authSource, resolvedAuthSource, authSources, authMode, tools,
              readOnly, priority, concertStepKey, concertId, inputType, outputType, inputJson, outputJson,
-             issueNumber, projectId, issueId, role, prLabels, triageAddLabels, triageRemoveLabels,
-             listenerName, spawnPolicy, spawnedBy, scopeRoot, apiClient, externalId,
+             issueNumber, prLabels, triageAddLabels, triageRemoveLabels,
+             listenerName, spawnPolicy, spawnedBy, apiClient, externalId,
              executionImage, checkout, resources, nodeSelector, notBefore, putBacks }
 
 -- Directories and paths
@@ -495,16 +476,12 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
     input_json           := Store.rawJsonColumn e.inputJson
     output_json          := Store.rawJsonColumn e.outputJson
     issue_number         := e.issueNumber.map Store.natColumn
-    project_id           := Store.issueIdColumn e.projectId
-    issue_id             := Store.issueIdColumn e.issueId
-    role                 := e.role
     pr_labels            := Store.jsonColumn e.prLabels
     triage_add_labels    := Store.jsonColumn e.triageAddLabels
     triage_remove_labels := Store.jsonColumn e.triageRemoveLabels
     listener_name        := e.listenerName
     spawn_policy         := e.spawnPolicy.map Store.jsonColumn
     spawned_by           := e.spawnedBy
-    scope_root           := Store.issueIdColumn e.scopeRoot
     api_client           := e.apiClient
     external_id          := e.externalId
     execution_image      := e.executionImage
@@ -518,8 +495,7 @@ def QueueEntry.toRow (e : QueueEntry) : Store.QueueEntryRow :=
 
     Lenient column by column exactly where `FromJson QueueEntry` is lenient about the same field,
     and for the reason that instance gives: `loadEntry` turns *any* failure here into "no such
-    entry", and for an entry holding a pre-claimed issue that means a task that never runs and a
-    claim nobody ever releases. So a value this build cannot read in one of those columns costs
+    entry", which means a task that never runs. So a value this build cannot read in one of those columns costs
     that column — it falls back to the default the JSON instance would have given it — rather
     than the whole entry. The id, the timestamp, the status, the mode, the repository pair and
     the memory mode are the strict ones, there as in the JSON. -/
@@ -539,9 +515,6 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
                               row.output_type).toOption.getD .unit
   let inputJson          ← Store.rawJsonOfColumn? "input_json" row.input_json
   let outputJson         ← Store.rawJsonOfColumn? "output_json" row.output_json
-  let projectId          := (Store.issueIdOfColumn? "project_id" row.project_id).toOption.getD none
-  let issueId            := (Store.issueIdOfColumn? "issue_id" row.issue_id).toOption.getD none
-  let scopeRoot          := (Store.issueIdOfColumn? "scope_root" row.scope_root).toOption.getD none
   let prLabels           := (Store.jsonOfColumn? (α := List String) "pr_labels"
                               row.pr_labels).toOption.getD []
   let triageAddLabels    := (Store.jsonOfColumn? (α := List String) "triage_add_labels"
@@ -596,13 +569,10 @@ def QueueEntry.ofRow? (row : Store.QueueEntryRow) : Except String QueueEntry := 
            concertId := row.concert_id
            inputType, outputType, inputJson, outputJson
            issueNumber := row.issue_number.map Int.toNat
-           projectId, issueId
-           role := row.role
            prLabels, triageAddLabels, triageRemoveLabels
            listenerName := row.listener_name
            spawnPolicy
            spawnedBy := row.spawned_by
-           scopeRoot
            apiClient := row.api_client
            externalId := row.external_id
            executionImage := row.execution_image
@@ -865,7 +835,7 @@ def pendingEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array Queue
 /-- Every entry that is pending or running, newest first.
 
     "Active" in the sense every caller of it means: work the daemon either holds or still owes.
-    The listener caps, `orchestra status` and the project health check all count over exactly
+    The listener caps and `orchestra status` all count over exactly
     this set. -/
 def activeEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array QueueEntry) := do
   let rows ← queueEntryRows
@@ -1541,7 +1511,7 @@ structure ResumeFacts where
     execution backend; and the chain has not been resumed `maxRestartResumes` times in a row.
 
     The new entry is the same work by the same somebody, as `orchestra queue retry` builds it, and
-    a little more of it — the issue, project, role and tool settings too, since a resume is not a
+    a little more of it — the tool settings too, since a resume is not a
     new decision about any of them. `executionImage` is carried with them: the conversation being
     resumed was had with the tools that image holds, and it would go on to call them. So are
     the pod's `resources`, which the dead run needed as much as its image, and its
@@ -1605,15 +1575,11 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     outputType    := entry.outputType
     inputJson     := entry.inputJson
     issueNumber   := entry.issueNumber
-    projectId     := entry.projectId
-    issueId       := entry.issueId
-    role          := entry.role
     prLabels      := entry.prLabels
     triageAddLabels    := entry.triageAddLabels
     triageRemoveLabels := entry.triageRemoveLabels
     listenerName  := entry.listenerName
     spawnPolicy   := entry.spawnPolicy
-    scopeRoot     := entry.scopeRoot
     apiClient     := entry.apiClient
     executionImage := entry.executionImage
     checkout      := entry.checkout
@@ -1641,7 +1607,7 @@ def resumeEntryFor (entry : QueueEntry) (record : TaskStore.TaskRecord) (facts :
     work again asks for it now.
 
     Narrower than `resumeEntryFor`, deliberately: a retry is a person deciding to run the work
-    again, and the issue, project and role a dispatcher bound it to are the dispatcher's to bind
+    again, and what a listener decided for it is the listener's to decide
     again, not the retry's. -/
 def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id createdAt : String) :
     QueueEntry :=

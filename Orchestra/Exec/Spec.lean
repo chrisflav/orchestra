@@ -331,7 +331,7 @@ end RunSpec
     accepts and the registry rejects fails as an unstartable pod with the registry's own message.
     What it is for is the strings that end up in a pod manifest without an operator having typed
     them into this daemon's configuration: what a repository asks for in its
-    `.orchestra/config.json`, and a task's own `execution_image`, which a task file, a role, a
+    `.orchestra/config.json`, and a task's own `execution_image`, which a task file, a
     listener action, a workflow step, an agent's `queue_task` or an API client's request can set.
     A name with a space, a quote or a newline in it is refused where it is read rather than turned
     into a manifest field.

@@ -31,7 +31,6 @@ export class ApiError extends Error {
 export type QueueStatus = "pending" | "running" | "done" | "failed" | "unfinished" | "cancelled";
 export type TaskStatus = "running" | "completed" | "failed" | "unfinished" | "cancelled";
 export type ConcertStatus = "running" | "done" | "failed" | "cancelled";
-export type IssueStatus = "open" | "claimed" | "completed" | "abandoned";
 
 export interface QueueEntry {
   id: string;
@@ -91,13 +90,6 @@ export interface Overview {
   };
   activeQueue: QueueEntry[];
   recentTasks: TaskRecord[];
-  /**
-   * Base URL of the configured taxis tracker, or `null` if there is none.
-   *
-   * Projects live in taxis, so the dashboard links out rather than rendering them. `null`
-   * means there is nothing to link to and the destination is hidden entirely.
-   */
-  taxisUrl: string | null;
 }
 
 /**
@@ -229,39 +221,6 @@ export interface TaskDetail {
   logLimit: number;
   /** Whether `log` is a tail rather than the whole thing. */
   logTruncated: boolean;
-}
-
-export interface IssueCounts {
-  open: number;
-  claimed: number;
-  completed: number;
-  abandoned: number;
-}
-
-export interface ProjectSummary {
-  id: string;
-  name: string;
-  description: string | null;
-  createdAt: string;
-  defaultTarget: string | null;
-  issueCount: number;
-  counts: IssueCounts;
-}
-
-export interface IssueNode {
-  id: string;
-  title: string;
-  status: IssueStatus;
-  parentId: string | null;
-  dependencies: string[];
-  prCount: number;
-  claimedBy: string | null;
-  updatedAt: string;
-}
-
-export interface ProjectDetail {
-  project: ProjectSummary;
-  issues: IssueNode[];
 }
 
 export interface UsageLimit {
@@ -477,9 +436,8 @@ export interface SessionRequest {
   resumeFrom?: string;
   /**
    * Hold the session under this identity: the name of a record in `<config>/identities/`. Its
-   * memory is mounted for the agent, and where the record carries a taxis token the session's
-   * tracker writes are recorded as coming from it. One that is not configured is a 400 naming
-   * the ones that are.
+   * memory is mounted for the agent. One that is not configured is a 400 naming the ones that
+   * are.
    */
   identity?: string;
 }
@@ -495,7 +453,6 @@ export interface Endpoints {
   concerts: Collection<ConcertRun>;
   listeners: Collection<ListenerSummary>;
   tasks: Collection<TaskRecord>;
-  projects: Collection<ProjectSummary>;
   auth: AuthView;
   usage: UsageHistory;
   interactive: Collection<SessionSummary>;
@@ -506,7 +463,6 @@ export type DetailEndpoint =
   | `tasks/${string}`
   | `concerts/${string}`
   | `listeners/${string}`
-  | `projects/${string}`
   | `interactive/${string}`
   | `residents/${string}`;
 
@@ -521,13 +477,11 @@ export type PayloadOf<E extends Endpoint> = E extends keyof Endpoints
       ? ConcertDetail
       : E extends `listeners/${string}`
         ? ListenerDetail
-        : E extends `projects/${string}`
-          ? ProjectDetail
-          : E extends `interactive/${string}`
-            ? SessionDetail
-            : E extends `residents/${string}`
-              ? ResidentDetail
-              : never;
+        : E extends `interactive/${string}`
+          ? SessionDetail
+          : E extends `residents/${string}`
+            ? ResidentDetail
+            : never;
 
 /** The version prefix every read lives under. See `docs/openapi.json`. */
 export const API_VERSION = "v1";

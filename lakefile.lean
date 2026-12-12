@@ -48,7 +48,6 @@ package orchestra where
 
 require Cli from git "https://github.com/leanprover/lean4-cli.git" @ "main"
 require Yaml from git "https://github.com/chrisflav/lean-yaml" @ "master"
-require Taxis from git "https://github.com/chrisflav/taxis" @ "c0074ad32550f645f492a741168d5fbc4494d65c"
 
 -- The record store's database layer: `Orchestra.Store` is written against it. Pinned to the
 -- revision of its master that frees a query's result when its handle is dropped -- before it,
@@ -84,7 +83,7 @@ lean_lib Orchestra
 lean_lib OrchestraTest
 
 /-- The client. Everything a person types: one-shot runs, the interactive sandbox, and the
-    commands that read and change orchestra's configuration — which since taxis #433 go over the
+    commands that read and change orchestra's configuration — which go over the
     HTTP API rather than touching the daemon's state directly. -/
 @[default_target]
 lean_exe orchestra where

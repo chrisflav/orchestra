@@ -29,9 +29,6 @@ RUN npm run build
 # elan is installed directly rather than using a Lean base image, so the toolchain pinned by
 # lean-toolchain is fetched exactly as `lake` would locally. `build-essential` provides the `cc`
 # that ffi/UnixSocket.c (the daemon's Unix-socket shim) and leansqlite's amalgamation need.
-# `zlib1g-dev` provides the headers for taxis's own gzip shim, which is compiled here as part of
-# the dependency and fails the whole build without them — the same package taxis's Dockerfile
-# installs for the same file.
 FROM debian:bookworm-slim AS build
 # libpq-dev and pkg-config are for the record store, which is PostgreSQL (see
 # Orchestra/Store/Connection.lean). libpq-dev carries the header the FFI shim in `db` compiles
@@ -39,7 +36,7 @@ FROM debian:bookworm-slim AS build
 # `libpqLinkArgs` in lakefile.lean finds where that is, rather than either of them being written
 # down here and drifting when the base image moves.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git build-essential zlib1g-dev libpq-dev pkg-config \
+      ca-certificates curl git build-essential libpq-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 ENV ELAN_HOME=/root/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
@@ -75,10 +72,8 @@ FROM debian:bookworm-slim AS runtime
 # (see each `setupMcp` in Orchestra/Agents/). Without it the agent reports the "agent" MCP server
 # as perpetually connecting and gets no orchestra tools at all.
 # zlib1g-dev, like build-essential above, is here for what agent *tasks* compile rather than for
-# anything orchestra links: a task working on orchestra itself, or on any Lean project that
-# depends on taxis, builds taxis's gzip shim inside this container. The binaries themselves
-# carry no `-lz` — orchestra never calls Taxis.Compress, so gzip.o is never pulled out of the
-# static library.
+# anything orchestra links: a task working on a Lean project that depends on taxis builds
+# taxis's gzip shim inside this container. Orchestra itself no longer depends on taxis.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg git openssl jq procps build-essential netcat-openbsd zlib1g-dev \
       `# libpq5 is what the binaries actually load at run time — libpq-dev in the build stage` \

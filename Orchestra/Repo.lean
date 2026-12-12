@@ -81,7 +81,7 @@ def credentialArgs (token : Option String) : Array String :=
 
 Every clone orchestra prepares is handed to an agent read-write, `.git` included (on the kubernetes
 backend, a copy of it in the pod), and the daemon runs `git` in it again afterwards, unsandboxed, as
-the operator: the next task's `resetSlot`, the merger's `gh pr checkout`, a continuation's fetch. Git
+the operator: the next task's `resetSlot`, a continuation's fetch. Git
 executes things its configuration names — hooks, `core.fsmonitor`, `core.askPass`, filter and diff
 drivers, `ext::` transports — and the repository's own `.git/config` is configuration. So two layers,
 either of which stops a planted `core.fsmonitor` from running on the next reset:

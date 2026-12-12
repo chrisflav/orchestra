@@ -17,7 +17,7 @@ the code claims they do.
 None of that can be faked. A double would answer the questions this asks in whatever way the
 implementation already believes, which is exactly the belief being tested.
 
-So these opt in the same way the taxis-backed tests do, and skip themselves — not fail — when the
+So these opt in through environment variables, and skip themselves — not fail — when the
 environment is not set, so the suite stays green on a machine with no cluster:
 
 ```sh

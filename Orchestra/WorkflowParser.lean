@@ -248,6 +248,8 @@ private def parseTaskSpec (node : Node) : Except String TaskSpec := do
     | some node => do
         let items ← nodeAsSeq node
         let names ← items.toList.mapM fun item => return strTrim (← nodeAsString item)
+        -- The removed tools first, so the message says what happened rather than "unknown".
+        checkNoProjectTools "the step's 'tools'" names
         match names.find? (!TaskSpec.knownTools.contains ·) with
         | some bad => .error s!"unknown tool '{bad}'; known tools are \
                                {", ".intercalate TaskSpec.knownTools}"

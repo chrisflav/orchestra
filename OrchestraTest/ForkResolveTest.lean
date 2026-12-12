@@ -8,9 +8,9 @@ open Orchestra
 namespace OrchestraTest.ForkResolve
 
 /-!
-# Fork / upstream resolution for project-based tasks
+# Fork / upstream resolution for tasks with a target repository
 
-Project/role-based tasks name a target repository; the agent works on a `fork` it can push to.
+Some tasks name a target repository; the agent works on a `fork` it can push to.
 When the GitHub App can already push to the target the fork is the target itself, otherwise the
 target is forked into `default_organization`. The decision hinges on reading the App's `contents`
 permission out of a `GET /repos/{owner}/{repo}/installation` response, on the branch table that
@@ -230,8 +230,7 @@ def existing_noParentIsNotTheFork : Test := do
     "parent:null ⇒ not a fork"
 
 /-- Owner and repository names are compared case-insensitively, because GitHub's are and both the
-    target and the organisation are written by hand — in a config file or a taxis `repository`
-    artifact. -/
+    target and the organisation are written by hand, in a config file. -/
 @[test]
 def existing_comparisonIsCaseInsensitive : Test := do
   let body := "{\"full_name\":\"My-Org/Widget\",\

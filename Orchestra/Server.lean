@@ -6,8 +6,7 @@ import Orchestra.Effects.GitHubApp
 import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.Logger
 import Orchestra.GitHub
-import Orchestra.Identity
-import Orchestra.Project.Tools
+import Orchestra.QueueTaskTool
 
 open Lean (Json)
 open Std.Net
@@ -22,15 +21,12 @@ structure State where
       Every tool that names a repository — `create_pr`, `merge_pr`, `label_issue`, `comment`,
       `get_pr_comments` — is withheld when this is `none`, both from `tools/list` and from
       `evalToolCall`, since there is no repository for them to act on. What is left is what such a
-      task is for: the taxis project and issue tools, and the typed task input/output. Those
-      reach GitHub in their own right — approving an issue queues a merger — so this gates the
-      tools that would need a repository named here, not everything that can touch one. -/
+      task is for: the typed task input/output and `queue_task`. -/
   repo : Option RepoPair
   /-- Optional tools enabled for this run.
       Always-available tools (health, refresh_token, get_pr_comments) are never in this list.
       The names this server itself understands are `"create_pr"`, `"merge_pr"`, `"label_issue"`,
-      `"comment"` and `"create_repository"` (see `optionalToolDefs`); the rest are the permission
-      groups of `Orchestra.Project.Tools`. -/
+      `"comment"` and `"create_repository"` (see `optionalToolDefs`). -/
   allowedTools : List String
   appId : Nat
   privateKeyPath : String
@@ -53,26 +49,8 @@ structure State where
   outputRef : Option (IO.Ref (Option Json)) := none
   /-- Issue or PR number this task was launched from. Required for the `comment` tool. -/
   issueNumber : Option Nat := none
-  /-- Claim manager handle. Required for `claim_issue` / `release_claim` /
-      `decide_issue reject`. `none` outside the daemon. -/
-  claimManager : Option Project.ClaimManager := none
-  /-- Orchestra task ID, recorded as the holder when claims are taken. -/
+  /-- Orchestra task ID, recorded as who queued a task `queue_task` puts on the queue. -/
   taskId : Option String := none
-  /-- Orchestra project this task belongs to. Enables the `project_info` tool. -/
-  projectId : Option Taxis.IssueId := none
-  /-- Orchestra issue this task is working on (may be pre-claimed or runtime-claimed). -/
-  issueId : Option Taxis.IssueId := none
-  /-- Backend label of the running agent (e.g. "claude"). Recorded with claims. -/
-  agentBackend : String := "unknown"
-  /-- Series the task belongs to. Recorded with claims. -/
-  series : Option String := none
-  /-- Hook that enqueues a merger task, set by the daemon. Plumbed by
-      `Project.Tools.Env` so `decide_issue approve` can request a merge. -/
-  enqueueMerger : Option (Taxis.IssueId → Taxis.IssueId → Project.PRRef →
-                          IO (Except String String)) := none
-  /-- Optional auto-reviewer hook (F1). Plumbed to `Project.Tools.Env.enqueueReviewer`. -/
-  enqueueReviewer : Option (Project.Project → Taxis.IssueId → Project.PRRef →
-                            Project.ReviewerTemplate → IO (Except String String)) := none
   /-- What this task may put on the queue itself (`Orchestra.Spawn`). `none` — the ordinary
       case — is what keeps `queue_task` out of `tools/list` and out of `evalToolCall` alike.
 
@@ -83,22 +61,11 @@ structure State where
       agent omits in a `queue_task` call inherits. -/
   spawnContext : SpawnContext := {}
   /-- Hook that puts an approved spawn on the queue. Plumbed to
-      `Project.Tools.Env.enqueueTask`. -/
+      `QueueTaskTool.Env.enqueueTask`. -/
   enqueueTask : Option (ResolvedSpawn → String → IO (Except String String)) := none
   /-- Who a `queue_task` call is recorded as queued by, for a session that is not a task: a
       resident (`Orchestra.Interactive`). A task is its own `taskId`. -/
   spawnerId : Option String := none
-  /-- The subtree this task may write at or below, when it was queued with one. Plumbed to
-      `Project.Tools.Env.scopeRoot`. -/
-  scopeRoot : Option Taxis.IssueId := none
-  /-- The identity the running task is performed under, if any (`Orchestra.Identity`). Plumbed to
-      `Project.Tools.Env.identity`, which is what makes the issue tools write to taxis under the
-      identity's own token instead of the instance's.
-
-      A record rather than a name: the server serves one task, the identity was resolved when
-      that task started, and re-reading the configuration per tool call would let a run change
-      author halfway through. -/
-  identity : Option Identity.Identity := none
   /-- Labels to apply automatically to every PR created via `create_pr`.
       Missing labels are created on the target repository before the PR is opened. -/
   prLabels : List String := []
@@ -342,7 +309,7 @@ private def optionalToolDefs : List (String × Json) := [
     ("name", "merge_pr"),
     ("description",
       "Merge a pull request on the upstream repository. Squash-merges it and deletes the head " ++
-      "branch by default, which is what orchestra's own merger does; pass merge_method and " ++
+      "branch by default; pass merge_method and " ++
       "delete_branch to change that.\n\n" ++
       "Refuses, with the reason, when the pull request is already merged, closed, still a " ++
       "draft, in conflict with its base branch, or held back by branch protection (a missing " ++
@@ -644,26 +611,16 @@ def toolsList (state : State) : Json :=
     if state.allowedTools.contains entry.1
        && (state.repo.isSome || !repoScopedTools.contains entry.1)
        && (state.kleis.isNone || !kleisReplacedTools.contains entry.1) then some entry.2 else none
-  -- Deduped by name: a tool may be listed under more than one permission group (an issue's
-  -- comment thread is readable by workers and reviewers alike), and a task holding two of them
-  -- would otherwise be offered the same tool twice.
-  let project := (Project.Tools.toolDefs.filterMap fun (perm, name, def_) =>
-      if state.allowedTools.contains perm then some (name, def_) else none)
-    |>.foldl (fun acc (name, def_) =>
-        if acc.any (·.1 == name) then acc else acc ++ [(name, def_)]) []
-    |>.map (·.2)
   let io := ioToolDefs state.inputType state.outputType ++
     (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
-  let projectInfo := if state.projectId.isSome then #[Project.Tools.projectInfoToolDef] else #[]
   -- Gated on the policy rather than on a permission label, and on the hook as well: a queue this
   -- process cannot write to is a tool that would be listed and always refused.
   let queueTask :=
-    if state.spawnPolicy.isSome && state.enqueueTask.isSome then #[Project.Tools.queueTaskToolDef]
+    if state.spawnPolicy.isSome && state.enqueueTask.isSome then #[QueueTaskTool.queueTaskToolDef]
     else #[]
   Json.mkObj [("tools",
-    .arr (alwaysAvailableTools state ++ projectInfo ++ queueTask ++ optional.toArray
-          ++ project.toArray ++ io))]
+    .arr (alwaysAvailableTools state ++ queueTask ++ optional.toArray ++ io))]
 
 -- Types
 
@@ -705,8 +662,8 @@ inductive ToolCall where
   | comment (action : CommentAction)
   | getTaskInput
   | submitTaskOutput (value : Json)
-  /-- A project / issue tool from `Orchestra.Project.Tools`. -/
-  | project (call : Project.Tools.ProjectTool)
+  /-- A `queue_task` call, parsed (or the reason its arguments were refused). -/
+  | queueTask (request : Except String SpawnRequest)
   /-- One of a resident's own tools (`residentToolNames`), with its arguments as given. -/
   | resident (tool : String) (args : Json)
   | unknown (name : String)
@@ -764,7 +721,7 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
   match name with
   | "health" => .health
   | "refresh_token" => .refreshToken
-  | "project_info" => .project .projectInfo
+  | "queue_task" => .queueTask (QueueTaskTool.parseArgs args)
   | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token"
   | "schedule" | "unschedule" | "list_schedules" => .resident name args
   | "create_pr" =>
@@ -891,11 +848,7 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
     match args.getObjVal? "value" with
     | .ok j  => .submitTaskOutput j
     | .error _ => .parseError "missing required 'value' argument"
-  | _ =>
-    match Project.Tools.tryParseToolCall name args with
-    | some (.ok call) => .project call
-    | some (.error e) => .parseError e
-    | none            => .unknown name
+  | _ => .unknown name
 
 /-- Parse a JSON-RPC message into a typed `Request`.
     Returns `none` if the message has no method field. -/
@@ -1218,24 +1171,11 @@ with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isE
       return toolContent "output recorded"
     | none =>
       return toolContent "output submission not available for this task" (isError := true)
-  | .project call =>
-    let env : Project.Tools.Env :=
-      { claimManager  := state.claimManager
-      , allowedTools  := state.allowedTools
-      , taskId        := state.taskId
-      , agentBackend  := state.agentBackend
-      , series        := state.series
-      , projectId     := state.projectId
-      , issueId       := state.issueId
-      , enqueueMerger   := state.enqueueMerger
-      , enqueueReviewer := state.enqueueReviewer
-      , spawnPolicy     := state.spawnPolicy
-      , spawnContext    := state.spawnContext
-      , enqueueTask     := state.enqueueTask
-      , spawnerId       := state.spawnerId
-      , scopeRoot       := state.scopeRoot
-      , identity        := state.identity }
-    Project.Tools.evalProjectTool env call
+  | .queueTask request =>
+    QueueTaskTool.eval
+      { spawnPolicy := state.spawnPolicy, spawnContext := state.spawnContext
+      , enqueueTask := state.enqueueTask, taskId := state.taskId
+      , spawnerId := state.spawnerId } request
   | .resident tool args =>
     match state.residentTools with
     | none =>

@@ -904,8 +904,8 @@ def candidatesFor_fallsBackToConfiguredDefaults : Test := do
 /-! ### The configured pool
 
 A task that names nothing takes both the candidates and the mode from config. This is the only
-way several dispatch paths can reach more than one account: `Listener.buildRoleEntry` writes no
-candidates onto a dispatched role, and a concert step's YAML has no field to write them in. -/
+way a concert step can reach more than one account: its YAML has no field to write the
+candidates in. -/
 
 @[test]
 def resolutionFor_poolIsWalkedInTheConfiguredMode : Test := do

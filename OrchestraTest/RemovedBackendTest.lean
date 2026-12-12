@@ -9,7 +9,7 @@ open Orchestra.DaemonRequest (DaemonRequest)
 # Removed backends
 
 `opencode` was dropped (#63). Everything that names a backend — a task file, a client file, a queue request, a
-project role or reviewer, a workflow step, a listener action, a spawn policy, an MCP `queue_task`
+workflow step, a listener action, a spawn policy, an MCP `queue_task`
 call — is refused where it is read, with a message that says so, rather than run on claude (where
 an unknown backend name otherwise falls) or failing on something unrelated. A queue entry
 persisted before the removal is failed when the daemon starts.
@@ -38,7 +38,7 @@ def aTaskNamingOpencodeIsRefusedAtLoad : Test := do
 
 @[test]
 def theRemainingBackendsStillLoad : Test := do
-  for b in ["claude", "vibe", "pi", "agy", "merger", "triage"] do
+  for b in ["claude", "vibe", "pi", "agy", "triage"] do
     let j := Json.mkObj [("prompt", "x"), ("backend", Json.str b)]
     match (FromJson.fromJson? j : Except String Task) with
     | .error e => TestM.fail s!"{b}: {e}"
@@ -70,24 +70,6 @@ def aClientFileOnOpencodeIsRefused : Test := do
   | .ok c    => TestM.assertEqual c.defaults.backend (some "claude")
 
 @[test]
-def aProjectRoleOnOpencodeIsRefused : Test := do
-  let role (b : String) := Json.mkObj [("name", "dev"), ("permissions", Json.arr #[]),
-    ("prompt_template", "x"), ("backend", Json.str b)]
-  assertRefused "a role" (FromJson.fromJson? (role "opencode") : Except String Project.Role)
-  match (FromJson.fromJson? (role "pi") : Except String Project.Role) with
-  | .error e => TestM.fail s!"a role on pi: {e}"
-  | .ok r    => TestM.assertEqual r.backend (some "pi")
-
-@[test]
-def aReviewerOnOpencodeIsRefused : Test := do
-  let reviewer (b : String) := Json.mkObj [("prompt_template", "x"), ("backend", Json.str b)]
-  assertRefused "a reviewer"
-    (FromJson.fromJson? (reviewer "opencode") : Except String Project.ReviewerTemplate)
-  match (FromJson.fromJson? (reviewer "claude") : Except String Project.ReviewerTemplate) with
-  | .error e => TestM.fail s!"a reviewer on claude: {e}"
-  | .ok r    => TestM.assertEqual r.backend (some "claude")
-
-@[test]
 def aWorkflowStepOnOpencodeIsRefused : Test := do
   let yaml (b : String) := s!"name: n
 upstream: acme/widgets
@@ -112,11 +94,9 @@ def aSpawnPolicyListingOpencodeIsRefused : Test := do
 @[test]
 def anMcpQueueTaskOnOpencodeIsRefused : Test := do
   let args (b : String) := Json.mkObj [("prompt", "x"), ("backend", Json.str b)]
-  match Project.Tools.tryParseToolCall "queue_task" (args "opencode") with
-  | some r => assertRefused "a queue_task call" r
-  | none   => TestM.fail "queue_task was not recognised"
-  match Project.Tools.tryParseToolCall "queue_task" (args "claude") with
-  | some (.ok (.queueTask r)) => TestM.assertEqual r.backend (some "claude")
+  assertRefused "a queue_task call" (QueueTaskTool.parseArgs (args "opencode"))
+  match QueueTaskTool.parseArgs (args "claude") with
+  | .ok r => TestM.assertEqual r.backend (some "claude")
   | other => TestM.fail s!"unexpected parse: {repr other}"
 
 @[test]

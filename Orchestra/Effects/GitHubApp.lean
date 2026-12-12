@@ -74,7 +74,7 @@ export MonadGitHubApp (installationToken openPullRequestAsApp createRepository c
 /-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
 
     Resolving costs a JWT (four subprocesses) plus up to three HTTPS round trips, and
-    `Listener.buildRoleEntry` pays it on *every* dispatch — including the ordinary case where the
+    a task queued against a target pays it on *every* dispatch — including the ordinary case where the
     App can push to the target and the answer is "itself". Whether the App can push to a given
     repository does not change over a daemon's lifetime in any way worth chasing, so the answer is
     kept.

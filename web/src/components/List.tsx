@@ -5,8 +5,8 @@ import { Link } from "react-router-dom";
 /**
  * The one list pattern in the app.
  *
- * Every list — tasks, queue entries, concerts, listeners, projects, issues — is rows of "what
- * this is" over "what is true about it". Leading with the prompt or the name rather than the id
+ * Every list — tasks, queue entries, concerts, listeners — is rows of "what this is" over
+ * "what is true about it". Leading with the prompt or the name rather than the id
  * is the point: `t20260723T1030` is the least recognisable thing about a task, and putting it
  * in the first column is what made the old tables read as a database viewer.
  */

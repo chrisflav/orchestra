@@ -51,7 +51,7 @@ def assert (cond : Bool) (msg : String := "assertion failed") : TestM Unit := do
     fail msg
 
 /-- Mark the test as skipped, with the reason it couldn't run. Use for tests that need an
-    external resource that isn't necessarily available (see `ensureTestTaxisConfigured`); the
+    external resource that isn't necessarily available; the
     test body should `return` immediately after. A skipped test is neither passed nor failed. -/
 def skip (reason : String) : TestM Unit :=
   modify fun s => { s with skipped := some reason }
@@ -85,8 +85,8 @@ names tables without qualifying them — which is everything the query DSL emits
 /-- The server the tests run against.
 
     `ORCHESTRA_TEST_DATABASE_URL`, defaulting to the same host and credentials `db`'s own suite
-    uses, so a machine set up to run that one is set up to run this one. Unlike the taxis-backed
-    tests, which skip themselves when their instance is absent, these fail: the record stores are
+    uses, so a machine set up to run that one is set up to run this one. Unlike the live tests,
+    which skip themselves when their cluster is absent, these fail: the record stores are
     underneath most of the suite, and a green run that had quietly skipped them would be worth
     less than a red one that says what to start. -/
 def testDatabaseUrl : IO String := do
@@ -138,37 +138,6 @@ def withTempData (label : String) (act : IO α) : IO α := do
     Store.setUrlOverride previousUrl
     try IO.FS.removeDirAll root catch _ => pure ()
     try execOn base s!"DROP SCHEMA \"{schema}\" CASCADE" catch _ => pure ()
-
-/-! ## Real-taxis-instance opt-in for taxis-backed tests
-
-`Project.*`/`Claim.*` are backed by a real taxis HTTP API (see the "Migrate Project/Issue data
-layer" tracking issue), so exercising them for real needs a real taxis instance to talk to — a
-fake in-process double would miss real wire-format/validation bugs (see e.g. the `github-pr`
-artifact's required `url` field, caught only by testing against the genuine server). Rather than
-spawning one automatically (fragile in CI: port allocation, migrations, admin bootstrap, cleanup
-on crash), these tests opt in via two environment variables and skip themselves — not fail —
-when they're unset, so the rest of the suite stays green without a taxis instance around.
-
-To run them locally: start a taxis instance (`lake exe taxis` in a taxis checkout, or
-`docker compose up` in its `docker/` directory — see that repo's README) with an admin actor and
-an API token for it (`POST /me/tokens` while authenticated as that actor), then:
-
-```sh
-ORCHESTRA_TEST_TAXIS_URL=http://localhost:8080 ORCHESTRA_TEST_TAXIS_TOKEN=<token> lake test
-```
-
-The token's actor must be a taxis admin — creating the `t-project`/`o-claimed` labels on first use requires it (see `Project.ensureTaxisConfigured`'s
-non-test counterpart, wired into `Main.main` the same way). -/
-
-/-- Configure `Orchestra.Taxis` from `ORCHESTRA_TEST_TAXIS_URL`/`ORCHESTRA_TEST_TAXIS_TOKEN` if
-    both are set. Returns whether it did — taxis-backed tests should check this and skip
-    themselves (see this module's docs) rather than fail when it's `false`. -/
-def ensureTestTaxisConfigured : IO Bool := do
-  match ← IO.getEnv "ORCHESTRA_TEST_TAXIS_URL", ← IO.getEnv "ORCHESTRA_TEST_TAXIS_TOKEN" with
-  | some url, some token =>
-    Orchestra.Taxis.setConfig (some { url, token := some token })
-    pure true
-  | _, _ => pure false
 
 /-! ## Global test registry -/
 

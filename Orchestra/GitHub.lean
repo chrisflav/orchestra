@@ -281,7 +281,7 @@ def createInstallationToken (jwt : String) (installationId : Nat)
 
 /-! ## Write-access probing and forking
 
-Project/role-based tasks name a *target* repository their pull requests must land in. The agent
+Tasks dispatched at a *target* repository (a merge, a fork-based workflow) name one their pull requests must land in. The agent
 does its work on a `fork` it can push to; when the App can already push to the target, the fork
 *is* the target. These functions decide which case applies and, when a fork is needed, create it.
 They authenticate as the App, not with the PAT: the question is specifically what the *App* may
@@ -303,7 +303,7 @@ do. -/
     this used to read. That block reports a *user's* role on the repository — `admin`/`push`/`pull`
     — and under an installation token GitHub returns every field of it `false`, including for
     repositories the installation holds `contents: write` on. Reading `push` out of it therefore
-    made every target look unwritable, so every project/role-based task was forked away from its
+    made every target look unwritable, so every such task was forked away from its
     target, or skipped outright where no `default_organization` was configured.
 
     403 is deliberately *not* a definitive no. A repository the App cannot see answers 404, not
@@ -404,8 +404,8 @@ def orgInstallationToken (appId : Nat) (privateKeyPath : String) (org : String)
     repository and is not something to act on. (A repository that has since been renamed answers
     `301`, which is not 2xx and so is already no answer; requiring the name closes the same hole
     without depending on that, or on `curlWithStatus` never gaining `-L`.) Names are compared
-    case-insensitively because GitHub's are, and the target here comes from configuration or a taxis
-    artifact that a person typed; the repository returned is the one GitHub named, so its canonical
+    case-insensitively because GitHub's are, and the target here comes from configuration that a
+    person typed; the repository returned is the one GitHub named, so its canonical
     spelling is what a task is dispatched at.
 
     `none` sends the caller to the fork endpoint, which decides the question properly.
@@ -632,25 +632,6 @@ def setupGhAuth (token : String) : IO Unit := do
        prompt). Check github_app.app_id and github_app.private_key_path in config.json.")
   runCmd' "gh" #["auth", "login", "--with-token"] (input := token)
 
-/-- Whether a pull request has been merged.
-
-    Used by the dispatcher to decide whether an issue still needs review: an attached PR that is
-    already merged does not. Returns `false` when the state cannot be determined — an unreachable
-    GitHub or a deleted PR then queues a reviewer that finds nothing to do, which is recoverable,
-    where returning `true` would silently drop review of real work. -/
-def isPrMerged (token : String) (repo : Repository) (number : Nat) : IO Bool := do
-  let env := if token.isEmpty then #[] else #[("GH_TOKEN", some token)]
-  try
-    -- `state`, not `merged`: gh has no `merged` field, and asking for one makes the whole call
-    -- fail. `state` is OPEN / CLOSED / MERGED, so it also distinguishes a PR closed without
-    -- merging — which still counts as unmerged here, since the issue's work did not land.
-    let out ← runCmd "gh"
-      #["pr", "view", toString number, "--repo", repo.toString, "--json", "state", "-q", ".state"]
-      (env := env)
-    return out.trimAscii.toString == "MERGED"
-  catch _ =>
-    return false
-
 /-- Ensure the given labels exist on a repository.
     Labels that are missing are created with a default colour; existing ones are not modified. -/
 def ensureLabels (token : String) (repo : Repository) (labels : List String) : IO Unit := do
@@ -852,7 +833,7 @@ def listIssueLabels (pat : String) (repo : Repository) (issueNumber : Nat) : IO 
   ] (env := env)
   return out.splitOn "\n" |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
 
-/-! Relabelling is decided before it is performed, and by rules the taxis side needs verbatim — so
+/-! Relabelling is decided before it is performed, and by rules kept apart from the GitHub calls — so
 `LabelChange` and `planLabelChange` live in `Orchestra.Utils.Labels`, re-exported here where every
 existing caller (and `setIssueLabels` in `Orchestra.Effects.GitHubPat`) still finds them. -/
 

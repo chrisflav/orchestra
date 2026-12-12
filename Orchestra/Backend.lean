@@ -1,8 +1,10 @@
+import Orchestra.RemovedProjects
+
 /-!
 # Backend names
 
 A backend is named by a plain string everywhere it is configured: task files, client files, queue
-requests, project roles and reviewers, workflow steps, listeners, spawn policies and the MCP
+requests, workflow steps, listeners, spawn policies and the MCP
 `queue_task` tool. Every one of those readers passes the name through `checkBackend?`, so a name
 orchestra no longer runs is refused where it is read, instead of falling through to claude, which
 is where an unknown name otherwise lands (`TaskRunner.agentDefOfBackend`).
@@ -19,6 +21,7 @@ namespace Orchestra
     name. -/
 def removedBackendError? : String → Option String
   | "opencode" => some "the opencode backend was removed; use claude, vibe, pi or agy"
+  | "merger"   => some (projectsRemoved "the 'merger' backend, which only merged a project issue's pull request")
   | _          => none
 
 /-- Accept backend `name`, or refuse it with the reason when it is one orchestra no longer runs.

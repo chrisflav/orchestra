@@ -26,7 +26,7 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 # So it must not render config.json: assembled from variables it was not given, that file would be
 # missing the PAT and the agent tokens, and the daemon would then adopt it as authoritative.
 #
-# It does write elsewhere under /config — listeners/, roles/ and skills/ are what its API edits —
+# It does write elsewhere under /config — listeners/ and skills/ are what its API edits —
 # which is why /config is no longer mounted read-only for it and why it takes ownership below
 # like the daemon does.
 BIN=orchestra
@@ -85,12 +85,6 @@ mkdir -p "$CONFIG_DIR"
 if [ -f "$CONFIG_FILE" ]; then
   echo "[entrypoint] using existing $CONFIG_FILE (env vars ignored)"
 else
-  if [ -z "${ORCHESTRA_TAXIS_URL:-}" ]; then
-    echo "[entrypoint] error: no $CONFIG_FILE and ORCHESTRA_TAXIS_URL is unset." >&2
-    echo "[entrypoint] Set ORCHESTRA_TAXIS_URL/ORCHESTRA_TAXIS_TOKEN, or mount a config.json." >&2
-    exit 1
-  fi
-
   # Built with jq rather than a heredoc so tokens containing quotes or backslashes can't break
   # the JSON. `github_app` is emitted unconditionally because AppConfig's FromJson requires it
   # (Orchestra/Config.lean) even when GitHub App auth is unused — a PAT is the usual alternative.
@@ -100,8 +94,6 @@ else
   # writing it. `mv` within one directory is atomic.
   tmp="$CONFIG_FILE.$$.tmp"
   jq -n \
-    --arg taxis_url    "$ORCHESTRA_TAXIS_URL" \
-    --arg taxis_token  "${ORCHESTRA_TAXIS_TOKEN:-}" \
     --arg pat          "${ORCHESTRA_GITHUB_PAT:-}" \
     --arg app_id       "${ORCHESTRA_GITHUB_APP_ID:-0}" \
     --arg key_path     "${ORCHESTRA_GITHUB_PRIVATE_KEY_PATH:-}" \
@@ -109,20 +101,18 @@ else
     --arg api_key      "${ORCHESTRA_ANTHROPIC_API_KEY:-}" \
     '{
        github_app: { app_id: ($app_id | tonumber), private_key_path: $key_path },
-       github: { pat: $pat },
-       taxis: ({ url: $taxis_url }
-               + (if $taxis_token == "" then {} else { token: $taxis_token } end))
+       github: { pat: $pat }
      }
      + (if $claude_token == "" then {} else { claude_token: $claude_token } end)
      + (if $api_key == "" then {} else { anthropic_api_key: $api_key } end)' \
     > "$tmp"
   mv "$tmp" "$CONFIG_FILE"
 
-  echo "[entrypoint] wrote $CONFIG_FILE (taxis: $ORCHESTRA_TAXIS_URL)"
+  echo "[entrypoint] wrote $CONFIG_FILE"
 fi
 
 # Seed the bundled skills into the config volume. They tell agents to use orchestra's MCP tools
-# instead of `gh` for pull requests and taxis issues. Only when absent, so local edits survive
+# instead of `gh` for pull requests. Only when absent, so local edits survive
 # restarts; delete the directory to get the shipped copy back.
 # Under CONFIG_DIR, not CONFIG_ROOT: Dirs.skillsDir is <config>/skills where <config> is
 # already the orchestra-suffixed XDG path (Orchestra/Dirs.lean).

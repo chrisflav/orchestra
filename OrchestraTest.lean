@@ -5,6 +5,7 @@ import OrchestraTest.ListenerRateLimitTest
 import OrchestraTest.ServerParseTest
 import OrchestraTest.MergePrTest
 import OrchestraTest.CreateRepositoryTest
+import OrchestraTest.KleisEffectsTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest
@@ -16,24 +17,15 @@ import OrchestraTest.InteractiveWireTest
 import OrchestraTest.InteractiveStoreTest
 import OrchestraTest.InteractiveSessionTest
 import OrchestraTest.WorkflowParserTest
-import OrchestraTest.ProjectClaimTest
-import OrchestraTest.ProjectFieldsTest
-import OrchestraTest.ProjectMetaTest
 import OrchestraTest.ExamplesTest
 import OrchestraTest.ExecTest
 import OrchestraTest.CancelTest
 import OrchestraTest.KubernetesTest
 import OrchestraTest.ReattachTest
 import OrchestraTest.KubernetesLiveTest
-import OrchestraTest.LabelDispatcherTest
-import OrchestraTest.DispatchCandidatesTest
-import OrchestraTest.ProjectToolsTest
-import OrchestraTest.TaxisLabelsTest
-import OrchestraTest.ProjectRoleTest
 import OrchestraTest.ParallelQueueTest
 import OrchestraTest.GitHubErrorTest
 import OrchestraTest.ForkResolveTest
-import OrchestraTest.DispatchEffectsTest
 import OrchestraTest.UsageLimitTest
 import OrchestraTest.UsageEffectsTest
 import OrchestraTest.GitHubEffectsTest
@@ -71,3 +63,4 @@ import OrchestraTest.ResidentTokenTest
 import OrchestraTest.ResidentReviewTest
 import OrchestraTest.ResidentScheduleTest
 import OrchestraTest.RemovedBackendTest
+import OrchestraTest.RemovedProjectsTest

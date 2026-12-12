@@ -8,12 +8,10 @@ namespace Orchestra
 /-! # Queueing a task from inside a task
 
 An agent can put work on orchestra's queue itself, through the `queue_task` MCP tool, and bind
-a taxis issue to it — optionally claiming that issue on the new task's behalf so no dispatcher
-hands it to anyone else in the meantime.
+work to it.
 
 Every other tool an agent holds does one bounded thing: `create_pr` opens a pull request against
-the repository the task already has, `claim_issue` takes a lock on an issue that already exists.
-This one hands the agent a *whole task* to configure — which backend runs it, on which model,
+the repository the task already has. This one hands the agent a *whole task* to configure — which backend runs it, on which model,
 holding which tools, against which repository — and each of those is a way to reach further than
 the task itself was ever granted. So the tool has no fixed capability at all: everything it may
 do is written down in a `SpawnPolicy`, and **the policy is the switch**. A task with no policy is
@@ -21,8 +19,7 @@ not offered the tool, and there is no permission label that turns it on without 
 would be a second way to enable a tool whose whole safety is that somebody wrote down its bounds.
 
 A policy is configured where the task it applies to is configured: `spawn_policy` on a queue
-entry or a task file, on a listener's `action`, or on a role (which is what the two dispatchers
-build their entries from). See `docs/queue-task.md`.
+entry or a task file, or on a listener's `action`. See `docs/queue-task.md`.
 
 ## The rules a policy states
 
@@ -47,7 +44,7 @@ one field where "what I have" is a value a caller reasonably wants to make expli
 
 `tools` follows the same rule with one wrinkle worth stating out loud: the policy's list may name
 tools the spawning task does not hold, and that is deliberate rather than an oversight. A
-read-only planner queueing an implementor that can open a pull request is the case the tool
+read-only reviewer queueing a task that can open a pull request is the case the tool
 exists for, and the operator writing the policy is the one deciding it.
 
 `node` and `auth_sources` are bounded by `nodes` and `auth_sources` the same way — named means
@@ -68,13 +65,6 @@ that node's own accounts.
 `tools` is a ceiling only: omitting it inherits what the queueing task holds, it does not hand
 over the policy's whole list. So a policy listing `create_pr` permits an implementor that can
 open a pull request; the agent still has to *ask* for it.
-
-And `allow_pre_claim` grants something the `tools` vocabulary cannot express. Taking a claim is
-otherwise reached through `claim_issue`, which needs `work_issues`; a policy may set
-`allow_pre_claim` on a task holding neither. That is the point — the queued task is the one that
-will do the work, and claiming it at queue time is what stops a dispatcher handing the same issue
-to somebody else in between — but it is a capability granted by this field alone, and no check
-against `Project.Role.knownPermissions` will tell an operator so.
 
 ## What the agent never chooses
 
@@ -98,8 +88,6 @@ structure SpawnRequest where
   tools    : Option (List String) := none
   repo     : Option Repository := none
   budget   : Option Float := none
-  issueId  : Option Taxis.IssueId := none
-  preClaim : Bool := false
   /-- Narrowings the queued task's kleis token carries on top of this task's own, which it
       inherits whatever it asks. A task may narrow what it hands on; it may not widen it, and it
       may not name another source (`SpawnContext.kleisSpec`). -/
@@ -110,8 +98,8 @@ structure SpawnRequest where
       chose for that repository. -/
   executionImage : Option String := none
   /-- The commit the queued task is checked out at (`Config.CheckoutSpec`). Never inherited, because
-      it describes one piece of work: a planner reviewing one commit that queues an implementor
-      wants the implementor on the default branch.
+      it describes one piece of work: a review of one commit that queues a follow-up
+      wants the follow-up on the default branch.
 
       Not bounded by the policy, but not harmless either. It can only name a commit of the queued
       task's own upstream — `Repo.prepareCheckout` refuses anything the upstream's refs do not
@@ -138,13 +126,12 @@ structure SpawnContext where
   repo      : Option Repository := none
   tools     : List String := []
   readOnly  : Bool := false
-  projectId : Option Taxis.IssueId := none
   /-- The identity the spawning task is running under, which the task it queues inherits.
 
       Inherited and never named: `SpawnRequest` has no field for it, so an agent can pass its own
       identity on but cannot put on another one. That is the whole of the rule — an identity is
       assigned by configuration (`Orchestra.Identity`), and a policy that let a task choose one
-      would be a way to reach a memory and a tracker token the operator gave to somebody else. -/
+      would be a way to reach a memory the operator gave to somebody else. -/
   identity  : Option String := none
   /-- The source the spawning task's kleis token was derived from, as the queued task carries it
       (`Kleis.Choice.inherited`): the spec's name, or the `{{secret}}` reference of a token —
@@ -176,14 +163,6 @@ structure ResolvedSpawn where
   budget    : Option Float
   priority  : Nat
   readOnly  : Bool
-  projectId : Option Taxis.IssueId
-  issueId   : Option Taxis.IssueId
-  /-- The subtree the queued task may write at or below: the *queueing* task's own scope, filled
-      in by the caller because it costs taxis reads to work out. Carried onto the entry so the
-      child cannot re-derive a wider one from the issue it was bound to (`Config.IOTask.scopeRoot`
-      and `Tools.writeScopeRoot`). -/
-  scopeRoot : Option Taxis.IssueId := none
-  preClaim  : Bool
   /-- The identity the queued task runs under: the spawning task's own, always. -/
   identity  : Option String := none
   /-- The queued task's kleis source and narrowings: the spawning task's source, and its
@@ -243,7 +222,7 @@ private def chooseFrom (field : String) (allowed : List String) (mine : Option S
 private def listedOrNone (allowed : List String) : String :=
   if allowed.isEmpty then "none (the list is empty)" else String.intercalate ", " allowed
 
-/-- Check `r` against `p` and fill in everything the agent left out. Pure: the queue, taxis and
+/-- Check `r` against `p` and fill in everything the agent left out. Pure: the queue and
     GitHub are all the caller's business, and this is the part worth testing without them. -/
 def SpawnPolicy.resolve (p : SpawnPolicy) (ctx : SpawnContext) (r : SpawnRequest) :
     Except String ResolvedSpawn := do
@@ -321,15 +300,8 @@ holds itself" else String.intercalate ", " p.tools}"
       -- ceiling in it is something the agent can act on in the same turn.
       if b ≤ c then .ok (some b)
       else .error s!"budget {b} is over the {c} this task may queue"
-  if r.preClaim then
-    if r.issueId.isNone then
-      .error "'pre_claim' was asked for without an 'issue_id'; there is nothing to claim"
-    if !p.allowPreClaim then
-      .error "this task may not claim an issue for a task it queues; its spawn policy does not \
-set 'allow_pre_claim'"
   return { prompt := r.prompt, backend, model, tools, repo, budget
          , priority := p.priority, readOnly := p.readOnly.getD ctx.readOnly
-         , projectId := ctx.projectId, issueId := r.issueId, preClaim := r.preClaim
          , identity := ctx.identity
          , kleisSpec := ctx.kleisSpec, kleisToken := ctx.kleisToken
          , kleisNarrow := (ctx.kleisNarrow ++ r.kleisNarrow).eraseDups

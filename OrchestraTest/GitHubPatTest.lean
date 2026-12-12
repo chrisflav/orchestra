@@ -98,7 +98,7 @@ def patFor_tiesGoToTheEntryWrittenFirst : Test := do
 @[test]
 def patFor_matchesRegardlessOfCase : Test := do
   -- GitHub's own owner and repository names are case-insensitive, so a pattern written `Acme/*`
-  -- and a taxis artifact reading `acme/widgets` are the same account.
+  -- and a repository named `acme/widgets` are the same account.
   let c := cfg "global" #[{ label := "work", token := "work-tok", repos := ["Acme/Widgets"] }]
   TestM.assertEqual (c.patFor (repo "acme" "widgets")) "work-tok"
   TestM.assertEqual (c.patFor (repo "ACME" "WIDGETS")) "work-tok"

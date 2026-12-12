@@ -4,7 +4,7 @@ import Orchestra.GitHub
 # Watching GitHub for a listener, as a capability
 
 `MonadGitHubPoll m` is what a polling listener may do on GitHub: read a repository's issues, pull
-requests, reviews and comments, ask whether a pull request has merged, and acknowledge a comment
+requests, reviews and comments, and acknowledge a comment
 it picked up with a 🚀. It cannot open, merge, label or comment; those are `MonadGitHubPat`'s.
 
 **The credentials are in the instance** (`docs/effects.md`, §7.1), one per repository: a
@@ -14,7 +14,7 @@ generic code says which repository it reads; it cannot choose the token. The dae
 with `withPats appConfig.patFor do …`.
 
 Each operation is one `gh` command of the `IO` implementation, moved here unchanged from
-`Listener` (`runGhApi`, `reactToComment`) and `GitHub.isPrMerged`.
+`Listener` (`runGhApi`, `reactToComment`).
 -/
 
 open Lean (Json)
@@ -42,10 +42,8 @@ class MonadGitHubPoll (m : Type → Type) where
       pull request's diff, otherwise an issue or pull request comment. Throws only when the
       request cannot be made at all; a refused reaction is not an error. -/
   reactRocket : (repo : Repository) → (commentId : Nat) → (inline : Bool) → m Unit
-  /-- Whether pull request `number` on `repo` has merged. `false` when it cannot tell. -/
-  prMerged : (repo : Repository) → (number : Nat) → m Bool
 
-export MonadGitHubPoll (gitHubGet reactRocket prMerged)
+export MonadGitHubPoll (gitHubGet reactRocket)
 
 namespace GitHub
 
@@ -84,14 +82,12 @@ private def reactToComment (repo : String) (commentId : Nat) (ghToken : String)
   }
   let _ ← child.wait
 
-/-- The three `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
+/-- The two `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
 structure PollCommands (m : Type → Type) where
   /-- `apiGet`. -/
   get : (endpoint token : String) → m (Option Json)
   /-- `reactToComment`. -/
   react : (repo : String) → (commentId : Nat) → (token : String) → (inline : Bool) → m Unit
-  /-- `isPrMerged`. -/
-  merged : (token : String) → (repo : Repository) → (number : Nat) → m Bool
 
 /-- `MonadGitHubPoll` on `PollT m` over `cmds`: each operation runs with the PAT `PollT`'s reader
     has for its repository. The `IO` instance is this over the `gh` commands; a test passes
@@ -100,19 +96,16 @@ structure PollCommands (m : Type → Type) where
   gitHubGet repo endpoint := do cmds.get endpoint ((← read).patFor repo)
   reactRocket repo commentId inline := do
     cmds.react repo.toString commentId ((← read).patFor repo) inline
-  prMerged repo number := do cmds.merged ((← read).patFor repo) repo number
 
 instance [Monad m] [MonadLiftT IO m] : MonadGitHubPoll (PollT m) :=
   PollCommands.instPoll
     { get := fun e t => apiGet e t
-      react := fun r c t i => reactToComment r c t i
-      merged := fun t r n => isPrMerged t r n }
+      react := fun r c t i => reactToComment r c t i }
 
 end GitHub
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubPoll m] : MonadGitHubPoll n where
   gitHubGet r e := liftM (gitHubGet r e : m (Option Json))
   reactRocket r c i := liftM (reactRocket r c i : m Unit)
-  prMerged r n := liftM (prMerged r n : m Bool)
 
 end Orchestra

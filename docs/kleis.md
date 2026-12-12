@@ -33,15 +33,15 @@ A task resolves one source when it starts. The first that is set wins:
 1. the task's `kleis_token` — a `{{secret}}` reference, resolved from `secrets.json` at launch;
 2. the task's `kleis_spec`;
 3. its identity's `kleis_spec` or `kleis_token`;
-4. its role's `kleis_spec`, or, for a task a listener queued, its listener action's;
+4. for a task a listener queued, its listener action's `kleis_spec`;
 5. `kleis.default_spec`;
 6. none: the legacy mint from `kleis.grants`, or no token at all when `kleis` is unset.
 
-The identity comes before the role: a secretary task dispatched for a role keeps the secretary's
-access. A role or listener action that wants less sets `kleis_narrow` instead.
+The identity comes before the listener action: a secretary task a listener queued keeps the
+secretary's access. A listener action that wants less sets `kleis_narrow` instead.
 
 **Narrowings** (`kleis_narrow`, a list of strings in kleis's `allow` syntax, one per service —
-`"mail: only read, flag"`) may be set on a task, its identity, its role and its listener action,
+`"mail: only read, flag"`) may be set on a task, its identity and its listener action,
 and accumulate: every level's narrowing is sent, so the token holds their intersection. A
 narrowing needs a source; on the legacy mint, which cannot narrow, it is an error.
 
@@ -61,7 +61,6 @@ narrowing needs a source; on the legacy mint, which cannot narrow, it is an erro
 | task file, queue entry (`kleis_spec`, …) | yes | a `{{secret}}` reference only | yes |
 | workflow step (`kleis-spec`, `kleis-token`, `kleis-narrow`) | yes | a quoted `"{{secret}}"` reference only | yes |
 | identity (`identity.json`) | yes | yes, usually as `{{secret}}`, substituted when the record is read | yes |
-| role | yes | no | yes |
 | listener action | yes | no | yes |
 | API client (`clients/<name>.json`), as the queued task's own | yes | no | yes |
 | `POST /api/v1/queue` request | no — the client's | no | yes, added to the client's |
@@ -70,14 +69,14 @@ narrowing needs a source; on the legacy mint, which cannot narrow, it is an erro
 A task's `kleis_token` is held as the reference and never as the token: a task is stored in the
 queue and the task store, which the API and the dashboard list. A literal token there is refused
 when the task is read. The same goes for a workflow step. An identity's token lives in its record
-on disk, like its `taxis_token`, and is neither serialized nor printed.
+on disk, and is neither serialized nor printed.
 
 Every one of these fields is read strictly: present and mistyped, or naming something that is not
 a spec name, is an error rather than being read as absent — a dropped source runs the task under
 the next level's, and a dropped narrowing hands it access somebody took away. A task naming a
 source when no `kleis` is configured fails rather than running with the sandbox's own credentials.
 
-A continuation (`orchestra queue retry`, a restart resume, `orchestra issue continue`) carries
+A continuation (`orchestra queue retry`, a restart resume) carries
 the task's own source and narrowings with it, as it carries the identity.
 
 ### Spawned tasks
@@ -216,9 +215,7 @@ and most `gh pr` and `gh issue` commands are mutations.
   refused unknown labels, but a grant cannot ask the repository which labels exist.
 - One App installation per credential. Forks in a second organisation need a second
   `github-app` credential in kleis and a `credential_route` to it.
-- The daemon's own GitHub calls — cloning into a slot, the merger, triage, listeners, approving
-  an issue — still use the App token and the PAT directly. None of them run in a sandbox.
-- taxis is not behind kleis yet. Its tools stay as they are.
+- The daemon's own GitHub calls — cloning into a slot, triage, listeners — still use the App token and the PAT directly. None of them run in a sandbox.
 - A token-sourced task carries no task facts (kleis adds checks only), so a grant that needs them
   — the GitHub one — does not apply to it.
 - A listener action that starts a workflow passes neither its identity nor its kleis fields to

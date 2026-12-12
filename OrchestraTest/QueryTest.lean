@@ -49,11 +49,10 @@ private def writeEntries : IO Unit := do
                     concertId := some "c-2" }
 
 private def writeTasks : IO Unit := do
-  TaskStore.saveTask { task "t-1" "2026-09-13T08:00:00Z" with issueId := some ⟨34⟩ }
+  TaskStore.saveTask (task "t-1" "2026-09-13T08:00:00Z")
   TaskStore.saveTask { task "t-2" "2026-09-13T09:00:00Z" with series := some "parser" }
-  TaskStore.saveTask { task "t-3" "2026-09-13T10:00:00Z" with
-                       issueId := some ⟨34⟩, series := some "parser" }
-  TaskStore.saveTask { task "t-4" "2026-09-13T11:00:00Z" with issueId := some ⟨99⟩ }
+  TaskStore.saveTask { task "t-3" "2026-09-13T10:00:00Z" with series := some "parser" }
+  TaskStore.saveTask (task "t-4" "2026-09-13T11:00:00Z")
 
 /-- `2026-09-13T09:30:00Z`, which falls between the third and the fourth of everything above. -/
 private def halfPastNine : Int := 1789291800
@@ -197,18 +196,6 @@ def taskPageWindowsAndCountsTheWhole : Test := do
   TestM.assertEqual total 4 (msg := "the total is the history, not the page")
   TestM.assertEqual sinceIds.toList ["t-4", "t-3"] (msg := "`since` keeps what is at or after it")
   TestM.assertEqual sinceTotal 2 (msg := "and counts exactly those")
-
-@[test]
-def tasksForIssueAreThatIssuesTasks : Test := do
-  let (mine, other, none') ← withTempData do
-    writeTasks
-    pure ((← TaskStore.tasksForIssue ⟨34⟩).map (·.id),
-          (← TaskStore.tasksForIssue ⟨99⟩).map (·.id),
-          (← TaskStore.tasksForIssue ⟨1⟩).map (·.id))
-  TestM.assertEqual mine.toList ["t-3", "t-1"] (msg := "both tasks on the issue, newest first")
-  TestM.assertEqual other.toList ["t-4"] (msg := "and not another issue's")
-  TestM.assertEqual none'.toList ([] : List String)
-    (msg := "an issue with no tasks is empty, not every task with no issue at all")
 
 @[test]
 def tasksInSeriesAreThatSeriesTasks : Test := do

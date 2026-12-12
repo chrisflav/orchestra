@@ -65,7 +65,7 @@ def aListShowsThePromptsFirstLine : Test := do
 
 @[test]
 def theHistoryMigrationIsTheSeventeenth : Test := do
-  TestM.assertEqual ((Store.migrations.map (·.name)).drop 16) ["0017_queue_entry_events"]
+  TestM.assertEqual (Store.migrations.map (·.name))[16]? (some "0017_queue_entry_events")
 
 @[test]
 def everyStatusChangeIsRecordedWithItsActorAndReason : Test := do

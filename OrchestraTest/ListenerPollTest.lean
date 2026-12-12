@@ -9,12 +9,12 @@ open Lean (Json)
 /-!
 # A listener's poll, in a fake world
 
-`pollSource` decides which GitHub items and taxis issues become events: who may trigger one, which
-comments carry the trigger, which pull request still needs a reviewer, how many agents a role may
-have. It used to run `gh` and read taxis itself, so none of that could be tested short of a real
-repository and a real tracker. Here it runs in `Fake.M` (`OrchestraTest.Fake`): GitHub answers
-from a table of endpoints and records what was read and reacted to, taxis is a list of issues, and
-the roles are values. The last section tests `dispatchPrepared`, the daemon's concert dispatch.
+`pollSource` decides which GitHub items become events: who may trigger one, which comments carry
+the trigger, how many items a label count asks for. It used to run `gh` itself, so none of that
+could be tested short of a real repository. Here it runs in `Fake.M` (`OrchestraTest.Fake`):
+GitHub answers from a table of endpoints and records what was read and reacted to. The last
+section tests `dispatchPrepared`, the daemon's concert dispatch, and `dispatchEntry`, its
+single-task dispatch.
 -/
 
 namespace OrchestraTest.ListenerPoll
@@ -163,107 +163,6 @@ def poll_shellSourceHandsOverItsTrimmedOutput : Test := do
   let (r, _) ← runFake (poll (.shell "check" []) (shell := shell " \n"))
   TestM.assertEqual (ids r) [] (msg := "no output, no event")
 
-/-! ## The project dispatcher -/
-
-private def pid : Taxis.IssueId := { val := 100 }
-
-private def issue (n : Int64) (prs : Array Project.PRRef := #[]) : Project.Issue :=
-  { id := { val := n }, projectId := pid, title := s!"issue {n}", description := ""
-    attachedPRs := prs, createdAt := "", updatedAt := "" }
-
-private def pr (n : Nat) : Project.PRRef := { repo := repoA, number := n, branch := s!"b{n}" }
-
-private def role (name : String) (trigger : Project.RoleTrigger) : Project.Role :=
-  { name, permissions := [], promptTemplate := "", dispatch := some { trigger } }
-
-private def changesRequested (n : Int64) : Int64 × Array Orchestra.Taxis.Comment :=
-  (n, #[{ id := { val := 1 }, issueId := { val := n }, body := "no", review := some .requestChanges
-          createdAt := { epochSeconds := 0 }, updatedAt := { epochSeconds := 0 } }])
-
-/-- A project with one plain issue (101), one awaiting review whose thread cannot be read (102),
-    one sent back for changes (103) and one whose pull request has merged (104). -/
-private def tracker : Fake.World :=
-  { epoch := t0
-    projects := #[{ id := pid, name := "p", createdAt := "" }]
-    issues := #[issue 101, issue 102 #[pr 2], issue 103 #[pr 3], issue 104 #[pr 4]]
-    issueComments := [changesRequested 103, (104, #[])]
-    mergedPrs := [(repoA, 4)]
-    globalRoles := #[role "implementer" .hasOpenIssues, role "reviewer" .hasInReviewIssues] }
-
-private def spawns (r : Option (Array (String × List (String × String)) × Option (Array String))) :
-    List (String × String) :=
-  (r.map fun (evs, _) => evs.toList.map fun (_, vars) =>
-    ((vars.lookup "role_name").getD "", (vars.lookup "issue_id").getD "")).getD []
-
-@[test]
-def poll_projectDispatcherRoutesEachIssueToOneRole : Test := do
-  let caps := [("implementer", 2), ("reviewer", 2)]
-  let (r, w) ← runFake (poll (.projectDispatcher pid caps)) tracker
-  TestM.assertEqual (spawns r) [("implementer", "101"), ("reviewer", "102")]
-  -- What decided it: the review split of each issue that carries a pull request.
-  TestM.assert (w.log.any (·.startsWith
-    "say:[dispatcher] project 100: 4 issues, 2 workable (of which 1 sent back for changes), \
-2 awaiting review")) "the tick's summary is said"
-  TestM.assertEqual w.gitHubGets.size 0 (msg := "merge state is asked, nothing else is read")
-  -- With the reviewer's issue taken by one already running, the next tick binds the other.
-  let busy : Queue.QueueEntry :=
-    { id := "q1", createdAt := "2026-07-23T00:00:00Z", repo := none, prompt := ""
-      projectId := some pid, role := some "implementer" }
-  let (r, w) ← runFake (do Queue.saveEntry busy; poll (.projectDispatcher pid [("implementer", 1)]))
-    tracker
-  TestM.assertEqual (spawns r) [] (msg := "a role at its cap is not dispatched")
-  TestM.assert (w.log.any (·.endsWith "skip: 1 active, cap 1")) "and the cap is said"
-
-@[test]
-def poll_projectDispatcherUnreachableGitHubSendsToAReviewer : Test := do
-  let (r, _) ← runFake (poll (.projectDispatcher pid [("reviewer", 3), ("implementer", 3)]))
-    { tracker with gitHubFailure := some "down" }
-  -- 104 cannot be told merged, so it is awaiting review, ahead of nothing being lost.
-  TestM.assertEqual (spawns r) [("reviewer", "102"), ("implementer", "101")]
-
-@[test]
-def poll_projectDispatcherAProjectsOwnRoleShadowsAGlobalOne : Test := do
-  let own := { role "implementer" .hasOpenIssues with dispatch := none }
-  let (r, w) ← runFake (poll (.projectDispatcher pid [("implementer", 2)]))
-    { tracker with projectRoles := [(100, #[own])] }
-  TestM.assertEqual (spawns r) []
-  TestM.assert (w.log.any (·.endsWith "manual-spawn only")) "the project's own role decided"
-
-@[test]
-def poll_projectDispatcherAFinishedProjectReadsNoIssues : Test := do
-  let w := { tracker with projects := #[{ id := pid, name := "p", createdAt := "", status := .completed }] }
-  let (r, w) ← runFake (poll (.projectDispatcher pid [("implementer", 2)])) w
-  TestM.assertEqual (spawns r) []
-  TestM.assertEqual w.taxisReads.toList ["project"]
-  TestM.assert (w.log.any (·.endsWith "skip: the project is completed or closed")) "said"
-
-@[test]
-def poll_projectDispatcherAMissingProjectIsLoggedAndSkipped : Test := do
-  let (r, w) ← runFake (poll (.projectDispatcher { val := 7 } [("implementer", 2)])) tracker
-  TestM.assertEqual (spawns r) []
-  TestM.assertEqual w.log.toList ["[dispatcher] project 7 not found; skipping"]
-
-/-! ## The label dispatcher -/
-
-@[test]
-def poll_labelDispatcherAnUnknownLabelIsLoggedAndSkipped : Test := do
-  let (r, w) ← runFake (poll (.labelDispatcher "nope" [("implementer", 1)] false false)) tracker
-  TestM.assertEqual (spawns r) []
-  TestM.assertEqual w.log.toList
-    ["[dispatcher] label 'nope' does not exist on the taxis instance; skipping"]
-
-@[test]
-def poll_labelDispatcherBindsTheWorkToItsTarget : Test := do
-  let target : Project.RepoTarget := { repo := repoB, branch := "main" }
-  let sets : Project.LabelDispatchSets :=
-    { work := #[(issue 101, target)], reviewable := #[(issue 102 #[pr 2], target)], gaps := #[]
-      roots := #[], openByRoot := {} }
-  let (r, _) ← runFake (poll (.labelDispatcher "go" [("implementer", 1), ("reviewer", 1)] false false))
-    { tracker with labelSets := [("go", sets)] }
-  TestM.assertEqual (spawns r) [("implementer", "101"), ("reviewer", "102")]
-  TestM.assertEqual (var r 0 "target_repo") (some "o/b")
-  TestM.assertEqual (var r 1 "target_branch") (some "main")
-
 /-! ## A dispatch prepared before it is counted
 
 The daemon's concert dispatch reads and parses a workflow file and records the run before it
@@ -368,6 +267,37 @@ def dispatchConcert_aStampThatCannotBeWrittenLeavesNoRunBehind : Test := do
   TestM.assertEqual (old.concertRuns.map (·.status)) #["running"]
   TestM.assertEqual (started old) [] (msg := "the old shape left a run nobody would finish")
 
+/-- The single-task dispatch as the daemon makes it: a fresh entry per event, counted and then
+    queued (`dispatchEntry`). -/
+private def entryDispatch (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit := do
+  let id ← freshId
+  dispatchEntry name oneAnHour { id, createdAt := "", repo := none, prompt := s!"handle {eventId}" }
+
+/-- The shape it had before: queued, then counted. -/
+private def queuedBeforeCounted (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit := do
+  let id ← freshId
+  Queue.saveEntry ({ id, createdAt := "", repo := none, prompt := s!"handle {eventId}" } : Queue.QueueEntry)
+  noteDispatch name oneAnHour
+
+@[test]
+def dispatchEntry_aStampThatCannotBeWrittenQueuesNothingTwice : Test := do
+  let w : Fake.World := { epoch := t0, failListenerWrites := 1 }
+  let (_, w1) := Fake.run (runTick name cfg say (pollOf ["a"]) entryDispatch) w
+  TestM.assertEqual w1.queueEntries.size 0 (msg := "nothing queued that was not counted")
+  let (_, w2) ← runFake (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) entryDispatch) w1
+  TestM.assertEqual (w2.queueEntries.map (·.prompt)) #["handle a"]
+    (msg := "the next tick queues it, once")
+  TestM.assertEqual (stateIn w2).processedIds #["a"]
+  TestM.assertEqual (stateIn w2).dispatches.size 1
+  -- Before: the entry was queued, the count failed, and the next tick queued the event again.
+  let (_, old1) := Fake.run (runTick name cfg say (pollOf ["a"]) queuedBeforeCounted) w
+  let (_, old2) := Fake.run (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) queuedBeforeCounted)
+    old1
+  TestM.assertEqual (old2.queueEntries.map (·.prompt)) #["handle a", "handle a"]
+    (msg := "the old shape queued `a` twice")
+
 /-! ## `PollT`: a PAT per repository -/
 
 /-- Commands that answer with the token they were handed, and log it. -/
@@ -376,29 +306,23 @@ private def echoing : GitHub.PollCommands Fake.M where
     logLine s!"get {endpoint} as {token}"
     return some (Json.str token)
   react repo commentId token _ := logLine s!"react {repo} {commentId} as {token}"
-  merged token repo number := do
-    logLine s!"merged {repo}#{number} as {token}"
-    return token == "pat-b"
 
 @[test]
 def pollT_eachRepositoryIsReadWithItsOwnPat : Test := do
   let patFor (r : Repository) : String :=
     if r == repoA then "pat-a" else if r == repoB then "pat-b" else ""
-  let reads : PollT Fake.M (Option Json × Bool × Bool) :=
+  let reads : PollT Fake.M (Option Json) :=
     letI := echoing.instPoll
     do
       let got ← gitHubGet repoA "/repos/o/a/issues"
       reactRocket repoB 5 false
-      let mergedA ← prMerged repoA 1
-      let mergedB ← prMerged repoB 2
       let _ ← gitHubGet { owner := "x", name := "y" } "/repos/x/y/issues"
-      return (got, mergedA, mergedB)
+      return got
   let (r, w) ← runFake (withPats patFor reads)
-  TestM.assert (r.map (·.1) == some (some (Json.str "pat-a"))) "repoA is read with its PAT"
-  TestM.assert (r.map (·.2) == some (false, true)) "each merge is asked with its own PAT"
+  TestM.assert (r == some (some (Json.str "pat-a"))) "repoA is read with its PAT"
   TestM.assertEqual w.log.toList
-    ["get /repos/o/a/issues as pat-a", "react o/b 5 as pat-b", "merged o/a#1 as pat-a",
-     "merged o/b#2 as pat-b", "get /repos/x/y/issues as "]
+    ["get /repos/o/a/issues as pat-a", "react o/b 5 as pat-b",
+     "get /repos/x/y/issues as "]
     (msg := "a repository with no PAT is read with none")
 
 end OrchestraTest.ListenerPoll

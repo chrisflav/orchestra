@@ -6,8 +6,6 @@ import Orchestra.Dirs
 import Orchestra.Queue
 import Orchestra.TaskStore
 import Orchestra.Listener
-import Orchestra.Project.Basic
-import Orchestra.Project.Claim
 import Orchestra.Usage
 import Orchestra.Secret
 import Orchestra.Oidc
@@ -28,8 +26,6 @@ open Std.Net
 open Std.Async
 open Std.Http (Request Response Body Chunk Header Status Method)
 open Std.Http.Server (Handler)
-open Orchestra.Project (Project Issue IssueStatus Claim
-  loadAllProjects loadProject loadIssues loadClaims)
 
 /-!
 # Orchestra Web Dashboard
@@ -71,9 +67,9 @@ client call and a React page under `web/src/pages/`.
 
 ## What is writable, and what a write costs
 
-Three resources are configuration, and all three are writable: **listeners** (event sources
-that enqueue work), **roles** (reusable task templates), and **skills** (the Markdown an agent
-is handed). Everything else the API serves — the queue, task history, concerts, projects, the
+Two resources are configuration, and both are writable: **listeners** (event sources
+that enqueue work) and **skills** (the Markdown an agent
+is handed). Everything else the API serves — the queue, task history, concerts, the
 authentication sources — is either a record of something that already happened or is owned by
 another system, and is read-only here.
 
@@ -98,7 +94,7 @@ Two properties every write holds to:
 
   * **A rejected body changes nothing.** Validation runs to completion against the *text the
     client sent* before anything is opened for writing; the store never sees a half-checked
-    record. See `Listener.validateListenerConfig`, `Project.validateRole` and `Skill.validate`,
+    record. See `Listener.validateListenerConfig` and `Skill.validate`,
     which live beside the models rather than here so that each rule has one definition rather
     than one per caller.
   * **A reader never sees a torn file.** Every write is a write-and-rename
@@ -434,7 +430,7 @@ private def parsePage (q : Query) : Except String Page := do
       | none   => .error s!"'since' must be an RFC 3339 timestamp, got '{raw}'"
   return { size, skip, since }
 
-/-- Parse the page for a collection that has no time order — a listener or a project is
+/-- Parse the page for a collection that has no time order — a listener or a skill is
     configuration, not an event, so `since` would have nothing to compare against. -/
 private def parseUnorderedPage (q : Query) : Except String Page := do
   refuse q "since" "is not supported by this collection, which is not ordered by time"
@@ -460,7 +456,7 @@ private def collection (p : Page) (total : Nat) (items : Array Json) : Json :=
     The collections that *are* ordered by time are record stores, and they page in the database:
     `TaskStore.page`, `Queue.entriesPage`, `Queue.concertRunsPage`, `Interactive.sessionsPage`
     each take the `since`, the offset and the limit and answer with the window and the total.
-    What is left here is configuration — listeners, roles, skills, projects — which is read from
+    What is left here is configuration — listeners and skills — which is read from
     files whole because there is no other way to read it. -/
 private def pageOverUnordered (p : Page) (items : Array α) (render : α → IO Json) : IO Json := do
   let window := (items.toList.drop p.skip |>.take p.size).toArray
@@ -874,17 +870,6 @@ private def usageApi (configPath : Option System.FilePath) (count : Nat) : IO Js
       return Json.mkObj [("name", a.name), ("sources", Json.arr sources)]
     return Json.mkObj [("configError", Json.null), ("backends", Json.arr backends)]
 
-/-- The configured taxis instance, if there is one.
-
-    Projects live in taxis and are its business to display, so the dashboard links out rather
-    than re-rendering them. That link needs somewhere to point, and a client needs to know
-    whether to offer it at all — `null` means no tracker is configured and there is nothing to
-    link to. Unreadable config reads the same way: nothing to offer. -/
-private def taxisUrl (configPath : Option System.FilePath) : IO (Option String) := do
-  try
-    return (← loadAppConfig configPath).taxis.map (·.url)
-  catch _ => return none
-
 private def overviewApi (configPath : Option System.FilePath) : IO Json := do
   -- The counts are counted by the database and the two listings are the two the page shows.
   -- This used to read the whole queue and the whole task history to render eight numbers and
@@ -910,8 +895,7 @@ private def overviewApi (configPath : Option System.FilePath) : IO Json := do
       ("authTotal",  ToJson.toJson authTotal)
     ]),
     ("activeQueue", Json.arr (active.map queueEntryJson)),
-    ("recentTasks", Json.arr (recent.map taskRecJson)),
-    ("taxisUrl",    optStr (← taxisUrl configPath))
+    ("recentTasks", Json.arr (recent.map taskRecJson))
   ]
 
 private def queueApi (status? : Option Queue.QueueStatus) (p : Page) : IO Json := do
@@ -998,14 +982,6 @@ private def sourceSummary : Listener.SourceConfig → (String × String)
       ("github-comments",
         r ++ (if labels.isEmpty then "" else s!" [labels: {String.intercalate "," labels}]"))
   | .shell cmd args                   => ("shell", s!"{cmd} {String.intercalate " " args}")
-  | .projectDispatcher pid caps       =>
-      let cs := String.intercalate ", " (caps.map (fun (n,c) => s!"{n}={c}"))
-      ("project-dispatcher", s!"project={pid.toString} caps=[{cs}]")
-  | .labelDispatcher label caps limitUnclaimed excludeRoots =>
-      let cs := String.intercalate ", " (caps.map (fun (n,c) => s!"{n}={c}"))
-      let lim := if limitUnclaimed then " limit=open-issues" else ""
-      let exc := if excludeRoots then " roots=excluded" else ""
-      ("label-dispatcher", s!"label={label} caps=[{cs}]{lim}{exc}")
   | .githubLabelCount repos labels max kind =>
       let r := String.intercalate ", " (repos.map (·.upstream.toString))
       ("github-label-count", s!"{r} kind={kind} max={max} labels=[{String.intercalate "," labels}]")
@@ -1087,8 +1063,7 @@ private def actionJson (a : Listener.ActionConfig) : Json :=
     ("workflowPath",   optStr a.workflowPath),
     ("priority",       ToJson.toJson a.priority),
     ("promptTemplate", a.promptTemplate),
-    -- Beside the role view's own `spawnPolicy`, and for the same reason: this is the field that
-    -- says what the tasks a listener queues may themselves put on the queue.
+    -- The field that says what the tasks a listener queues may themselves put on the queue.
     ("spawnPolicy",    ToJson.toJson a.spawnPolicy),
     ("executionImage", optStr a.executionImage)
   ]
@@ -1127,72 +1102,11 @@ private def listenerDetailApi (name : String) : IO (Option Json) := do
       ("config",          config.getD Json.null)
     ])
 
-/-! ### Roles and skills
+/-! ### Skills
 
-The other two configuration resources. Neither had a read endpoint before writes existed, for
-the honest reason that nothing displayed them; they are here now because a client cannot edit
-what it cannot fetch.
-
-Roles are the *global* ones (`<config>/roles/`). A project may shadow one by name under its own
-directory, and that copy is the project's — see `Project.loadAllRoles`. -/
-
-private def dispatchJson : Option Project.DispatchPolicy → Json
-  | none   => Json.null
-  | some d =>
-    Json.mkObj [
-      ("trigger",  ToJson.toJson d.trigger),
-      ("max",      ToJson.toJson d.max),
-      ("preClaim", Json.bool d.preClaim)
-    ]
-
-private def roleSummaryJson (r : Project.Role) : Json :=
-  Json.mkObj [
-    ("name",        r.name),
-    ("permissions", Json.arr (r.permissions.map Json.str).toArray),
-    ("backend",     optStr r.backend),
-    ("model",       optStr r.model),
-    ("priority",    ToJson.toJson r.priority),
-    ("readOnly",    Json.bool r.readOnly),
-    ("budgetUsd",   optNum r.budget),
-    ("dispatch",    dispatchJson r.dispatch),
-    -- Verbatim, like `dispatch` above: a client cannot edit what it cannot fetch, and this is
-    -- the field that says what a role's agents may put on the queue themselves.
-    ("spawnPolicy", ToJson.toJson r.spawnPolicy),
-    ("executionImage", optStr r.executionImage)
-  ]
-
-private def rolesApi (p : Page) : IO Json := do
-  -- Sorted by name: `loadGlobalRoles` goes through a hash map, so its order is stable within a
-  -- process but says nothing a client could page through.
-  let roles := (← Project.loadGlobalRoles).qsort (fun a b => a.name < b.name)
-  pageOverUnordered p roles fun r => return roleSummaryJson r
-
-private def roleDetailApi (name : String) : IO (Option Json) := do
-  let some raw ← Project.loadGlobalRoleRaw name | return none
-  match Json.parse raw with
-  -- A role file that does not parse still answers, so the API can show the operator the file
-  -- that needs fixing rather than a 404 for something plainly there.
-  | .error e => return some (Json.mkObj [
-      ("name",        name),
-      ("parseError",  Json.str e),
-      ("config",      Json.null)
-    ])
-  | .ok j =>
-    match (FromJson.fromJson? j : Except String Project.Role) with
-    | .error e => return some (Json.mkObj [
-        ("name",       name),
-        ("parseError", Json.str e),
-        ("config",     j)
-      ])
-    | .ok r =>
-      let base := roleSummaryJson r
-      return some (base.mergeObj (Json.mkObj [
-        ("parseError",     Json.null),
-        ("systemPrompt",   optStr r.systemPrompt),
-        ("prependPrompt",  optStr r.prependPrompt),
-        ("promptTemplate", Json.str r.promptTemplate),
-        ("config",         j)
-      ]))
+The other configuration resource. It had no read endpoint before writes existed, for the honest
+reason that nothing displayed it; it is here now because a client cannot edit what it cannot
+fetch. -/
 
 private def skillSummaryJson (s : Skill.Skill) : Json :=
   Json.mkObj [
@@ -1211,73 +1125,6 @@ private def skillDetailApi (name : String) : IO (Option Json) := do
 private def tasksApi (p : Page) : IO Json := do
   let (tasks, total) ← TaskStore.page p.since p.skip p.size
   return collection p total (tasks.map taskRecJson)
-
--- Projects & issues
-
-private def issueStText : IssueStatus → String
-  | .open      => "open"      | .claimed   => "claimed"
-  | .completed => "completed" | .abandoned => "abandoned"
-
-/-- Per-status issue counts, for a project's issue set. The four statuses here are the
-    whole set taxis backs (`Orchestra/Project/Basic.lean`): "in review", "blocked" and
-    "rejected" are read from the tree and from GitHub rather than stored, so they are not
-    counted here. -/
-private def issueCountsJson (issues : Array Issue) : Json :=
-  let n := fun (s : IssueStatus) => (issues.filter (·.status == s)).size
-  Json.mkObj [
-    ("open",      ToJson.toJson (n .open)),
-    ("claimed",   ToJson.toJson (n .claimed)),
-    ("completed", ToJson.toJson (n .completed)),
-    ("abandoned", ToJson.toJson (n .abandoned))
-  ]
-
-private def projectSummaryJson (p : Project) (issues : Array Issue) : Json :=
-  Json.mkObj [
-    -- Ids are taxis integers; emitted as strings so the front-end can compare them and put
-    -- them in URLs without worrying about numeric coercion.
-    ("id",            Json.str p.id.toString),
-    ("name",          p.name),
-    ("description",   optStr p.description),
-    ("createdAt",     normIso p.createdAt),
-    ("defaultTarget", optStr (p.defaultTarget.map fun t => s!"{t.repo}@{t.branch}")),
-    ("issueCount",    ToJson.toJson issues.size),
-    ("counts",        issueCountsJson issues)
-  ]
-
-/-- A single issue as a dependency-graph node: identity, status, its parent and
-    dependency edges (both by issue id), and who (if anyone) currently holds it. -/
-private def issueNodeJson (i : Issue) (claim : Option Claim) : Json :=
-  Json.mkObj [
-    ("id",           Json.str i.id.toString),
-    ("title",        i.title),
-    ("status",       issueStText i.status),
-    ("parentId",     optStr (i.parentId.map (·.toString))),
-    ("dependencies", Json.arr (i.dependencies.map (Json.str ·.toString))),
-    ("prCount",      ToJson.toJson i.attachedPRs.size),
-    ("claimedBy",    optStr (claim.map (·.agent))),
-    ("updatedAt",    normIso i.updatedAt)
-  ]
-
-private def projectsApi (p : Page) : IO Json := do
-  pageOverUnordered p (← loadAllProjects) fun proj => do
-    return projectSummaryJson proj (← loadIssues proj.id)
-
-private def projectDetailApi (id : String) : IO (Option Json) := do
-  -- A taxis id is an integer; anything else is a 404 rather than a lookup, so a stray
-  -- `?id=` in the URL bar can't reach the tracker at all.
-  let some pid := Taxis.IssueId.parse? id | return none
-  match ← loadProject pid with
-  | none => return none
-  | some p =>
-    let issues ← loadIssues pid
-    let claims ← loadClaims pid
-    let nodes := issues.map fun i =>
-      let claim := (claims.find? (fun (iid, _) => iid == i.id)).map (·.2)
-      issueNodeJson i claim
-    return some (Json.mkObj [
-      ("project", projectSummaryJson p issues),
-      ("issues",  Json.arr nodes)
-    ])
 
 /-- How many attempts a log is followed across: the first, plus this many validation retries.
 
@@ -1718,8 +1565,6 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
   if kind == "concerts"  then return ← paged concertsApi
   if kind == "tasks"     then return ← paged tasksApi
   if kind == "listeners" then return ← unpaged listenersApi
-  if kind == "projects"  then return ← unpaged projectsApi
-  if kind == "roles"     then return ← unpaged rolesApi
   if kind == "skills"    then return ← unpaged skillsApi
 
   let detail (prefix_ : String) (f : String → IO (Option Json)) : IO (Option ApiResult) := do
@@ -1740,10 +1585,8 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
       | some j => return .ok j
       | none   => return .notFound
   if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
-  if let some r ← detail "projects/"  projectDetailApi  then return r
   if let some r ← detail "concerts/"  concertDetailApi  then return r
   if let some r ← detail "listeners/" listenerDetailApi then return r
-  if let some r ← detail "roles/"     roleDetailApi     then return r
   if let some r ← detail "skills/"    skillDetailApi    then return r
   -- Two detail routes under one prefix, so they are matched before the plain `interactive/{id}`
   -- that `detail` would otherwise claim the whole of.
@@ -1805,7 +1648,7 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
 
 /-! ## Writes
 
-Three resources, one shape each. A listener and a role *are* JSON documents, so the request body
+Two resources, one shape each. A listener *is* a JSON document, so the request body
 is that document verbatim — there is no envelope to unwrap and no field to disagree with the
 file. A skill is Markdown, which JSON cannot be, so it arrives wrapped: `{"content": "…"}`.
 
@@ -1898,22 +1741,6 @@ private def setListenerEnabled (name : String) (body : String) : IO WriteResult 
       | .error _ => return .badRequest "expected a JSON body of the form {\"enabled\": true}"
   let _ ← Listener.modifyListenerState name fun st => { st with enabled }
   return .ok ((← listenerDetailApi name).getD Json.null)
-
-/-! ### Roles -/
-
-private def writeRole (name : String) (body : String) (mustBeNew : Bool) : IO WriteResult := do
-  match Project.validateRole name body with
-  | .error e => return .badRequest e
-  | .ok _    =>
-    let existed := (← Project.loadGlobalRoleRaw name).isSome
-    if mustBeNew && existed then
-      return .conflict s!"a role named '{name}' already exists; PUT it to replace it"
-    Project.saveGlobalRoleRaw name body
-    let payload := (← roleDetailApi name).getD Json.null
-    return if existed then .ok payload else .created payload
-
-private def deleteRole (name : String) : IO WriteResult := do
-  if ← Project.deleteGlobalRole name then return .noContent else return .notFound
 
 /-! ### Skills -/
 
@@ -2418,8 +2245,8 @@ private def endInteractive (id : String) : IO WriteResult := do
     Mirrors `renderApi`'s shape: one function, every route in it, so that the set of writes the
     server performs can be read in one place and cross-checked against `docs/openapi.json`. A
     path that exists but not for this method answers `405`, which is reported by the `none` case
-    the caller turns into one — telling a client that `PATCH /api/v1/roles/x` is the wrong verb
-    is more useful than telling it the role does not exist. -/
+    the caller turns into one — telling a client that `PATCH /api/v1/skills/x` is the wrong verb
+    is more useful than telling it the skill does not exist. -/
 private def renderWrite (configPath : Option System.FilePath) (principal : Principal)
     (method : Method) (kind : String) (body : String) : IO (Option WriteResult) := do
   -- The name comes from the body for a `POST`, so a body that does not carry one is a `400`
@@ -2440,9 +2267,6 @@ PUT /api/v1/listeners/{name}")
   | ["listeners", name],            .put    => return some (← writeListener name body)
   | ["listeners", name],            .delete => return some (← deleteListener name)
   | ["listeners", name, "enabled"], .put    => return some (← setListenerEnabled name body)
-  | ["roles"],                      .post   => return some (← create "role" writeRole)
-  | ["roles", name],                .put    => return some (← writeRole name body false)
-  | ["roles", name],                .delete => return some (← deleteRole name)
   | ["skills"],                     .post   => return some (← create "skill" writeSkill)
   | ["skills", name],               .put    => return some (← writeSkill name body false)
   | ["skills", name],               .delete => return some (← deleteSkill name)
@@ -2789,8 +2613,7 @@ private def serveStatic (root : System.FilePath) (path : String)
 
 /-- Answer a `/api/<kind>` read.
 
-    A builder that throws must still produce a response. `projects` reaches out to taxis and
-    `auth` reads `config.json`, so an unreachable tracker or an unparseable config is an
+    A builder that throws must still produce a response. `auth` reads `config.json`, so an unparseable config is an
     ordinary runtime condition here, and a 500 carrying the reason beats a dropped
     connection. -/
 private def apiResponse (st : ServeState) (kind : String) (q : Query)
@@ -2806,7 +2629,7 @@ private def apiResponse (st : ServeState) (kind : String) (q : Query)
 /-- Cap on a write body.
 
     Generous next to the reads, because one of these resources is prose: a skill is a Markdown
-    document and a role carries a prompt template, and both are written to be read by a model
+    document, written to be read by a model
     rather than to fit in a field. A quarter of a megabyte is far more than any of them, and far
     less than a client could use to sit on the server's memory. -/
 private def maxWriteBytes : UInt64 := 262144
@@ -2888,7 +2711,7 @@ private def sseKeepAliveTicks : Nat := 4
     which ends the generator and closes the stream. -/
 private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String) (q : Query)
     (client : Option ApiClient.ApiClient) (lastSent : String) (idleTicks : Nat) : Async Unit := do
-  -- A builder that throws (taxis unreachable, config momentarily unreadable) skips this tick
+  -- A builder that throws (config momentarily unreadable) skips this tick
   -- rather than closing the stream: the client keeps the last good frame on screen and picks
   -- the next one up when the condition clears. Closing would instead blank the page and set
   -- `EventSource` reconnecting every few seconds for as long as the outage lasts.
@@ -3108,12 +2931,8 @@ def apiRoutes : Array (String × Array String) :=
     ("listeners",                #["get"]),
     ("listeners/{name}",         #["get", "put", "delete"]),
     ("listeners/{name}/enabled", #["put"]),
-    ("roles",                    #["get", "post"]),
-    ("roles/{name}",             #["get", "put", "delete"]),
     ("skills",                   #["get", "post"]),
     ("skills/{name}",            #["get", "put", "delete"]),
-    ("projects",                 #["get"]),
-    ("projects/{id}",            #["get"]),
     ("auth",                     #["get"]),
     ("usage",                    #["get"])]
 

@@ -70,8 +70,7 @@ def parseMergePr_defaults : Test := do
   match parseToolCall "merge_pr" (Json.mkObj [("pr_number", .num ⟨42, 0⟩)]) with
   | .mergePr prNumber method deleteBranch =>
     TestM.assertEqual prNumber 42 (msg := "pr_number")
-    -- The defaults are the agent-less `merger` backend's behaviour (`--squash --delete-branch`),
-    -- so a PR merged by an agent lands the same way as one merged by the queue.
+    -- The defaults are `--squash --delete-branch`.
     TestM.assert (method == .squash) "merge method defaults to squash"
     TestM.assertEqual deleteBranch true (msg := "delete_branch defaults to true")
   | _ => TestM.fail "expected .mergePr"

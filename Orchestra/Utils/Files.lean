@@ -3,7 +3,7 @@ namespace Orchestra.Utils
 /-- Write `contents` to `path` so that no reader ever sees a half-written file.
 
     Every configuration file the API writes is read by a process that is not the one writing it:
-    the daemon re-reads listener configs on each tick, and role and skill files are read when a
+    the daemon re-reads listener configs on each tick, and skill files are read when a
     task is dispatched. A plain `IO.FS.writeFile` truncates first, so a reader landing in that
     window gets an empty or partial file and — for the daemon — a listener that silently stops
     parsing. Writing a sibling temp file and renaming avoids the window entirely: `rename` within
@@ -23,7 +23,7 @@ def writeFileAtomically (path : System.FilePath) (contents : String) : IO Unit :
 
 /-- Whether `name` may be used as the filename of a configuration record.
 
-    Listeners, roles and skills are all stored one-per-file under a directory, named by the value
+    Listeners and skills are both stored one-per-file under a directory, named by the value
     the user chose. That makes the name a path component, so it has to be one that can only name
     itself: no separator, no dot-segment, no control character, and nothing empty. The check is
     here rather than at the HTTP boundary because it is a property of the store — the CLI writes

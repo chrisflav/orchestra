@@ -188,14 +188,14 @@ structure Config where
       the task's own image as well (`RepoPin`). -/
   repoImages : Array (String × RepoPin) := #[]
   /-- The images a task may name for itself (`SessionSpec.taskImage`), whichever path it came by:
-      a task file, a role, a listener action, a workflow step, an API client, `queue_task`. Each
+      a task file, a listener action, a workflow step, an API client, `queue_task`. Each
       entry is an image reference matched exactly, or a prefix ending in `/` that matches every
       image under it (`"ghcr.io/acme/tools/"`).
 
       Empty — the default — means any. That is the right default because every source of a task
       image is either the operator's own configuration or bounded by a policy's `images`, which
       the operator wrote too; this list is for the operator who would rather hold all of them to
-      one registry or one set of images in a single place than audit every role and policy that
+      one registry or one set of images in a single place than audit every policy that
       could name one. A task image outside it fails the task, naming the list, rather than being
       quietly replaced: the task would otherwise run without the tools it was configured for. -/
   allowedTaskImages : Array String := #[]
@@ -2474,7 +2474,7 @@ execution.options.resources"
   if let some n@(.obj _) := spec.nodeSelector then
     IO.println s!"  [k8s] {spec.label} asks for its own node selector {n.compress}, in place of \
 execution.options.node_selector"
-  -- A task volume only for what asks for one (`taskId`): the merger and `prepare` have nothing
+  -- A task volume only for what asks for one (`taskId`): `prepare` has nothing
   -- to continue and nothing worth keeping, and get the throwaway pod they always had.
   let volume : Option (TaskVolumes × String × Bool) ← match cfg.taskVolumes, spec.taskId with
     | some tv, some tid =>

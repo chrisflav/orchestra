@@ -2,7 +2,7 @@ import Orchestra.Daemon
 import Orchestra.Dashboard
 import Orchestra.Oidc
 import Orchestra.Store.Import
-import Orchestra.Project
+import Orchestra.RemovedProjects
 import Orchestra.Utils.Streams
 import Cli
 
@@ -17,7 +17,7 @@ dispatches agents, and the HTTP API that everything else reads and writes orches
 configuration through.
 
 It is a separate binary from `orchestra` because the two are separate things. The CLI is a client
-— it makes requests and prints what comes back — and after taxis #433 it no longer touches the
+— it makes requests and prints what comes back — and it never touches the
 daemon's state directly. Compiling the task runner, the sandbox launcher, the socket server and
 the HTTP stack into it as well would have meant shipping a server inside a client and leaving it
 inert: importable, unreachable, and impossible to tell from a bug.
@@ -210,7 +210,11 @@ def orchestradCmd : Cmd := `[Cli|
 
 def main (args : List String) : IO UInt32 := do
   Utils.unbufferIfPiped
-  Project.ensureTaxisConfigured
+  -- Role templates were what the removed dispatchers spawned. Leftover ones are refused at start,
+  -- not left to look like configuration that works.
+  if let .error e ← checkNoRoleTemplates ((← Dirs.configBase) / "roles") then
+    IO.eprintln s!"orchestrad: {e}"
+    return 1
   -- The one-time carry-over of the JSON record directories. Before anything reads a record, and
   -- wrapped: a database that cannot be imported into is a reason to say so, not a reason for the
   -- binary to refuse to run — every command that does not touch a record still works.

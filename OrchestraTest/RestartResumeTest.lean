@@ -34,7 +34,7 @@ private def interrupted : Queue.QueueEntry := {
   authSources := ["acct-a", "acct-b"], authMode := some .distribute
   tools := some ["comment"], readOnly := true
   taskId := some "t-1", slot := some 2
-  issueNumber := some 42, role := some "fixer"
+  issueNumber := some 42
   prLabels := ["bot"]
   spawnedBy := some "t-0"
   continuesFrom := some "t-0"
@@ -80,7 +80,6 @@ def aResumeIsTheSameWorkContinuingTheDeadRun : Test := do
   TestM.assertEqual e.tools (some ["comment"])
   TestM.assertEqual e.readOnly true
   TestM.assertEqual e.issueNumber (some 42)
-  TestM.assertEqual e.role (some "fixer")
   TestM.assertEqual e.prLabels ["bot"]
   TestM.assert e.spawnPolicy.isSome (msg := "an orchestrating agent keeps queue_task")
 

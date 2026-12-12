@@ -78,8 +78,7 @@ def withoutAnInstallationOrAPatAReadOnlyTaskIsFetchedAnonymously : Test := do
 @[test]
 def withoutAnInstallationAWritingTaskFailsAsBefore : Test := do
   -- Not read-only; and read-only on a backend that is nothing but a write.
-  for (readOnly, backend) in [(false, none), (false, some "claude"), (true, some "merger"),
-                              (true, some "triage")] do
+  for (readOnly, backend) in [(false, none), (false, some "claude"), (true, some "triage")] do
     match decide readOnly backend pat none with
     | .ok _ => TestM.fail s!"a writing task ({readOnly}, {backend}) ran on the PAT"
     | .error e =>
@@ -283,25 +282,6 @@ def anUnvouchedRepositoryIsFetchedAnonymously : Test := do
       TestM.assert (mentions note (if vouched then "with the PAT" else "anonymously"))
         s!"the log says which: {note}"
       TestM.assert (!mentions note pat) "and never the token"
-
-/-- The reviewer `attach_pr` queues is on whatever repository the agent named, and carries no API
-    client: it is checked out anonymously, however many repositories the PAT can read. -/
-@[test]
-def aReviewerQueuedByAttachPrIsFetchedAnonymously : Test := do
-  let r ← Orchestra.withTempData "installation-fallback-attach-pr" do
-    let project : Project.Project := { id := ⟨1⟩, name := "p", createdAt := "2026-01-01" }
-    let pr : Project.PRRef := { repo := mathlib, number := 1, branch := "b" }
-    match ← enqueueReviewerImpl project ⟨2⟩ pr { promptTemplate := "review {{repo}}" } with
-    | .error e => throw (.userError e)
-    | .ok id => Queue.loadEntry id
-  let some entry := r | TestM.fail "the reviewer was not queued"
-  TestM.assert entry.readOnly "the reviewer is read-only"
-  TestM.assertEqual entry.apiClient none (msg := "and queued by no API client")
-  let vouched := TaskGitHubAuth.patVouchedFor (cfgWith) mathlib none
-  match TaskGitHubAuth.decide (some mathlib.owner)
-      (TaskGitHubAuth.writes entry.readOnly entry.backend) pat none (patVouched := vouched) with
-  | .error e => TestM.fail s!"refused: {e}"
-  | .ok a => TestM.assertEqual a.fetchToken "" (msg := "so its checkout is anonymous")
 
 /-! ## The MCP server of a fallback task -/
 

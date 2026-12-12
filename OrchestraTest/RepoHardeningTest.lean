@@ -20,7 +20,7 @@ local repositories and with no network or database:
   repository orchestra reuses — nor one the start-up clearing of leftover refs touches;
 * the scripts are taken from the upstream's default branch — not the working tree, not a ref the
   agent moved, not a replacement object, not a tampered object file (`Repo.snapshotScripts`) — and
-  validation, the merger's included, runs that copy;
+  validation runs that copy;
 * what comes back from a pod drops its `.git` and refuses links that lead out
   (`Exec.Kubernetes.unpackFromPod`), and the daemon's own writes and removals follow no link
   (`Utils.writeFileReplacing`, `Utils.removeTree`).
@@ -495,10 +495,10 @@ def validationRunsTheDaemonsCopy : Test := do
       s!"the backend is handed the copy, not the checkout's script ({spec.path})"
   TestM.assertEqual without (true, "") (msg := "no copy, nothing run, nothing failed")
 
-/-- What the merger does: the copy is taken before the pull request is checked out, and the pull
+/-- The copy is taken before a pull request is checked out, and the pull
     request's own `validation.sh` — here one that would pass anything — is not what runs. -/
 @[test]
-def theMergerValidatesWithTheDefaultBranchesScript : Test := do
+def validationUsesTheDefaultBranchesScript : Test := do
   let (valid, out) ← withScratch "git-merger" fun root => withDataAt root do
     let (url, _) ← makeUpstreamAndSlot root
     let dir := root / "slot"

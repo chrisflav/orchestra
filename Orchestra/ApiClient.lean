@@ -4,7 +4,7 @@ import Orchestra.Dirs
 import Orchestra.Queue
 import Orchestra.Secret
 import Orchestra.Spawn
-import Orchestra.Project.Role
+import Orchestra.RemovedProjects
 import Orchestra.Utils.Files
 
 open Lean (Json FromJson ToJson)
@@ -44,13 +44,11 @@ what a request inherits when it names nothing, and `queue_policy` is a `spawn_po
 it may name instead. One set of rules rather than two, so the two ways of putting work on the
 queue from outside a person's shell cannot drift apart.
 
-Two fields of a spawn policy mean something different for a client, and are handled here:
+One field of a spawn policy means something different for a client, and is handled here:
 
   * `max_tasks` counts what one *task* queues over its run. A client has no run; it is refused in
     a client's policy, and the client's ceiling is `max_active` — how many of its entries may be
     pending or running at once.
-  * `allow_pre_claim` binds a taxis issue, which a client cannot ask for in this version: the
-    request has no `issue_id`. It is refused rather than accepted and ignored.
 
 ## The image its tasks run in
 
@@ -143,10 +141,11 @@ carry {String.intercalate ", " knownKeys}"
     | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
       | .ok ts => pure ts
       | .error _ => .error s!"{what}: 'tools' must be a list of strings"
-  let unknownTools := tools.filter (!Project.Role.knownPermissions.contains ·)
+  checkNoProjectTools s!"{what}'s 'tools'" tools
+  let unknownTools := tools.filter (!knownTools.contains ·)
   unless unknownTools.isEmpty do
     .error s!"{what} names unknown tool(s) {String.intercalate ", " unknownTools}; the tools a \
-queued task may be granted are {String.intercalate ", " Project.Role.knownPermissions}"
+queued task may be granted are {String.intercalate ", " knownTools}"
   let readOnly ← match j.getObjVal? "read_only" with
     | .error _ | .ok .null => pure false
     | .ok (.bool b) => pure b
@@ -162,12 +161,9 @@ queued task may be granted are {String.intercalate ", " Project.Role.knownPermis
 run; a client has no run, and its ceiling is 'max_active' beside the policy"
   let policy ← (FromJson.fromJson? policyJson : Except String SpawnPolicy).mapError
     (s!"{what}: queue_policy: " ++ ·)
-  if policy.allowPreClaim then
-    .error s!"{what}: 'queue_policy' sets 'allow_pre_claim', but a client cannot bind a taxis \
-issue to what it queues"
   -- `validate` refuses `max_tasks = 0`; a client policy never carries one, and the default it
   -- parses to is 1, so this checks the tools and the budget and nothing it does not mean.
-  policy.validate Project.Role.knownPermissions |>.mapError (s!"{what}: " ++ ·)
+  policy.validate knownTools |>.mapError (s!"{what}: " ++ ·)
   let maxActive ← match j.getObjVal? "max_active" with
     | .error _ | .ok .null => pure 10
     | .ok v => match v.getNat? with
@@ -184,7 +180,7 @@ client to take its access away instead"
 
 /-! ## Filesystem layout -/
 
-/-- Optional override for the clients directory (tests redirect this, as they do for roles and
+/-- Optional override for the clients directory (tests redirect this, as they do for
     identities). -/
 initialize clientsDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
 
@@ -274,6 +270,9 @@ private def requestKeys : List String :=
     run on terms nobody asked for. -/
 def parseRequest (j : Json) : Except String QueueRequest := do
   if j.getObj?.toOption.isNone then .error "the body must be a JSON object"
+  checkNoProjectFields "the request" j
+  if let .ok (.arr ts) := j.getObjVal? "tools" then
+    checkNoProjectTools "the request's 'tools'" (ts.toList.filterMap (·.getStr?.toOption))
   let unknown := unknownKeys j requestKeys
   unless unknown.isEmpty do
     .error s!"unknown field(s) {String.intercalate ", " unknown}; a queue request may carry \

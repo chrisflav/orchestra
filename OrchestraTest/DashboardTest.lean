@@ -53,7 +53,7 @@ def wantsAppShell_distinguishesRoutesFromAssets : Test := do
   TestM.assert (wantsAppShell "/") (msg := "the root is the app shell")
   TestM.assert (wantsAppShell "/tasks") (msg := "a list route")
   TestM.assert (wantsAppShell "/tasks/abc123") (msg := "a detail route")
-  TestM.assert (wantsAppShell "/projects/42") (msg := "a numeric detail route")
+  TestM.assert (wantsAppShell "/concerts/42") (msg := "a numeric detail route")
   -- A missing asset must 404 rather than return HTML the browser then fails to parse.
   TestM.assert (!wantsAppShell "/assets/index-abc123.js") (msg := "a missing script")
   TestM.assert (!wantsAppShell "/assets/index-abc123.css") (msg := "a missing stylesheet")

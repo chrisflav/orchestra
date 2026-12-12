@@ -70,19 +70,6 @@ def repoOfColumns? (upstream fork : Option String) : Except String (Option RepoP
   | some _, none   => .error "'upstream' is set but 'fork' is not"
   | none,   some _ => .error "'fork' is set but 'upstream' is not"
 
-/-- A taxis id as its column value: the decimal string its `ToString` writes. -/
-def issueIdColumn (id : Option Taxis.IssueId) : Option String :=
-  id.map Taxis.IssueId.toString
-
-/-- Read a taxis id back, naming the field when the column is not a number. -/
-def issueIdOfColumn? (field : String) : Option String → Except String (Option Taxis.IssueId)
-  | none   => .ok none
-  | some s =>
-    match Taxis.IssueId.parse? s with
-    | some id => .ok (some id)
-    | none    => .error s!"{field}: not an issue id: '{s}'"
-
-
 /-- A JSON document as its column value, exactly as it was handed over: a queue entry's task
     input and output are whatever the task's declared types say, so there is nothing to decode
     them into here and nothing that should be lost on the way through. -/
