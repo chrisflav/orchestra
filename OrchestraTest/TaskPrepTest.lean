@@ -346,12 +346,13 @@ private def feedRevocations (w : Fake.World) : Option (Array String) :=
   | (.ok s, _) => some s.revocations
   | _ => none
 
-/-- A feed holding token `r-old`, renewed; `install` is a line in the log. -/
+/-- A feed holding token `r-old`, renewed; `install` is a line in the log saying how many requests
+    kleis had been sent by then. -/
 private def renew : Fake.M Unit := do
   Resident.Zulip.updateState "zulip-ada" fun s => { s with revocations := #["r-old"] }
   let old : Kleis.Minted := { token := "old", revocationId := "r-old", expires := 0 }
-  Resident.Zulip.renewTokenWith "zulip-ada" "ada" "chat" (some old) fun m =>
-    logLine s!"installed {m.token}"
+  Resident.Zulip.renewTokenWith "zulip-ada" "ada" "chat" (some old) fun m => do
+    logLine s!"installed {m.token} after {(← get).kleisCalls.size} request(s)"
 
 @[test]
 def renewToken_installsTheNewTokenBeforeRevokingTheOld : Test := do
@@ -363,7 +364,8 @@ def renewToken_installsTheNewTokenBeforeRevokingTheOld : Test := do
     TestM.assertEqual (body.getObjValAs? String "ttl" |>.toOption) (some "4h")
   | _ => TestM.fail "a derive first"
   TestM.assertEqual (revoked w) ["r-old"]
-  TestM.assertEqual w.log.toList ["installed new"]
+  TestM.assertEqual w.log.toList ["installed new after 1 request(s)"]
+    (msg := "installed after the derive, before the revoke")
   TestM.assertEqual (feedRevocations w) (some #["r-new"])
 
 @[test]
@@ -377,7 +379,7 @@ def renewToken_aDeriveThatFailsKeepsTheOldToken : Test := do
 @[test]
 def renewToken_aRevokeThatFailsIsLoggedAndItsIdKept : Test := do
   let (_, w) ← runFake renew (feedWorld [derived "new" "r-new", .respond 500 #[] "down"])
-  TestM.assertEqual (w.log.toList.take 1) ["installed new"]
+  TestM.assertEqual (w.log.toList.take 1) ["installed new after 1 request(s)"]
   TestM.assert (w.log.any (mentions · "Feed 'zulip-ada': could not revoke its kleis token"))
     s!"logged: {w.log}"
   -- Kept for `revokeLeftovers` to try again on the next start.
