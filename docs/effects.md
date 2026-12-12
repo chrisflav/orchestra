@@ -701,6 +701,29 @@ dispatch at `StateT TickState IO`. `Daemon`'s compile time is up 7% (3 s). That 
 direction is plausible: the dispatch now elaborates in a `StateT`. The whole build is 7 s slower, within noise. The binaries grow by 0.15 MB at most; a
 monomorphic entry point (§6) is still not worth it.
 
+### 6.4 Phase 4b
+
+Measured the same way on another sandbox (16 cores, Lean v4.31.0), master and this branch side
+by side.
+
+| | master | phase 4b |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 116 s | 111 s |
+| `lean -c Orchestra/Listener.lean` alone (best of 3) | 4.7 s | 5.4 s |
+| `Orchestra/Daemon.lean` alone (best of 3) | 48.9 s | 45.9 s |
+| new `Effects.GitHubPoll` + `Effects.TaxisRead` + `Effects.RoleConfig` | — | 1.6 s + 1.8 s + 1.8 s |
+| generated C of `Listener` | 2.11 MB | 2.84 MB (+35%) |
+| generated C of `Daemon` / `Dashboard` | 2.36 / 4.65 MB | 2.36 / 4.65 MB (+0.2% / 0%) |
+| generated C of all of `Orchestra/` | 44.40 MB | 45.21 MB (+1.8%) |
+| `orchestrad` binary | 137,089,528 B | 137,128,160 B (+0.03%) |
+| `orchestra` binary | 132,096,392 B | 132,100,360 B (+0.003%) |
+
+This time the growth is in the defining module, not in its callers. `pollSource` has one caller,
+`pollSourceIO` next to it, so `Listener.c` holds the generic `pollSource` and its specialisation
+at `PollT IO`, and `Daemon.c` does not change. `Listener` compiles 0.7 s slower for the same
+reason. `Daemon`'s 3 s is noise in the other direction (§6.3 saw it move 3 s up). The binaries
+grow by 40 KB.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
