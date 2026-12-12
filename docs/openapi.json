@@ -947,6 +947,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "prompt": { "type": "string", "description": "The instruction the agent is given." },
+                  "notify": {"type": "boolean", "default": true, "description": "Whether the client is told when the task ends: a resident by an inbox item, any client through `GET /api/v1/queue/completions`. `false` opts out."},
                   "goal": { "type": "string", "description": "One checkable sentence the run is held to (`claude` backend only)." },
                   "upstream": { "type": "string", "description": "`owner/repo` to work on; one the policy's `repos` lists. Omitted, the task is repository-independent." },
                   "backend": { "type": "string", "description": "One the policy's `backends` lists; omitted, the client's own." },
@@ -985,6 +986,76 @@
           "429": {
             "description": "The client already has `max_active` entries pending or running.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/api/v1/queue/completions": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "The caller's queue entries that have ended",
+        "description": "Every change of one of the caller's entries into a final status (`done`, `failed`, `unfinished`, `cancelled`) after `after`, oldest first: how an API client learns its tasks have ended without polling each one. An API client sees its own entries (for a resident's client, the resident's `queue_task` entries too); the operator sees all. Entries queued with `notify: false` are left out. Keep the `cursor` of the answer and ask `after` it next time; `after=latest` starts from now. `/sse/v1/queue/completions` pushes the same as they happen, each frame's SSE `id` the cursor (`Last-Event-ID` resumes). A resident is also told in its inbox, without asking.",
+        "operationId": "listQueueCompletions",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "A cursor from an earlier answer, or `latest`.",
+            "schema": {
+              "type": "string",
+              "default": "0"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many at most.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The completions and the cursor to ask from next.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "cursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/QueueCompletion"
+                      }
+                    },
+                    "cursor": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         }
       }
@@ -1036,9 +1107,11 @@
     },
     "/api/v1/queue/{id}/log": {
       "get": {
-        "tags": ["queue"],
-        "summary": "The log of the run one queue entry became",
-        "description": "The tail of the structured log of the run this entry became, as `GET /api/v1/tasks/{id}` serves it. An API client may read it for the entries it may read (`GET /api/v1/queue/{id}`), and no others; anyone else's is a `404`. An entry with no run yet has an empty log.",
+        "tags": [
+          "queue"
+        ],
+        "summary": "The log of the run one queue entry became, whole or in a compact view",
+        "description": "The run this entry became, as numbered items: per attempt an `attempt` marker, the agent's events (tool calls, results, text, as `GET /api/v1/tasks/{id}` serves them), and the attempt's `validation` result; plus the entry's status `history`. Credentials are redacted: the values orchestra injects into the run and holds in its configuration, and anything shaped like a token (GitHub and Anthropic prefixes, JWTs, a URL's password, `Authorization` values, `NAME=value` for a secret-looking name). An API client may read it for the entries it may read (`GET /api/v1/queue/{id}`), and no others; anyone else's is a `404`.\n\n`view` chooses how much: `auto` (the default) is `final` once the entry has ended and `tail` while it runs; `final` is the run's final answer and its status; `tail` the last `tail` items that are not bookkeeping, long strings shortened; `summary` one line per attempt (how the agent ended, validation, pull requests); `full` every item after `since`, at most `limit` and about 1 MiB a page, with `nextSince` and `more` to page on.\n\n`/sse/v1/queue/{id}/log` follows it live with the same parameters: a `view` frame, then `update` frames with the items after the cursor (each frame's SSE `id` is the last seq; reconnect with `Last-Event-ID` or `since`), then an `end` frame with the final answer, after which the stream closes.\n\nWith `logLimit` and no `view`, the older shape: the last `logLimit` agent events as `log`.",
         "operationId": "getQueueEntryLog",
         "parameters": [
           {
@@ -1046,35 +1119,234 @@
             "in": "path",
             "required": true,
             "description": "A queue entry id, or the id of the run it became.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
-          { "name": "logLimit", "in": "query", "description": "How many trailing log events to return.", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 500 } }
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "description": "How much of the log.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "final",
+                "tail",
+                "summary",
+                "full"
+              ],
+              "default": "auto"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "description": "How many items the `tail` view shows.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200,
+              "default": 5
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Only items with a greater seq (the `full` view, and a stream's cursor).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Items per page of the `full` view.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "default": 200
+            }
+          },
+          {
+            "name": "logLimit",
+            "in": "query",
+            "description": "The older shape: how many trailing agent events to return as `log`. Ignored when `view` is given.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "default": 500
+            }
+          }
         ],
         "responses": {
           "200": {
-            "description": "The log's tail.",
+            "description": "The view asked for, or the older shape.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["id", "taskId", "status", "log", "logTotal", "logLimit", "logTruncated"],
+                  "additionalProperties": true,
                   "properties": {
-                    "id": { "type": "string", "description": "The queue entry the id resolved to." },
-                    "taskId": { "type": ["string", "null"], "description": "The run it became; null before it has one." },
-                    "status": { "$ref": "#/components/schemas/QueueStatus" },
-                    "log": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
-                    "logTotal": { "type": "integer" },
-                    "logLimit": { "type": "integer" },
-                    "logTruncated": { "type": "boolean" }
+                    "id": {
+                      "type": "string"
+                    },
+                    "taskId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "$ref": "#/components/schemas/QueueStatus"
+                    },
+                    "ended": {
+                      "type": "boolean",
+                      "description": "Whether the entry is in a final status."
+                    },
+                    "view": {
+                      "type": "string",
+                      "enum": [
+                        "final",
+                        "tail",
+                        "summary",
+                        "full"
+                      ],
+                      "description": "The view served (`auto` resolved)."
+                    },
+                    "history": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/QueueEvent"
+                      }
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "How many items the log holds."
+                    },
+                    "lastSeq": {
+                      "type": "integer",
+                      "description": "The seq of the last item: where a follower starts."
+                    },
+                    "pullRequests": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "final": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "attempt": {
+                          "type": "integer"
+                        },
+                        "endReason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "text": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "seq",
+                          "attempt",
+                          "kind",
+                          "event"
+                        ],
+                        "properties": {
+                          "seq": {
+                            "type": "integer",
+                            "description": "Position in the log, from 1; only ever grows at the end."
+                          },
+                          "attempt": {
+                            "type": "integer",
+                            "description": "The attempt, from 0."
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "attempt",
+                              "agent",
+                              "validation"
+                            ]
+                          },
+                          "event": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "For `agent`, the event as the task log holds it; for `validation`, `passed` and the end of `output`."
+                          }
+                        }
+                      }
+                    },
+                    "attempts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    },
+                    "since": {
+                      "type": "integer"
+                    },
+                    "nextSince": {
+                      "type": "integer"
+                    },
+                    "more": {
+                      "type": "boolean"
+                    },
+                    "log": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    },
+                    "logTotal": {
+                      "type": "integer"
+                    },
+                    "logLimit": {
+                      "type": "integer"
+                    },
+                    "logTruncated": {
+                      "type": "boolean"
+                    }
                   }
                 }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
@@ -2002,7 +2274,8 @@
           "nodeSelector": { "type": ["object", "null"], "additionalProperties": { "type": "string" }, "description": "The Kubernetes `nodeSelector` the entry's pod is placed by in place of `execution.options.node_selector`, when its task file or `orchestra queue add --node` named one. Replaces the configured object whole. A pod no node it may run on has room for is put back to `pending`. Ignored by the landrun and local backends." },
           "executionImage": { "type": ["string", "null"], "description": "The image the entry's task runs in, when whatever queued it named one. On the `kubernetes` backend it beats the repository's own image and the operator's per-repository pin unless that pin is absolute; on landrun and local it is logged and the task runs on the host." },
           "notBefore": { "type": ["string", "null"], "format": "date-time", "description": "For a pending entry put back because a node it may run on is away (unreachable, not ready, cordoned): the earliest time the daemon claims it again, so that the slot goes to other work meanwhile. 5 minutes after the first such put-back in a row, doubling each time, at most an hour. Null for an entry not held: never put back, or put back only because its node was busy or the quota full, which is claimable at once. A time in the past means it is claimable." },
-          "putBacks": { "type": "integer", "description": "How many times in a row the entry has been put back to `pending` because its node was away; reset to 0 by a put-back for a busy node or a full quota." }
+          "putBacks": { "type": "integer", "description": "How many times in a row the entry has been put back to `pending` because its node was away; reset to 0 by a put-back for a busy node or a full quota." },
+          "notify": {"type": "boolean", "description": "Whether whoever queued it is told when it ends (false: opted out)."}
         }
       },
       "Actor": {
@@ -2015,6 +2288,102 @@
           "name": { "type": ["string", "null"] },
           "reason": { "type": ["string", "null"], "description": "In `submittedBy`: the reason recorded when it was queued." },
           "at": { "type": "string", "format": "date-time", "description": "In `submittedBy`: when it was queued, where that was recorded." }
+        }
+      },
+      "QueueCompletion": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "integer",
+            "description": "The completion's position; ask `after` it for the next."
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fork": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "done",
+              "failed",
+              "unfinished",
+              "cancelled"
+            ]
+          },
+          "changedAt": {
+            "type": "string"
+          },
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The prompt's first line."
+          },
+          "externalId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pullRequests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "endReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "costUsd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "answerTail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last 600 characters of the run's final answer, redacted."
+          },
+          "continuedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `unfinished`: the entry that carries the run on, when one is queued."
+          }
         }
       },
       "QueueEvent": {

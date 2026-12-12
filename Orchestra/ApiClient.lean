@@ -193,6 +193,9 @@ def clientsDir : IO System.FilePath := do
   | some p => return p
   | none   => return (← Dirs.configBase) / "clients"
 
+/-- Secrets to resolve client files' `{{…}}` with instead of `secrets.json`; for tests. -/
+initialize secretsOverride : IO.Ref (Option (List (String × String))) ← IO.mkRef none
+
 /-- Read client `name`. `none` when there is no such file; an error when there is one and it
     cannot be read. -/
 def loadClient (name : String) : IO (Option ApiClient) := do
@@ -202,7 +205,7 @@ def loadClient (name : String) : IO (Option ApiClient) := do
   match Json.parse (← IO.FS.readFile path) with
   | .error e => throw (.userError s!"{path}: JSON parse error: {e}")
   | .ok j =>
-    match parse name j (← loadSecrets) with
+    match parse name j ((← secretsOverride.get).getD (← loadSecrets)) with
     | .ok c    => return some c
     | .error e => throw (.userError e)
 
@@ -259,11 +262,14 @@ structure QueueRequest where
   goal        : Option String := none
   issueNumber : Option Nat := none
   externalId  : Option String := none
+  /-- Whether the client is told when the entry ends (`Queue.QueueEntry.notify`); `none` is the
+      default, which is to tell. -/
+  notify      : Option Bool := none
 deriving Inhabited
 
 private def requestKeys : List String :=
   ["prompt", "goal", "upstream", "backend", "model", "tools", "budget", "issue_number",
-   "external_id", "kleis_narrow", "execution_image", "checkout", "node", "auth_sources"]
+   "external_id", "kleis_narrow", "execution_image", "checkout", "node", "auth_sources", "notify"]
 
 /-- Read a queue request out of a request body, strictly: an unknown field is refused, because a
     field the client believes it set — a `priority`, a `fork` — and the server ignored is a task
@@ -339,9 +345,13 @@ def parseRequest (j : Json) : Except String QueueRequest := do
     | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
       | .ok ls => pure ls
       | .error _ => .error "'auth_sources' must be a list of auth source labels"
+  let notify ← match j.getObjVal? "notify" with
+    | .error _ | .ok .null => pure none
+    | .ok (.bool b) => pure (some b)
+    | .ok _ => .error "'notify' must be true or false"
   return { spawn := { prompt, backend, model, tools, repo, budget, kleisNarrow, executionImage,
                       checkout, node, authSources }
-         , goal, issueNumber, externalId }
+         , goal, issueNumber, externalId, notify }
 
 /-- Check `r` against the client's policy and fill in everything it left out. Pure. -/
 def ApiClient.resolve (c : ApiClient) (r : QueueRequest) : Except String ResolvedSpawn :=
@@ -376,6 +386,8 @@ def ApiClient.entry (c : ApiClient) (r : QueueRequest) (resolved : ResolvedSpawn
   , spawnPolicy := none
   , apiClient := some c.name
   , externalId := r.externalId
+  , notify := r.notify
+
   -- The client's image, or one its policy lists that the request named.
   , executionImage := resolved.executionImage
   , checkout := resolved.checkout

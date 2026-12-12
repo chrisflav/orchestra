@@ -19,6 +19,8 @@ import Orchestra.Utils.UnixSocket
 import Orchestra.Workflow
 import Orchestra.WorkflowParser
 import Orchestra.ApiClient
+import Orchestra.QueueNotify
+
 
 /-!
 # The queue daemon
@@ -1396,6 +1398,11 @@ holds it. Marked unfinished."
   -- as long as starting a session does.
   let _residentLoop ← IO.asTask (prio := .dedicated) do
     let mut ticks := 0
+    -- Where the completion sweep has got to in `queue_entry_event` (`QueueNotify.sweep`): where
+    -- the last daemon left it, so what ended while no daemon swept is delivered too.
+    let notifyCursor ← IO.mkRef 0
+    let mut notifyStarted := false
+    let notifySecrets := Redact.configSecrets appConfig
     while !(← shutdownToken.isCancelled) do
       if ticks % 30 == 29 then
         try interactive.refreshResidents
@@ -1409,6 +1416,15 @@ holds it. Marked unfinished."
           for line in ← Resident.fireDue names.toList (← Usage.nowEpoch) do
             IO.println s!"  Scheduler: {line}"
         catch e => IO.eprintln s!"  Resident scheduler error: {e}"
+        -- Tasks a resident queued that have ended go into its inbox (`QueueNotify`), batched
+        -- with whatever else is waiting there by the delivery below.
+        try
+          unless notifyStarted do
+            notifyCursor.set (← QueueNotify.startCursor)
+            notifyStarted := true
+          for line in ← QueueNotify.sweep notifyCursor notifySecrets do
+            IO.println s!"  Completion notices: {line}"
+        catch e => IO.eprintln s!"  Completion notice error: {e}"
       try interactive.tickResidents appConfig cfg.debug
       catch e => IO.eprintln s!"  Resident delivery error: {e}"
       ticks := ticks + 1

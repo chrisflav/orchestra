@@ -284,3 +284,63 @@ orchestra queue withdraw <id> --reason "superseded"   # recorded as withdrawn by
 A client sees its own entries and, if it is a resident's client, the entries that resident queued
 with `queue_task` — never another client's, whose prompts are a `404` like any entry it may not
 read. The operator sees every entry.
+
+### Following a task's log
+
+`orchestra queue log <id>` (`GET /api/v1/queue/{id}/log`) is the run's whole log, readable by the
+client that queued the entry under the same rule as `queue entry`: the agent's events (tool calls,
+their results, its text), a marker per attempt, each attempt's validation result, and the entry's
+status changes with who made them. Every item has a `seq` that only grows, so a reader can resume
+where it stopped.
+
+It is compact unless asked otherwise, so an agent reading it does not flood its own context:
+
+```sh
+orchestra queue log <id>                # the final answer once it has ended, the last 5 events before
+orchestra queue log <id> --final        # only the final answer and the status
+orchestra queue log <id> --tail 20      # the last 20 events, long output shortened
+orchestra queue log <id> --summary      # one line per attempt: how it ended, validation, PRs
+orchestra queue log <id> --full         # everything, a page at a time (--since N to resume)
+orchestra queue log <id> --follow       # live until it ends (any of the above, plus --follow)
+```
+
+The API takes the same choice as `view=auto|final|tail|summary|full`, with `tail`, `since` and
+`limit`; `/sse/v1/queue/{id}/log` streams it — a `view` frame, `update` frames with what is new
+(each frame's SSE `id` is the last seq: reconnect with `Last-Event-ID` or `since`), and an `end`
+frame with the final answer, after which it closes. `--follow` reconnects by itself.
+
+**Redaction.** Nothing a client reads of a log carries a credential orchestra handed the run. The
+values themselves are taken out when the log is written (the agent's API key or OAuth token, the
+GitHub token, the MCP secret, the kleis token in the proxy URL) and the configured ones when it is
+read; on top, anything shaped like one is replaced with `[REDACTED]`: GitHub (`ghp_`, `ghs_`,
+`github_pat_`, …) and Anthropic (`sk-ant-`) tokens, JWTs, the password in a URL (or a token as its
+user), `Bearer` values and credential headers (`Authorization:`, `X-Api-Key:`), `NAME=value`,
+`name = "value"` and JSON or YAML keys for a name that says it is a secret (escaped once or twice
+inside a JSON string, too), `curl -u user:password`, `--password x` and similar options, MySQL's
+`-psecret`, and a netrc password. Daemon errors are shown as they are.
+
+### Being told when a task ends
+
+When an entry reaches `done`, `failed`, `unfinished` or `cancelled`, whoever queued it is told —
+unless it was queued with `notify: false` (`orchestra queue submit --no-notify`, or `notify: false`
+in `queue_task`):
+
+- **A resident** (its client queued the entry, or it did with `queue_task`) gets an inbox item, as
+  for a watch or a wake-up: the entry and its task, the repository, the status and why, the pull
+  requests the run mentions, and the end of its final answer — as short as `queue log --final`.
+  Several completions within the inbox's batch window (`residents.batch_window`) arrive as one
+  turn.
+- **Any API client** reads them from `GET /api/v1/queue/completions?after=<cursor>` — its own
+  entries' completions, oldest first, and the `cursor` to ask from next (`after=latest` for only
+  what ends from now) — or follows `/sse/v1/queue/completions`, whose frames' SSE `id` is the
+  cursor. Nothing is pushed to the client: orchestra holds no address of its, and one that was down
+  catches up from its cursor.
+
+```sh
+orchestra queue completions                 # what has ended, with a cursor to continue from
+orchestra queue completions --after 4711
+orchestra queue completions --follow        # print each as it ends
+```
+
+A run waiting for input is not a state a queued task has, so there is nothing to tell about one.
+

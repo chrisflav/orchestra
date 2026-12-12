@@ -77,6 +77,9 @@ extern_lib UnixSocket pkg := ffiStaticLib pkg "UnixSocket"
 /-- Termination-signal shim, backing `Orchestra.Utils.Signals`. -/
 extern_lib Signal pkg := ffiStaticLib pkg "Signal"
 
+/-- Byte-range file reads, backing `Orchestra.Utils.FileRange`. -/
+extern_lib FileRange pkg := ffiStaticLib pkg "FileRange"
+
 @[default_target]
 lean_lib Orchestra
 

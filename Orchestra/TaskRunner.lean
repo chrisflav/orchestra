@@ -17,6 +17,7 @@ import Orchestra.Queue
 import Orchestra.Server
 import Orchestra.StreamFormat
 import Orchestra.TaskStore
+import Orchestra.TaskLog
 import Orchestra.RunState
 import Orchestra.Usage
 import Std.Sync
@@ -92,7 +93,8 @@ spawn policy allows ({resolved.maxTasks})"
       , nodeSelector := resolved.nodeSelector
       , authSources := resolved.authSources
       -- Chosen between in the backend's `default_auth_mode` (`withDefaultAuthMode`, above).
-      , authMode := resolved.authMode }
+      , authMode := resolved.authMode
+      , notify := resolved.notify }
     try
       Queue.saveEntry entry
     catch e =>
@@ -1251,6 +1253,11 @@ handed to the next daemon"
     let agentDef := agentDefOfBackend ioTask.backend
     let backendName := ioTask.backend.getD "claude"
     let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+    -- The credentials the run was handed (`Redact.runSecrets`), for scrubbing its validation's
+    -- output: the GitHub and MCP tokens and kleis's from the start, the agent's environment once a
+    -- launch has said what it was (`onSecrets`), and the configured ones throughout.
+    let runSecrets ← IO.mkRef (Redact.runSecrets token mcpToken
+      ((kleisLaunch.map (·.env)).getD #[]) ++ Redact.configSecrets appConfig)
     let runAttempt (attempt : Nat) (lastValidationOutput : String) (sessionId : Option String) :
         IO Sandbox.LaunchResult := do
       recordStep .attempt attempt
@@ -1285,6 +1292,7 @@ handed to the next daemon"
         (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         (attribution := appConfig.attribution.render backendName ioTask.model taskId)
         (runId := some (stepRunId "agent" (some attempt)))
+        (onSecrets := fun ss => runSecrets.modify fun old => (ss ++ old).eraseDups)
         -- Written while the run is still `running`, as soon as the agent names its conversation.
         -- The save after the loop is the one that normally lands it, but a task whose daemon is
         -- killed mid-run never reaches that save, and a record with no session id is one that
@@ -1296,8 +1304,14 @@ handed to the next daemon"
     let validate (attempt : Nat) : IO (Option (Bool × String)) := do
       if !(← RepoConfig.hasValidationScript configRoot) then return none
       IO.println "  Running validation script..."
-      some <$> RepoConfig.runValidation session repoPath configRoot
+      let (passed, output) ← RepoConfig.runValidation session repoPath configRoot
         (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+      -- Next to the attempt's log, for whoever follows the run (`TaskLog`): what the validation
+      -- said is otherwise only in the retry prompt and the daemon's console.
+      try TaskLog.writeValidation ioTask.repo taskId attempt passed output (← runSecrets.get)
+      catch e => IO.eprintln s!"  Warning: could not record the validation result: {e}"
+      return some (passed, output)
+
     let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
       cancelRequested runAttempt validate (interactiveAgent := interactiveAgent)
       (onUsageLimit := fun result => do

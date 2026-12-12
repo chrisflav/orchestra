@@ -20,6 +20,9 @@ import Orchestra.Utils.Files
 import Orchestra.ApiClient
 import Orchestra.GitHub
 import Orchestra.Exec.Backend
+import Orchestra.TaskLog
+import Orchestra.QueueNotify
+
 
 open Lean (Json ToJson FromJson)
 open Std.Net
@@ -595,7 +598,11 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
     -- for it.
     ("apiClient",      optStr e.apiClient),
     ("externalId",     optStr e.externalId),
+    -- Whether whoever queued it is told when it ends (`Orchestra.QueueNotify`): the default is to
+    -- tell, and `false` opted out.
+    ("notify",         Json.bool (e.notify != some false)),
     -- The image the entry's task runs in, where whatever queued it named one: on a cluster this
+
     -- beats the repository's own and the operator's pin, so it is what explains a pod running
     -- something other than either (`Kubernetes.imageFor`).
     ("executionImage", optStr e.executionImage),
@@ -1126,36 +1133,9 @@ private def tasksApi (p : Page) : IO Json := do
   let (tasks, total) ← TaskStore.page p.since p.skip p.size
   return collection p total (tasks.map taskRecJson)
 
-/-- How many attempts a log is followed across: the first, plus this many validation retries.
-
-    A hard ceiling, not a guess at the usual case — a repository whose `validation.max_retries`
-    reaches it would have its last attempts left out. It is set well above any retry count that
-    makes sense (each attempt is a full agent run) so that this is a bound on a runaway config
-    rather than one anybody tunes against. -/
-private def maxLogAttempts : Nat := 100
-
-/-- Parse the per-task structured JSONL log, keeping only the last `atMost` events. Returns the
-    kept events and the total number present, so a caller can tell a tail from the whole.
-
-    A run retried after a failed validation writes each attempt to its own file (`<id>.log`,
-    then `<id>.retry1.log`, …), so the attempts are read in order and concatenated. Reading only
-    the first would show a trace that stops dead the moment a retry begins, which is
-    indistinguishable on screen from an agent that has stopped. -/
-private def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) := do
-  let dir := (← Dirs.dataBase) / "logs" / repoLogDir repo
-  let readLines (path : System.FilePath) : IO (List String) := do
-    let raw ← IO.FS.readFile path
-    return (raw.splitOn "\n").filter (!·.trimAscii.isEmpty)
-  let base := dir / s!"{id}.log"
-  if !(← base.pathExists) then return []
-  -- Joined once at the end rather than appended to per attempt: this runs on every SSE tick,
-  -- and `++` would recopy the whole run's log for each retry it has been through.
-  let mut attempts : Array (List String) := #[← readLines base]
-  for attempt in [1:maxLogAttempts] do
-    let path := dir / s!"{id}.retry{attempt}.log"
-    if !(← path.pathExists) then break
-    attempts := attempts.push (← readLines path)
-  return attempts.toList.flatten
+/-- Every attempt's lines of run `id`, concatenated (`TaskLog.taskLogLines`). -/
+private def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) :=
+  TaskLog.taskLogLines repo id
 
 private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
     : IO (Array Json × Nat) := do
@@ -1206,65 +1186,13 @@ private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := d
       ("logTruncated", Json.bool (total > log.size))
     ])
 
-/-- What a run's log says about how it went, for an entry's `task` (`taskSummaryJson`). -/
-structure LogSummary where
-  /-- What the agent reported spending, summed over every attempt's `result`. -/
-  costUsd     : Option Float := none
-  /-- The last `result`'s subtype: `success`, `error_max_budget_usd`, `error_max_turns`, ... -/
-  endReason   : Option String := none
-  numTurns    : Option Nat := none
-  /-- Pull request URLs the log mentions, in the order they first appear. -/
-  pullRequests : Array String := #[]
-deriving Repr, Inhabited
-
-/-- The GitHub pull request URLs in `text` (`https://github.com/<owner>/<name>/pull/<n>`), in
-    order, each once. -/
-def pullRequestUrls (text : String) : Array String := Id.run do
-  let pre := "https://github.com/"
-  let mut out : Array String := #[]
-  for piece in (text.splitOn pre).drop 1 do
-    let segs := (piece.splitOn "/").take 4
-    match segs with
-    | [owner, name, "pull", num] =>
-      let digits := (num.takeWhile Char.isDigit).toString
-      let ok (seg : String) := !seg.isEmpty &&
-        seg.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.'
-      if ok owner && ok name && !digits.isEmpty then
-        let url := s!"{pre}{owner}/{name}/pull/{digits}"
-        unless out.contains url do out := out.push url
-    | _ => pure ()
-  return out
-
-/-- Summarise a run's log lines (`taskLogLines`). Pure, so `OrchestraTest.QueueInspect` can pin
-    it on recorded lines. -/
-def summarizeLog (lines : List String) : LogSummary := Id.run do
-  let mut sum : LogSummary := {}
-  for line in lines do
-    -- Pull requests from any line: a `create_pr` answer is a tool result, a mention is text.
-    for url in pullRequestUrls line do
-      unless sum.pullRequests.contains url do
-        sum := { sum with pullRequests := sum.pullRequests.push url }
-    let some j := (Json.parse line).toOption | continue
-    unless (j.getObjValAs? String "type").toOption == some "result" do continue
-    let cost := match j.getObjVal? "total_cost_usd" with
-      | .ok (.num n) => some n.toFloat
-      | _ => none
-    sum := { sum with
-      costUsd := match sum.costUsd, cost with
-        | some a, some b => some (a + b)
-        | none, some b   => some b
-        | a, none        => a
-      endReason := (j.getObjValAs? String "subtype").toOption.orElse fun _ => sum.endReason
-      numTurns := (j.getObjValAs? Nat "num_turns").toOption.orElse fun _ => sum.numTurns }
-  return sum
-
 /-- The run an entry became, as its `task`: the record's status, what the log says it spent and
     how it ended, the pull requests it mentions, and where it pushes. `null` for an entry that has
     no run yet. -/
 private def taskSummaryJson (e : Queue.QueueEntry) : IO Json := do
   let some tid := e.taskId | return .null
   let record ← TaskStore.loadTask tid
-  let sum := summarizeLog (← taskLogLines e.repo tid)
+  let sum := TaskLog.summarizeLog (← taskLogLines e.repo tid)
   return Json.mkObj [
     ("id",           tid),
     ("status",       optStr (record.map (tStText ·.status))),
@@ -1299,22 +1227,160 @@ private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : Stri
     |>.setObjVal! "continuedBy" (optStr next)
     |>.setObjVal! "task" (← taskSummaryJson e))
 
-/-- The tail of the log of the run entry `id` became: what `tasks/{id}` serves, reachable by a
-    client for its own entries (`clientRoute?`). An entry with no run has an empty log. -/
-private def queueEntryLogApi (id : String) (logLimit : Nat) : IO (Option Json) := do
-  let some e ← Queue.findEntry id | return none
-  let (log, total) ← match e.taskId with
-    | some tid => loadTaskLog e.repo tid logLimit
-    | none     => pure (#[], 0)
-  return some (Json.mkObj [
-    ("id",           e.id),
-    ("taskId",       optStr e.taskId),
-    ("status",       qStText e.status),
-    ("log",          Json.arr log),
-    ("logTotal",     ToJson.toJson total),
-    ("logLimit",     ToJson.toJson logLimit),
-    ("logTruncated", Json.bool (total > log.size))
-  ])
+/-! ### An entry's log, as its client follows it
+
+`GET /api/v1/queue/{id}/log` and its stream `/sse/v1/queue/{id}/log`: the run's numbered, redacted
+items (`TaskLog.load`) and the entry's status history, in one of the views a reading agent asks for
+so as not to flood its context (`LogView`). -/
+
+/-- The credentials of this instance's configuration, scrubbed by value from every log a client
+    reads (`Redact.configSecrets`). Re-read once a minute rather than on every request and every
+    tick of a stream; a configuration that cannot be read leaves the shapes pass to do the work. -/
+private initialize secretsCache : IO.Ref (Option (Int × List String)) ← IO.mkRef none
+
+private def readSecrets (configPath : Option System.FilePath) : IO (List String) := do
+  let now ← Usage.nowEpoch
+  if let some (at_, ss) ← secretsCache.get then
+    if now < at_ + 60 then return ss
+  let ss ← try pure (Redact.configSecrets (← loadAppConfig configPath)) catch _ => pure []
+  secretsCache.set (some (now, ss))
+  return ss
+
+/-- How much of an entry's log `GET /api/v1/queue/{id}/log` answers with (`?view=`). -/
+inductive LogView where
+  /-- The default: `final` once the entry has ended, `tail` while it has not. -/
+  | auto
+  /-- The run's final answer and the entry's status, and nothing else. -/
+  | final
+  /-- The last `?tail=` items that are not bookkeeping, long strings shortened. -/
+  | tail
+  /-- One line per attempt: how the agent ended, what validation said, its pull requests. -/
+  | summary
+  /-- Every item after `?since=`, a page at a time. -/
+  | full
+deriving Repr, BEq, Inhabited
+
+def LogView.name : LogView → String
+  | .auto => "auto" | .final => "final" | .tail => "tail" | .summary => "summary" | .full => "full"
+
+def LogView.parse : Option String → Except String LogView
+  | none | some "auto" => .ok .auto
+  | some "final" => .ok .final
+  | some "tail" => .ok .tail
+  | some "summary" => .ok .summary
+  | some "full" => .ok .full
+  | some v => .error s!"'view' must be one of auto, final, tail, summary, full, got '{v}'"
+
+/-- How many items `tail` shows when `?tail=` is absent, and the default view of a running entry. -/
+def defaultTailItems : Nat := 5
+def maxTailItems : Nat := 200
+/-- Items per page of the full log, and the most a page may carry by count and by size. -/
+def defaultLogPage : Nat := 200
+def maxLogPage : Nat := 1000
+def maxLogPageBytes : Nat := 1048576
+
+/-- Whether an entry has reached a status it does not leave by itself. -/
+def entryEnded (st : Queue.QueueStatus) : Bool :=
+  match st with
+  | .done | .failed | .unfinished | .cancelled => true
+  | .pending | .running => false
+
+private def finalJson (items : Array TaskLog.Item) (maxChars : Option Nat := none) : Json :=
+  match TaskLog.finalAnswer items with
+  | none => .null
+  | some a => Json.mkObj [
+      ("attempt", ToJson.toJson a.attempt),
+      ("endReason", optStr a.endReason),
+      ("text", .str (match maxChars with
+        | some n => TaskLog.textTail a.text.trimAscii.toString n
+        | none => a.text))]
+
+/-- The view `view` of entry `e`'s log. Pure, so `OrchestraTest.QueueLog` pins every view.
+
+    Every view says where the entry is (`status`, `ended`) and what happened to it (`history`),
+    how many items the log holds (`total`) and the seq of the last (`lastSeq`), which is the
+    cursor a follower starts from. Then: `final` the answer; `tail` and `full` the `events`;
+    `summary` one line per attempt and the answer's end. -/
+def queueLogView (e : Queue.QueueEntry) (history : Array Queue.QueueEvent)
+    (items : Array TaskLog.Item) (view : LogView) (tailN : Nat := defaultTailItems)
+    (since : Nat := 0) (limit : Nat := defaultLogPage) : Json :=
+  let ended := entryEnded e.status
+  let view := if view == .auto then (if ended then .final else .tail) else view
+  let base := Json.mkObj [
+    ("id",       .str e.id),
+    ("taskId",   optStr e.taskId),
+    ("status",   qStText e.status),
+    ("ended",    .bool ended),
+    ("view",     .str view.name),
+    ("history",  Json.arr (history.map queueEventJson)),
+    ("total",    ToJson.toJson items.size),
+    ("lastSeq",  ToJson.toJson ((items.back?.map (·.seq)).getD 0)),
+    ("pullRequests", ToJson.toJson (TaskLog.pullRequestsOf items))]
+  match view with
+  | .final | .auto => base.setObjVal! "final" (finalJson items)
+  | .tail => base.setObjVal! "events" (Json.arr ((TaskLog.tail items tailN).map ToJson.toJson))
+  | .summary =>
+    base.setObjVal! "attempts" (Json.arr ((TaskLog.attemptSummaries items).map ToJson.toJson))
+      |>.setObjVal! "final" (finalJson items (some QueueNotify.answerTailChars))
+  | .full =>
+    let (page, more) := TaskLog.page items since limit maxLogPageBytes
+    base.setObjVal! "events" (Json.arr (page.map ToJson.toJson))
+      |>.setObjVal! "since" (ToJson.toJson since)
+      |>.setObjVal! "nextSince" (ToJson.toJson ((page.back?.map (·.seq)).getD since))
+      |>.setObjVal! "more" (.bool more)
+
+/-- The query of a log request, read: the view, `tail`, `since` and `limit`. -/
+private def logQuery (q : Query) : Except String (LogView × Nat × Nat × Nat) := do
+  let view ← LogView.parse (q.get "view")
+  let tailN ← natParam q "tail" defaultTailItems maxTailItems
+  let since ← natParam q "since" 0 (2 ^ 62)
+  let limit ← natParam q "limit" defaultLogPage maxLogPage
+  return (view, tailN, since, limit)
+
+/-- The log of the run entry `id` became (`queueLogView`), redacted. `?logLimit=` without `?view=`
+    is the shape `orchestra queue task` reads: the last `logLimit` agent events as `log`. -/
+private def queueEntryLogApi (configPath : Option System.FilePath) (id : String) (q : Query) :
+    IO ApiResult := do
+  let some e ← Queue.findEntry id | return .notFound
+  let items ← match e.taskId with
+    | some tid => TaskLog.load e.repo tid (← readSecrets configPath)
+    | none => pure #[]
+  if (q.get "logLimit").isSome && (q.get "view").isNone then
+    match natParam q "logLimit" defaultLogLimit maxLogLimit with
+    | .error err => return .badRequest err
+    | .ok atMost =>
+      let agent := (items.filter (·.kind == "agent")).map (·.event)
+      let log := agent.extract (agent.size - atMost) agent.size
+      return .ok (Json.mkObj [
+        ("id",           e.id),
+        ("taskId",       optStr e.taskId),
+        ("status",       qStText e.status),
+        ("log",          Json.arr log),
+        ("logTotal",     ToJson.toJson agent.size),
+        ("logLimit",     ToJson.toJson atMost),
+        ("logTruncated", Json.bool (agent.size > log.size))])
+  match logQuery q with
+  | .error err => return .badRequest err
+  | .ok (view, tailN, since, limit) =>
+    return .ok (queueLogView e (← Queue.entryHistory e.id) items view tailN since limit)
+
+/-- `GET /api/v1/queue/completions`: the completions of the caller's entries after `?after=` (a
+    cursor, or `latest` for none of those already recorded), at most `?limit=`, and the cursor to
+    ask from next (`QueueNotify.feed`). -/
+private def completionsApi (configPath : Option System.FilePath)
+    (client : Option ApiClient.ApiClient) (q : Query) : IO ApiResult := do
+  let after ← match q.get "after" with
+    | none => pure 0
+    | some "latest" => QueueNotify.latestCursor
+    | some raw => match raw.toNat? with
+      | some n => pure n
+      | none => return .badRequest s!"'after' must be a cursor (a number) or 'latest', got '{raw}'"
+  match natParam q "limit" 50 200 with
+  | .error err => return .badRequest err
+  | .ok limit =>
+    let (cs, cursor) ← QueueNotify.feed client after limit (← readSecrets configPath)
+    return .ok (Json.mkObj [("items", Json.arr (cs.map (·.toJson))),
+                            ("cursor", ToJson.toJson cursor)])
 
 /-! ### Interactive sessions
 
@@ -1575,15 +1641,12 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
-  -- An entry's log, matched before `queue/{id}`, which would otherwise take the whole of it.
+  -- The caller's completions, and an entry's log: both matched before `queue/{id}`, which would
+  -- otherwise take the whole of them.
+  if kind == "queue/completions" then return ← completionsApi configPath client q
   if let ["queue", seg, "log"] := kind.splitOn "/" then
     let some seg := safeSegment seg | return .notFound
-    match natParam q "logLimit" defaultLogLimit maxLogLimit with
-    | .error e => return .badRequest e
-    | .ok atMost =>
-      match ← queueEntryLogApi seg atMost with
-      | some j => return .ok j
-      | none   => return .notFound
+    return ← queueEntryLogApi configPath seg q
   if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
   if let some r ← detail "concerts/"  concertDetailApi  then return r
   if let some r ← detail "listeners/" listenerDetailApi then return r
@@ -2736,6 +2799,48 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
     Std.Async.sleep sseIntervalMs
     sseLoop st out kind q client payload idleTicks
 
+/-! ### How many streams a client holds
+
+Every stream is a loop that reads the store every second or two for as long as it is open, and
+an API client is a program: one that opens a stream per entry it queued, or reconnects without
+closing, would otherwise hold as many as it liked. -/
+
+/-- How many streams one API client may hold open at once. The operator's are not counted. -/
+def maxStreamsPerClient : Nat := 8
+
+private initialize openStreams : IO.Ref (Std.HashMap String Nat) ← IO.mkRef {}
+
+/-- Take one of client `name`'s stream slots: `false` when it holds them all. -/
+def takeStreamSlot (name : String) : IO Bool :=
+  openStreams.modifyGet fun m =>
+    let n := m.getD name 0
+    if n ≥ maxStreamsPerClient then (false, m) else (true, m.insert name (n + 1))
+
+/-- Give one of client `name`'s stream slots back. -/
+def releaseStreamSlot (name : String) : IO Unit :=
+  openStreams.modify fun m =>
+    match m.get? name with
+    | some n => if n ≤ 1 then m.erase name else m.insert name (n - 1)
+    | none => m
+
+/-- A `200` event stream running `body`, held against `client`'s slots while it is open (a
+    `429` when they are all taken). A closed connection fails the next send, which ends `body`
+    and gives the slot back. -/
+private def eventStream (client : Option ApiClient.ApiClient) (body : Body.Stream → Async Unit) :
+    Async (Response Body.Any) := do
+  if let some c := client then
+    unless ← takeStreamSlot c.name do
+      return ← errorResp s!"client '{c.name}' already has {maxStreamsPerClient} streams open; \
+close one first" .tooManyRequests
+  (secured Response.ok)
+    |>.header! "Content-Type" "text/event-stream"
+    |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Accel-Buffering" "no"
+    |>.stream fun out => do
+      try body out
+      finally
+        if let some c := client then releaseStreamSlot c.name
+
 /-- The SSE response for `kind`. `X-Accel-Buffering` tells an nginx in front not to hold
     frames back; the rest is what `EventSource` requires. -/
 private def sseResponse (st : ServeState) (kind : String) (q : Query)
@@ -2752,13 +2857,9 @@ private def sseResponse (st : ServeState) (kind : String) (q : Query)
   | .error e            => errorResp e .internalServerError
   | .ok (.ok j) =>
     let first := Json.compress j
-    return ← (secured Response.ok)
-      |>.header! "Content-Type" "text/event-stream"
-      |>.header! "Cache-Control" "no-store"
-      |>.header! "X-Accel-Buffering" "no"
-      |>.stream fun out => do
-        out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
-        sseLoop st out kind q client first 0
+    eventStream client fun out => do
+      out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
+      sseLoop st out kind q client first 0
 
 
 /-! ### The one stream that carries a cursor
@@ -2879,6 +2980,169 @@ private def transcriptResponse (kind : String) (q : Query) (lastEventId : Option
         out.send (Chunk.ofByteArray (sseFrameWithId firstAfter (Json.compress first)).toUTF8)
         transcriptLoop out id atMost firstAfter 0
 
+/-! ### Following an entry's log, and a client's completions
+
+Two more cursor streams. An entry's log only grows at the end (`TaskLog`), so a follower is sent
+the items after its cursor, each frame's `id:` the seq of the last; a reconnect passes it back as
+`Last-Event-ID` or `?since=` and misses nothing. The entry's status history rides along whenever
+it changes. When the entry has ended and the follower has every item, a last frame (`"type":
+"end"`) carries the final answer and the stream closes: there is nothing more to wait for.
+
+Frames are JSON with a `type`:
+
+* `view` — the first, on a fresh connection: the view asked for (`queueLogView`).
+* `update` — what changed: `events` (the items after the cursor, a page at a time; shortened
+  for the compact views, none for `final` and `summary`), `history` from index `historyFrom`,
+  `status`, and `nextSince`.
+* `end` — the last: the `final` view, or the `summary` one when that was asked for.
+
+The completions stream is the same over `QueueNotify.feed`: a frame whenever one of the caller's
+entries ends, its `id:` the cursor to resume from. -/
+
+/-- How often an entry's log is looked at for new items, and keep-alive after this many quiet
+    ticks: five seconds, inside the server's ten-second idle limit (see `transcriptKeepAliveTicks`). -/
+private def queueLogIntervalMs : Std.Time.Millisecond.Offset := 1000
+private def queueLogKeepAliveTicks : Nat := 5
+
+/-- One tick of a log follower at `cursor`, having sent `historySent` history entries: the frame to
+    send, if anything changed, the new cursor, and whether the stream is over (the `end` frame is
+    then the one returned). Pure, so `OrchestraTest.QueueLog` pins following and reconnecting. -/
+def queueLogStep (e : Queue.QueueEntry) (history : Array Queue.QueueEvent)
+    (items : Array TaskLog.Item) (view : LogView) (cursor historySent limit : Nat) :
+    Option Json × Nat × Bool :=
+  let withEvents := view == .auto || view == .tail || view == .full
+  let (page, more) :=
+    if withEvents then TaskLog.page items cursor limit maxLogPageBytes else (#[], false)
+  -- The compact views stream what `tail` would show of each item: no bookkeeping, long strings cut.
+  let shown := if view == .full then page
+    else (page.filter (!·.isNoise)).map fun i => { i with event := TaskLog.shorten TaskLog.compactChars i.event }
+  let newCursor := if withEvents then (page.back?.map (·.seq)).getD cursor
+    else (items.back?.map (·.seq)).getD cursor
+  if entryEnded e.status && !more then
+    let endView := if view == .summary then LogView.summary else .final
+    (some ((queueLogView e history items endView).setObjVal! "type" (.str "end")), newCursor, true)
+  else if !page.isEmpty || history.size > historySent then
+    (some (Json.mkObj [
+      ("type", .str "update"),
+      ("status", qStText e.status),
+      ("historyFrom", ToJson.toJson historySent),
+      ("history", Json.arr ((history.extract historySent history.size).map queueEventJson)),
+      ("events", Json.arr (shown.map ToJson.toJson)),
+      ("nextSince", ToJson.toJson newCursor),
+      ("more", .bool more)]), newCursor, false)
+  else (none, newCursor, false)
+
+/-- The keep-alive comment, every `every` quiet ticks; answers the idle count after this one. -/
+private def keepAlive (out : Body.Stream) (idleTicks every : Nat) : Async Nat := do
+  if idleTicks + 1 ≥ every then
+    out.send (Chunk.ofByteArray ": keep-alive\n\n".toUTF8)
+    return 0
+  return idleTicks + 1
+
+private partial def queueLogLoop (configPath : Option System.FilePath) (out : Body.Stream)
+    (id : String) (view : LogView) (limit : Nat) (cursor historySent idleTicks : Nat) :
+    Async Unit := do
+  let outcome ← try
+      match ← Queue.findEntry id with
+      | none => pure (Except.ok none)
+      | some e =>
+        let items ← match e.taskId with
+          | some tid => TaskLog.load e.repo tid (← readSecrets configPath)
+          | none => pure #[]
+        pure (Except.ok (some (e, ← Queue.entryHistory e.id, items)))
+    catch err => pure (Except.error (toString err))
+  match outcome with
+  -- The entry is gone; nothing improves by waiting.
+  | .ok none => return
+  | .error _ =>
+    -- A torn read; the next tick gets it whole. Counted towards the keep-alive all the same.
+    let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
+    Std.Async.sleep queueLogIntervalMs
+    queueLogLoop configPath out id view limit cursor historySent idleTicks
+  | .ok (some (e, history, items)) =>
+    let (frame, newCursor, over) := queueLogStep e history items view cursor historySent limit
+    match frame with
+    | some f =>
+      out.send (Chunk.ofByteArray (sseFrameWithId newCursor f.compress).toUTF8)
+      if over then return
+      -- A full page means more behind it: no sleep, as for the transcript.
+      unless (f.getObjValAs? Bool "more").toOption == some true do
+        Std.Async.sleep queueLogIntervalMs
+      queueLogLoop configPath out id view limit newCursor history.size 0
+    | none =>
+      let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
+      Std.Async.sleep queueLogIntervalMs
+      queueLogLoop configPath out id view limit newCursor historySent idleTicks
+
+/-- The log stream of entry `queue/{id}/log`, or `none` when `kind` does not name one. A `404` or
+    `400` before the `200`, as for the transcript. A reconnect (`Last-Event-ID`, or `?since=`)
+    resumes from its cursor with an `update` rather than starting over with a `view`. -/
+private def queueLogResponse (configPath : Option System.FilePath) (kind : String) (q : Query)
+    (lastEventId : Option Nat) (client : Option ApiClient.ApiClient) :
+    Async (Option (Response Body.Any)) := do
+  let ["queue", seg, "log"] := kind.splitOn "/" | return none
+  let some id := safeSegment seg | return some (← notFoundJsonResp)
+  match logQuery q with
+  | .error err => return some (← errorResp err .badRequest)
+  | .ok (view, tailN, since, limit) =>
+    let since := max since (lastEventId.getD 0)
+    let resuming := since > 0
+    let some e ← Queue.findEntry id | return some (← notFoundJsonResp)
+    let items ← match e.taskId with
+      | some tid => TaskLog.load e.repo tid (← readSecrets configPath)
+      | none => pure #[]
+    let history ← Queue.entryHistory e.id
+    -- A fresh follower is sent the view it asked for and followed from its end; a reconnect is
+    -- sent nothing twice. The full view's first frame is its first page, so it goes on from there.
+    let first := (queueLogView e history items view tailN since limit).setObjVal! "type" (.str "view")
+    let cursor := if view == .full then (first.getObjValAs? Nat "nextSince").toOption.getD since
+      else (items.back?.map (·.seq)).getD 0
+    return some <| ← eventStream client fun out => do
+      if resuming then
+        queueLogLoop configPath out id view limit since 0 0
+      else
+        out.send (Chunk.ofByteArray (sseFrameWithId cursor first.compress).toUTF8)
+        queueLogLoop configPath out id view limit cursor history.size 0
+
+/-- How often the completions stream looks, and keep-alive after this many quiet ticks (eight
+    seconds). -/
+private def completionsIntervalMs : Std.Time.Millisecond.Offset := 2000
+private def completionsKeepAliveTicks : Nat := 4
+
+private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
+    (client : Option ApiClient.ApiClient) (cursor idleTicks : Nat) : Async Unit := do
+  let outcome ← try
+      Except.ok <$> QueueNotify.feed client cursor 50 (← readSecrets configPath)
+    catch err => pure (Except.error (toString err))
+  let (cursor, idleTicks) ← match outcome with
+    | .ok (cs, next) =>
+      if cs.isEmpty then pure (next, ← keepAlive out idleTicks completionsKeepAliveTicks)
+      else
+        out.send (Chunk.ofByteArray (sseFrameWithId next (Json.mkObj [
+          ("items", Json.arr (cs.map (·.toJson))), ("cursor", ToJson.toJson next)]).compress).toUTF8)
+        pure (next, 0)
+    | .error _ => pure (cursor, ← keepAlive out idleTicks completionsKeepAliveTicks)
+  Std.Async.sleep completionsIntervalMs
+  completionsLoop configPath out client cursor idleTicks
+
+/-- The completions stream, or `none` when `kind` is not `queue/completions`. -/
+private def completionsResponse (configPath : Option System.FilePath) (kind : String) (q : Query)
+    (lastEventId : Option Nat) (client : Option ApiClient.ApiClient) :
+    Async (Option (Response Body.Any)) := do
+  unless kind == "queue/completions" do return none
+  let after ← match q.get "after" with
+    | none => pure 0
+    | some "latest" => QueueNotify.latestCursor
+    | some raw => match raw.toNat? with
+      | some n => pure n
+      | none => return some (← errorResp s!"'after' must be a cursor (a number) or 'latest', \
+got '{raw}'" .badRequest)
+  let after := max after (lastEventId.getD 0)
+  return some <| ← eventStream client fun out => do
+    -- A comment first, so the client sees the stream open before the first completion.
+    out.send (Chunk.ofByteArray ": following completions\n\n".toUTF8)
+    completionsLoop configPath out client after 0
+
 /-! ## Route dispatch -/
 
 /-! ## The published contract
@@ -2905,6 +3169,7 @@ def apiVersion : String := "v1"
 def apiRoutes : Array (String × Array String) :=
   #[("overview",                 #["get"]),
     ("queue",                    #["get", "post"]),
+    ("queue/completions",        #["get"]),
     ("queue/{id}",               #["get"]),
     ("queue/{id}/cancel",        #["post"]),
     ("queue/{id}/log",           #["get"]),
@@ -2974,10 +3239,12 @@ def clientRoute? (method : Method) (path : String) : Option (Option String) := d
   -- Its own entries only (`clientQueueApi`); never streamed, because the stream does not know
   -- whose queue it is reading and would send the whole of it.
   | ["queue"], .get => if isSse then none else some none
+  -- Its own completions (`QueueNotify.feed` filters them), polled or streamed.
+  | ["queue", "completions"], .get => some none
   | ["queue", id], .get => some (some id)
   | ["queue", id, "cancel"], .post => if isSse then none else some (some id)
-  -- The log of the run its own entry became; polled, like the entry.
-  | ["queue", id, "log"], .get => if isSse then none else some (some id)
+  -- The log of the run its own entry became, polled or followed.
+  | ["queue", id, "log"], .get => some (some id)
   | _, _ => none
 
 /-- The resident a route is about, for the routes a resident's own API client (one whose file
@@ -3097,6 +3364,8 @@ a resident's client its resident's watches" .forbidden
     -- `Last-Event-ID` is a request header, so it is read here where the request is.
     let lastEventId := (reqHeader req "last-event-id").bind (·.trimAscii.toString.toNat?)
     if let some r ← transcriptResponse kind query lastEventId then return r
+    if let some r ← queueLogResponse st.cfg.configPath kind query lastEventId client then return r
+    if let some r ← completionsResponse st.cfg.configPath kind query lastEventId client then return r
     return ← sseResponse st kind query client
 
   if isSite then
