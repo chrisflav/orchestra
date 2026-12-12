@@ -1288,7 +1288,7 @@ partial def cancelDependents [Monad m] [MonadLogger m] [MonadQueueStore m] (task
 
     Only a record still sitting at `running` is touched. Anything already terminal is a run that
     landed, and a second writer arriving late must not overwrite the verdict it wrote. -/
-def markTaskUnfinished (taskId : String) : IO Bool := do
+def markTaskUnfinished [Monad m] [MonadLogger m] [MonadTaskStore m] (taskId : String) : m Bool := do
   let some record ← TaskStore.loadTask taskId | return false
   if record.status == .running then
     TaskStore.saveTask { record with status := .unfinished }
@@ -1435,7 +1435,8 @@ def restartResumeRun (prompts : List String) : Nat :=
 /-- The prompts of the chain ending in task `taskId`, newest first, following `continuesFrom`
     through the task records. Stops after `limit` records (only the head of the chain is ever
     asked about) and at a record that is missing or already seen. -/
-def chainPrompts (taskId : String) (limit : Nat := maxRestartResumes + 1) : IO (List String) := do
+def chainPrompts [Monad m] [MonadLogger m] [MonadTaskRead m] (taskId : String)
+    (limit : Nat := maxRestartResumes + 1) : m (List String) := do
   let mut out : Array String := #[]
   let mut seen : Array String := #[]
   let mut cur := some taskId
@@ -1458,8 +1459,8 @@ def chainPrompts (taskId : String) (limit : Nat := maxRestartResumes + 1) : IO (
     Answers the task the session belongs to as well as the session: when that is not `taskId`
     itself, the dead resume between may never have reached its workspace either, and the
     workspace is then found under the owner's label (`SessionSpec.workspaceFallback`). -/
-def sessionOwner (taskId : String) (limit : Nat := maxRestartResumes + 1)
-    : IO (Option (String × String)) := do
+def sessionOwner [Monad m] [MonadLogger m] [MonadTaskRead m] (taskId : String)
+    (limit : Nat := maxRestartResumes + 1) : m (Option (String × String)) := do
   let mut cur := some taskId
   for _ in [0:limit] do
     let some tid := cur | return none
@@ -1470,7 +1471,8 @@ def sessionOwner (taskId : String) (limit : Nat := maxRestartResumes + 1)
   return none
 
 /-- The session alone (`sessionOwner`). -/
-def sessionFor (taskId : String) (limit : Nat := maxRestartResumes + 1) : IO (Option String) :=
+def sessionFor [Monad m] [MonadLogger m] [MonadTaskRead m] (taskId : String)
+    (limit : Nat := maxRestartResumes + 1) : m (Option String) :=
   return (← sessionOwner taskId limit).map (·.2)
 
 /-- Whether some entry already carries the work of task `taskId` on: one that continues it and is
@@ -1761,7 +1763,8 @@ def resumeInterrupted (execution : ExecutionConfig) (now : Int)
     `orchestra run` calls `TaskRunner.runTask` directly and never touches the queue — and from
     here a live foreground run is indistinguishable from an abandoned one. Stamping those would
     be this repair inventing exactly the disagreement it exists to remove. -/
-def reconcileStaleTaskRecords : IO Nat := do
+def reconcileStaleTaskRecords [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskStore m] :
+    m Nat := do
   let entries ← loadAllEntries
   let mut repaired := 0
   for entry in entries do

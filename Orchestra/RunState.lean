@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Store
 import Orchestra.TaskStore
+import Orchestra.Effects.RunStateStore
 
 /-!
 # Where a running task has got to
@@ -140,44 +141,30 @@ def ofJson? (j : Json) : Except String RunState := do
 
 -- Storage
 
-open Db.Query.DSL in
-/-- Record where task `taskId` is, replacing what was recorded before. -/
-def save (taskId : String) (s : RunState) : IO Unit := do
-  let row : Store.TaskRunStateRow := {
-    task_id := taskId
-    updated_at := ← TaskStore.currentIso8601
-    phase := s.phase.toString
-    attempt := s.attempt
-    state := (toJson s).compress }
-  Store.run <| HasModel.save row
+variable {m : Type → Type}
 
-open Db.Query.DSL in
+/-- Record where task `taskId` is, replacing what was recorded before. -/
+def save [MonadRunStateStore m] (taskId : String) (s : RunState) : m Unit :=
+  saveRunStateRow taskId s.phase.toString s.attempt (toJson s).compress
+
 /-- What is recorded for task `taskId`: `none` when nothing is, `some (.error _)` when something is
     and this build cannot read it. -/
-def load (taskId : String) : IO (Option (Except String RunState)) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.TaskRunStateRow
-    guard r.task_id = taskId
-    select r
+def load [Monad m] [MonadRunStateStore m] (taskId : String) :
+    m (Option (Except String RunState)) := do
+  let rows ← runStateRows taskId
   return rows[0]?.map fun r =>
     match Json.parse r.state with
     | .ok j => ofJson? j
     | .error e => .error s!"run state is not JSON: {e}"
 
-open Db.Query.DSL in
 /-- Forget task `taskId`'s record: the task has ended, or will not be picked up again. -/
-def delete (taskId : String) : IO Unit := do
-  let _ ← Store.run <| HasModel.delete (α := Store.TaskRunStateRow)
-    (.eq (.var Store.TaskRunStateRowIndex.task_id .text) (.text taskId))
+def delete [MonadRunStateStore m] (taskId : String) : m Unit :=
+  deleteRunStateRow taskId
 
-
-open Db.Query.DSL in
 /-- Every task with something on record, for a starting daemon to sweep what no running entry
     explains any more. -/
-def allTaskIds : IO (Array String) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.TaskRunStateRow
-    select r
+def allTaskIds [Monad m] [MonadRunStateStore m] : m (Array String) := do
+  let rows ← allRunStateRows
   return rows.map (·.task_id)
 
 end Orchestra.RunState

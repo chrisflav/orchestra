@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Store
+import Orchestra.Effects.TaskStore
 import Orchestra.Utils.Time
 import Init.Data.String.Basic
 
@@ -274,35 +275,27 @@ def TaskRecord.ofRow? (row : Store.TaskRow) : Except String TaskRecord := do
 
 -- Storage
 
-open Db.Query.DSL in
+variable {m : Type → Type}
+
 /-- Write the record, replacing whatever is under its id.
 
     One statement, deliberately: a task record is saved from several threads of the daemon and
     from the CLI at once, and a transaction around a single write would only lengthen the window
     the others wait on. -/
-def saveTask (record : TaskRecord) : IO Unit :=
-  Store.run <| HasModel.save record.toRow
+def saveTask [MonadTaskStore m] (record : TaskRecord) : m Unit :=
+  saveTaskRow record.toRow
 
-open Db.Query.DSL in
-def loadTask (id : String) : IO (Option TaskRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let t ← from Store.TaskRow
-    guard t.id = id
-    select t
+def loadTask [Monad m] [MonadLogger m] [MonadTaskRead m] (id : String) : m (Option TaskRecord) := do
+  let rows ← taskRows (.byId id)
   return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- Load all task records, newest first.
 
     Ordered by `created_at`, not by id: ids come from a clock that restarts at boot, so after a
     reboot they sort every older record above every newer one. The id only breaks ties, which is
     what `Time.sortNewestFirst` did in memory and what the `(created_at, id)` index is for. -/
-def loadAllTasks : IO (Array TaskRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let t ← from Store.TaskRow
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id
+def loadAllTasks [Monad m] [MonadLogger m] [MonadTaskRead m] : m (Array TaskRecord) := do
+  let rows ← taskRows .all
   Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows
 
 /-! ## Query-shaped access
@@ -311,94 +304,59 @@ The history is the collection that grows without bound, and every one of these u
 of all of it followed by a `filter` or a `take`. Each is now one statement inside one
 `Store.run`, against an index `Store.target` declares for it. -/
 
-open Db.Query.DSL in
 /-- How many task records there are, counted by the database. -/
-def count : IO Nat := do
-  let n ← Store.run <| HasModel.count (QuerySet.all (α := Store.TaskRow))
-  return n.toNat
+def count [MonadTaskRead m] : m Nat :=
+  countTaskRows
 
-open Db.Query.DSL in
 /-- The `n` most recent task records, newest first.
 
     The overview shows ten of them. It used to read the whole history to find those ten. -/
-def recent (n : Nat) : IO (Array TaskRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| (query% do
-    let t ← from Store.TaskRow
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id).limit n
+def recent [Monad m] [MonadLogger m] [MonadTaskRead m] (n : Nat) : m (Array TaskRecord) := do
+  let rows ← recentTaskRows n
   Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows
 
-open Db.Query.DSL in
 /-- One page of the history, newest first, and how many records the filter matched.
 
     `since?` is epoch seconds and keeps the records created at or after it; `skip` and `take` are
     the window. The total counts everything `since?` matched, before the window — which is what
     lets the dashboard say "50 of 812" rather than "the last 50 that exist". -/
-def page (since? : Option Int) (skip take : Nat) : IO (Array TaskRecord × Nat) := do
+def page [Monad m] [MonadLogger m] [MonadTaskRead m] (since? : Option Int) (skip take : Nat) :
+    m (Array TaskRecord × Nat) := do
   let bound := Store.sinceBound since?
-  let matching : QuerySet Store.TaskRow := query% do
-    let t ← from Store.TaskRow
-    guard t.created_at ≥ bound
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id
-  let (rows, total) ← Store.run do
-    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-    let total ← HasModel.count matching
-    pure (rows, total)
-  return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows, total.toNat)
+  let (rows, total) ← taskPage bound skip take
+  return (← Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows, total)
 
-open Db.Query.DSL in
 /-- Every task recorded against an issue, newest first.
 
     The issue detail and `orchestra issue tasks` both want exactly this, and an issue's tasks are
     a handful out of a history of thousands. -/
-def tasksForIssue (issueId : Taxis.IssueId) : IO (Array TaskRecord) := do
-  let wanted := issueId.toString
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let t ← from Store.TaskRow
-    guard t.issue_id = some wanted
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id
+def tasksForIssue [Monad m] [MonadLogger m] [MonadTaskRead m] (issueId : Taxis.IssueId) :
+    m (Array TaskRecord) := do
+  let rows ← taskRows (.issue issueId.toString)
   Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows
 
-open Db.Query.DSL in
 /-- Every task in a named series, newest first. -/
-def tasksInSeries (seriesName : String) : IO (Array TaskRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let t ← from Store.TaskRow
-    guard t.series = some seriesName
-    select t
-    order_by_desc t.created_at
-    order_by_desc t.id
+def tasksInSeries [Monad m] [MonadLogger m] [MonadTaskRead m] (seriesName : String) :
+    m (Array TaskRecord) := do
+  let rows ← taskRows (.series seriesName)
   Store.keepConvertible "task" (·.id) TaskRecord.ofRow? rows
 
 -- Series pointers
 
-open Db.Query.DSL in
-def latestInSeries (seriesName : String) : IO (Option String) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.SeriesRow
-    guard s.name = seriesName
-    select s
+def latestInSeries [Monad m] [MonadTaskRead m] (seriesName : String) : m (Option String) := do
+  let rows ← seriesRowsNamed seriesName
   return rows[0]?.map (·.latest_task_id)
 
-def updateSeriesPointer (seriesName taskId : String) : IO Unit :=
-  Store.run <| HasModel.save ({ name := seriesName, latest_task_id := taskId } : Store.SeriesRow)
+def updateSeriesPointer [MonadTaskStore m] (seriesName taskId : String) : m Unit :=
+  saveSeriesRow { name := seriesName, latest_task_id := taskId }
 
-open Db.Query.DSL in
 /-- Every series and the task it last pointed at, by name.
 
     New with the database. `orchestra series` used to answer this by listing the directory the
     pointers were files in; there is no directory to list any more, and one query is what the
     listing costs now. -/
-def allSeries : IO (Array (String × String)) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.SeriesRow
-    select s
-    order_by s.name
+def allSeries [Monad m] [MonadTaskRead m] : m (Array (String × String)) := do
+  let rows ← seriesRows
   return rows.map fun r => (r.name, r.latest_task_id)
 
 end Orchestra.TaskStore
