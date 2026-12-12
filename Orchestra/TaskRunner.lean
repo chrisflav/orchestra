@@ -456,6 +456,43 @@ repository, so the PAT is not used for it)"
             fallback := some s!"the App is not installed on {owner}; this read-only task is \
 checked out {how}, and runs with no GitHub token of its own" }
 
+/-- Which installation a task's token comes from. One with a repository looks up the installation
+    on its fork's owner; one without has no owner to look up, so it falls back to the configured
+    `installation_id` and then to `default_organization` — the org orchestra already works in. A
+    configured `installation_id` comes before either. -/
+def TaskGitHubAuth.lookup (appConfig : AppConfig) (repo : Option RepoPair) : InstallationLookup :=
+  match appConfig.installationId with
+  | some id => .configured id
+  | none =>
+    match repo with
+    | some repo => .owner repo.fork.owner
+    | none =>
+      match appConfig.defaultOrganization with
+      | some org => .organisation org
+      | none     => .noLookup
+
+/-- Find a task's GitHub credentials (`TaskGitHubAuth.decide`): the installation `lookup` names,
+    with a token minted from it, and when there is none, whether the PAT is vouched for the task's
+    repository, by the configuration or by the API client that queued it (`patVouchedFor`). -/
+def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
+    [MonadApiClientStore m] [MonadSecrets m] (appConfig : AppConfig) (repo : Option RepoPair)
+    (readOnly : Bool) (backend apiClient : Option String) : m TaskGitHubAuth := do
+  let installation ← installationFor (TaskGitHubAuth.lookup appConfig repo)
+  let writes := TaskGitHubAuth.writes readOnly backend
+  let pat := (repo.map fun r => appConfig.patFor r.upstream).getD ""
+  -- Asked only when there is no installation: it is what decides whether the fallback may spend
+  -- the PAT on this repository. A client file that cannot be read vouches for nothing.
+  let patVouched ← match installation, repo with
+    | none, some r => do
+      let client ← match apiClient with
+        | some name => (try ApiClient.loadClient name catch _ : IO.Error => pure none)
+        | none => pure none
+      pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
+    | _, _ => pure false
+  match TaskGitHubAuth.decide (repo.map (·.fork.owner)) writes pat installation (patVouched := patVouched) with
+  | .ok auth => pure auth
+  | .error e => throwThe IO.Error (.userError e)
+
 /-- The PAT the task's MCP server holds: the configured one, except in the fallback. A task checked
     out without an installation gets none, so every tool that would spend it — `comment`,
     `create_pr target=upstream`, `merge_pr`, `label_issue`, `get_pr_comments` — declines rather
@@ -692,37 +729,8 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   --
   -- A task with a repository whose owner has no installation is refused, unless it only reads: then
   -- it is checked out with the PAT, or anonymously, and runs with no token (`TaskGitHubAuth`).
-  let mint : IO TaskGitHubAuth := do
-    let jwt ← GitHub.createJWT appConfig.appId appConfig.privateKeyPath
-    let installationId : Option Nat ← match appConfig.installationId with
-      | some id => pure (some id)
-      | none    =>
-        match ioTask.repo with
-        -- "Not installed" is an answer here, not an error: `TaskGitHubAuth.decide` says what it
-        -- means for this task. A lookup that fails for any other reason still throws.
-        | some repo => GitHub.getInstallationId? jwt repo.fork.owner
-        | none      =>
-          match appConfig.defaultOrganization with
-          | some org => some <$> GitHub.getInstallationId jwt org
-          | none     => pure none
-    let installation ← match installationId with
-      | some id => pure (some (id, ← GitHub.createInstallationToken jwt id))
-      | none    => pure none
-    let writes := TaskGitHubAuth.writes ioTask.readOnly ioTask.backend
-    let pat := (ioTask.repo.map fun r => appConfig.patFor r.upstream).getD ""
-    -- Asked only when there is no installation: it is what decides whether the fallback may spend
-    -- the PAT on this repository. A client file that cannot be read vouches for nothing.
-    let patVouched ← match installation, ioTask.repo with
-      | none, some r => do
-        let client ← match ioTask.apiClient with
-          | some name => (try ApiClient.loadClient name catch _ => pure none)
-          | none => pure none
-        pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
-      | _, _ => pure false
-    match TaskGitHubAuth.decide (ioTask.repo.map (·.fork.owner)) writes pat installation
-        (patVouched := patVouched) with
-    | .ok auth => pure auth
-    | .error e => throw (.userError e)
+  let mint : IO TaskGitHubAuth := withApp appConfig.appId appConfig.privateKeyPath <|
+    TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
   let auth ← if reattach.isNone then mint else do
     let mut result : Option TaskGitHubAuth := none
     let mut lastErr : Option IO.Error := none

@@ -285,7 +285,7 @@ def theFeedTokenIsRenewedBeforeItExpiresAndFailuresBackOff : Test := do
 @[test]
 def theFeedTokenIsDerivedNarrowedToReadingZulip : Test := do
   let cfg : KleisConfig := { url := "http://k:1" }
-  let body := Kleis.deriveBody cfg (.spec "secretary")
+  let body := Kleis.deriveBody cfg.terms (.spec "secretary")
     { taskId := Zulip.feedTaskId "secretary" "zulip", identity := some "secretary", readOnly := true }
     Zulip.feedNarrowings (ttl := some Zulip.tokenTtl)
   TestM.assertEqual (body.getObjValAs? String "ttl").toOption (some "4h")
@@ -293,7 +293,7 @@ def theFeedTokenIsDerivedNarrowedToReadingZulip : Test := do
     (some ["zulip: only read", "services: zulip"])
   TestM.assertEqual (body.getObjValAs? String "bearer").toOption
     (some "orchestra:resident:secretary/feed:zulip")
-  TestM.assertEqual ((Kleis.deriveBody cfg (.spec "s") { taskId := "t" } []).getObjValAs? String "ttl").toOption
+  TestM.assertEqual ((Kleis.deriveBody cfg.terms (.spec "s") { taskId := "t" } []).getObjValAs? String "ttl").toOption
     (some "12h") (msg := "kleis.ttl otherwise")
 
 /-! ## Watches -/
