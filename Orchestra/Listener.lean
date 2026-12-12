@@ -1002,6 +1002,16 @@ def dispatchConcert [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLo
       Queue.saveConcertRun run
       launch)
 
+/-- The daemon's single-task dispatch: count it, then queue `entry`. Counted first for the reason
+    `dispatchConcert` records its run after the count: queued first, an entry whose count then
+    failed to be written stayed queued while the tick died with its event not marked processed,
+    and the next tick queued the same event again. -/
+def dispatchEntry [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadListenerStore m] [MonadQueueStore m] (name : String) (limits : List RateLimit)
+    (entry : Queue.QueueEntry) : StateT TickState m Unit := do
+  noteDispatch name limits
+  Queue.saveEntry entry
+
 /-- One tick of listener `name` with configuration `cfg`: `poll` the source for events, and hand
     each to `dispatch`, which calls `noteDispatch` for every dispatch it makes. Then record what
     the tick saw. `say` reports to whoever runs the daemon (its standard output).

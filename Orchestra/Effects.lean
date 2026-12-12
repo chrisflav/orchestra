@@ -3,10 +3,12 @@ import Orchestra.Effects.GitHubApp
 import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.GitHubPoll
 import Orchestra.Effects.IdGen
+import Orchestra.Effects.Kleis
 import Orchestra.Effects.ListenerStore
 import Orchestra.Effects.Logger
 import Orchestra.Effects.QueueStore
 import Orchestra.Effects.RunStateStore
+import Orchestra.Effects.Secrets
 import Orchestra.Effects.TaskStore
 import Orchestra.Effects.UsageProbe
 import Orchestra.Effects.UsageStore

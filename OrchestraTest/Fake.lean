@@ -85,6 +85,14 @@ structure CreatedRepo where
   autoInit : Bool
 deriving BEq, Repr
 
+/-- One request the fake kleis was sent. -/
+inductive KleisCall where
+  /-- A POST to `path` with the issuer credential (`kleisPost`). -/
+  | post (path : String) (body : Json)
+  /-- A GET of `path` as the bearer of `token` (`kleisGet`). -/
+  | get (path token : String)
+deriving BEq
+
 /-- Everything the effects can see or change. -/
 structure World where
   /-- The wall clock, in epoch seconds. -/
@@ -176,6 +184,13 @@ structure World where
   knownForks : Array (Repository × Repository) := #[]
   /-- How many ids have been minted; the next is `id-{100001 + idsMinted}`. -/
   idsMinted : Nat := 0
+  /-- kleis's answers, consumed one per request, POST or GET. A request with none left throws,
+      as one kleis never answered does. -/
+  kleisAnswers : List ProbeAnswer := []
+  /-- Every request kleis was sent, oldest first. -/
+  kleisCalls : Array KleisCall := #[]
+  /-- `secrets.json`'s pairs. -/
+  secrets : List (String × String) := []
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -470,6 +485,25 @@ instance : MonadListenerStore M where
     return prev
   deleteListenerStateRow name := modify fun w =>
     { w with listenerStates := w.listenerStates.filter (·.name != name) }
+
+/-! ### kleis and the secrets file -/
+
+private def kleisAnswer (call : KleisCall) : M (Nat × String) := do
+  modify fun w => { w with kleisCalls := w.kleisCalls.push call }
+  match (← get).kleisAnswers with
+  | [] => throw (IO.userError "fake kleis: no answer scripted")
+  | a :: rest =>
+    modify fun w => { w with kleisAnswers := rest }
+    match a with
+    | .respond status _ body => return (status, body)
+    | .fail msg              => throw (IO.userError msg)
+
+instance : MonadKleis M where
+  kleisPost path body := kleisAnswer (.post path ((Json.parse body).toOption.getD (.str body)))
+  kleisGet path token := kleisAnswer (.get path token)
+
+instance : MonadSecrets M where
+  secretValues := return (← get).secrets
 
 /-! ### A listener's GitHub -/
 

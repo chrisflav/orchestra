@@ -13,7 +13,8 @@ open Lean (Json)
 the trigger, how many items a label count asks for. It used to run `gh` itself, so none of that
 could be tested short of a real repository. Here it runs in `Fake.M` (`OrchestraTest.Fake`):
 GitHub answers from a table of endpoints and records what was read and reacted to. The last
-section tests `dispatchPrepared`, the daemon's concert dispatch.
+section tests `dispatchPrepared`, the daemon's concert dispatch, and `dispatchEntry`, its
+single-task dispatch.
 -/
 
 namespace OrchestraTest.ListenerPoll
@@ -265,6 +266,37 @@ def dispatchConcert_aStampThatCannotBeWrittenLeavesNoRunBehind : Test := do
   let (_, old) := Fake.run (runTick name cfg say (pollOf ["a"]) recordedWhilePreparing) w
   TestM.assertEqual (old.concertRuns.map (·.status)) #["running"]
   TestM.assertEqual (started old) [] (msg := "the old shape left a run nobody would finish")
+
+/-- The single-task dispatch as the daemon makes it: a fresh entry per event, counted and then
+    queued (`dispatchEntry`). -/
+private def entryDispatch (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit := do
+  let id ← freshId
+  dispatchEntry name oneAnHour { id, createdAt := "", repo := none, prompt := s!"handle {eventId}" }
+
+/-- The shape it had before: queued, then counted. -/
+private def queuedBeforeCounted (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit := do
+  let id ← freshId
+  Queue.saveEntry ({ id, createdAt := "", repo := none, prompt := s!"handle {eventId}" } : Queue.QueueEntry)
+  noteDispatch name oneAnHour
+
+@[test]
+def dispatchEntry_aStampThatCannotBeWrittenQueuesNothingTwice : Test := do
+  let w : Fake.World := { epoch := t0, failListenerWrites := 1 }
+  let (_, w1) := Fake.run (runTick name cfg say (pollOf ["a"]) entryDispatch) w
+  TestM.assertEqual w1.queueEntries.size 0 (msg := "nothing queued that was not counted")
+  let (_, w2) ← runFake (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) entryDispatch) w1
+  TestM.assertEqual (w2.queueEntries.map (·.prompt)) #["handle a"]
+    (msg := "the next tick queues it, once")
+  TestM.assertEqual (stateIn w2).processedIds #["a"]
+  TestM.assertEqual (stateIn w2).dispatches.size 1
+  -- Before: the entry was queued, the count failed, and the next tick queued the event again.
+  let (_, old1) := Fake.run (runTick name cfg say (pollOf ["a"]) queuedBeforeCounted) w
+  let (_, old2) := Fake.run (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) queuedBeforeCounted)
+    old1
+  TestM.assertEqual (old2.queueEntries.map (·.prompt)) #["handle a", "handle a"]
+    (msg := "the old shape queued `a` twice")
 
 /-! ## `PollT`: a PAT per repository -/
 
