@@ -6,7 +6,7 @@ import Orchestra.Effects
 `Fake.M` is a pure monad — `EStateM` over a `Fake.World` — with an instance of every class in
 `Orchestra.Effects`. A function generic in its monad runs here exactly as it runs in `IO`, except
 that the clock is a field, the store is two arrays, the probe answers from a script and records
-what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
+what it was sent, a wait moves the clock on, GitHub records the pull requests, merges, labels and comments it was asked
 for instead of making them, the queue is three arrays and a list, the task records, run states and listener states are
 arrays too, ids are counted, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
@@ -207,6 +207,14 @@ structure World where
   installationLookups : Array InstallationLookup := #[]
   /-- `secrets.json`'s pairs. -/
   secrets : List (String × String) := []
+  /-- Every wait, in milliseconds, oldest first. A wait moves `epoch` on by its whole seconds. -/
+  slept : Array Nat := #[]
+  /-- Every memory directory asked for, oldest first. -/
+  memoryDirs : Array MemoryDir := #[]
+  /-- Every CA bundle asked of kleis, oldest first: the setup's CA it was asked with, if any. -/
+  kleisBundles : Array (Option String) := #[]
+  /-- When set, every CA bundle fails with this message and records nothing. -/
+  bundleFailure : Option String := none
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -225,6 +233,8 @@ instance : MonadClock M where
   epochSecs  := return (← get).epoch
   epochNanos := modifyGet fun w =>
     (w.epoch * 1000000000 + w.nanoReads, { w with nanoReads := w.nanoReads + 1 })
+  sleepMs ms := modify fun w =>
+    { w with slept := w.slept.push ms, epoch := w.epoch + Int.ofNat (ms / 1000) }
 
 instance : MonadLogger M where
   logLine line := modify fun w => { w with log := w.log.push line }
@@ -561,9 +571,28 @@ instance : MonadKleis M where
   kleisPost path body := kleisAnswer (.post path ((Json.parse body).toOption.getD (.str body)))
   kleisGet path token := kleisAnswer (.get path token)
   kleisTerms := return (← get).kleisTerms
+  kleisBundle ca := do
+    if let some msg := (← get).bundleFailure then throw (IO.userError msg)
+    modify fun w => { w with kleisBundles := w.kleisBundles.push ca }
+    return if ca.isSome then "kleis/ca-bundle-setup.pem" else "kleis/ca-bundle.pem"
 
 instance : MonadSecrets M where
   secretValues := return (← get).secrets
+
+/-! ### The memory directories -/
+
+/-- Where the fake keeps `dir`: the layout of the `IO` instance, relative to the data directory. -/
+def memoryPath : MemoryDir → System.FilePath
+  | .global => "memory"
+  | .project upstream => s!"memory/{MemoryDir.projectName upstream}"
+  | .identity name => s!"identities/{name}/memory"
+
+instance : MonadMemoryDirs M where
+  ensureMemoryDir dir := do
+    if let .identity name := dir then
+      if let .error e := Utils.checkConfigName "identity" name then throw (IO.userError e)
+    modify fun w => { w with memoryDirs := w.memoryDirs.push dir }
+    return memoryPath dir
 
 /-! ### Identities and API clients -/
 

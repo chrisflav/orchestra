@@ -378,7 +378,6 @@ def ApiClient.entry (c : ApiClient) (r : QueueRequest) (resolved : ResolvedSpawn
   , apiClient := some c.name
   , externalId := r.externalId
   , notify := r.notify
-
   -- The client's image, or one its policy lists that the request named.
   , executionImage := resolved.executionImage
   , checkout := resolved.checkout

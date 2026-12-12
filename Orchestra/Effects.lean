@@ -8,6 +8,7 @@ import Orchestra.Effects.IdGen
 import Orchestra.Effects.Kleis
 import Orchestra.Effects.ListenerStore
 import Orchestra.Effects.Logger
+import Orchestra.Effects.MemoryDirs
 import Orchestra.Effects.QueueStore
 import Orchestra.Effects.RunStateStore
 import Orchestra.Effects.Secrets
