@@ -111,16 +111,18 @@ private def ctx (parallelLimit perRepoLimit : Nat)
     parallelSafe := TaskRunner.backendIsParallelSafe }
 
 /-- No slot anywhere has a recorded occupant. -/
-private def noOccupants : Option Repository → Nat → IO (Option String) := fun _ _ => pure none
+private def noOccupants [Monad m] : Option Repository → Nat → m (Option String) :=
+  fun _ _ => pure none
 
 /-- The predecessor lookup `claimDecision` takes, answered out of an array held in memory. The
     daemon passes `Queue.entryForTask`, which is one indexed query for the same question. -/
-private def predIn (entries : Array Queue.QueueEntry) :
-    String → IO (Option Queue.QueueEntry) :=
+private def predIn [Monad m] (entries : Array Queue.QueueEntry) :
+    String → m (Option Queue.QueueEntry) :=
   fun tid => pure (entries.find? (·.taskId == some tid))
 
 /-- Slot `slot` of any repository holds the tree `owner` left behind. -/
-private def occupantIs (slot : Nat) (owner : String) : Option Repository → Nat → IO (Option String) :=
+private def occupantIs [Monad m] (slot : Nat) (owner : String) :
+    Option Repository → Nat → m (Option String) :=
   fun _ s => pure (if s == slot then some owner else none)
 
 @[test]

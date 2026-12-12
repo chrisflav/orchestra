@@ -2,6 +2,7 @@ import Std.Sync
 import Orchestra.Concert
 import Orchestra.ConcertManager
 import Orchestra.Config
+import Orchestra.Daemon.Decisions
 import Orchestra.DaemonRequest
 import Orchestra.GitHub
 import Orchestra.Listener
@@ -457,26 +458,6 @@ which no listener, API client or spawn policy names (matching ignores case). A m
   catch e => IO.eprintln s!"Could not check execution.options.images against the configured \
 repositories: {e}"
 
-/-- What a queue entry records once its run has returned: the queue status and the reason, read
-    from the status `TaskRunner.runTask` returned and nothing else.
-
-    The queue entry records exactly what the task record says. These used to be computed
-    separately, and a run that exhausted its budget ended up `unfinished` in the task store and
-    `done` in the queue — so `queue retry`, which reads queue status, could never pick it up.
-
-    In particular a cancel is a cancel only if the run says so (`TaskRunner.attemptLoop`). The
-    task's cancel token stays live until the entry is released, through `after.sh`, the closing of
-    the environment and the writing of the record; a cancel that lands there finds the work done,
-    and reading the token here would file a completed task as `cancelled` — which `queue retry`
-    would run again. -/
-def entryOutcome : TaskStore.TaskStatus → Queue.QueueStatus × String
-  | .completed  => (.done, "the task completed")
-  | .unfinished => (.unfinished,
-      "the task stopped before it finished (a usage limit, its budget, or an interruption)")
-  | .failed     => (.failed, "the task failed")
-  | .cancelled  => (.cancelled, "cancelled")
-  | .running    => (.done, "the task ended")
-
 /-- Run the queue daemon in the foreground until it is asked to stop, and exit the process.
 
     Does not return: a graceful shutdown ends in `IO.Process.exit 0` once the last in-flight task
@@ -714,7 +695,7 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
     -- Never at the cost of the start: a resume that cannot be decided leaves its entry
     -- `unfinished`, which is where it was without this.
     try
-      let resumed ← Queue.resumeInterrupted appConfig.execution (← Usage.nowEpoch)
+      let resumed ← Queue.resumeInterrupted IO.println appConfig.execution (← Usage.nowEpoch)
       if resumed > 0 then
         IO.println s!"Queued {resumed} continuation(s) of tasks the restart interrupted."
     catch e => IO.eprintln s!"Could not resume the tasks the restart interrupted: {e}"
@@ -791,50 +772,13 @@ daemon where they can be, finishing the rest before shutting down."
   --              be one.
   --   resumeFrom set when this entry continues a previous task and got that task's slot back
   --              *with its tree intact*, naming the predecessor entry.
-  -- The decision itself lives in `Queue.claimDecision`, which is a function of its inputs and
-  -- therefore testable; this wrapper is only the locking and the bookkeeping around it.
+  -- The decision itself lives in `Daemon.decideClaim` (over `Queue.claimDecision`), which is
+  -- generic and therefore testable; this wrapper is only the locking and the bookkeeping around
+  -- it. `authWaitNoted` is what the decision keeps between claims (`Daemon.ClaimState`).
   -- Both helpers unlock via `finally`: reading the queue directory and saving an entry
   -- are file operations that can throw, and leaving the mutex held would wedge every
   -- worker in the pool for the rest of the daemon's life.
-  -- Which authentication source an entry may run on, asked once per claim attempt.
-  --
-  -- Entries whose sources are all usage-limited are reported as `wait`, which leaves them
-  -- pending: unlike a cancellation, waiting costs nothing and the entry runs the moment the
-  -- window resets, without anyone having to re-queue it. The reason is logged once per entry so
-  -- a queue that looks stalled says why it is stalled.
-  let authWaitNoted ← IO.mkRef ({} : Std.HashSet String)
-  let resolveEntryAuth (running : String → Nat) (e : Queue.QueueEntry)
-      : IO Queue.AuthDecision := do
-    let backend := e.backend.getD "claude"
-    -- Per-entry config, so an entry pinned to a different config file is judged against the
-    -- auth sources that file declares.
-    let entryCfg ← match e.configPath with
-      | none    => pure appConfig
-      | some cp => try loadAppConfig (some (System.FilePath.mk cp)) catch _ => pure appConfig
-    -- `refresh := false`: this runs under `claimMutex`, and polling stale sources here held the
-    -- mutex for hours at a time. The usage poller below keeps the stored numbers current for
-    -- `appConfig`'s sources. A source only `entryCfg` declares is never polled here; it learns
-    -- its limits from `markLimited` alone, as a backend with polling off does.
-    --
-    -- `running` is the agents already on each source. Counting them is what keeps a burst of
-    -- claims between two polls from all reading the same numbers and landing on one account.
-    match ← Usage.resolveLabel entryCfg backend e.authSources e.authSource e.authMode e.model
-        (refresh := false) (running := running) with
-    | .ok label =>
-      authWaitNoted.modify (·.erase e.id)
-      -- Stamp the source as used *here*, while `claimMutex` is still held and before any other
-      -- worker can resolve. `distribute` breaks ties on least-recently-used, and this is the
-      -- only point at which that ordering is serialised: recording it once the task is actually
-      -- launching would be several seconds later — a clone and a token mint later — by which
-      -- time every other worker claiming in that window has read the same stale timestamp and
-      -- picked the same account, which is precisely what `distribute` exists to avoid.
-      if let some l := label then Usage.markUsed backend l
-      return .use label
-    | .error reason =>
-      unless (← authWaitNoted.get).contains e.id do
-        authWaitNoted.modify (·.insert e.id)
-        IO.println s!"  Entry {e.label} waiting on {backend} usage limits: {reason}"
-      return .wait reason
+  let authWaitNoted ← IO.mkRef ({} : ClaimState)
   let claimNextEntry : IO (Option (Queue.Claim × Nat × Std.CancellationToken)) := do
     claimMutex.lock
     try
@@ -842,12 +786,13 @@ daemon where they can be, finishing the rest before shutting down."
       -- not start a task the stop (a hand-off above all) is no longer accounting for.
       if ← shutdownToken.isCancelled then return none
       let slotMap ← activeSlots.get
-      let pending ← Queue.pendingEntries
-      if pending.isEmpty then return none
-      -- Read once per claim, not once per entry considered: nothing changes it until this claim
-      -- writes its entry `running`, and the next claim reads it again. After the pending check,
-      -- so an idle worker polling an empty queue every second does not pay for it.
-      let running ← Queue.runningPerAuthSource
+      -- `decideClaim` logs a continuation that lost its workspace before it returns, ahead of the
+      -- token and the write, deliberately: that is the last thing in the claim that can
+      -- realistically throw — a closed log pipe under `docker stop`, ENOSPC — and the bookkeeping
+      -- below it is not rolled back by anything, since `releaseEntry` runs only from `runEntry`
+      -- and a throwing claim never reaches it. Logging it there means such a throw escapes with
+      -- the entry still pending, no row registered and no slot taken, instead of leaking a clone
+      -- slot and possibly wedging `exclusiveActive` for the daemon's lifetime.
       let ctx : Queue.ClaimContext := {
         occupiedSlots   := slotMap
         total           := ← totalActive.get
@@ -856,30 +801,14 @@ daemon where they can be, finishing the rest before shutting down."
         perRepoLimit    := parallelLimitPerRepo
         parallelSafe    := TaskRunner.backendIsParallelSafe
         slotsHoldTrees
-        resolveAuth     := resolveEntryAuth running
-        now             := some (← Usage.nowEpoch)
       }
-      let some claim ← Queue.claimDecision ctx pending Queue.entryForTask Repo.poolOccupant
-        | return none
+      let decide : StateRefT ClaimState IO (Option Queue.Claim) :=
+        decideClaim appConfig ctx (fun f s => (Repo.poolOccupant f s : IO _))
+          (fun line => (IO.println line : IO _))
+      let some claim ← decide authWaitNoted | return none
       let e := claim.entry
       let occupied := slotMap.getD e.slotKey #[]
       let tokenId ← nextTokenId.modifyGet (fun n => (n, n + 1))
-      -- Ahead of the token and the write, deliberately. This is the last thing in the claim
-      -- that can realistically throw — a closed log pipe under `docker stop`, ENOSPC — and the
-      -- bookkeeping below it is not rolled back by anything, since `releaseEntry` runs only
-      -- from `runEntry` and a throwing claim never reaches it. Printing here means such a throw
-      -- escapes with the entry still pending, no row registered and no slot taken, instead of
-      -- leaking a clone slot and possibly wedging `exclusiveActive` for the daemon's lifetime.
-      if slotsHoldTrees && e.continuesFrom.isSome && claim.resumeFrom.isNone then
-        IO.eprintln s!"  Note: queue entry {e.label} continues a previous task but no longer has \
-its workspace; it will start from a clean checkout."
-      -- The cancellation token goes up *before* the entry is written `running`, and under the
-      -- same lock, because "running on disk, absent from this table" is the whole of the
-      -- reaper's test for an abandoned run. Minting it where the worker starts instead — a
-      -- clone and a config load later — leaves every freshly claimed entry looking exactly
-      -- like an abandoned one for as long as that gap lasts, and the reaper would put healthy
-      -- tasks down at the moment of their birth. In this order the table covers every entry
-      -- that is `running` on disk, with no window and no grace period to tune.
       let taskToken ← Std.CancellationToken.new
       let dropToken : IO Unit :=
         activeTaskTokens.atomically (·.modify (·.filter (·.tokenId != tokenId)))
@@ -894,17 +823,7 @@ its workspace; it will start from a clean checkout."
       -- remains below is a file write and three `IO.Ref` updates; the note that could also have
       -- thrown was moved above the push rather than guarded here.
       try
-        -- Record the resolved source on the entry, so `orchestra queue list` and any later
-        -- continuation show which account actually ran it. In its own field: `authSource` is the
-        -- request, and an entry run again must be resolved afresh, not sent back to this account.
-        let source := claim.authSource.orElse fun _ => e.authSource
-        let onSource := match source with
-          | some l => s!", on auth source {l}"
-          | none   => ""
-        Queue.saveEntry { e with
-          status := .running, slot := some claim.slot
-          resolvedAuthSource := source }
-          { actor := "daemon", reason := some s!"claimed into slot {claim.slot}{onSource}" }
+        recordClaim claim
         activeSlots.modify (fun m => m.insert e.slotKey (occupied.push claim.slot))
         totalActive.modify (· + 1)
         if !TaskRunner.backendIsParallelSafe e.backend then exclusiveActive.set true
@@ -934,45 +853,10 @@ its workspace; it will start from a clean checkout."
       (resumeFrom : Option String) (authSource : Option String)
       -- A task the previous daemon handed over, carried on rather than started.
       (reattach : Option TaskRunner.Reattach) : IO Unit := do
-    -- Terminal writes go through here rather than saving the claim-time snapshot: a socket
-    -- `cancel`, a listener, or a cascade from another worker can rewrite this entry's file
-    -- while the task runs, and writing the stale snapshot back would silently revert it.
+    -- Terminal writes (`Daemon.finishEntry`), with the cancel note whoever pulled the token left.
     let finish (status : Queue.QueueStatus) (taskId : Option String)
-        (outputJson : Option Lean.Json) (why : Option String := none) : IO Unit := do
-      let cur := (← Queue.loadEntry entry.id).getD entry
-      -- A cancellation is whoever pulled the token (`Queue.noteCancel`); anything else is this
-      -- daemon recording how the run ended.
-      -- Taken whatever the status, so a note for a run that landed before its token was read
-      -- does not outlive it.
-      let note ← Queue.takeCancelNote entry.id
-      let note := if status == .cancelled then note else none
-      let who : Queue.Transition := note.getD { actor := "daemon", reason := why }
-      Queue.saveEntry { cur with
-        status
-        taskId     := taskId.orElse (fun _ => cur.taskId)
-        outputJson := outputJson.orElse (fun _ => cur.outputJson) } who
-    -- Record which task this entry became as soon as the task exists, rather than when it ends.
-    -- The entry is the only handle the queue, the concert steps and the overview have on a run,
-    -- and everything that wants the run itself — the dashboard's log above all — has to get
-    -- there through this field. Writing it at `finish` meant a task was linkable only once it
-    -- was over: for the whole time an agent was working, its trace was reachable by nothing on
-    -- screen. Re-read-then-write like `finish`, for the same reason.
-    -- Only on a successful re-read, and only this one field, which is where it parts company
-    -- with `finish`. `entry` is the *pre-claim* snapshot: `claimNextEntry` writes `running` and
-    -- the slot to disk but hands the worker the original, so falling back to it here would put
-    -- a running entry back as pending and slotless — free for another worker to claim and run a
-    -- second time. `finish` can afford the fallback because it always writes `status` itself.
-    let announce (taskId : String) : IO Unit := do
-      if let some cur ← Queue.loadEntry entry.id then
-        -- A retry points the entry at its new run, and the record of the old one is orphaned
-        -- by that write: nothing references it afterwards, so neither the reaper nor the
-        -- startup reconciliation can ever reach it again. If that run died without landing,
-        -- this is the last moment its record can be told. Only a record still at `running` is
-        -- touched, so a predecessor that finished properly keeps the verdict it earned.
-        if let some previous := cur.taskId then
-          if previous != taskId then
-            let _ ← Queue.markTaskUnfinished previous
-        Queue.saveEntry { cur with taskId := some taskId }
+        (outputJson : Option Lean.Json) (why : Option String := none) : IO Unit :=
+      finishEntry entry (Queue.takeCancelNote entry.id) status taskId outputJson why
     let task : Task := {
       i := entry.inputType, o := entry.outputType
       ioTask := {
@@ -1032,28 +916,11 @@ its workspace; it will start from a clean checkout."
         (cancelToken := some taskToken) (interactive := false)
         (slotOverride := some { slot, occupant := some entry.id, resumeFrom })
         (preresolvedAuth := authSource)
-        (onStart := announce) (reattach := reattach)
+        (onStart := announceTask entry) (reattach := reattach)
         (handOverable := Queue.handOverable entry (sameExecutionAs entryCfg appConfig))
-      let (queueStatus, why) := entryOutcome taskStatus
-      if queueStatus == .cancelled then
-        finish .cancelled (some taskId) none (some why)
-        IO.println s!"  Task cancelled."
-        ConcertManager.signal concertMgr (entry.concertStepKey.getD "") outputJson
-      else
-        finish queueStatus (some taskId) outputJson (some why)
-        match taskStatus with
-        | .unfinished =>
-          -- Nothing is cancelled here any more. The source that ran out is now marked in the
-          -- usage store, so entries that would land on it are held back at claim time and every
-          -- other entry — different account, different backend, different model family — keeps
-          -- running. Dependents still go, because they were queued to continue *this* task's
-          -- session and it did not finish.
-          Queue.cancelDependents taskId
-          IO.println s!"  Task unfinished; entry stays retryable and dependents were cancelled."
-          ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
-        | _ =>
-          if let some key := entry.concertStepKey then
-            ConcertManager.signal concertMgr key outputJson
+      if let some (key, out) ← recordOutcome entry (Queue.takeCancelNote entry.id) taskId taskStatus
+          outputJson IO.println then
+        ConcertManager.signal concertMgr key out
     catch e =>
       -- With no status to go by, the token is all there is: a run that threw after a cancel
       -- was most likely brought down by it.
@@ -1076,28 +943,14 @@ its workspace; it will start from a clean checkout."
         try finish .cancelled none none (some s!"cancelled ({e})") catch _ => pure ()
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
       else if Exec.isNoRoom e then
-        -- Nowhere to run it yet, and nothing wrong with it: back in the queue, as if never
-        -- claimed. The task record this attempt made is left `running` here and closed as
-        -- unfinished by `announce` when the entry is next claimed, or by the startup sweep.
-        -- A pre-claimed issue stays with the entry, which still means to work on it.
-        -- When a node it may run on is away, held for a while (`QueueEntry.putBackFor`), so that
-        -- the slot it frees goes to other work rather than straight back to this one; when the
-        -- node is only busy or the quota full, claimable at once in its turn. Unless the daemon is
-        -- stopping: then it is put back as it was, for the next start to claim.
+        -- Nowhere to run it yet, and nothing wrong with it: back in the queue (`Daemon.putBack`).
+        -- Unless the daemon is stopping: then it is put back as it was, for the next start to
+        -- claim.
         if ← Exec.stopRequested then
           IO.println s!"  Queue entry {entry.label} put back to pending: {e}"
           try finish .pending none none (some s!"put back: the daemon is stopping ({e})") catch _ => pure ()
         else
-          try
-            let cur := (← Queue.loadEntry entry.id).getD entry
-            let back := cur.putBackFor (Exec.isNoRoomAway e) (← Usage.nowEpoch)
-            Queue.saveEntry back { actor := "daemon", reason := some s!"put back: no room to run it yet ({e})" }
-            if back.notBefore.isSome then
-              IO.println s!"  Queue entry {entry.label} put back to pending, not claimed again for \
-{Queue.putBackDelaySeconds back.putBacks / 60} min (its node away {back.putBacks} time(s) in a \
-row): {e}"
-            else
-              IO.println s!"  Queue entry {entry.label} put back to pending: {e}"
+          try putBack entry (Exec.isNoRoomAway e) (toString e) IO.println
           catch _ => pure ()
       else if abandoned then
         -- What it would have been without the hand-off: interrupted by the restart, and resumed in
@@ -1116,7 +969,7 @@ it is not resumed now; the next start removes the pod and resumes it"
             else
               resumeMutex.lock
               try
-                let n ← Queue.resumeInterrupted appConfig.execution (← Usage.nowEpoch)
+                let n ← Queue.resumeInterrupted IO.println appConfig.execution (← Usage.nowEpoch)
                   (only := some #[entry.id])
                 if n == 0 then
                   IO.println s!"  Queue entry {entry.label} stays unfinished (see above for why)"

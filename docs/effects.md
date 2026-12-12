@@ -7,8 +7,10 @@ migration plan. It also records what the slices done so far showed: usage tracki
 and listener stores with the listener's tick (phase 4, #256), the listener's polling (phase 4b,
 #257), where a task pushes, with the entries a dispatch queues (phase 5, #258), kleis with
 the secrets file (phase 5b, #262), who a task runs as: its identity, the API client that queued
-it and the App installation its token comes from (phase 5c, #263), and a task's preparation up to
-the sandbox launch, with the entries an agent queues and a resident's Zulip token (phase 5d).
+it and the App installation its token comes from (phase 5c, #263), a task's preparation up to
+the sandbox launch, with the entries an agent queues and a resident's Zulip token (phase 5d, #266),
+and the daemon's decisions around a run, from its claim to its outcome, with the restart resume
+(phase 6a).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -18,7 +20,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -203,6 +205,7 @@ preserved by construction. For the slice:
 | `MonadIdentityStore` | `Orchestra/Effects/IdentityStore.lean` | `Identity`'s reads of `<config>/identities` (the listing, a record with its secrets filled in, its `AGENTS.md`), with the directory layout they use |
 | `MonadApiClientStore` | `Orchestra/Effects/ApiClientStore.lean` | `ApiClient`'s reads of `<config>/clients` (the listing, a file's text), with `clientsDir` |
 | `MonadMemoryDirs` | `Orchestra/Effects/MemoryDirs.lean` | `TaskRunner.resolveMemoryDirs`'s `createDirAll` under `<data>/memory`, and `Identity.ensureMemoryDir`, with the layout they use |
+| `MonadConfig` | `Orchestra/Effects/Config.lean` | `loadAppConfig (some path)`: the configuration file a queue entry names, read when the daemon decides on the entry |
 
 ### 3.6 Test instances: a fake world
 
@@ -226,7 +229,8 @@ preserved by construction. For the slice:
   `clients` hold the records as text, and the App answers `installationFor` from `installations`
   and records each lookup in `installationLookups`. Phase 5d added the rest of a task's preparation:
   `memoryDirs` records each memory directory made, `kleisBundles` each CA bundle written, and a wait
-  (`sleepMs`) is recorded in `slept` and moves the clock on instead of waiting;
+  (`sleepMs`) is recorded in `slept` and moves the clock on instead of waiting. Phase 6a added the
+  configuration files a queue entry may name, `configFiles`, by path;
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -312,7 +316,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions
 
 ### 5.1 Why `Usage`
 
@@ -783,6 +787,74 @@ As a check, moving the revoke out of `openWithKleis`'s session `catch` fails
 `prepare_aTaskWhoseSessionFailsLeavesNoTokenLive`, and swapping `install` and the revoke in
 `renewTokenWith` fails `renewToken_installsTheNewTokenBeforeRevokingTheOld`.
 
+### 5.11 Phase 6a: the daemon's decisions
+
+The plan's phase 6 listed the daemon's decisions, `resumeInterrupted`, the config reload, the
+interactive store, the residents' stores and the dashboard's handlers. Split once more: this phase
+does the daemon's decisions and `resumeInterrupted`, the two that share a class; the interactive
+store, the residents' stores and the dashboard are phase 6b (§7).
+
+- **Classes.** `MonadConfig` reads a configuration file again (`loadConfigAt`): the `config_path`
+  a queue entry names, read when the daemon resolves the entry's sources and when a start decides
+  whether to resume it. Only that; the configuration a function works under is still a value
+  (§3.4), and the daemon's own is read once at its start, as before. The other reads of an
+  entry's file in `Daemon` (the socket handler's, the adoption check's, the one the run itself is
+  launched with) feed code that stays `IO` and are unchanged.
+- **The decisions, out of `Daemon.run`.** The claim, the outcome and the put-back were closures
+  inside the 1000-line `run`, over its `IO.Ref`s and mutexes. They are now generic functions in
+  `Orchestra/Daemon/Decisions.lean`: `resolveEntryAuth` (the entry's own config, the sources it may
+  run on, the source stamped used, the wait said once per entry), `decideClaim` (the pending and
+  running entries, the clock, `Queue.claimDecision`, the note for a continuation that lost its
+  tree), `recordClaim`, `announceTask`, `finishEntry`, `recordOutcome` (the status written and what
+  the concert step is told) and `putBack`. `run` keeps the skeleton (§4.3) and calls them at `IO`
+  in the places and the order the inline code ran: the claim lock, the slot table and counts,
+  the cancellation tokens and their table, the concert manager, the restart-resume lock. Their
+  standard-output lines are a `say` argument, as in §5.5.
+- **`claimDecision`'s callbacks.** It took `IO` functions for the predecessor lookup, the slot's
+  occupant and, in `ClaimContext`, the source. It is generic in its monad now, `ClaimContext` is
+  values only, and the source is an argument. The daemon passes `Queue.entryForTask` (the queue
+  store), `resolveEntryAuth` and `Repo.poolOccupant`, which reads the slot directory and stays
+  `IO` with the rest of the workspace (§9); no class for it, as there is none for `Repo`. The
+  existing tests of the pure claim call it at `IO` with their stubs, unchanged.
+- **What the claim keeps between claims.** The set of entries already said to be waiting was a
+  ref of the closure. It is a `ClaimState` the generic code reads with `MonadStateOf`, and the
+  daemon runs the claim in `StateRefT ClaimState IO` over the same ref, so a claim that throws
+  keeps what it noted before the throw, as the ref did. A test runs it in `StateT`.
+- **The cancel notes stay the skeleton's.** `finishEntry` takes the note as an action
+  (`Queue.takeCancelNote entry.id`), run where the closure ran it: after the entry is read back,
+  whatever the status.
+- **`resumeInterrupted`** is generic over the queue and task stores, `MonadConfig`, `MonadIdGen`
+  and the clock, with its standard-output lines as `say`. One line not moved verbatim, as in §5.5
+  and §5.10: the resume's `createdAt` was `TaskStore.currentIso8601`, which runs `date -u`; it is
+  now `secsToIso8601` of the clock, the same string.
+- **5d's review.** Kleis's CA helpers (`caPem`, `bundleOf`, `caBundle`) and the issuer credential
+  are private to `Effects.Kleis`, as `postAdmin` and `getAsBearer` are (§5.8): `Interactive`,
+  `Resident.Zulip` and `Main` take a bundle as `withKleis kc (kleisBundle none)`, and
+  `Kleis.setupBundle` is `kleisBundle` with the setup's CA. The pure part of reading the
+  credential, `issuerCredentialOf`, is public for its test. `runIOTask`'s glue around the session
+  (the `planSource` gate, the no-kleis branch, the kept token built from the run state, the
+  `kleisRef` updates) is `TaskRunner.openTaskSession` and `taskKleisLaunch`, generic over the
+  monad the kleis steps run in (`enter`, which is `withKleis` in `IO`). And `openWithKleis` says
+  the derived token once it is guarded by the revoke, so a standard output that fails right after
+  a derive can no longer leave the token live.
+- **Tests.** `DaemonEffectsTest` (9): a claim writing the entry `running` on the source it
+  resolved to, kept apart from the one it asked for, and stamping the source used; an entry's own
+  config deciding its sources unless it cannot be read; an entry pinned to a limited source
+  waiting, said once, and running when the block lifts; the scenarios "a source hits its limit
+  mid-run: the entry ends unfinished, what continues it is cancelled, and the next entry runs on
+  the other source" and "an entry put back because its node is away is held, and resumes on
+  another source when its own ran out meanwhile"; a cancel recorded as whoever pulled the token,
+  the note taken either way; `announceTask` closing the run an entry no longer points at; and
+  `resumeInterrupted` deciding each recorded entry against its own config, with a fresh id and the
+  clock's time, or only the entries it is given. `TaskPrepTest` gains three for the glue: no kleis,
+  a source with nowhere to go, a kept token, a derived and a legacy token and when the task's
+  `kleisRef` learns each. (A run that hits its limit is not put back: it ends `unfinished` and is
+  retried or resumed; the put-back is for a run that found no room. The plan's example joined the
+  two.)
+
+As a check, dropping the line of `resolveEntryAuth` that notes a wait as said fails
+`claim_anEntryPinnedToALimitedSourceWaitsSayingSoOnceAndRunsWhenItLifts`, and nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -1007,6 +1079,30 @@ and `KleisT IO`, and no other module's C moves. The bundle code moved from `Klei
 `Effects/Kleis.c`. Compile times did not move beyond noise, and the binaries are within 20 KB of
 master's.
 
+### 6.9 Phase 6a
+
+Measured on another sandbox (16 cores, Lean v4.31.0), master (after #266) and this branch side by
+side. The machine was shared with other jobs at a load average of 35 to 45 throughout, so the
+compile times below are noise of ±50% and show only that nothing grew by an order of magnitude;
+the sizes are exact.
+
+| | master | phase 6a |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock, twice alternating | 289 s / 229 s | 361 s / 132 s |
+| `lean -c Orchestra/Daemon.lean` alone (best of 3) | 40 s | 45 s |
+| `Orchestra/Queue.lean` / `TaskRunner.lean` alone (best of 3) | 26 s / 39 s | 13 s / 11 s |
+| new `Daemon.Decisions` alone (best of 3) | — | 4 s |
+| generated C of `Daemon` / `TaskRunner` / `Queue` | 2.29 / 2.23 / 1.60 MB | 2.60 / 2.37 / 1.56 MB (+14% / +6% / −2%) |
+| generated C of new `Daemon.Decisions` / `Effects.Kleis` | — / 0.12 MB | 0.17 / 0.12 MB |
+| generated C of all of `Orchestra/` | 43.74 MB | 44.38 MB (+1.5%) |
+| `orchestrad` binary | 135,791,080 B | 135,853,392 B (+0.05%) |
+| `orchestra` binary | 130,765,688 B | 130,781,288 B (+0.01%) |
+
+The pattern of phases 3 and 4 (§6.2, §6.3): `Daemon.c` holds its own `IO` (and `StateRefT ClaimState
+IO`) specialisation of the decisions and of the generic `claimDecision` and `resumeInterrupted`
+they call, next to `Decisions.c`'s generic versions; `TaskRunner.c` holds `openTaskSession` and
+`taskKleisLaunch` at `IO` and `KleisT IO`. The binaries grow by 62 KB at most.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -1023,8 +1119,9 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **5** (done, #258) | where a task pushes: fork resolution and its memory; the concert run recorded after the count | `MonadIdGen`; `MonadGitHubApp` grows `canPush`, `forkInto` and the fork memory | fork resolution against a fake App, without `resolveForkWith`'s `IO` callbacks (§5.7) |
 | **5b** (done, #262) | kleis: minting, deriving, setup and card, revoking, the choice of source; the secrets file; the daemon's single-task dispatch counted first | `MonadKleis` (in `KleisT`), `MonadSecrets` | which token a task gets and what kleis is asked for it, refusals, the revoke when a preparation fails, without kleis (§5.8) |
 | **5c** (done, #263) | who a task runs as: identities, API clients, the App installation a task's token comes from (`TaskRunner`'s installation fallback); the phase 5b review's two kleis fixes | `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows `installationFor`; `MonadKleis` grows `kleisTerms` | which identity and client a task runs as, without files; which installation a task's token comes from, and the fallback, without a real App (§5.9) |
-| **5d** (done, this PR) | `TaskRunner`'s preparation up to the sandbox launch on top of 5b and 5c (the token retries, the kleis launch, the memory directories), `enqueueTaskImpl`; `Resident.Zulip`'s token renewal | `MonadMemoryDirs`; `MonadClock` grows `sleepMs`, `MonadKleis` grows `kleisBundle` | a task's preparation end to end against fakes: what it is launched with, what is revoked when a step fails (§5.10) |
-| **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), `Queue.resumeInterrupted`, config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
+| **5d** (done, #266) | `TaskRunner`'s preparation up to the sandbox launch on top of 5b and 5c (the token retries, the kleis launch, the memory directories), `enqueueTaskImpl`; `Resident.Zulip`'s token renewal | `MonadMemoryDirs`; `MonadClock` grows `sleepMs`, `MonadKleis` grows `kleisBundle` | a task's preparation end to end against fakes: what it is launched with, what is revoked when a step fails (§5.10) |
+| **6a** (done, this PR) | the daemon's decisions (the source an entry resolves to, the claim including `Queue.claimDecision`'s callbacks, the outcome, the put-back), `Queue.resumeInterrupted` and the entry's config they read; 5d's review: kleis's CA helpers private, `runIOTask`'s glue around the session | `MonadConfig` (reading an entry's config file only) | daemon scenarios as pure tests: a source that hits its limit mid-run, an entry put back that resumes on another source, the restart resume (§5.11) |
+| **6b** | interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadInteractiveStore`, `MonadResidentStore` | a session's record and a resident's inbox, schedule and watch without PostgreSQL; the dashboard's reads against a fake queue and task store |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
 Ordering rationale (as of phase 1): phase 2 is next because the PR path is the main example in the issue
@@ -1037,7 +1134,10 @@ are already generic.
 After phase 5d everything a task is launched with is decided against fakes: its push target, its
 GitHub token, its identity and memories, its kleis token and what is revoked when it cannot be used,
 and the entries an agent queues. What is left of `runIOTask` in `IO` is the workspace, the execution
-backend and the attempt loop. Phase 6 is next: the daemon's decisions around it.
+backend and the attempt loop. After phase 6a so is what the daemon decides around it: which entry
+runs next, on which source, and what its entry says once it has run or found no room. What is left
+of `Daemon.run` is its skeleton. Phase 6b is next: the interactive and resident stores, and the
+dashboard's reads.
 
 The projects subsystem that #261 removed (roles, the project and label dispatchers, the taxis issue
 tools, `RoleConfig`, `TaxisRead`) is gone from this plan with it; #261 updated this document, and

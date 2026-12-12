@@ -789,7 +789,7 @@ without a repository ({e}); starting it without one"
     -- Granted at open, as for a queued task: see `Kleis.bundleGrant`.
     let kleisBundle ← match appConfig.kleis, kleisPrepared with
       | some kc, some p => some <$> Kleis.setupBundle kc p.setup
-      | some kc, none   => some <$> Kleis.caBundle kc
+      | some kc, none   => some <$> withKleis kc (kleisBundle none)
       | none, _         => pure none
     -- A resident's environment is keyed by its session, which never changes, and always asks for
     -- its own volume back — a fresh one will do, since losing it is survivable for a resident
@@ -873,7 +873,7 @@ one in this session (the resident's memory directory is intact)")
       hold minted
       let bundle ← match kleisBundle with
         | some b => pure b
-        | none   => Kleis.caBundle kc
+        | none   => withKleis kc (MonadKleis.kleisBundle none)
       return (Kleis.launch kc minted bundle, minted)
     -- A new token for this session — derived from its source as the first was, or minted — with
     -- what its sandbox needs to use it, and its card when there is one.

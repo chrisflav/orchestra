@@ -72,15 +72,22 @@ namespace Kleis
 def base (cfg : KleisConfig) : String :=
   if cfg.url.endsWith "/" then (cfg.url.dropEnd 1).toString else cfg.url
 
+/-- The issuer credential, given the text of {name}`KleisConfig.issuerTokenFile` when there is
+    one (`fileText`): that text trimmed, refused when it is empty; else the configured token. -/
+def issuerCredentialOf (cfg : KleisConfig) (fileText : Option String) : Except String String :=
+  match cfg.issuerTokenFile, fileText with
+  | some f, some raw =>
+    let text := raw.trimAscii.toString
+    if text.isEmpty then .error s!"kleis's issuer credential file {f} is empty" else .ok text
+  | _, _ => .ok cfg.issuerToken
+
 /-- The issuer credential: from {name}`KleisConfig.issuerTokenFile` when there is one, read each
-    time so a credential kleisd renewed there is picked up without a restart. -/
-def issuerCredential (cfg : KleisConfig) : IO String := do
-  match cfg.issuerTokenFile with
-  | some f =>
-    let text := (← IO.FS.readFile f).trimAscii.toString
-    if text.isEmpty then throw (.userError s!"kleis's issuer credential file {f} is empty")
-    return text
-  | none => return cfg.issuerToken
+    time so a credential kleisd renewed there is picked up without a restart. Private, as the
+    requests that send it are: nothing outside this module reaches kleis around `MonadKleis`. -/
+private def issuerCredential (cfg : KleisConfig) : IO String := do
+  match issuerCredentialOf cfg (← cfg.issuerTokenFile.mapM IO.FS.readFile) with
+  | .ok text => return text
+  | .error e => throw (.userError e)
 
 /-- POST to one of kleis's own endpoints with the issuer credential. Directly, never through a
     proxy: the daemon's environment may have one set, and this request is to the proxy itself. -/
@@ -118,7 +125,7 @@ private def systemBundle? : IO (Option System.FilePath) := do
   return none
 
 /-- The kleis CA, from `ca_file` or from the daemon. -/
-def caPem (cfg : KleisConfig) : IO String := do
+private def caPem (cfg : KleisConfig) : IO String := do
   match cfg.caFile with
   | some f => IO.FS.readFile f
   | none =>
@@ -134,7 +141,7 @@ def caPem (cfg : KleisConfig) : IO String := do
     to it, and not everything goes through the proxy: a host in `NO_PROXY`, or one the proxy lets
     through untouched, presents its real certificate, which only the system roots verify. Written
     once per content into orchestra's data directory, under a name derived from it. -/
-def bundleOf (kleisCa : String) : IO System.FilePath := do
+private def bundleOf (kleisCa : String) : IO System.FilePath := do
   let system ← match ← systemBundle? with
     | some p => IO.FS.readFile p
     | none => do
@@ -160,7 +167,7 @@ def bundleOf (kleisCa : String) : IO System.FilePath := do
 
 /-- `bundleOf` kleis's CA as `ca_file` or the daemon gives it: the bundle for the legacy path, and
     for a session opened before a token exists. -/
-def caBundle (cfg : KleisConfig) : IO System.FilePath := do
+private def caBundle (cfg : KleisConfig) : IO System.FilePath := do
   bundleOf (← caPem cfg)
 
 end Kleis

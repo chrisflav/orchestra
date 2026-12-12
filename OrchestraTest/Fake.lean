@@ -6,9 +6,10 @@ import Orchestra.Effects
 `Fake.M` is a pure monad — `EStateM` over a `Fake.World` — with an instance of every class in
 `Orchestra.Effects`. A function generic in its monad runs here exactly as it runs in `IO`, except
 that the clock is a field, the store is two arrays, the probe answers from a script and records
-what it was sent, a wait moves the clock on, GitHub records the pull requests, merges, labels and comments it was asked
-for instead of making them, the queue is three arrays and a list, the task records, run states and listener states are
-arrays too, ids are counted, and a logged line is kept rather than printed. Nothing here touches the
+what it was sent, a wait moves the clock on, GitHub records the pull requests, merges, labels and
+comments it was asked for instead of making them, the queue is three arrays and a list, the task
+records, run states and listener states are arrays too, the configuration files are a list, ids
+are counted, and a logged line is kept rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -215,6 +216,9 @@ structure World where
   kleisBundles : Array (Option String) := #[]
   /-- When set, every CA bundle fails with this message and records nothing. -/
   bundleFailure : Option String := none
+  /-- The configuration files `loadConfigAt` reads, by path. Reading one not listed throws, as
+      reading a missing file does. -/
+  configFiles : List (String × AppConfig) := []
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -351,6 +355,12 @@ instance : MonadGitHubApp M where
     | some id =>
       modify fun w => { w with tokensMinted := w.tokensMinted.push id }
       return some (id, s!"ghs-fake-{id}-{(← get).tokensMinted.size}")
+
+instance : MonadConfig M where
+  loadConfigAt path := do
+    match (← get).configFiles.lookup path.toString with
+    | some c => return c
+    | none => throw (IO.userError s!"no such file: {path}")
 
 instance : MonadIdGen M where
   freshId := modifyGet fun w => (s!"id-{100001 + w.idsMinted}", { w with idsMinted := w.idsMinted + 1 })
