@@ -309,7 +309,10 @@ orchestra queue submit --upstream acme/widgets --model opus --tools create_pr --
                        --prompt-file task.md     # held to the client's queue_policy
 orchestra queue mine                             # what it queued, newest first, with status and task
 orchestra queue entry <id>                       # its own entries only
+orchestra queue log <id>                         # its final answer, or the last few events
+orchestra queue log <id> --follow --tail 10      # live until it ends
 orchestra queue withdraw <id>
+
 orchestra resident show steward                  # awake or asleep, turns, spend today, inbox
 orchestra resident watches steward
 orchestra resident watch steward releases "v2 plan" --until 3d --note "…"
@@ -320,7 +323,13 @@ orchestra resident schedule steward --at 24h --prompt "Has acme/widgets#12 been 
 orchestra resident unschedule steward 3
 ```
 
+When an entry the resident queued ends, the resident is told in its inbox (source `queue`): the
+entry, its status and why, its pull requests and the end of its answer, several within the batch
+window in one turn. `orchestra queue submit --no-notify` (or `notify: false` to `queue_task`)
+opts one entry out. See [being told when a task ends](queue-task.md#being-told-when-a-task-ends).
+
 The client owns what the resident queued through it and, so that the move from the tool does not
+
 hide earlier work, what it queued with `queue_task`: `queue mine` lists both, and `queue entry`
 reads either. One gap: a `queue_task` entry the daemon resumes after a restart is no longer stamped
 as the resident's, so the resumed run is not the client's to see.

@@ -15,6 +15,9 @@ import Orchestra.Store.Migrations.TaskResources
 import Orchestra.Store.Migrations.ResidentSchedules
 import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
+import Orchestra.Store.Migrations.QueueEntryNotify
+import Orchestra.Store.Migrations.QueueNotifyCursor
+
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
 
@@ -163,6 +166,9 @@ structure QueueEntryRow where
   /-- How many times in a row the entry has been put back because its node was away; NULL for
       none. -/
   put_backs : Option Int
+  /-- Whether whoever queued the entry is told when it ends (`QueueEntry.notify`); NULL for the
+      default, which is to tell. -/
+  notify : Option Bool
   deriving Repr
 
 /-- One change of a queue entry's status: when, to what, who made it and why. Appended by
@@ -280,6 +286,14 @@ structure ResidentSpendRow where
   resident : String
   day : String
   usd : Float
+  deriving Repr
+
+/-- Where a sweep for completion notices has got to in `queue_entry_event`, by name. See
+    `Orchestra.QueueNotify.startCursor`. -/
+@[model (dbName := "queue_notify_cursor") (primaryKey := ["name"]) orchestra]
+structure QueueNotifyCursorRow where
+  name : String
+  cursor : Int
   deriving Repr
 
 /-- What the delivery loop knows about a resident beyond its record: wake failures in a row, when
@@ -483,6 +497,8 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0015_task_node_selector,
    Orchestra.Store.Migrations.migration_0016_queue_not_before,
    Orchestra.Store.Migrations.migration_0017_queue_entry_events,
-   Orchestra.Store.Migrations.migration_0018_drop_project_fields]
+   Orchestra.Store.Migrations.migration_0018_drop_project_fields,
+   Orchestra.Store.Migrations.migration_0019_queue_entry_notify,
+   Orchestra.Store.Migrations.migration_0020_queue_notify_cursor]
 
 end Orchestra.Store
