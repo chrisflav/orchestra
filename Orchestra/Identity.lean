@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Effects.IdentityStore
+import Orchestra.Effects.MemoryDirs
 import Orchestra.Effects.Logger
 import Orchestra.Dirs
 import Orchestra.Utils.Files
@@ -312,22 +313,9 @@ one source"
 /-! ## Filesystem layout
 
 The record's directory (`identitiesDir`, `identityFile`, `agentsFile`) is in
-`Orchestra.Effects.IdentityStore`, with the store that reads it. -/
-
-/-- The root of one identity's own data: `<data>/identities/<name>`. -/
-def identityDataDir (name : String) : IO System.FilePath := do
-  Utils.ensureConfigName "identity" name
-  return (← Dirs.dataBase) / "identities" / name
-
-/-- The identity's memory directory. Not created — see `ensureMemoryDir`. -/
-def memoryDir (name : String) : IO System.FilePath := do
-  return (← identityDataDir name) / "memory"
-
-/-- The identity's memory directory, created if this is the first task to run as it. -/
-def ensureMemoryDir (name : String) : IO System.FilePath := do
-  let dir ← memoryDir name
-  IO.FS.createDirAll dir
-  return dir
+`Orchestra.Effects.IdentityStore`, with the store that reads it; the identity's own data
+(`identityDataDir`, `memoryDir`, `ensureMemoryDir`) is in `Orchestra.Effects.MemoryDirs`, with the
+other memories. -/
 
 /-! ## Reading -/
 

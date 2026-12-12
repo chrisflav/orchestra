@@ -230,8 +230,8 @@ def feedsOf (resident : String) : IO (List (String × ZulipFeed)) := do
 /-- Update a feed's state row with `f`, applied to the row as it is now under the listener-state
     lock (`Listener.modifyListenerState`), so a change made meanwhile — the dashboard's enable
     switch — is kept. -/
-def updateState (listener : String) (f : Listener.ListenerState → Listener.ListenerState) :
-    IO Unit := do
+def updateState [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadListenerStore m]
+    (listener : String) (f : Listener.ListenerState → Listener.ListenerState) : m Unit := do
   let _ ← Listener.modifyListenerState listener f
 
 /-- Why resident `resident` cannot have a feed, or `none` when it can: a feed reads Zulip with the
@@ -250,28 +250,49 @@ started"
 
 /-- Derive a token for the feed from the resident's identity, and record its revocation id
     before it is used. -/
-def deriveToken (kc : KleisConfig) (listener resident feed : String) : IO Kleis.Minted := do
+def deriveTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadIdentityStore m]
+    [MonadSecrets m] [MonadKleis m] [MonadListenerStore m] (listener resident feed : String) :
+    m Kleis.Minted := do
   let idn? ← Identity.loadIdentity resident
-  if let some why := missingSource idn? resident then throw (.userError why)
-  let some idn := idn? | throw (.userError s!"there is no identity named {resident}")
+  if let some why := missingSource idn? resident then throwThe IO.Error (.userError why)
+  let some idn := idn? | throwThe IO.Error (.userError s!"there is no identity named {resident}")
   -- The identity's own source only: no `defaultSpec` (see `missingSource`).
   let choice := Kleis.choose { identitySpec := idn.kleisSpec, identityToken := idn.kleisToken.isSome }
   let some src ← Kleis.resolve choice idn.kleisToken
-    | throw (.userError s!"identity {resident} has no kleis source (kleis_spec or kleis_token); a \
-feed reads Zulip only through kleis with the resident's own key")
+    | throwThe IO.Error (.userError s!"identity {resident} has no kleis source (kleis_spec or \
+kleis_token); a feed reads Zulip only through kleis with the resident's own key")
   let facts : Kleis.TaskFacts := { taskId := feedTaskId resident feed, identity := some resident
                                    readOnly := true }
-  let minted ← Kleis.derive kc src facts (idn.kleisNarrow ++ feedNarrowings) (ttl := some tokenTtl)
+  let minted ← Kleis.deriveWith src facts (idn.kleisNarrow ++ feedNarrowings) (ttl := some tokenTtl)
   updateState listener fun s => { s with revocations := s.revocations.push minted.revocationId }
   return minted
 
+/-- `deriveTokenWith`, against the kleis `kc` configures. -/
+def deriveToken (kc : KleisConfig) (listener resident feed : String) : IO Kleis.Minted :=
+  withKleis kc (deriveTokenWith listener resident feed)
+
 /-- Revoke a feed token and forget its revocation id. -/
-def revokeToken (kc : KleisConfig) (listener : String) (m : Kleis.Minted) : IO Unit := do
+def revokeTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadKleis m]
+    [MonadListenerStore m] (listener : String) (minted : Kleis.Minted) : m Unit := do
   try
-    Kleis.revokeId kc m.revocationId
+    Kleis.revokeIdWith minted.revocationId
     updateState listener fun s =>
-      { s with revocations := s.revocations.filter (· != m.revocationId) }
-  catch e => IO.eprintln s!"  Feed '{listener}': could not revoke its kleis token: {e}"
+      { s with revocations := s.revocations.filter (· != minted.revocationId) }
+  catch e : IO.Error => logLine s!"  Feed '{listener}': could not revoke its kleis token: {e}"
+
+/-- `revokeTokenWith`, against the kleis `kc` configures. -/
+def revokeToken (kc : KleisConfig) (listener : String) (m : Kleis.Minted) : IO Unit :=
+  withKleis kc (revokeTokenWith listener m)
+
+/-- Renew a feed's token: derive a new one (`deriveTokenWith`), hand it to the runner (`install`),
+    and only then revoke the one it replaces, `old`. A derive that fails throws with `old` neither
+    revoked nor replaced, so the feed reads on with it until it expires. -/
+def renewTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadIdentityStore m]
+    [MonadSecrets m] [MonadKleis m] [MonadListenerStore m] (listener resident feed : String)
+    (old : Option Kleis.Minted) (install : Kleis.Minted → m Unit) : m Unit := do
+  let minted ← deriveTokenWith listener resident feed
+  install minted
+  if let some o := old then revokeTokenWith listener o
 
 /-- Revoke what a previous run left recorded: tokens of a daemon that died holding them. -/
 def revokeLeftovers (kc : KleisConfig) (listener : String) : IO Unit := do
@@ -427,12 +448,12 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
           let b ← match ← bundle.get with
             | some b => pure b
             | none => do let b ← Kleis.caBundle kc; bundle.set (some b); pure b
-          let m ← deriveToken kc listener resident feed.name
-          h.minted.set (some m)
-          derivedAt.set now
-          -- The queue belongs to the account, not the token: it carries on under the new one.
-          h.conn.set (some { kleis := kc, bundle := b, token := m.token, site := feedNow.site })
-          if let some o := old then revokeToken kc listener o
+          withKleis kc <| renewTokenWith listener resident feed.name old fun m => (do
+            h.minted.set (some m)
+            derivedAt.set now
+            -- The queue belongs to the account, not the token: it carries on under the new one.
+            h.conn.set (some { kleis := kc, bundle := b, token := m.token, site := feedNow.site })
+            : IO Unit)
         let some c ← h.conn.get | throw (.userError "no connection")
         let bot ← match ← botRef.get with
           | some b => pure b

@@ -7,6 +7,7 @@ import OrchestraTest.MergePrTest
 import OrchestraTest.CreateRepositoryTest
 import OrchestraTest.KleisEffectsTest
 import OrchestraTest.IdentityEffectsTest
+import OrchestraTest.TaskPrepTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest

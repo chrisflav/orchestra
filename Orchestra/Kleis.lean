@@ -106,12 +106,6 @@ structure Minted where
 instance : Repr Minted where
   reprPrec m _ := s!"\{ token := <redacted>, revocationId := {repr m.revocationId} }"
 
-/-- The error kleis put in its answer, or the answer itself. -/
-private def errorOf (body : String) : String :=
-  match Json.parse body >>= (·.getObjValAs? String "error") with
-  | .ok e => e
-  | .error _ => body.trimAscii.toString
-
 /-- Mint a token for a task. -/
 def mintWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (t : TaskFacts) : m Minted := do
   let terms ← kleisTerms
@@ -197,61 +191,8 @@ def percentEncode (s : String) : String :=
       let hex := "0123456789ABCDEF".toList
       acc.push '%' |>.push (hex.getD (b.toNat / 16) '0') |>.push (hex.getD (b.toNat % 16) '0')
 
-/-- Where the system's CA bundle is, on the machines orchestra runs on. -/
-private def systemBundle? : IO (Option System.FilePath) := do
-  let fromEnv := (← IO.getEnv "NIX_SSL_CERT_FILE").toList ++ (← IO.getEnv "SSL_CERT_FILE").toList
-  let candidates := fromEnv ++
-    ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-bundle.crt",
-     "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
-  for c in candidates do
-    if ← System.FilePath.pathExists c then return some c
-  return none
-
-/-- The kleis CA, from `ca_file` or from the daemon. -/
-def caPem (cfg : KleisConfig) : IO String := do
-  match cfg.caFile with
-  | some f => IO.FS.readFile f
-  | none =>
-    let (status, _, out) ← Utils.Http.curlFull #["--noproxy", "*", s!"{base cfg}/.kleis/v1/ca"]
-      (bearer := some (← issuerCredential cfg))
-    if status != 200 then
-      throw (.userError s!"could not fetch kleis's CA ({status}): {errorOf out}")
-    return out
-
-/-- A CA bundle for the sandbox: the system's roots and kleis's CA.
-
-    Both, not kleis's alone. `SSL_CERT_FILE` *replaces* a program's trust store rather than adding
-    to it, and not everything goes through the proxy: a host in `NO_PROXY`, or one the proxy lets
-    through untouched, presents its real certificate, which only the system roots verify. Written
-    once per content into orchestra's data directory, under a name derived from it. -/
-def bundleOf (kleisCa : String) : IO System.FilePath := do
-  let system ← match ← systemBundle? with
-    | some p => IO.FS.readFile p
-    | none => do
-      IO.eprintln "  [kleis] warning: no system CA bundle found; the sandbox will trust only kleis"
-      pure ""
-  -- Not twice: a daemon whose own trust store already holds kleis's CA keeps it as it is.
-  let already := (system.splitOn kleisCa.trimAscii.toString).length > 1
-  let contents := if already then system
-    else system ++ (if system.endsWith "\n" || system.isEmpty then "" else "\n") ++ kleisCa
-  let dir := (← Dirs.dataBase) / "kleis"
-  IO.FS.createDirAll dir
-  -- Named by its contents and never replaced: a sandbox is granted the file it was started with,
-  -- and on landrun that grant is on the file itself, so replacing it under a running task would
-  -- take its trust store away mid-run. A changed bundle — kleis's CA rotated, the system's roots
-  -- updated — is a new file for the tasks that start after it.
-  let digest := String.ofList ((toString (hash contents).toNat).toList.take 20)
-  let path := dir / s!"ca-bundle-{digest}.pem"
-  if !(← path.pathExists) then
-    let tmp := dir / s!"ca-bundle-{digest}.pem.{← IO.monoNanosNow}"
-    IO.FS.writeFile tmp contents
-    IO.FS.rename tmp path
-  return path
-
-/-- `bundleOf` kleis's CA as `ca_file` or the daemon gives it: the bundle for the legacy path, and
-    for a session opened before a token exists. -/
-def caBundle (cfg : KleisConfig) : IO System.FilePath := do
-  bundleOf (← caPem cfg)
+/-! The CA bundle a sandbox trusts (`bundleOf`, `caBundle`) is in `Orchestra.Effects.Kleis`, as
+the `IO` side of `kleisBundle`. -/
 
 /-- What the agent is told about reaching GitHub, for its system prompt.
 

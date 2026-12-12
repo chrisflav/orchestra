@@ -32,8 +32,9 @@ namespace Orchestra.TaskRunner
 
     Everything here needs something the pure resolution cannot reach: the queue, to count what
     this task has already spawned; and GitHub, to resolve a fork for the repository. -/
-def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
-    IO (Except String String) := do
+def enqueueTaskWith [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadIdGen m]
+    [MonadQueueStore m] [MonadGitHubApp m] [MonadLogger m] (appConfig : AppConfig)
+    (resolved : ResolvedSpawn) (spawnerTaskId : String) : m (Except String String) := do
   -- Sources the agent named are chosen between in the backend's mode: it has no field for one.
   let resolved := resolved.withDefaultAuthMode appConfig
   try
@@ -52,12 +53,13 @@ spawn policy allows ({resolved.maxTasks})"
     let repo? ← match resolved.repo with
       | none => pure none
       | some upstream =>
-        match ← GitHub.resolveFork appConfig upstream with
+        match ← GitHub.resolveForkWith appConfig.defaultOrganization upstream with
         | none => return .error s!"no task was queued: the GitHub App cannot push to \
 {upstream} and could not fork it (see [fork] logs)"
         | some fork => pure (some ({ upstream, fork } : RepoPair))
-    let id ← TaskStore.generateId
-    let createdAt ← TaskStore.currentIso8601
+    let id ← freshId
+    -- What `TaskStore.currentIso8601` answers, read from the clock rather than from `date`.
+    let createdAt := Time.secsToIso8601 (← epochSecs)
     let entry : Queue.QueueEntry :=
       { id, createdAt
       , repo := repo?
@@ -97,11 +99,17 @@ spawn policy allows ({resolved.maxTasks})"
       , notify := resolved.notify }
     try
       Queue.saveEntry entry
-    catch e =>
+    catch e : IO.Error =>
       return .error s!"no task was queued: {e}"
     return .ok id
-  catch e =>
+  catch e : IO.Error =>
     return .error (toString e)
+
+/-- `enqueueTaskWith` as the App configured in `appConfig`: the `enqueueTask` hook. -/
+def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
+    IO (Except String String) :=
+  withApp appConfig.appId appConfig.privateKeyPath <|
+    enqueueTaskWith appConfig resolved spawnerTaskId
 
 /-- Run a triage task: add and/or remove labels on a GitHub issue or pull request.
     Skips the entire agent / sandbox / MCP path.
@@ -157,9 +165,6 @@ def defaultPluginDirs (appConfig : AppConfig) : IO (Array String) := do
     return #[skills.toString] ++ appConfig.pluginDirs
   return appConfig.pluginDirs
 
-private def sanitizeProjectName (upstream : Repository) : String :=
-  s!"{upstream.owner}-{upstream.name}"
-
 /-- Return the active memory directories for the given mode and upstream repo.
     Creates the directories if they do not yet exist.
 
@@ -167,20 +172,16 @@ private def sanitizeProjectName (upstream : Repository) : String :=
     only ever gets the global one — `project` resolves to nothing for it and `both` to the global
     directory alone. Global memory is the right home for what such a task learns anyway: it is
     work that spans projects rather than belonging to one. -/
-private def resolveMemoryDirs (mode : MemoryMode) (upstream : Option Repository)
-    : IO (Array String) := do
-  let memBase    := (← Dirs.dataBase) / "memory"
-  let globalDir  := memBase
-  let projectDir := upstream.map (memBase / sanitizeProjectName ·)
-  let dirs : Array System.FilePath :=
+def resolveMemoryDirs [Monad m] [MonadMemoryDirs m] (mode : MemoryMode)
+    (upstream : Option Repository) : m (Array String) := do
+  let projectDir := upstream.map MemoryDir.project
+  let dirs : Array MemoryDir :=
     match mode with
     | .none    => #[]
-    | .global  => #[globalDir]
+    | .global  => #[.global]
     | .project => projectDir.toArray
-    | .both    => #[globalDir] ++ projectDir.toArray
-  for dir in dirs do
-    IO.FS.createDirAll dir
-  return dirs.map (·.toString)
+    | .both    => #[.global] ++ projectDir.toArray
+  dirs.mapM fun dir => return (← ensureMemoryDir dir).toString
 
 /-- Build a system-prompt addition describing the available memory directories.
 
@@ -490,12 +491,96 @@ def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
   | .ok auth => pure auth
   | .error e => throwThe IO.Error (.userError e)
 
+/-- `mint`, tried up to four times, 5, 10 and 15 seconds apart, each failure logged; the last one
+    is thrown. For a picked-up task: its agent is already working in a pod, and a GitHub hiccup at
+    this moment would otherwise send it back to be resumed from scratch. -/
+def TaskGitHubAuth.mintRetrying [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
+    [MonadLogger m] (mint : m TaskGitHubAuth) : m TaskGitHubAuth := do
+  let mut result : Option TaskGitHubAuth := none
+  let mut lastErr : Option IO.Error := none
+  for attempt in [0:4] do
+    if attempt > 0 then sleepMs (attempt * 5000)
+    try
+      result := some (← mint)
+      break
+    catch e : IO.Error =>
+      lastErr := some e
+      logLine s!"  Could not mint the task's GitHub token (attempt {attempt + 1}/4): {e}"
+  match result, lastErr with
+  | some r, _ => pure r
+  | none, some e => throwThe IO.Error e
+  | none, none => throwThe IO.Error (IO.userError "could not mint the task's GitHub token")
+
 /-- The PAT the task's MCP server holds: the configured one, except in the fallback. A task checked
     out without an installation gets none, so every tool that would spend it — `comment`,
     `create_pr target=upstream`, `merge_pr`, `label_issue`, `get_pr_comments` — declines rather
     than acting as the PAT's owner on a repository nobody installed the App on. -/
 def TaskGitHubAuth.serverPat (auth : TaskGitHubAuth) (configured : String) : String :=
   if auth.fallback.isSome then "" else configured
+
+/-- Open a task's session behind kleis: derive the token `choice` names (`Kleis.prepareChosen`;
+    none for the legacy path or a token a picked-up task keeps), then the CA bundle its sandbox
+    trusts (`kleisBundle`, with the setup's CA when there is one), then the session, opened with
+    that bundle. Answers the three.
+
+    A step that fails takes what the steps before it made with it before the failure is thrown: the
+    task's checkout (`removeCheckout`) always, and the derived token, revoked, once there is one. A
+    revoke that fails is logged, and the step's own error is what is thrown. `say` is the daemon's
+    standard output. -/
+def openWithKleis [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] [MonadSecrets m]
+    [MonadLogger m] {σ : Type} (choice : Option Kleis.Choice) (identityToken : Option String)
+    (facts : Kleis.TaskFacts) (narrow : List String) (openSession : System.FilePath → m σ)
+    (removeCheckout : m Unit) (say : String → m Unit) :
+    m (Option Kleis.Prepared × System.FilePath × σ) := do
+  let prepared ← try
+      let p? ← match choice with
+        | none => pure none
+        | some c => Kleis.prepareChosen c identityToken facts narrow
+      if let some p := p? then
+        say s!"  kleis token derived from {p.choice.describe} \
+(revocation id {p.minted.revocationId.take 16})"
+      pure p?
+    catch e : IO.Error => do removeCheckout; throwThe IO.Error e
+  let revoke : m Unit := do
+    if let some p := prepared then
+      try Kleis.revokeWith p.minted catch e : IO.Error =>
+        logLine s!"  Warning: could not revoke the task's kleis token: {e}"
+  let bundle ← try kleisBundle (prepared.bind (·.setup.caPem))
+    catch e : IO.Error => do revoke; removeCheckout; throwThe IO.Error e
+  let session ← try openSession bundle
+    catch e : IO.Error => do revoke; removeCheckout; throwThe IO.Error e
+  return (prepared, bundle, session)
+
+/-- How a task's sandbox reaches kleis once its session is open (`kleisAccess`). -/
+inductive KleisAccess where
+  /-- With the token derived before the session opened, whose setup's files are now in the
+      session's home, read through these grants. -/
+  | derived (p : Kleis.Prepared) (fileGrants : Array Exec.PathGrant)
+  /-- With a token of the legacy path: minted now, or the one a picked-up task keeps. -/
+  | minted (m : Kleis.Minted)
+
+/-- The environment and files a sandbox gets from `access`, behind the kleis `kc` with `bundle`. -/
+def KleisAccess.launch (access : KleisAccess) (kc : KleisConfig) (bundle : System.FilePath) :
+    Kleis.Launch :=
+  match access with
+  | .derived p fileGrants => Kleis.launchDerived kc p bundle fileGrants
+  | .minted m => Kleis.launch kc m bundle
+
+/-- How the sandbox of a task whose session `openWithKleis` opened reaches kleis: a derived
+    token's setup files written into the session's home (`installFiles`), or else the token a
+    picked-up task `kept`, or else one minted now for `facts` (`Kleis.mintWith`), said on the
+    daemon's standard output (`say`). -/
+def kleisAccess [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m]
+    (prepared : Option Kleis.Prepared) (kept : Option Kleis.Minted) (facts : Kleis.TaskFacts)
+    (installFiles : Array Kleis.SetupFile → m (Array Exec.PathGrant))
+    (say : String → m Unit) : m KleisAccess := do
+  match prepared, kept with
+  | some p, _ => return .derived p (← installFiles p.setup.files)
+  | none, some k => return .minted k
+  | none, none =>
+    let minted ← Kleis.mintWith facts
+    say s!"  kleis token minted (revocation id {minted.revocationId.take 16})"
+    return .minted minted
 
 /-- How a task's attempt loop ended (`attemptLoop`): all its verdict is made from. -/
 structure LoopOutcome where
@@ -726,21 +811,7 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   -- it is checked out with the PAT, or anonymously, and runs with no token (`TaskGitHubAuth`).
   let mint : IO TaskGitHubAuth := withApp appConfig.appId appConfig.privateKeyPath <|
     TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
-  let auth ← if reattach.isNone then mint else do
-    let mut result : Option TaskGitHubAuth := none
-    let mut lastErr : Option IO.Error := none
-    for attempt in [0:4] do
-      if attempt > 0 then IO.sleep (UInt32.ofNat (attempt * 5000))
-      try
-        result := some (← mint)
-        break
-      catch e =>
-        lastErr := some e
-        IO.eprintln s!"  Could not mint the task's GitHub token (attempt {attempt + 1}/4): {e}"
-    match result, lastErr with
-    | some r, _ => pure r
-    | none, some e => throw e
-    | none, none => throw (IO.userError "could not mint the task's GitHub token")
+  let auth ← if reattach.isNone then mint else TaskGitHubAuth.mintRetrying mint
   let installationId := auth.installationId
   -- What the run is given: the agent, the MCP server. Never the fallback's PAT, which
   -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared below.
@@ -946,7 +1017,7 @@ toolchain file say runs as the daemon's user."
   -- agent is told about and cannot read.
   let identityMemoryDir : Option String ← match identity with
     | none     => pure none
-    | some idn => pure (some (← guardCheckout (Identity.ensureMemoryDir idn.name)).toString)
+    | some idn => pure (some (← guardCheckout (ensureMemoryDir (.identity idn.name))).toString)
   let memoryDirs := sharedMemoryDirs ++ identityMemoryDir.toArray
   -- Read before the environment is opened, because one of the things it says is which environment
   -- to open: what a task needs installed is a property of the repository, and the repository is
@@ -989,33 +1060,7 @@ toolchain file say runs as the daemon's user."
   -- The task's kleis token, once it has one, so every way out below can revoke it however the
   -- task ends. A token left live after its task would go on being able to do what the task could.
   let kleisRef ← IO.mkRef (none : Option Kleis.Minted)
-  let revokeKleis : IO Unit := do
-    if let (some kc, some minted) := (appConfig.kleis, ← kleisRef.modifyGet fun m => (m, none)) then
-      try Kleis.revoke kc minted catch e =>
-        IO.eprintln s!"  Warning: could not revoke the task's kleis token: {e}"
-  -- With a source, the token is derived before the session is opened, and its setup fetched: the
-  -- CA bundle the setup names is one of the paths the session opens with, which a backend running
-  -- the agent elsewhere carries there itself (`Kleis.bundleGrant`). Without one — the legacy path —
-  -- the bundle is kleis's own CA, and the token is minted once the session is up, as it always was.
-  let kleisPrepared : Option Kleis.Prepared ← (try
-      -- A task picked up from a previous daemon keeps the token its agent is already running
-      -- with (`RunState`): a new one would not reach a process started before it.
-      let p? ← if (reattach.bind (·.state.kleis)).isSome then pure none
-        else (Kleis.prepareFor appConfig.kleis kleisLevels (identity.bind (·.kleisToken)) facts
-          kleisNarrow)
-      if let some p := p? then
-        kleisRef.set (some p.minted)
-        IO.println s!"  kleis token derived from {p.choice.describe} \
-(revocation id {p.minted.revocationId.take 16})"
-      pure p?
-    catch e => do removeTaskCheckout; throw e)
-  let kleisBundle ← (try
-      match appConfig.kleis, kleisPrepared with
-      | some kc, some p => some <$> Kleis.setupBundle kc p.setup
-      | some kc, none   => some <$> Kleis.caBundle kc
-      | none, _         => pure none
-    catch e => do revokeKleis; removeTaskCheckout; throw e)
-  let sessionSpec : Exec.SessionSpec := {
+  let sessionSpecFor (kleisBundle : Option System.FilePath) : Exec.SessionSpec := {
     workdir := repoPath
     taskId  := if persistent then some taskId else none
     continuesFrom := if persistent then continuesFrom else none
@@ -1055,7 +1100,8 @@ toolchain file say runs as the daemon's user."
     beforeRelease := Exec.leaveReattachable taskId }
   -- A picked-up task's environment is opened *again*, from what the last daemon recorded, with the
   -- same spec it was opened with — which is why the spec is built the same way either way.
-  let openIt : IO Exec.Session := do
+  let openIt (kleisBundle : Option System.FilePath) : IO Exec.Session := do
+    let sessionSpec := sessionSpecFor kleisBundle
     match reattach with
     | none => execBackend.openSession sessionSpec
     | some r =>
@@ -1064,7 +1110,25 @@ toolchain file say runs as the daemon's user."
 environment")
       try reopen r.state.session sessionSpec
       catch e => throw (Exec.reattachFailed s!"{e}")
-  let session ← (try openIt catch e => do revokeKleis; removeTaskCheckout; throw e)
+  -- With a source, the token is derived before the session is opened, and its setup fetched: the
+  -- CA bundle the setup names is one of the paths the session opens with, which a backend running
+  -- the agent elsewhere carries there itself (`Kleis.bundleGrant`). Without one — the legacy path —
+  -- the bundle is kleis's own CA, and the token is minted once the session is up, as it always was.
+  -- A task picked up from a previous daemon keeps the token its agent is already running with
+  -- (`RunState`): a new one would not reach a process started before it.
+  let kleisChoice : Option Kleis.Choice ← if (reattach.bind (·.state.kleis)).isSome then pure none
+    else try pure ((← IO.ofExcept (Kleis.planSource appConfig.kleis kleisLevels kleisNarrow)).map (·.2))
+      catch e => do removeTaskCheckout; throw e
+  let (kleisPrepared, kleisBundle, session) ← match appConfig.kleis with
+    | some kc => do
+      let (p, b, s) ← withKleis kc <| openWithKleis (σ := Exec.Session) kleisChoice
+        (identity.bind (·.kleisToken)) facts kleisNarrow (fun b => (openIt (some b) : IO _))
+        removeTaskCheckout (fun line => (IO.println line : IO _))
+      pure (p, some b, s)
+    | none => do
+      let s ← try openIt none catch e => do removeTaskCheckout; throw e
+      pure (none, none, s)
+  kleisRef.set (kleisPrepared.map (·.minted))
   IO.println s!"  Running in: {session.id}"
   -- The MCP server has to come down however the task ends, not only when it ends well. It holds a
   -- listening socket with the PAT's authority behind it and — off loopback — one port out of
@@ -1098,23 +1162,18 @@ of its own.")
     -- 4. Start MCP server (runs in this process, outside the sandbox)
     -- With kleis the agent reaches the world itself, through the proxy. A derived token's setup
     -- files go into the session's home now that there is one; the legacy token is minted here.
-    let kleisLaunch : Option Kleis.Launch ← match appConfig.kleis, kleisPrepared, kleisBundle with
-      | some kc, some p, some bundle => do
-        let fileGrants ← Kleis.installFiles session p.setup.files
-        pure (some (Kleis.launchDerived kc p bundle fileGrants))
-      | some kc, none, some bundle => do
+    let kleisLaunch : Option Kleis.Launch ← match appConfig.kleis, kleisBundle with
+      | some kc, some bundle => do
         -- A picked-up task goes on with the token its agent's proxy settings already carry
         -- (derived or minted by the daemon before); it is revoked when the task ends.
-        let minted ← match reattach.bind (·.state.kleis) with
-          | some k => pure { token := k.token, revocationId := k.revocationId
-                             expires := k.expires : Kleis.Minted }
-          | none => do
-            let m ← Kleis.mint kc facts
-            IO.println s!"  kleis token minted (revocation id {m.revocationId.take 16})"
-            pure m
-        kleisRef.set (some minted)
-        pure (some (Kleis.launch kc minted bundle))
-      | _, _, _ => pure none
+        let kept := (reattach.bind (·.state.kleis)).map fun k =>
+          ({ token := k.token, revocationId := k.revocationId, expires := k.expires } : Kleis.Minted)
+        let access ← withKleis kc <| kleisAccess kleisPrepared kept facts
+          (fun files => (Kleis.installFiles session files : IO _))
+          (fun line => (IO.println line : IO _))
+        if let .minted minted := access then kleisRef.set (some minted)
+        pure (some (access.launch kc bundle))
+      | _, _ => pure none
     -- What a task this one queues carries as its own source: the same, by name or reference.
     let (inheritedSpec, inheritedToken) :=
       (kleisPrepared.map (·.choice.inherited)).getD (none, none)
