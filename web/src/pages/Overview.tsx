@@ -250,6 +250,7 @@ export function Overview() {
                 title={e.prompt}
                 end={<Status status={e.status} />}
                 meta={[
+                  e.label,
                   repoLabel(e.fork),
                   <Time key="t" iso={e.createdAt} />,
                   `priority ${e.priority}`,
@@ -272,7 +273,7 @@ export function Overview() {
                 to={`/tasks/${encodeURIComponent(t.id)}`}
                 title={t.prompt}
                 end={<Status status={t.status} />}
-                meta={[repoLabel(t.fork), <Time key="t" iso={t.createdAt} />, t.series]}
+                meta={[t.label, repoLabel(t.fork), <Time key="t" iso={t.createdAt} />, t.series]}
               />
             ))
           )}

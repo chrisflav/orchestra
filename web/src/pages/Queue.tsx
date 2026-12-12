@@ -84,6 +84,7 @@ export function Queue() {
                 title={e.prompt}
                 end={<Status status={e.status} />}
                 meta={[
+                  e.label,
                   repoLabel(e.fork),
                   <Time key="t" iso={e.createdAt} />,
                   `priority ${e.priority}`,

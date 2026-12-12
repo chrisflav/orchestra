@@ -171,7 +171,7 @@ structure Env where
       of the task queueing it; returns the new entry's id, or the reason it could not be queued.
       Set wherever a task actually runs (`TaskRunner.runIOTask`); `none` in the contexts that
       serve tools without running a queued task. -/
-  enqueueTask : Option (ResolvedSpawn → String → IO (Except String String)) := none
+  enqueueTask : Option (ResolvedSpawn → String → IO (Except String (String × String))) := none
   /-- Current task ID, recorded as who queued it. -/
   taskId : Option String := none
   /-- Who queued it, when the caller is not a task (`Server.State.spawnerId`). -/
@@ -207,11 +207,12 @@ def eval (env : Env) (request : Except String SpawnRequest) : IO Json := do
     | .error e =>
       IO.println s!"  [mcp] queue_task: {e}"
       return content e (isError := true)
-    | .ok entryId =>
-      IO.println s!"  [mcp] queue_task: queued {entryId}"
+    | .ok (entryId, label) =>
+      IO.println s!"  [mcp] queue_task: queued {label} ({entryId})"
       return content (Json.mkObj
         [ ("ok", true)
         , ("queue_entry_id", Json.str entryId)
-        , ("note", Json.str s!"queued as {entryId}") ]).compress
+        , ("queue_entry", Json.str label)
+        , ("note", Json.str s!"queued as {label}") ]).compress
 
 end Orchestra.QueueTaskTool

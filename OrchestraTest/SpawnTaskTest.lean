@@ -355,7 +355,7 @@ private def baseState (policy : Option SpawnPolicy) (hook : Bool) : Orchestra.Se
   , allowedTools := ["label_issue"]
   , appId := 1, privateKeyPath := "/dev/null", installationId := none, pat := ""
   , spawnPolicy := policy
-  , enqueueTask := if hook then some (fun _ _ => return .ok "queued") else none }
+  , enqueueTask := if hook then some (fun _ _ => return .ok ("queued", "orchestra#1")) else none }
 
 private def listsQueueTask (s : Orchestra.Server.State) : Bool :=
   (Orchestra.Server.toolsList s).compress.containsSubstr "\"queue_task\""
@@ -391,7 +391,7 @@ def aResidentQueuesAsItselfAndPassesNoIdentityOn : Test := do
     , spawnPolicy := some { repos := [repoOf "acme/widgets"], tools := ["create_pr"] }
     , spawnContext := { backend := some "claude" }
     , spawnerId := some "resident-pm"
-    , enqueueTask := some fun r who => do seen.set (some (r, who)); return .ok "q-1" }
+    , enqueueTask := some fun r who => do seen.set (some (r, who)); return .ok ("q-1", "orchestra#7") }
   TestM.assert (listsQueueTask s) "a resident with a policy is offered the tool"
   let call := Orchestra.Server.parseToolCall "queue_task" (Json.mkObj
     [("prompt", .str "fix the flaky test"), ("repo", .str "acme/widgets"),
@@ -404,6 +404,8 @@ def aResidentQueuesAsItselfAndPassesNoIdentityOn : Test := do
     TestM.assertEqual r.identity none (msg := "the resident's identity is not handed on")
     TestM.assertEqual (r.repo.map (·.toString)) (some "acme/widgets")
     TestM.assertEqual r.tools ["create_pr"]
+  TestM.assert ((out.compress.splitOn "queued as orchestra#7").length > 1)
+    s!"the agent is told the entry's number: {out.compress}"
   seen.set none
   let other := Orchestra.Server.parseToolCall "queue_task" (Json.mkObj
     [("prompt", .str "x"), ("repo", .str "acme/secret")])

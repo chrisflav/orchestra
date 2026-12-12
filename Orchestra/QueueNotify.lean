@@ -145,6 +145,9 @@ structure Completion where
   costUsd : Option Float := none
   /-- The entry that carries an `unfinished` run on, when one has been queued. -/
   continuedBy : Option String := none
+  /-- That entry's number, and the number of the entry's own run (`Orchestra.RecordNumber`). -/
+  continuedByNumber : Option Nat := none
+  taskNumber : Option Nat := none
 
 
 /-- The first non-blank line of a prompt, without Markdown heading marks, at most 100 characters. -/
@@ -160,13 +163,18 @@ def completionOf (ev : Ended) (e : QueueEntry) (secrets : List String := []) : I
     | none => pure #[]
   let summary := TaskLog.summarizeLog
     ((items.filter (·.kind == "agent")).toList.map (·.event.compress))
-  let continuedBy ← if ev.status == "unfinished" then
+  let continuation ← if ev.status == "unfinished" then
       match e.taskId with
-      | some tid => pure ((← Queue.continuationOf tid e.apiClient).map (·.id))
+      | some tid => Queue.continuationOf tid e.apiClient
       | none => pure none
     else pure none
+  let taskNumber ← match e.taskId with
+    | some tid => pure ((← TaskStore.loadTask tid).bind (·.number))
+    | none => pure none
   return { ended := ev, entry := e, answer := TaskLog.finalAnswer items
-           pullRequests := TaskLog.pullRequestsOf items, costUsd := summary.costUsd, continuedBy }
+           pullRequests := TaskLog.pullRequestsOf items, costUsd := summary.costUsd
+           continuedBy := continuation.map (·.id)
+           continuedByNumber := continuation.bind (·.number), taskNumber }
 
 private def optStr : Option String → Json
   | some s => .str s
@@ -177,7 +185,10 @@ def Completion.toJson (c : Completion) : Json :=
   Json.mkObj [
     ("cursor", ToJson.toJson c.ended.cursor),
     ("entryId", .str c.entry.id),
+    ("number", match c.entry.number with | some n => ToJson.toJson n | none => .null),
+    ("label", .str c.entry.label),
     ("taskId", optStr c.entry.taskId),
+    ("taskLabel", optStr (c.entry.taskId.map (RecordNumber.label · c.taskNumber))),
     ("upstream", optStr (c.entry.repo.map (·.upstream.toString))),
     ("fork", optStr (c.entry.repo.map (·.fork.toString))),
     ("status", .str c.ended.status),
@@ -190,30 +201,33 @@ def Completion.toJson (c : Completion) : Json :=
     ("endReason", optStr (c.answer.bind (·.endReason))),
     ("costUsd", match c.costUsd with | some x => ToJson.toJson x | none => .null),
     ("answerTail", optStr (c.answer.map fun a => TaskLog.textTail a.text.trimAscii.toString answerTailChars)),
-    ("continuedBy", optStr c.continuedBy)]
+    ("continuedBy", optStr c.continuedBy),
+    ("continuedByLabel", optStr (c.continuedBy.map (RecordNumber.label · c.continuedByNumber)))]
 
 /-- A completion as the resident reads it: a few lines, like `orchestra queue log --final`. -/
 def Completion.text (c : Completion) : String := Id.run do
   let e := c.entry
-  let task := match e.taskId with | some t => s!" (task {t})" | none => " (it never ran)"
+  let task := match e.taskId with
+    | some t => s!" (task {RecordNumber.label t c.taskNumber})"
+    | none => " (it never ran)"
   let repo := match e.repo with
     | some r => if r.fork == r.upstream then s!" on {r.upstream}" else s!" on {r.upstream} (fork {r.fork})"
     | none => ""
   let why := match c.ended.reason with | some r => s!" — {r}" | none => ""
-  let mut lines := #[s!"Entry {e.id}{task}{repo} ended {c.ended.status}{why}."]
+  let mut lines := #[s!"Entry {e.label}{task}{repo} ended {c.ended.status}{why}."]
   let p := promptLine e.prompt
   unless p.isEmpty do lines := lines.push s!"It was: {p}"
   unless c.pullRequests.isEmpty do
     lines := lines.push s!"Pull requests: {", ".intercalate c.pullRequests.toList}"
   if let some n := c.continuedBy then
-    lines := lines.push s!"It is continued as entry {n}; you will be told when that one ends."
+    lines := lines.push s!"It is continued as entry {RecordNumber.label n c.continuedByNumber}; you will be told when that one ends."
   match c.answer with
   | some a =>
     let how := match a.endReason with | some r => s!" (the run ended {r})" | none => ""
     lines := lines.push s!"The end of its final answer{how}:"
     lines := lines.push (TaskLog.textTail a.text.trimAscii.toString answerTailChars)
   | none => pure ()
-  lines := lines.push s!"More: orchestra queue log {e.id} --summary | --tail N | --full"
+  lines := lines.push s!"More: orchestra queue log {e.label} --summary | --tail N | --full"
   return "\n".intercalate lines.toList
 
 /-! ### Building a completion once

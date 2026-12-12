@@ -429,6 +429,12 @@ fails `mergePr_aBlockedPrIsRefusedWithTheReasonAndNotMerged` and
   fake runs `Queue`'s rule (first write as the submitter, a change as its writer, no event for an
   unchanged status) instead of its own. The event's timestamp is the instance's: `IO` still runs
   `TaskStore.currentIso8601`, the fake uses its clock.
+- **Record numbers are the store's.** A record's number (`orchestra#1234`, `docs/storage.md`) is
+  given on its first write, so it is part of `saveQueueEntryRow` and `saveTaskRow` rather than an
+  operation of its own: the `IO` instance reads the row on record and keeps its number, or takes
+  the next from `record_number` on the same connection (`Store.recordNumberFor`); the fake keeps a
+  counter (`World.recordNumbers`) by the same rule. Lookups by number are `byNumber` cases of
+  `QueueEntryQuery` and `TaskQuery`.
 - **Generic.** `saveEntry`, `entryHistory`, `loadEntry`, `loadAllEntries`, `clientEntriesPage`,
   `pendingEntries`, `activeEntries`, `runningEntries`, `runningPerAuthSource`, `entryForTask`,
   `carriedForContinuation`, `findEntry`, `countSpawnedBy`, `findByExternalId`, `continuationOf`,

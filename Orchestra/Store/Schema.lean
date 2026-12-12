@@ -17,6 +17,7 @@ import Orchestra.Store.Migrations.TaskNodeSelector
 import Orchestra.Store.Migrations.QueueNotBefore
 import Orchestra.Store.Migrations.QueueEntryNotify
 import Orchestra.Store.Migrations.QueueNotifyCursor
+import Orchestra.Store.Migrations.RecordNumbers
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -81,6 +82,9 @@ structure TaskRow where
   kleis_spec : Option String
   kleis_role_spec : Option String
   kleis_narrow : Option String
+  /-- The task's number (`orchestra#1234`), from the `record_number` sequence. NULL until the
+      first write allocates one; never changed after. See `Orchestra.RecordNumber`. -/
+  number : Option Int
   deriving Repr
 
 /-- Where a named series has got to: the id of its most recent task, which is what a `--series`
@@ -169,6 +173,22 @@ structure QueueEntryRow where
   /-- Whether whoever queued the entry is told when it ends (`QueueEntry.notify`); NULL for the
       default, which is to tell. -/
   notify : Option Bool
+  /-- The entry's number, as on `task`. -/
+  number : Option Int
+  deriving Repr
+
+/-- The sequence the numbers of tasks and queue entries are drawn from: one row per number handed
+    out, `id` the number, `record_id` the long id of the task or entry it went to and `kind` which
+    of the two that is. One sequence for both, so `orchestra#1234` names one record of either
+    kind. The column on `task` and `queue_entry` is what readers use; this table is the counter,
+    and the ledger of what it handed out (a number a lost race allocated and nobody kept is a gap,
+    not a second name). See `Orchestra.RecordNumber`. -/
+@[model (dbName := "record_number") orchestra]
+structure RecordNumberRow where
+  id : AutoKey
+  record_id : String
+  kind : String
+  allocated_at : String
   deriving Repr
 
 /-- One change of a queue entry's status: when, to what, who made it and why. Appended by
@@ -435,7 +455,8 @@ def target : DatabaseRecipe :=
            keys := [{ column := .created_at, direction := .desc },
                     { column := .id, direction := .desc }] },
          { name := "idx_task_status", keys := [{ column := .status }] },
-         { name := "idx_task_series", keys := [{ column := .series }] }])
+         { name := "idx_task_series", keys := [{ column := .series }] },
+         { name := "idx_task_number", keys := [{ column := .number }], unique := true }])
     |>.withIndexes "queue_entry" (tableIndexes QueueEntryRowIndex
         [{ name := "idx_queue_entry_created_at_id",
            keys := [{ column := .created_at, direction := .desc },
@@ -447,7 +468,8 @@ def target : DatabaseRecipe :=
          { name := "idx_queue_entry_listener_name", keys := [{ column := .listener_name }] },
          { name := "idx_queue_entry_client_external_id",
            keys := [{ column := .api_client }, { column := .external_id }],
-           unique := true }])
+           unique := true },
+         { name := "idx_queue_entry_number", keys := [{ column := .number }], unique := true }])
     |>.withIndexes "queue_entry_event" (tableIndexes QueueEntryEventRowIndex
         [{ name := "idx_queue_entry_event_entry_id", keys := [{ column := .entry_id }] }])
     |>.withIndexes "concert_run" (tableIndexes ConcertRunRowIndex
@@ -499,6 +521,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0017_queue_entry_events,
    Orchestra.Store.Migrations.migration_0018_drop_project_fields,
    Orchestra.Store.Migrations.migration_0019_queue_entry_notify,
-   Orchestra.Store.Migrations.migration_0020_queue_notify_cursor]
+   Orchestra.Store.Migrations.migration_0020_queue_notify_cursor,
+   Orchestra.Store.Migrations.migration_0021_record_numbers]
 
 end Orchestra.Store

@@ -269,10 +269,14 @@ and the run it became, as `task`: the record's status, what its log says it spen
 ended (`success`, `error_max_budget_usd`, …), and the pull requests the log mentions.
 `GET /api/v1/queue/{id}/log` is the tail of that run's log. `GET /api/v1/queue` takes `status`.
 
+Entries and tasks are shown by their number, `orchestra#1234` (the `label` field of the API's
+answers; `docs/storage.md`, "record numbers"). Wherever `<id>` is asked for, the number
+(`orchestra#1234` or `1234`) and the long id both work.
+
 From the CLI, as an API client:
 
 ```sh
-orchestra queue mine                       # id, status, who queued it, repo, model, task, first line
+orchestra queue mine                       # number, status, who queued it, repo, model, task, first line
 orchestra queue mine --status cancelled --json
 orchestra queue entry <id>                 # everything above, history and canceller included
 orchestra queue entry <id> --prompt        # just the prompt

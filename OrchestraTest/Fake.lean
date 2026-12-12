@@ -150,6 +150,8 @@ structure World where
   interrupted : Option (Array String) := none
   /-- When set, every write of the interrupted list fails with this message and changes nothing. -/
   failInterruptedWrites : Option String := none
+  /-- The last number the `record_number` sequence handed out; 0 before the first. -/
+  recordNumbers : Nat := 0
   /-- The `task` table, in insertion order. -/
   tasks : Array Store.TaskRow := #[]
   /-- The `series` table, in insertion order. -/
@@ -370,6 +372,7 @@ def _root_.Orchestra.QueueEntryQuery.selects : QueueEntryQuery → Store.QueueEn
   | .clientStatusEither c a b, r => r.api_client == some c && (r.status == a || r.status == b)
   | .concert c, r => r.concert_id == some c
   | .since bound s?, r => decide (bound ≤ r.created_at) && s?.all (r.status == ·)
+  | .byNumber n, r => r.number == some (Int.ofNat n)
 
 /-- Newest first: `created_at`, then `id`, descending. Every query answers in this order, which
     is also one of the orders a query "in no particular order" may answer in. -/
@@ -384,6 +387,16 @@ private def entriesSelected (q : QueueEntryQuery) (w : World) : Array Store.Queu
 
 private def runsNewestFirst (rows : Array Store.ConcertRunRow) : Array Store.ConcertRunRow :=
   newestFirst (fun r => (r.started_at, r.id)) rows
+
+/-- The row a write stores, numbered as the store numbers it (`Store.recordNumberFor`): the number
+    on record, else the one the row carries, else the next of `recordNumbers`. -/
+private def numbered (w : World) (recorded carried : Option Int) (withNumber : Option Int → ρ) :
+    ρ × World :=
+  match recorded <|> carried with
+  | some n => (withNumber (some n), w)
+  | none =>
+    let n := w.recordNumbers + 1
+    (withNumber (some (Int.ofNat n)), { w with recordNumbers := n })
 
 private def failInterruptedIfAsked : M Unit := do
   if let some msg := (← get).failInterruptedWrites then throw (IO.userError msg)
@@ -405,6 +418,7 @@ instance : MonadQueueStore M where
   interruptedEntryIds := return (← get).interrupted.getD #[]
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
+    let (row, w) := numbered w (prev.bind (·.number)) row.number fun number => { row with number }
     let entries := match w.queueEntries.findIdx? (·.id == row.id) with
       | some i => w.queueEntries.set! i row
       | none   => w.queueEntries.push row
@@ -440,6 +454,7 @@ def _root_.Orchestra.TaskQuery.selects : TaskQuery → Store.TaskRow → Bool
   | .all, _ => true
   | .byId i, r => r.id == i
   | .series n, r => r.series == some n
+  | .byNumber n, r => r.number == some (Int.ofNat n)
 
 private def tasksNewestFirst (rows : Array Store.TaskRow) : Array Store.TaskRow :=
   newestFirst (fun r => (r.created_at, r.id)) rows
@@ -453,7 +468,10 @@ instance : MonadTaskStore M where
     return (all.extract skip (skip + take), all.size)
   seriesRowsNamed name := return (← get).series.filter (·.name == name)
   seriesRows := return (← get).series.qsort (·.name < ·.name)
-  saveTaskRow row := modify fun w => { w with tasks := upsert (·.id) w.tasks row }
+  saveTaskRow row := modify fun w =>
+    let (row, w) := numbered w ((w.tasks.find? (·.id == row.id)).bind (·.number)) row.number
+      fun number => { row with number }
+    { w with tasks := upsert (·.id) w.tasks row }
   saveSeriesRow row := modify fun w => { w with series := upsert (·.name) w.series row }
 
 instance : MonadRunStateStore M where

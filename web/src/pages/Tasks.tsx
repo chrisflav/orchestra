@@ -22,7 +22,7 @@ export function Tasks() {
                 title={t.prompt}
                 end={<Status status={t.status} />}
                 meta={[
-                  t.id,
+                  t.label,
                   repoLabel(t.fork),
                   <Time key="t" iso={t.createdAt} />,
                   t.series ? `series ${t.series}` : "",
@@ -52,6 +52,7 @@ export function TaskDetail() {
         <>
           <Facts
             items={[
+              { key: "Number", value: data.label, data: true },
               {
                 key: "Status",
                 // The one control on the page, and it sits here rather than in a toolbar
