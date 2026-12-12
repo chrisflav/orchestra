@@ -550,6 +550,8 @@ def actorJson (actor : String) : Json :=
 def queueEntryJson (e : Queue.QueueEntry) : Json :=
   Json.mkObj [
     ("id",             e.id),
+    ("number",         optNum e.number),
+    ("label",          e.label),
     ("status",         qStText e.status),
     ("createdAt",      normIso e.createdAt),
     ("priority",       ToJson.toJson e.priority),
@@ -627,6 +629,8 @@ def queueEntryJson (e : Queue.QueueEntry) : Json :=
 private def taskRecJson (r : TaskStore.TaskRecord) : Json :=
   Json.mkObj [
     ("id",            r.id),
+    ("number",        optNum r.number),
+    ("label",         r.label),
     ("status",        tStText r.status),
     ("createdAt",     normIso r.createdAt),
     ("upstream",      optStr (r.repo.map (·.upstream.toString))),
@@ -950,9 +954,19 @@ def entryWithHistoryJson (e : Queue.QueueEntry) (history : Array Queue.QueueEven
     |>.setObjVal! "lastChange" ((last.map queueEventJson).getD .null)
     |>.setObjVal! "cancelled" cancelled
 
-/-- `entryWithHistoryJson`, with the history read from the store. -/
+/-- The number of the run entry `e` became, if it has one. -/
+private def taskNumberOf (e : Queue.QueueEntry) : IO (Option Nat) := do
+  match e.taskId with
+  | some tid => return (← TaskStore.loadTask tid).bind (·.number)
+  | none => return none
+
+/-- `entryWithHistoryJson`, with the history read from the store, and the number of the entry's
+    run as `taskNumber` and `taskLabel` (`Orchestra.RecordNumber`; `null` with no run). -/
 private def withHistoryJson (e : Queue.QueueEntry) : IO Json := do
+  let taskNumber ← taskNumberOf e
   return entryWithHistoryJson e (← Queue.entryHistory e.id)
+    |>.setObjVal! "taskNumber" (optNum taskNumber)
+    |>.setObjVal! "taskLabel" (optStr (e.taskId.map (RecordNumber.label · taskNumber)))
 
 /-- The queue as an API client sees it: its own entries and nobody else's
     (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
@@ -1158,23 +1172,25 @@ private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
     an entry that has one, and null for an entry with no run — one still waiting for a worker, or
     one that failed before it could start. Either way, null means there is no trace to read. -/
 private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := do
-  let record  ← TaskStore.loadTask id
+  let record  ← TaskStore.resolveTask id
   let qEntry  ← Queue.findEntry id
-  let infoOpt : Option (Option RepoPair × String × String × String × Option String) :=
+  let infoOpt : Option (Option RepoPair × String × String × String × Option String × Option Nat) :=
     match record with
-    | some r => some (r.repo, tStText r.status, r.createdAt, r.prompt, some r.id)
+    | some r => some (r.repo, tStText r.status, r.createdAt, r.prompt, some r.id, r.number)
     | none =>
       match qEntry with
-      | some q => some (q.repo, qStText q.status, q.createdAt, q.prompt, q.taskId)
+      | some q => some (q.repo, qStText q.status, q.createdAt, q.prompt, q.taskId, q.number)
       | none   => none
   match infoOpt with
   | none => return none
-  | some (repo, st, createdAt, prompt, taskId) =>
+  | some (repo, st, createdAt, prompt, taskId, number) =>
     let (log, total) ← match taskId with
       | some tid => loadTaskLog repo tid logLimit
       | none     => pure (#[], 0)
     return some (Json.mkObj [
       ("id",           id),
+      ("number",       optNum number),
+      ("label",        RecordNumber.label id number),
       ("taskId",       optStr taskId),
       ("status",       st),
       ("fork",         optStr (repo.map (·.fork.toString))),
@@ -1195,6 +1211,8 @@ private def taskSummaryJson (e : Queue.QueueEntry) : IO Json := do
   let sum := TaskLog.summarizeLog (← taskLogLines e.repo tid)
   return Json.mkObj [
     ("id",           tid),
+    ("number",       optNum (record.bind (·.number))),
+    ("label",        RecordNumber.label tid (record.bind (·.number))),
     ("status",       optStr (record.map (tStText ·.status))),
     ("createdAt",    optNormIso (record.map (·.createdAt))),
     ("costUsd",      optNum sum.costUsd),
@@ -1220,11 +1238,12 @@ private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : Stri
       -- A client is only ever pointed at an entry it may read: a resident's `queue_task` entry has
       -- no client, and `continuationOf` would then answer any continuation, an operator's too.
       pure <| match client with
-        | some c => (cont.filter (Queue.isClientEntry c.name c.resident)).map (·.id)
-        | none   => cont.map (·.id)
+        | some c => cont.filter (Queue.isClientEntry c.name c.resident)
+        | none   => cont
     | none     => pure none
   return some ((← withHistoryJson e)
-    |>.setObjVal! "continuedBy" (optStr next)
+    |>.setObjVal! "continuedBy" (optStr (next.map (·.id)))
+    |>.setObjVal! "continuedByLabel" (optStr (next.map (·.label)))
     |>.setObjVal! "task" (← taskSummaryJson e))
 
 /-! ### An entry's log, as its client follows it
@@ -1303,12 +1322,15 @@ private def finalJson (items : Array TaskLog.Item) (maxChars : Option Nat := non
     `summary` one line per attempt and the answer's end. -/
 def queueLogView (e : Queue.QueueEntry) (history : Array Queue.QueueEvent)
     (items : Array TaskLog.Item) (view : LogView) (tailN : Nat := defaultTailItems)
-    (since : Nat := 0) (limit : Nat := defaultLogPage) : Json :=
+    (since : Nat := 0) (limit : Nat := defaultLogPage) (taskNumber : Option Nat := none) : Json :=
   let ended := entryEnded e.status
   let view := if view == .auto then (if ended then .final else .tail) else view
   let base := Json.mkObj [
     ("id",       .str e.id),
+    ("number",   optNum e.number),
+    ("label",    .str e.label),
     ("taskId",   optStr e.taskId),
+    ("taskLabel", optStr (e.taskId.map (RecordNumber.label · taskNumber))),
     ("status",   qStText e.status),
     ("ended",    .bool ended),
     ("view",     .str view.name),
@@ -1353,6 +1375,8 @@ private def queueEntryLogApi (configPath : Option System.FilePath) (id : String)
       let log := agent.extract (agent.size - atMost) agent.size
       return .ok (Json.mkObj [
         ("id",           e.id),
+        ("number",       optNum e.number),
+        ("label",        e.label),
         ("taskId",       optStr e.taskId),
         ("status",       qStText e.status),
         ("log",          Json.arr log),
@@ -1362,7 +1386,8 @@ private def queueEntryLogApi (configPath : Option System.FilePath) (id : String)
   match logQuery q with
   | .error err => return .badRequest err
   | .ok (view, tailN, since, limit) =>
-    return .ok (queueLogView e (← Queue.entryHistory e.id) items view tailN since limit)
+    return .ok (queueLogView e (← Queue.entryHistory e.id) items view tailN since limit
+      (← taskNumberOf e))
 
 /-- `GET /api/v1/queue/completions`: the completions of the caller's entries after `?after=` (a
     cursor, or `latest` for none of those already recorded), at most `?limit=`, and the cursor to
@@ -1947,14 +1972,16 @@ private def cancelEntry (id : String) (who : Queue.Transition) : IO WriteResult 
       | some taskId => Queue.markTaskUnfinished taskId
       | none        => pure false
     if repaired then
-      return .conflict s!"entry {entry.id} is {qStText entry.status}, not running; \
+      return .conflict s!"entry {entry.label} is {qStText entry.status}, not running; \
 the task record still said running and has been marked unfinished"
-    return .conflict s!"entry {entry.id} is {qStText entry.status}, not running"
+    return .conflict s!"entry {entry.label} is {qStText entry.status}, not running"
   match ← askDaemon (transitionFields who [("type", Json.str "cancel"), ("id", Json.str entry.id)]) with
   | .error why => return .conflict why
   | .ok _ =>
     return .ok (Json.mkObj [
       ("id",     Json.str entry.id),
+      ("number", optNum entry.number),
+      ("label",  Json.str entry.label),
       ("taskId", optStr entry.taskId)
     ])
 
@@ -1975,7 +2002,8 @@ which is all it may have at once (max_active {c.maxActive})"
   let createdAt ← TaskStore.currentIso8601
   let entry := c.entry r resolved fork id createdAt
   match ← askDaemon (Json.mkObj [("type", Json.str "add_task"), ("entry", ToJson.toJson entry)]) with
-  | .ok _ => return .created (queueEntryJson entry)
+  -- Read back for the number the store gave it on its first write.
+  | .ok _ => return .created (queueEntryJson ((← Queue.loadEntry id).getD entry))
   | .error why =>
     -- The save the daemon refused may be the unique index answering a request that raced this
     -- one with the same `external_id`; if so, that one's entry is the answer to both.
@@ -2061,7 +2089,8 @@ private def cancelForClient (c : ApiClient.ApiClient) (id : String) (body : Stri
   let who : Queue.Transition := { actor := s!"client:{c.name}", reason := some why }
   if entry.status == .pending then
     match ← askDaemon (transitionFields who [("type", Json.str "withdraw"), ("id", Json.str entry.id)]) with
-    | .ok _ => return .ok (Json.mkObj [("id", Json.str entry.id), ("taskId", Json.null)])
+    | .ok _ => return .ok (Json.mkObj [("id", Json.str entry.id), ("number", optNum entry.number),
+        ("label", Json.str entry.label), ("taskId", Json.null)])
     | .error why =>
       unless (why.splitOn "is no longer pending").length > 1 do return .conflict why
   cancelEntry id who
@@ -3094,7 +3123,8 @@ private def queueLogResponse (configPath : Option System.FilePath) (kind : Strin
     let history ← Queue.entryHistory e.id
     -- A fresh follower is sent the view it asked for and followed from its end; a reconnect is
     -- sent nothing twice. The full view's first frame is its first page, so it goes on from there.
-    let first := (queueLogView e history items view tailN since limit).setObjVal! "type" (.str "view")
+    let first := (queueLogView e history items view tailN since limit (← taskNumberOf e)).setObjVal!
+      "type" (.str "view")
     let cursor := if view == .full then (first.getObjValAs? Nat "nextSince").toOption.getD since
       else (items.back?.map (·.seq)).getD 0
     return some <| ← eventStream client fun out => do

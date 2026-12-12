@@ -54,6 +54,8 @@ inductive QueueEntryQuery where
   /-- The entries created at or after `bound` (an ISO 8601 instant, compared as text; `""` bounds
       nothing), and in `status?` when it is given. Newest first. -/
   | since (bound : String) (status? : Option String)
+  /-- The entry with this number (`orchestra#n`): at most one row. -/
+  | byNumber (n : Nat)
 deriving Repr, Inhabited
 
 /-- Who changed an entry's status and why, as `queue_entry_event` records it. -/
@@ -88,8 +90,10 @@ class MonadQueueRead (m : Type → Type) where
 class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
   /-- Insert or replace the entry row keyed by its `id`. `change` is given the status the row had
       before (`none` for a new entry); when it answers a change, one `queue_entry_event` is
-      inserted for the row's new status, stamped with the time of the write. The read and the
-      write share a connection but not a transaction (`Queue.saveEntry`). -/
+      inserted for the row's new status, stamped with the time of the write. The row's `number` is
+      kept as `saveTaskRow` keeps a task's: the one on record, else the row's own, else a new one
+      from the sequence. The read and the write share a connection but not a transaction
+      (`Queue.saveEntry`). -/
   saveQueueEntryRow :
     Store.QueueEntryRow → (change : Option String → Option QueueEntryChange) → m Unit
   /-- Insert or replace the concert run row keyed by its `id`. -/
@@ -209,6 +213,10 @@ private def QueueEntryQuery.querySet : QueueEntryQuery → QuerySet Store.QueueE
     select e
     order_by_desc e.created_at
     order_by_desc e.id
+  | .byNumber n => query% do
+    let e ← from Store.QueueEntryRow
+    guard e.number = some (Int.ofNat n)
+    select e
 
 open Db.Query.DSL in
 instance : MonadQueueStore IO where
@@ -268,6 +276,9 @@ instance : MonadQueueStore IO where
         let e ← from Store.QueueEntryRow
         guard e.id = row.id
         select e
+      let number ← Store.recordNumberFor row.id "queue_entry" now
+        (prev[0]?.bind (·.number)) row.number
+      let row := { row with number }
       HasModel.save row
       if let some t := change (prev[0]?.map (·.status)) then
         HasModel.insert ({ id := 0, entry_id := row.id, changed_at := now, status := row.status

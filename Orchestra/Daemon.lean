@@ -328,7 +328,7 @@ def findAdoptions (appConfig : AppConfig) : IO (Array (Queue.QueueEntry × TaskR
   let mut candidates : Array (Queue.QueueEntry × TaskStore.TaskRecord × RunState.RunState) := #[]
   for entry in running do
     let some tid := entry.taskId
-      | IO.println s!"  Not picking up entry {entry.id}: it never started a run"
+      | IO.println s!"  Not picking up entry {entry.label}: it never started a run"
     try
       let record ← TaskStore.loadTask tid
       let state ← RunState.load tid
@@ -343,11 +343,11 @@ def findAdoptions (appConfig : AppConfig) : IO (Array (Queue.QueueEntry × TaskR
       | .ok st, some rec => candidates := candidates.push (entry, rec, st)
       | .ok _, none => pure ()
       | .error why, _ =>
-        IO.println s!"  Not picking up entry {entry.id} (task {tid}): {why}"
+        IO.println s!"  Not picking up entry {entry.label} (task {tid}): {why}"
         if state.isSome then
           forgetRunState appConfig tid (state.bind (·.toOption))
     catch e =>
-      IO.eprintln s!"  Could not decide whether to pick up entry {entry.id}; leaving it to the \
+      IO.eprintln s!"  Could not decide whether to pick up entry {entry.label}; leaving it to the \
 restart resume: {e}"
   -- Then the environments, all at once.
   let mut out := #[]
@@ -360,13 +360,13 @@ restart resume: {e}"
         | .error e => pure (.unknown (toString e))
       match result with
       | .gone why =>
-        IO.println s!"  Not picking up entry {entry.id} (task {rec.id}): {why}"
+        IO.println s!"  Not picking up entry {entry.label} (task {rec.label}): {why}"
         forgetRunState appConfig rec.id (some st)
       | .alive | .unknown _ =>
         if let .unknown why := result then
-          IO.println s!"  Could not see entry {entry.id}'s pod ({why}); picking it up anyway, and \
+          IO.println s!"  Could not see entry {entry.label}'s pod ({why}); picking it up anyway, and \
 resuming it instead if its pod cannot be reached"
-        IO.println s!"  Picking up entry {entry.id} (task {rec.id}) where it was: \
+        IO.println s!"  Picking up entry {entry.label} (task {rec.label}) where it was: \
 {st.phase.toString}{if st.phase == .init then "" else s!" {st.attempt + 1}"}"
         out := out.push (entry, { record := rec, state := st, started := ← IO.mkRef false })
   -- Rows no running entry explains: a task that ended without its daemon getting to delete the
@@ -691,7 +691,7 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
   catch e => IO.eprintln s!"Could not revoke the sessions' leftover kleis tokens: {e}"
   -- Each resident's session, created asleep if it has none (`docs/design/resident-sessions.md`
   -- §3.1), before anything can address one by name. Never at the cost of the start.
-  try interactive.refreshResidents
+  try interactive.refreshResidents appConfig
   catch e => IO.eprintln s!"Could not prepare the residents: {e}"
   -- What the last daemon left running on the execution backend — pods, for kubernetes — goes
   -- now: after the sweeps and `Interactive.reconcile`, so every run and session this database
@@ -833,7 +833,7 @@ daemon where they can be, finishing the rest before shutting down."
     | .error reason =>
       unless (← authWaitNoted.get).contains e.id do
         authWaitNoted.modify (·.insert e.id)
-        IO.println s!"  Entry {e.id} waiting on {backend} usage limits: {reason}"
+        IO.println s!"  Entry {e.label} waiting on {backend} usage limits: {reason}"
       return .wait reason
   let claimNextEntry : IO (Option (Queue.Claim × Nat × Std.CancellationToken)) := do
     claimMutex.lock
@@ -871,7 +871,7 @@ daemon where they can be, finishing the rest before shutting down."
       -- escapes with the entry still pending, no row registered and no slot taken, instead of
       -- leaking a clone slot and possibly wedging `exclusiveActive` for the daemon's lifetime.
       if slotsHoldTrees && e.continuesFrom.isSome && claim.resumeFrom.isNone then
-        IO.eprintln s!"  Note: queue entry {e.id} continues a previous task but no longer has \
+        IO.eprintln s!"  Note: queue entry {e.label} continues a previous task but no longer has \
 its workspace; it will start from a clean checkout."
       -- The cancellation token goes up *before* the entry is written `running`, and under the
       -- same lock, because "running on disk, absent from this table" is the whole of the
@@ -1069,7 +1069,7 @@ its workspace; it will start from a clean checkout."
       let mut podGone := true
       if abandoned then
         if let some r := reattach then
-          IO.eprintln s!"  Queue entry {entry.id} could not be picked up: {e}"
+          IO.eprintln s!"  Queue entry {entry.label} could not be picked up: {e}"
           podGone ← abandonAdoption appConfig r
       if explicitlyCancelled then
         IO.eprintln s!"  Task cancelled (with error: {e})"
@@ -1085,7 +1085,7 @@ its workspace; it will start from a clean checkout."
         -- node is only busy or the quota full, claimable at once in its turn. Unless the daemon is
         -- stopping: then it is put back as it was, for the next start to claim.
         if ← Exec.stopRequested then
-          IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
+          IO.println s!"  Queue entry {entry.label} put back to pending: {e}"
           try finish .pending none none (some s!"put back: the daemon is stopping ({e})") catch _ => pure ()
         else
           try
@@ -1093,11 +1093,11 @@ its workspace; it will start from a clean checkout."
             let back := cur.putBackFor (Exec.isNoRoomAway e) (← Usage.nowEpoch)
             Queue.saveEntry back { actor := "daemon", reason := some s!"put back: no room to run it yet ({e})" }
             if back.notBefore.isSome then
-              IO.println s!"  Queue entry {entry.id} put back to pending, not claimed again for \
+              IO.println s!"  Queue entry {entry.label} put back to pending, not claimed again for \
 {Queue.putBackDelaySeconds back.putBacks / 60} min (its node away {back.putBacks} time(s) in a \
 row): {e}"
             else
-              IO.println s!"  Queue entry {entry.id} put back to pending: {e}"
+              IO.println s!"  Queue entry {entry.label} put back to pending: {e}"
           catch _ => pure ()
       else if abandoned then
         -- What it would have been without the hand-off: interrupted by the restart, and resumed in
@@ -1110,7 +1110,7 @@ row): {e}"
           finish .unfinished none none (some s!"could not be picked up after a daemon restart: {e}")
           if appConfig.queue.resumeAfterRestart && !slotsHoldTrees then
             if !podGone then
-              IO.eprintln s!"  Queue entry {entry.id}: its old pod could not be confirmed gone, so \
+              IO.eprintln s!"  Queue entry {entry.label}: its old pod could not be confirmed gone, so \
 it is not resumed now; the next start removes the pod and resumes it"
               Queue.recordInterrupted #[entry.id]
             else
@@ -1119,11 +1119,11 @@ it is not resumed now; the next start removes the pod and resumes it"
                 let n ← Queue.resumeInterrupted appConfig.execution (← Usage.nowEpoch)
                   (only := some #[entry.id])
                 if n == 0 then
-                  IO.println s!"  Queue entry {entry.id} stays unfinished (see above for why)"
+                  IO.println s!"  Queue entry {entry.label} stays unfinished (see above for why)"
               finally resumeMutex.unlock
-        catch e2 => IO.eprintln s!"  Could not resume queue entry {entry.id} either: {e2}"
+        catch e2 => IO.eprintln s!"  Could not resume queue entry {entry.label} either: {e2}"
       else
-        IO.eprintln s!"Queue entry {entry.id} failed: {e}"
+        IO.eprintln s!"Queue entry {entry.label} failed: {e}"
         try finish .failed none none (some s!"failed: {e}") catch _ => pure ()
         ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
   -- The release wraps the *whole* body, not just the part that runs the task: an exception
@@ -1375,7 +1375,7 @@ it is not resumed now; the next start removes the pod and resumes it"
         -- scan would stall every worker in the pool for as long as it took.
         for entry in ← Queue.runningEntries do
           if ← reapIfAbandoned entry.id then
-            IO.eprintln s!"  Reaped queue entry {entry.id}: marked running, but no worker \
+            IO.eprintln s!"  Reaped queue entry {entry.label}: marked running, but no worker \
 holds it. Marked unfinished."
       catch e => IO.eprintln s!"  Task reaper error: {e}"
       for _ in List.range 30 do
@@ -1405,7 +1405,7 @@ holds it. Marked unfinished."
     let notifySecrets := Redact.configSecrets appConfig
     while !(← shutdownToken.isCancelled) do
       if ticks % 30 == 29 then
-        try interactive.refreshResidents
+        try interactive.refreshResidents appConfig
         catch e => IO.eprintln s!"  Resident refresh error: {e}"
       -- Every few seconds, the scheduled wake-ups that are due go into their residents' inboxes
       -- (`Resident.fireDue`), from where this same loop hands them over. Before the delivery,
@@ -1461,7 +1461,7 @@ holds it. Marked unfinished."
       try
         runEntry entry slot tokenId token none
           (entry.resolvedAuthSource.orElse fun _ => entry.authSource) (some r)
-      catch e => IO.eprintln s!"Queue worker error (picked-up entry {entry.id}): {e}"
+      catch e => IO.eprintln s!"Queue worker error (picked-up entry {entry.label}): {e}"
       -- However it ended, the port kept for it at startup is no longer anybody's to wait for.
       finally Server.releasePort (UInt16.ofNat r.state.mcpPort))
   if !adopted.isEmpty then

@@ -212,7 +212,9 @@ def aResidentIsToldOfEveryFinalStatusOnce : Test := do
   let statuses := items.map fun i => (i.payload.getObjValAs? String "status").toOption.getD ""
   TestM.assertEqual statuses.toList ["done", "failed", "unfinished", "cancelled", "done"]
   let first := items[0]!.text
-  TestM.assert (has first "Entry r1 (task t1)") "the entry and its task"
+  -- By its number, the first the store gave out; its run has no task record here, so no number.
+  TestM.assert (has first "Entry orchestra#1 (task t1)") s!"the entry and its task: {first}"
+  TestM.assert (has first "orchestra queue log orchestra#1 ") "and how to read more, by number"
   TestM.assert (has first "ended done — why 1") "the status and why"
   TestM.assert (has first "https://github.com/acme/w/pull/7") "its pull request"
   TestM.assert (has first "All done") "the end of its answer"

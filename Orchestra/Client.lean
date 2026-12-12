@@ -214,14 +214,21 @@ private def numText? (j : Json) (field : String) : Option String :=
   | .ok (.num n) => some n.toString
   | _ => none
 
+/-- How the payload `j` names its record to people: its `label` (`orchestra#1234`), or its `id`
+    from a server that sends no label. -/
+def label (j : Json) : String := str j "label" (str j "id")
+
+/-- How `j` names the run it became: `taskLabel`, else `taskId`; `""` with no run. -/
+def taskLabel (j : Json) : String := str j "taskLabel" (str j "taskId")
+
 /-- One line per entry for `orchestra queue mine`: id, status, who queued it, repository, model,
     the task once there is one, and the prompt's first line. -/
 def entryListLine (j : Json) : String :=
   let up := match str j "upstream" with | "" => "(no repository)" | u => u
   let who := (obj? j "submittedBy").map actorText |>.getD "-"
   let model := match str j "model" with | "" => "-" | m => m
-  let task := match str j "taskId" with | "" => "" | t => s!"  task {t}"
-  s!"{str j "id"}  {str j "status"}  by {who}  {up}  {model}{task}\n    {str j "promptPreview"}"
+  let task := match taskLabel j with | "" => "" | t => s!"  task {t}"
+  s!"{label j}  {str j "status"}  by {who}  {up}  {model}{task}\n    {str j "promptPreview"}"
 
 /-- One history event (`Dashboard.queueEventJson`) as a line. -/
 def eventLine (ev : Json) : String :=
@@ -233,7 +240,7 @@ def eventLine (ev : Json) : String :=
     it. The prompt is shown by its first line; `--prompt` prints the whole of it. -/
 def entryDetailLines (j : Json) : List String := Id.run do
   let mut out : Array String := #[]
-  out := out.push s!"Entry      {str j "id"}  {str j "status"}"
+  out := out.push s!"Entry      {label j}  {str j "status"}  (id {str j "id"})"
   let submitted := obj? j "submittedBy"
   let subWho := submitted.map actorText |>.getD "-"
   let subWhy := match submitted.map (str · "reason") with
@@ -274,12 +281,12 @@ def entryDetailLines (j : Json) : List String := Id.run do
     let st := orDash (str t "status")
     let cost := match numText? t "costUsd" with | some c => s!"  spent ${c}" | none => ""
     let ended := match str t "endReason" with | "" => "" | r => s!"  ended {r}"
-    out := out.push s!"Task       {str t "id"}  {st}{cost}{ended}"
+    out := out.push s!"Task       {label t}  {st}{cost}{ended}"
     let prs := (t.getObjValAs? (Array String) "pullRequests").toOption.getD #[]
     for pr in prs do out := out.push s!"           {pr}"
     unless (str t "forkUrl").isEmpty do out := out.push s!"           pushes to {str t "forkUrl"}"
   unless (str j "continuedBy").isEmpty do
-    out := out.push s!"Continued  by entry {str j "continuedBy"}"
+    out := out.push s!"Continued  by entry {str j "continuedByLabel" (str j "continuedBy")}"
   return out.toList
 
 /-! ## Transcript streams
@@ -356,8 +363,8 @@ def newHistoryLines (frame : Json) (from_ printed : Nat) : List String × Nat :=
   return (out.toList, count)
 
 private def headerLine (j : Json) : String :=
-  let task := match str j "taskId" with | "" => " (no task yet)" | t => s!" (task {t})"
-  s!"Entry {str j "id"}{task}: {str j "status"}"
+  let task := match taskLabel j with | "" => " (no task yet)" | t => s!" (task {t})"
+  s!"Entry {label j}{task}: {str j "status"}"
 
 private def prLines (j : Json) : List String :=
   match (arr j "pullRequests").filterMap (·.getStr?.toOption) with
@@ -387,7 +394,7 @@ def attemptLines (j : Json) : List String :=
 /-- What the last frame of a followed log (`"type": "end"`) adds to what was already printed:
     the pull requests, the attempts for a summary, and the final answer. -/
 def endLines (j : Json) : List String :=
-  s!"Entry {str j "id"} ended {str j "status"}." :: prLines j ++
+  s!"Entry {label j} ended {str j "status"}." :: prLines j ++
     (if str j "view" == "summary" then attemptLines j else []) ++ finalAnswerLines j
 
 /-- A view of an entry's log (`Dashboard.queueLogView`) as `orchestra queue log` prints it. -/
@@ -417,12 +424,12 @@ them, --summary for one line per attempt)"
 /-- One completion (`QueueNotify.Completion.toJson`) as lines. -/
 def completionLines (c : Json) : List String := Id.run do
   let why := match str c "reason" with | "" => "" | r => s!" — {r}"
-  let task := match str c "taskId" with | "" => "" | t => s!" (task {t})"
+  let task := match taskLabel c with | "" => "" | t => s!" (task {t})"
   let repo := match str c "upstream" with | "" => "" | u => s!" on {u}"
-  let mut out := #[s!"{str c "entryId"}{task}{repo} ended {str c "status"}{why}"]
+  let mut out := #[s!"{str c "label" (str c "entryId")}{task}{repo} ended {str c "status"}{why}"]
   unless (str c "prompt").isEmpty do out := out.push s!"  {str c "prompt"}"
   out := out ++ ((prLines c).map ("  " ++ ·)).toArray
-  unless (str c "continuedBy").isEmpty do out := out.push s!"  continued as {str c "continuedBy"}"
+  unless (str c "continuedBy").isEmpty do out := out.push s!"  continued as {str c "continuedByLabel" (str c "continuedBy")}"
   unless (str c "answerTail").isEmpty do
     out := out.push "  answer:"
     out := out ++ (((str c "answerTail").splitOn "\n").map ("    " ++ ·)).toArray

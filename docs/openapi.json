@@ -1085,9 +1085,12 @@
                     { "$ref": "#/components/schemas/QueueEntry" },
                     {
                       "type": "object",
-                      "required": ["continuedBy", "history", "lastChange", "cancelled", "task"],
+                      "required": ["continuedBy", "continuedByLabel", "taskNumber", "taskLabel", "history", "lastChange", "cancelled", "task"],
                       "properties": {
                         "continuedBy": { "type": ["string", "null"], "description": "The id of the entry that continues this one's run, if any." },
+                        "continuedByLabel": { "type": ["string", "null"], "description": "That entry as people see it, `orchestra#<number>`." },
+                        "taskNumber": { "type": ["integer", "null"], "description": "The number of the run this entry became; null before it has one." },
+                        "taskLabel": { "type": ["string", "null"], "description": "That run as people see it, `orchestra#<number>`; null before it has one." },
                         "history": { "type": "array", "items": { "$ref": "#/components/schemas/QueueEvent" }, "description": "Every recorded status change, oldest first. The first is the entry's queueing." },
                         "lastChange": { "oneOf": [{ "$ref": "#/components/schemas/QueueEvent" }, { "type": "null" }], "description": "The latest status change; null with no history." },
                         "cancelled": { "oneOf": [{ "$ref": "#/components/schemas/QueueEvent" }, { "type": "null" }], "description": "For a cancelled entry, the change that cancelled it: who, when and why. Null otherwise, and for an entry cancelled before changes were recorded." },
@@ -1199,6 +1202,23 @@
                   "properties": {
                     "id": {
                       "type": "string"
+                    },
+                    "number": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "label": {
+                      "type": "string",
+                      "description": "The entry as people see it, `orchestra#<number>`."
+                    },
+                    "taskLabel": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The run as people see it; in a `view` only."
                     },
                     "taskId": {
                       "type": [
@@ -1380,9 +1400,11 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["id", "taskId"],
+                  "required": ["id", "number", "label", "taskId"],
                   "properties": {
                     "id": { "type": "string", "description": "The queue entry the id resolved to." },
+                    "number": { "type": ["integer", "null"], "description": "Its number." },
+                    "label": { "type": "string", "description": "It as people see it, `orchestra#<number>`." },
                     "taskId": { "type": ["string", "null"], "description": "The run it became, if it had started one." }
                   }
                 }
@@ -1830,7 +1852,7 @@
         "name": "id",
         "in": "path",
         "required": true,
-        "description": "Resource id. Percent-encode it; a component that could name a path is rejected as not found.",
+        "description": "Resource id. Percent-encode it; a component that could name a path is rejected as not found. A queue entry or a task is also named by its number: `orchestra#1234` (percent-encoded `orchestra%231234`) or `1234`.",
         "schema": { "type": "string" }
       }
     },
@@ -2238,9 +2260,11 @@
       "QueueEntry": {
         "type": "object",
         "description": "Work waiting or running. Becomes a Task when it is claimed; `taskId` is that run.",
-        "required": ["id", "status", "createdAt", "priority", "upstream", "fork", "prompt", "promptPreview", "goal", "submittedBy", "series", "continuesFrom", "listenerName", "issueNumber", "backend", "model", "tools", "readOnly", "budget", "spawnPolicy", "authSources", "resolvedAuthSource", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
+        "required": ["id", "number", "label", "status", "createdAt", "priority", "upstream", "fork", "prompt", "promptPreview", "goal", "submittedBy", "series", "continuesFrom", "listenerName", "issueNumber", "backend", "model", "tools", "readOnly", "budget", "spawnPolicy", "authSources", "resolvedAuthSource", "taskId", "concertId", "concertStepKey", "spawnedBy", "identity", "apiClient", "externalId", "executionImage", "checkout", "resources", "nodeSelector", "notBefore", "putBacks"],
         "properties": {
           "id": { "type": "string" },
+          "number": { "type": ["integer", "null"], "description": "The short number people call it by, `orchestra#1234` in text; one sequence for queue entries and tasks. Null only before its first write." },
+          "label": { "type": "string", "description": "How it is shown to people: `orchestra#<number>`, or the id while it has no number." },
           "status": { "$ref": "#/components/schemas/QueueStatus" },
           "createdAt": { "type": "string", "format": "date-time" },
           "priority": { "type": "integer", "description": "Higher runs first." },
@@ -2300,11 +2324,29 @@
           "entryId": {
             "type": "string"
           },
+          "number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The entry's number."
+          },
+          "label": {
+            "type": "string",
+            "description": "The entry as people see it, `orchestra#<number>`."
+          },
           "taskId": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "taskLabel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The run as people see it, `orchestra#<number>`."
           },
           "upstream": {
             "type": [
@@ -2383,6 +2425,13 @@
               "null"
             ],
             "description": "For `unfinished`: the entry that carries the run on, when one is queued."
+          },
+          "continuedByLabel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That entry as people see it, `orchestra#<number>`."
           }
         }
       },
@@ -2400,9 +2449,11 @@
       "QueueEntryTask": {
         "type": "object",
         "description": "The run a queue entry became, as far as the task record and its log say.",
-        "required": ["id", "status", "createdAt", "costUsd", "endReason", "numTurns", "pullRequests", "forkUrl"],
+        "required": ["id", "number", "label", "status", "createdAt", "costUsd", "endReason", "numTurns", "pullRequests", "forkUrl"],
         "properties": {
           "id": { "type": "string" },
+          "number": { "type": ["integer", "null"], "description": "The short number people call it by, `orchestra#1234` in text; one sequence for queue entries and tasks. Null only before its first write." },
+          "label": { "type": "string", "description": "How it is shown to people: `orchestra#<number>`, or the id while it has no number." },
           "status": { "oneOf": [{ "$ref": "#/components/schemas/TaskStatus" }, { "type": "null" }], "description": "The task record's status; null when there is no record." },
           "createdAt": { "type": ["string", "null"], "format": "date-time" },
           "costUsd": { "type": ["number", "null"], "description": "What the agent reported spending, summed over its attempts; null when its log reports nothing." },
@@ -2415,9 +2466,11 @@
       "Task": {
         "type": "object",
         "description": "A run that happened.",
-        "required": ["id", "status", "createdAt", "upstream", "fork", "prompt", "series", "backend", "model", "sessionId", "continuesFrom", "budgetUsd"],
+        "required": ["id", "number", "label", "status", "createdAt", "upstream", "fork", "prompt", "series", "backend", "model", "sessionId", "continuesFrom", "budgetUsd"],
         "properties": {
           "id": { "type": "string" },
+          "number": { "type": ["integer", "null"], "description": "The short number people call it by, `orchestra#1234` in text; one sequence for queue entries and tasks. Null only before its first write." },
+          "label": { "type": "string", "description": "How it is shown to people: `orchestra#<number>`, or the id while it has no number." },
           "status": { "$ref": "#/components/schemas/TaskStatus" },
           "createdAt": { "type": "string", "format": "date-time" },
           "upstream": { "type": ["string", "null"], "description": "Null for a repository-independent run, which ran in a scratch workspace with nothing checked out." },
@@ -2433,9 +2486,11 @@
       },
       "TaskDetail": {
         "type": "object",
-        "required": ["id", "taskId", "status", "fork", "createdAt", "prompt", "log", "logTotal", "logLimit", "logTruncated"],
+        "required": ["id", "number", "label", "taskId", "status", "fork", "createdAt", "prompt", "log", "logTotal", "logLimit", "logTruncated"],
         "properties": {
           "id": { "type": "string" },
+          "number": { "type": ["integer", "null"], "description": "The number of the task, or of the entry when `id` names an entry without a task record." },
+          "label": { "type": "string", "description": "`orchestra#<number>`, or the id while there is no number." },
           "taskId": {
             "type": ["string", "null"],
             "description": "The run the log was read under. A queue entry and the task it becomes are numbered separately, so this is the record's own id when `id` names a task, the entry's run when it names an entry that has one, and null for an entry with no run — one still queued, or one that failed before it started."

@@ -306,7 +306,7 @@ def enqueueTask_queuesAnEntryOnTheResolvedFork : Test := do
   let (r, w) ← runFake (enqueueTaskWith { appConfig with defaultOrganization := some "chrisflav-agents" }
       (spawn) "parent")
     { epoch := 1765500000 }
-  TestM.assertEqual (r.bind (·.toOption)) (some "id-100001")
+  TestM.assertEqual ((r.bind (·.toOption)).map (·.1)) (some "id-100001")
   TestM.assertEqual w.forksMade.toList.length 1 (msg := "the App cannot push upstream, so a fork")
   match w.queueEntries.toList with
   | [row] =>

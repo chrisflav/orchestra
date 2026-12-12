@@ -162,8 +162,8 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
 
 - `task` — **id**, created_at, upstream?, fork?, mode, prompt, goal?, session_id?, status,
   continues_from?, series?, backend?, model?, agent?, system_prompt?, prepend_prompt?,
-  budget float?, priority int, identity?.
-  Indexes: (created_at desc, id desc), (status), (series).
+  budget float?, priority int, identity?, number int?.
+  Indexes: (created_at desc, id desc), (status), (series), (number, unique).
 - `series` — **name**, latest_task_id.
 - `queue_entry` — **id**, created_at, status, upstream?, fork?, mode, prompt, goal?, agent?,
   system_prompt?, prepend_prompt?, backend?, model?, continues_from?, series?, task_id?,
@@ -174,7 +174,7 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   triage_remove_labels json, listener_name?, spawn_policy json?, spawned_by?,
   resolved_auth_source?, kleis_token?, kleis_spec?, kleis_role_spec?, kleis_narrow json?,
   api_client?, external_id?, execution_image?, checkout json?, resources json?,
-  node_selector json?, not_before int?, put_backs int?. `auth_source` is
+  node_selector json?, not_before int?, put_backs int?, notify bool?, number int?. `auth_source` is
   the source the entry asked for; `resolved_auth_source` is the one the daemon chose when it
   claimed it (migration 0003; before it, the choice was written over `auth_source`).
   `execution_image` is the image the task asked to run in (migration 0011); `checkout` the commit
@@ -184,7 +184,10 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   because its node is away is not claimed again, and `put_backs` how many times in a row it has
   been (0016).
   Indexes: (created_at desc, id desc), (status), (task_id), (concert_id), (spawned_by),
-  (listener_name).
+  (listener_name), (number, unique).
+- `record_number` — **id** (`AutoKey`), record_id, kind, allocated_at. The sequence the `number`
+  of `task` and `queue_entry` is drawn from (migration 0021): one for both, so `orchestra#1234`
+  names one record of either kind. See "record numbers" below.
 - `concert_run` — **id**, started_at, status, name?, workflow_file?, finished_at?.
   Index: (started_at desc, id desc).
 - `interactive_session` — **id**, status, created_at, last_activity_at, ended_at?, upstream,
@@ -249,7 +252,9 @@ code had to read everything to answer. Each is one statement inside one `Store.r
 | `Queue.activeEntries` | pending or running, newest first |
 | `Queue.runningEntries` | running, newest first |
 | `Queue.entryForTask (taskId)` | the entry whose run became that task |
-| `Queue.findEntry (id)` | the entry under either of the two ids it answers to |
+| `Queue.findEntry (id)` | the entry under either of the two ids it answers to, or either number |
+| `Queue.resolveEntry (ref)` | the entry under its id or its number (`orchestra#1234`, `1234`) |
+| `TaskStore.resolveTask (ref)` | the task record under its id or its number |
 | `Queue.countSpawnedBy (taskId)` | how many entries a task has queued |
 | `Queue.entriesOfConcert (concertId)` | one concert's steps |
 | `Queue.countByStatus` | `QueueStatus → Nat`, one count per status |
@@ -276,6 +281,25 @@ claim cost. `pendingCandidates` and `claimOrder` stay pure and are tested as suc
 `loadAllTasks`, `loadAllEntries`, `loadAllConcertRuns` and `loadAllSessions` remain for the
 callers that genuinely want everything — `queue retry`, the startup reconciliation sweeps, the
 concert listing on the overview — and are one query each.
+
+## record numbers
+
+Ids are twenty hex digits (`uniqueToken`): fine as keys, too long for people. So every task and
+queue entry also has a **number**, written `orchestra#1234` (`Orchestra.RecordNumber`). The id
+stays the primary key and the thing every other table, file and log refers to; the number is
+what the CLI, the API's `label` fields, the dashboard, completion notices and pull request
+banners show, and what every command and endpoint that takes an entry or a task accepts beside
+the id (`orchestra#1234`, `#1234` or `1234`; the id is tried first).
+
+Numbers come from `record_number`, an `AutoKey` table that is the sequence: the store's write
+(`saveQueueEntryRow`, `saveTaskRow`) reads the row on record, keeps its number if it has one,
+else the number the written row carries, else inserts into `record_number` and takes the id it
+gets back. A number is therefore given on a record's first write and never changed by a later
+one — writes are made from snapshots, and a snapshot without the number keeps it rather than
+clearing it. Tasks and entries share the sequence, so a number names one record of either kind,
+and a record written later has a larger number. Migration 0021 numbered the records already there
+in creation order (`created_at`, then id). Records brought in later by the legacy import are left
+without one and are shown by their id until they are next written.
 
 ## the legacy import
 
