@@ -18,9 +18,12 @@ Each operation's `IO` implementation is the sequence of `GitHub` calls the serve
 before: `createJWT`, then `createInstallationToken`, then (for a pull request) the `gh` command.
 Every operation throws `IO.Error` when a step fails.
 
-Fork resolution and the checkout's installation fallback (`GitHub.resolveFork`, `forkRepo`,
-`probeWriteAccess`) use the same credential but belong to `TaskRunner`'s preparation of a task,
-which is a later phase.
+The same credential decides where a task pushes (`GitHub.resolveFork`): whether the App can push
+to a repository, and forking it into the configured organisation when it cannot. Those are
+`canPush` and `forkInto`, with `GitHub.probeWriteAccessRetrying` and `GitHub.forkRepo` as their
+`IO` implementations, and the process's memory of resolutions already reached
+(`rememberedFork`, `rememberFork`), which was a global `IO.Ref` beside them and still is. The
+checkout's installation fallback in `TaskRunner` is a later phase.
 -/
 
 namespace Orchestra
@@ -51,8 +54,36 @@ class MonadGitHubApp (m : Type → Type) where
       `GitHub.createRepoInOrg`. -/
   createRepository : (org name description : String) → (isPrivate autoInit : Bool) →
     m (Repository × Except String String)
+  /-- Whether the App can push to `target`: `some true` or `some false` when GitHub said so, `none`
+      when it could not be asked, after retrying (`GitHub.probeWriteAccessRetrying`). Never
+      throws. -/
+  canPush : (target : Repository) → m (Option Bool)
+  /-- Fork `target` into organisation `org` through `org`'s own installation, reusing a fork that
+      is already there, and answer the fork GitHub names (`GitHub.forkRepo`). Throws when there is
+      no such fork and none can be made. -/
+  forkInto : (target : Repository) → (org : String) → m Repository
+  /-- The repository a task for `target` was resolved to push to earlier in this process, if
+      any (`GitHub.forkResolutions`). -/
+  rememberedFork : (target : Repository) → m (Option Repository)
+  /-- Remember for the rest of the process that a task for `target` pushes to `fork`. -/
+  rememberFork : (target fork : Repository) → m Unit
 
-export MonadGitHubApp (installationToken openPullRequestAsApp createRepository)
+export MonadGitHubApp (installationToken openPullRequestAsApp createRepository canPush forkInto
+  rememberedFork rememberFork)
+
+/-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
+
+    Resolving costs a JWT (four subprocesses) plus up to three HTTPS round trips, and
+    `Listener.buildRoleEntry` pays it on *every* dispatch — including the ordinary case where the
+    App can push to the target and the answer is "itself". Whether the App can push to a given
+    repository does not change over a daemon's lifetime in any way worth chasing, so the answer is
+    kept.
+
+    Only successes are cached, deliberately: a target that could not be resolved because GitHub was
+    briefly unreachable must be retried on the next dispatch rather than being written off for the
+    life of the process. Racing writers can duplicate a probe, which costs a redundant round trip
+    and an idempotent fork request — cheaper than holding a lock across the network call. -/
+initialize GitHub.forkResolutions : IO.Ref (Array (Repository × Repository)) ← IO.mkRef #[]
 
 instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
   installationToken installationId := do
@@ -67,11 +98,24 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
   createRepository org name description isPrivate autoInit := do
     let app ← read
     GitHub.createRepoInOrg app.appId app.privateKeyPath org name description isPrivate autoInit
+  canPush target := do
+    let app ← read
+    GitHub.probeWriteAccessRetrying app.appId app.privateKeyPath target
+  forkInto target org := do
+    let app ← read
+    GitHub.forkRepo app.appId app.privateKeyPath target org
+  rememberedFork target := do
+    return (← (GitHub.forkResolutions.get : IO _)).find? (·.1 == target) |>.map (·.2)
+  rememberFork target fork := (GitHub.forkResolutions.modify (·.push (target, fork)) : IO Unit)
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHubApp n where
   installationToken i := liftM (installationToken i : m String)
   openPullRequestAsApp i r h b t bd l := liftM (openPullRequestAsApp i r h b t bd l : m String)
   createRepository o n d p a :=
     liftM (createRepository o n d p a : m (Repository × Except String String))
+  canPush t := liftM (canPush t : m (Option Bool))
+  forkInto t o := liftM (forkInto t o : m Repository)
+  rememberedFork t := liftM (rememberedFork t : m (Option Repository))
+  rememberFork t f := liftM (rememberFork t f : m Unit)
 
 end Orchestra

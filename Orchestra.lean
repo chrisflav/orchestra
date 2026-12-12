@@ -11,6 +11,7 @@ import Orchestra.Backend
 import Orchestra.Config
 import Orchestra.Exec
 import Orchestra.GitHub
+import Orchestra.Fork
 import Orchestra.Identity
 import Orchestra.Kleis
 import Orchestra.Listener

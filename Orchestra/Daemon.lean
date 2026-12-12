@@ -1260,7 +1260,8 @@ it is not resumed now; the next start removes the pod and resumes it"
               let issue? : Option Project.Issue ← match issueId with
                 | none => pure none
                 | some iid => Project.loadIssue pid iid
-              let entryOpt ← Listener.buildRoleEntry appConfig project role issue?
+              let entryOpt ← withApp appConfig.appId appConfig.privateKeyPath <|
+                Listener.buildRoleEntry appConfig project role issue?
               match entryOpt with
               | none =>
                 IO.eprintln s!"  Listener '{name}': cannot dispatch {roleName}: no effective \
@@ -1335,8 +1336,9 @@ it is not resumed now; the next start removes the pod and resumes it"
               let scope := match issue? with
                 | some i => s!"issue {i.id.toString}"
                 | none   => s!"root {projectId.toString}"
-              let entryOpt ← Listener.buildRoleEntry appConfig project role issue?
-                (targetOverride := some target)
+              let entryOpt ← withApp appConfig.appId appConfig.privateKeyPath <|
+                Listener.buildRoleEntry appConfig project role issue?
+                  (targetOverride := some target)
               match entryOpt with
               | none =>
                 IO.eprintln s!"  Listener '{name}': cannot dispatch {roleName} for \
@@ -1397,7 +1399,8 @@ it is not resumed now; the next start removes the pod and resumes it"
                 (Listener.renderRestricted wfPath vars Listener.workflowPathVars)).toString
               -- Counted outside the `catch` (`Listener.dispatchPrepared`), so a failed write of the
               -- stamp cannot be caught here and leave the tick with one dispatch fewer counted.
-              Listener.dispatchPrepared name liveCfg.rateLimits (prepare := do
+              -- The run is recorded once the dispatch is counted (`Listener.dispatchConcert`).
+              Listener.dispatchConcert name liveCfg.rateLimits (prepare := do
                 let rawYaml ← IO.FS.readFile resolvedPath
                 match Workflow.WorkflowProgram.parseYamlFor rawYaml vars with
                 | .error e =>
@@ -1435,9 +1438,8 @@ it is not resumed now; the next start removes the pod and resumes it"
                     name         := if prog.name.isEmpty then none else some prog.name
                     workflowFile := some resolvedPath
                   }
-                  Queue.saveConcertRun concertRun
-                  -- What starts the concert, run once the dispatch is counted.
-                  return some do
+                  -- What starts the concert, run once the dispatch is counted and the run recorded.
+                  return some (concertRun, do
                     let _concertTask ← IO.asTask (prio := .dedicated) do
                       try
                         Concert.evalQueued concertMgr appConfig cfg.debug none (some concertId) concert
@@ -1447,7 +1449,7 @@ it is not resumed now; the next start removes the pod and resumes it"
                         IO.eprintln s!"  Concert {concertId} failed: {e}"
                         let t ← TaskStore.currentIso8601
                         Queue.saveConcertRun { concertRun with status := .failed, finishedAt := some t }
-                    pure ())
+                    pure ()))
                 (onError := fun e =>
                   IO.eprintln s!"  Listener '{name}': failed to load workflow: {e}")
             else

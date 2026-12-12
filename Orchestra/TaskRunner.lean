@@ -7,6 +7,7 @@ import Orchestra.Agents.Pi
 import Orchestra.Agents.Vibe
 import Orchestra.Exec
 import Orchestra.GitHub
+import Orchestra.Fork
 import Orchestra.Identity
 import Orchestra.Kleis
 import Orchestra.Repo
@@ -32,24 +33,27 @@ initialize globalClaimManager : Project.ClaimManager ← Project.ClaimManager.ne
 /-- Enqueue a merger task for `pr` so the queue daemon will merge it later.
     Used by `decide_issue approve` via the `enqueueMerger` hook. Returns the
     new queue entry's ID on success, or an error when the GitHub App has no
-    write access to `pr.repo` and therefore could not merge it. -/
-def enqueueMergerImpl (appConfig : AppConfig) (pid : Taxis.IssueId) (iid : Taxis.IssueId)
-    (pr : Project.PRRef) : IO (Except String String) := do
+    write access to `pr.repo` and therefore could not merge it. Run as the App, which is asked
+    whether it can push there; the hook runs it under `withApp`. -/
+def enqueueMergerImpl [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m] [MonadIdGen m]
+    [MonadClock m] [MonadQueueStore m] (pid : Taxis.IssueId) (iid : Taxis.IssueId)
+    (pr : Project.PRRef) : m (Except String String) := do
   try
     -- The merger is the one role-based task that cannot be served by a fork. It merges with
     -- `gh pr merge --repo <pr.repo>` using the App's installation token, so it needs write access
     -- to the PR's own repository; a fork would only give it somewhere else to push. If the App
     -- cannot push to `pr.repo` the merger is disabled rather than dispatched at a merge it cannot
     -- perform. An inconclusive probe is treated the same way — retried, then refused.
-    let writable ← GitHub.probeWriteAccessRetrying appConfig pr.repo
+    let writable ← canPush pr.repo
     if writable != some true then
       let why := if writable == some false then "cannot push to" else "could not determine \
         whether it can push to"
       return .error s!"no merger was queued: the GitHub App {why} {pr.repo}, and merging requires \
         write access to the pull request's own repository (forking does not help). Merge \
         {pr.repo}#{pr.number} manually or grant the App write access."
-    let id ← TaskStore.generateId
-    let createdAt ← TaskStore.currentIso8601
+    let id ← freshId
+    -- `TaskStore.currentIso8601` was `date -u` in this format, of the same clock.
+    let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
     let entry : Queue.QueueEntry :=
       { id, createdAt
       -- Both sides are the PR's repo: the merger works directly in it, never in a fork.
@@ -63,7 +67,7 @@ def enqueueMergerImpl (appConfig : AppConfig) (pid : Taxis.IssueId) (iid : Taxis
     Queue.saveEntry entry
       { actor := "daemon", reason := some s!"merge of {pr.repo}#{pr.number}, approved on issue {iid.toString}" }
     return .ok id
-  catch e =>
+  catch e : IO.Error =>
     return .error (toString e)
 
 /-- Render the reviewer prompt template with the PR / issue context. -/
@@ -76,11 +80,12 @@ private def renderReviewerPrompt (tmpl : String) (pr : Project.PRRef) (iid : Tax
 
 /-- Enqueue a reviewer task for `pr` against `tmpl`. Used by `attach_pr` via
     the `enqueueReviewer` hook when a project has a `reviewer` template. -/
-def enqueueReviewerImpl (project : Project.Project) (iid : Taxis.IssueId)
-    (pr : Project.PRRef) (tmpl : Project.ReviewerTemplate) : IO (Except String String) := do
+def enqueueReviewerImpl [Monad m] [MonadExceptOf IO.Error m] [MonadIdGen m] [MonadClock m]
+    [MonadQueueStore m] (project : Project.Project) (iid : Taxis.IssueId)
+    (pr : Project.PRRef) (tmpl : Project.ReviewerTemplate) : m (Except String String) := do
   try
-    let id ← TaskStore.generateId
-    let createdAt ← TaskStore.currentIso8601
+    let id ← freshId
+    let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
     let entry : Queue.QueueEntry :=
       { id, createdAt
       -- Both sides are the PR's repo, and no fork is resolved: the reviewer is `readOnly` with
@@ -101,7 +106,7 @@ def enqueueReviewerImpl (project : Project.Project) (iid : Taxis.IssueId)
     Queue.saveEntry entry
       { actor := "daemon", reason := some s!"review of {pr.repo}#{pr.number}, attached to issue {iid.toString}" }
     return .ok id
-  catch e =>
+  catch e : IO.Error =>
     return .error (toString e)
 
 /-- Put a spawn the policy has already approved (`SpawnPolicy.resolve`) on the queue. Used by the
@@ -1413,7 +1418,8 @@ of its own.")
       series
       projectId := ioTask.projectId
       issueId   := ioTask.issueId
-      enqueueMerger   := some (enqueueMergerImpl appConfig)
+      enqueueMerger   := some fun pid iid pr =>
+        withApp appConfig.appId appConfig.privateKeyPath (enqueueMergerImpl pid iid pr)
       enqueueReviewer := some enqueueReviewerImpl
       spawnPolicy  := ioTask.spawnPolicy
       -- What makes the issue tools write as this identity rather than as the instance. Resolved

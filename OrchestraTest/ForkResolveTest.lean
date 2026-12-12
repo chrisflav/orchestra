@@ -1,5 +1,6 @@
 import OrchestraTest.TestM
-import Orchestra.GitHub
+import Orchestra.Fork
+import OrchestraTest.Fake
 
 open Lean (Json FromJson)
 open Orchestra
@@ -14,9 +15,9 @@ When the GitHub App can already push to the target the fork is the target itself
 target is forked into `default_organization`. The decision hinges on reading the App's `contents`
 permission out of a `GET /repos/{owner}/{repo}/installation` response, on the branch table that
 turns that answer into a repository to push to, and on parsing the config option that names the org
-to fork into. All three are covered here — the branch table through `resolveForkWith`, which takes
-the probe and the fork step as arguments precisely so it can be driven by stubs. What is not
-covered is the code that actually talks to GitHub.
+to fork into. All three are covered here — the branch table through `resolveForkWith`, which is
+generic over the App's capability (`MonadGitHubApp`) and runs against the fake App of
+`OrchestraTest.Fake`. What is not covered is the code that actually talks to GitHub.
 
 `existingForkDecision` is covered here too: it is the rule that decides whether the repository
 already sitting at the fork's path is the fork, which is what lets a fork that exists be reused
@@ -93,7 +94,7 @@ def access_inconclusiveCases : Test := do
   TestM.assertEqual (GitHub.installationWriteDecision 200 "{\"id\":1}") none
     (msg := "2xx without permissions ⇒ inconclusive")
 
--- Orchestra.GitHub.resolveForkWith
+-- Orchestra.GitHub.resolveForkWith, against the fake App
 
 private def target : Repository := { owner := "upstream-org", name := "widget" }
 
@@ -107,48 +108,74 @@ private def assertRepo (actual expected : Option Repository) (msg : String) : Te
   TestM.assert (actual == expected)
     s!"{msg}: expected {showRepo expected}, got {showRepo actual}"
 
-/-- A `mkFork` that records nothing and answers `org/{target.name}`, for the branches where the
-    fork is expected to be created. -/
-private def stubFork (t : Repository) (org : String) : IO Repository :=
-  return { owner := org, name := t.name }
-
-/-- A `mkFork` that must never be reached; reaching it fails the test by throwing. -/
-private def noFork (t : Repository) (org : String) : IO Repository :=
-  throw (.userError s!"mkFork should not have been called ({t} into '{org}')")
+/-- Resolve `target` in `w` with `org` to fork into: the answer, and the world it left. -/
+private def resolveIn (w : Fake.World) (org : Option String := some "my-org") :
+    Option Repository × Fake.World :=
+  match Fake.run (GitHub.resolveForkWith org target) w with
+  | (.ok r, w')    => (r, w')
+  | (.error _, w') => (some { owner := "«threw»", name := "" }, w')
 
 /-- A writable target is worked on directly: the fork is the target, and nothing is created. -/
 @[test]
 def resolve_writableTargetIsUsedDirectly : Test := do
-  let r ← GitHub.resolveForkWith (fun _ => pure (some true)) noFork (some "my-org") target
+  let (r, w) := resolveIn { pushAccess := [(target, some true)] }
   assertRepo r (some target) "writable ⇒ the target itself"
+  TestM.assertEqual w.forksMade.size 0 (msg := "nothing forked")
 
 /-- An unwritable target with an org configured is forked into it. -/
 @[test]
 def resolve_unwritableTargetIsForked : Test := do
-  let r ← GitHub.resolveForkWith (fun _ => pure (some false)) stubFork (some "my-org") target
+  let (r, w) := resolveIn {}
   assertRepo r (some { owner := "my-org", name := "widget" })
     "unwritable + org ⇒ fork in that org"
+  TestM.assertEqual (w.forksMade.map (·.2)) #["my-org"]
+  TestM.assert (w.log.any (·.startsWith "[fork] using fork my-org/widget")) "the fork is logged"
 
 /-- An unwritable target with no org configured has nowhere to go, so the task is skipped. -/
 @[test]
 def resolve_unwritableWithoutOrgIsSkipped : Test := do
-  let r ← GitHub.resolveForkWith (fun _ => pure (some false)) noFork none target
+  let (r, w) := resolveIn {} (org := none)
   assertRepo r none "unwritable + no org ⇒ skip"
+  TestM.assertEqual w.forksMade.size 0 (msg := "nothing forked")
 
 /-- An inconclusive probe skips rather than guessing, and in particular does not fork — that is
     what keeps a rate-limited or unreachable GitHub from creating repositories. -/
 @[test]
 def resolve_inconclusiveProbeIsSkipped : Test := do
-  let r ← GitHub.resolveForkWith (fun _ => pure none) noFork (some "my-org") target
+  let (r, w) := resolveIn { pushAccess := [(target, none)] }
   assertRepo r none "inconclusive ⇒ skip without forking"
+  TestM.assertEqual w.forksMade.size 0 (msg := "nothing forked")
 
 /-- A fork that fails is a skip, not an exception: callers have one "cannot dispatch" branch. -/
 @[test]
 def resolve_failedForkIsSkippedNotThrown : Test := do
-  let failing := fun (_ : Repository) (_ : String) =>
-    (throw (.userError "boom") : IO Repository)
-  let r ← GitHub.resolveForkWith (fun _ => pure (some false)) failing (some "my-org") target
-  assertRepo r none "mkFork throws ⇒ skip"
+  let (r, w) := resolveIn { forkFailure := some "boom" }
+  assertRepo r none "the fork throws ⇒ skip"
+  TestM.assert (w.log.any (·.startsWith "[fork] could not fork upstream-org/widget into 'my-org': boom"))
+    "and says why"
+
+/-- A resolution is remembered for the rest of the process, so the next dispatch for the same
+    target asks GitHub nothing; one that failed is not, so the next dispatch asks again. -/
+@[test]
+def resolve_successIsRememberedAndFailureIsNot : Test := do
+  let twice := do
+    let a ← GitHub.resolveForkWith (some "my-org") target
+    let b ← GitHub.resolveForkWith (some "my-org") target
+    return (a, b)
+  match Fake.run twice {} with
+  | (.ok (a, b), w) =>
+    assertRepo a (some { owner := "my-org", name := "widget" }) "forked"
+    assertRepo b a "the same answer the second time"
+    TestM.assertEqual w.pushProbes.size 1 (msg := "asked once")
+    TestM.assertEqual w.forksMade.size 1 (msg := "forked once")
+  | (.error e, _) => TestM.fail s!"threw: {e}"
+  match Fake.run twice { pushAccess := [(target, none)] } with
+  | (.ok (a, b), w) =>
+    assertRepo a none "inconclusive"
+    assertRepo b none "still inconclusive"
+    TestM.assertEqual w.pushProbes.size 2 (msg := "an unresolved target is asked about again")
+    TestM.assertEqual w.knownForks.size 0 (msg := "nothing remembered")
+  | (.error e, _) => TestM.fail s!"threw: {e}"
 
 -- Orchestra.GitHub.existingForkDecision
 

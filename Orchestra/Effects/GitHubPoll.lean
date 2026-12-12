@@ -84,11 +84,29 @@ private def reactToComment (repo : String) (commentId : Nat) (ghToken : String)
   }
   let _ ← child.wait
 
-instance [Monad m] [MonadLiftT IO m] : MonadGitHubPoll (PollT m) where
-  gitHubGet repo endpoint := do apiGet endpoint ((← read).patFor repo)
+/-- The three `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
+structure PollCommands (m : Type → Type) where
+  /-- `apiGet`. -/
+  get : (endpoint token : String) → m (Option Json)
+  /-- `reactToComment`. -/
+  react : (repo : String) → (commentId : Nat) → (token : String) → (inline : Bool) → m Unit
+  /-- `isPrMerged`. -/
+  merged : (token : String) → (repo : Repository) → (number : Nat) → m Bool
+
+/-- `MonadGitHubPoll` on `PollT m` over `cmds`: each operation runs with the PAT `PollT`'s reader
+    has for its repository. The `IO` instance is this over the `gh` commands; a test passes
+    commands that record the token they were handed. -/
+@[reducible] def PollCommands.instPoll [Monad m] (cmds : PollCommands m) : MonadGitHubPoll (PollT m) where
+  gitHubGet repo endpoint := do cmds.get endpoint ((← read).patFor repo)
   reactRocket repo commentId inline := do
-    reactToComment repo.toString commentId ((← read).patFor repo) inline
-  prMerged repo number := do isPrMerged ((← read).patFor repo) repo number
+    cmds.react repo.toString commentId ((← read).patFor repo) inline
+  prMerged repo number := do cmds.merged ((← read).patFor repo) repo number
+
+instance [Monad m] [MonadLiftT IO m] : MonadGitHubPoll (PollT m) :=
+  PollCommands.instPoll
+    { get := fun e t => apiGet e t
+      react := fun r c t i => reactToComment r c t i
+      merged := fun t r n => isPrMerged t r n }
 
 end GitHub
 
