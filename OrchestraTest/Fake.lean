@@ -8,8 +8,9 @@ import Orchestra.Effects
 that the clock is a field, the store is two arrays, the probe answers from a script and records
 what it was sent, a wait moves the clock on, GitHub records the pull requests, merges, labels and
 comments it was asked for instead of making them, the queue is three arrays and a list, the task
-records, run states and listener states are arrays too, the configuration files are a list, ids
-are counted, and a logged line is kept rather than printed. Nothing here touches the
+records, run states, listener states, sessions and a resident's tables are arrays too, the
+configuration files and the zones besides UTC are lists, ids are counted, and a logged line is kept
+rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -219,6 +220,27 @@ structure World where
   /-- The configuration files `loadConfigAt` reads, by path. Reading one not listed throws, as
       reading a missing file does. -/
   configFiles : List (String × AppConfig) := []
+  /-- The `interactive_session` table, in insertion order. -/
+  sessions : Array Store.InteractiveSessionRow := #[]
+  /-- The `interactive_event` table, in insertion order. -/
+  sessionEvents : Array Store.InteractiveEventRow := #[]
+  /-- The `session_token` table, in insertion order. -/
+  sessionTokens : Array Store.SessionTokenRow := #[]
+  /-- The `resident_inbox` table, in insertion order. -/
+  inbox : Array Store.ResidentInboxRow := #[]
+  /-- The `resident_spend` table, in insertion order. -/
+  spend : Array Store.ResidentSpendRow := #[]
+  /-- The `resident_runtime` table, in insertion order. -/
+  residentRuntimes : Array Store.ResidentRuntimeRow := #[]
+  /-- The `resident_schedule` table, in insertion order. -/
+  schedules : Array Store.ResidentScheduleRow := #[]
+  /-- The `resident_watch` table, in insertion order. -/
+  watches : Array Store.ResidentWatchRow := #[]
+  /-- How many ids each of `resident_inbox`, `resident_schedule` and `resident_watch` has handed
+      out; the next row takes one more, as a sequence does, whatever was deleted since. -/
+  residentIds : Nat × Nat × Nat := (0, 0, 0)
+  /-- The zones `zoneNamed` knows besides UTC, by name. -/
+  zones : List TimeZone.Zone := []
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -564,6 +586,153 @@ instance : MonadListenerStore M where
     return prev
   deleteListenerStateRow name := modify fun w =>
     { w with listenerStates := w.listenerStates.filter (·.name != name) }
+
+/-! ### Interactive sessions -/
+
+private def sessionsNewestFirst (rows : Array Store.InteractiveSessionRow) :
+    Array Store.InteractiveSessionRow :=
+  newestFirst (fun r => (r.created_at, r.id)) rows
+
+/-- Whether `q` selects `r`, as its statement's `WHERE` clause does. -/
+def _root_.Orchestra.SessionQuery.selects : SessionQuery → Store.InteractiveSessionRow → Bool
+  | .byId i, r => r.id == i
+  | .resident n, r => r.resident == some n
+  | .residents, r => r.resident.isSome
+  | .all, _ => true
+
+private def eventSeq (r : Store.InteractiveEventRow) : Int := r.seq
+
+instance : MonadInteractiveStore M where
+  sessionRows q := do
+    let rows := (← get).sessions.filter q.selects
+    return match q with
+      | .residents => rows.qsort (·.resident.getD "" < ·.resident.getD "")
+      | _ => sessionsNewestFirst rows
+  sessionPage bound skip take := do
+    let all := sessionsNewestFirst ((← get).sessions.filter fun r => decide (bound ≤ r.created_at))
+    return (all.extract skip (skip + take), all.size)
+  saveSessionRow row := modify fun w => { w with sessions := upsert (·.id) w.sessions row }
+  saveEventRow row := modify fun w =>
+    { w with sessionEvents := upsert (fun r => (r.session_id, eventSeq r)) w.sessionEvents row }
+  eventRows id afterSeq atMost := do
+    let all := ((← get).sessionEvents.filter fun r => r.session_id == id && eventSeq r > afterSeq)
+      |>.qsort (eventSeq · < eventSeq ·)
+    return (all.extract 0 atMost, all.size)
+  saveSessionTokenRow sessionId revocationId := modify fun w =>
+    { w with sessionTokens := upsert (·.revocation_id) w.sessionTokens
+               { revocation_id := revocationId, session_id := sessionId
+                 recorded_at := Time.secsToIso8601 w.epoch } }
+  deleteSessionTokenRow revocationId := modify fun w =>
+    { w with sessionTokens := w.sessionTokens.filter (·.revocation_id != revocationId) }
+  sessionTokenRows := return (← get).sessionTokens
+
+/-! ### A resident's data -/
+
+private def inboxId (r : Store.ResidentInboxRow) : Int := r.id
+private def scheduleId (r : Store.ResidentScheduleRow) : Int := r.id
+private def watchId (r : Store.ResidentWatchRow) : Int := r.id
+
+/-- Whether `q` selects `r`, as its statement's `WHERE` clause does. -/
+def _root_.Orchestra.InboxQuery.selects : InboxQuery → Store.ResidentInboxRow → Bool
+  | .ready resident, r => r.resident == resident && !r.confirmed
+  | .byId i, r => inboxId r == Int.ofNat i
+
+/-- Whether `q` selects `r`, as its statement's `WHERE` clause does. -/
+def _root_.Orchestra.ScheduleQuery.selects : ScheduleQuery → Store.ResidentScheduleRow → Bool
+  | .resident name, r => r.resident == name
+  | .enabled, r => r.enabled
+  | .disabled, r => !r.enabled
+
+instance : MonadResidentStore M where
+  insertInboxRow resident source eventId trusted payload := do
+    let w ← get
+    let sameKey (r : Store.ResidentInboxRow) :=
+      r.resident == resident && r.source == source && r.event_id == eventId
+    if w.inbox.any sameKey then return none
+    let (n, s, k) := w.residentIds
+    set { w with
+      residentIds := (n + 1, s, k)
+      inbox := w.inbox.push
+        { id := (Int.ofNat (n + 1) : Int), resident, source, event_id := eventId, trusted
+          received_at := Time.secsToIso8601 w.epoch, payload, sent_in := none, sent_seq := none
+          confirmed := false } }
+    return some (n + 1)
+  inboxRows q := return ((← get).inbox.filter q.selects).qsort (inboxId · < inboxId ·)
+  recentInboxRows resident atMost := do
+    let all := ((← get).inbox.filter (·.resident == resident)).qsort (inboxId · > inboxId ·)
+    return (all.extract 0 atMost, all.size)
+  markInboxRowsSent ids turn seq := modify fun w =>
+    { w with inbox := w.inbox.map fun r =>
+        if ids.any (Int.ofNat · == inboxId r) then
+          { r with sent_in := some (Int.ofNat turn), sent_seq := some (Int.ofNat seq) }
+        else r }
+  confirmInboxRows resident turn := modifyGet fun w =>
+    let hit (r : Store.ResidentInboxRow) :=
+      r.resident == resident && r.sent_in == some (Int.ofNat turn) && !r.confirmed
+    ((w.inbox.filter hit).size,
+     { w with inbox := w.inbox.map fun r => if hit r then { r with confirmed := true } else r })
+  deleteInboxRows resident := modifyGet fun w =>
+    ((w.inbox.filter (·.resident == resident)).size,
+     { w with inbox := w.inbox.filter (·.resident != resident) })
+  spendRows resident day :=
+    return (← get).spend.filter fun r => r.resident == resident && r.day == day
+  addSpendRow resident day usd := modify fun w =>
+    let before := (w.spend.find? fun r => r.resident == resident && r.day == day).map (·.usd)
+      |>.getD 0.0
+    { w with spend := upsert (fun r => (r.resident, r.day)) w.spend
+               { resident, day, usd := Store.floatColumn (before + usd) } }
+  runtimeRows resident := return (← get).residentRuntimes.filter (·.resident == resident)
+  saveRuntimeRow row := modify fun w =>
+    { w with residentRuntimes := upsert (·.resident) w.residentRuntimes row }
+  scheduleRows q := return ((← get).schedules.filter q.selects).qsort (scheduleId · < scheduleId ·)
+  addScheduleRow row limit := do
+    let w ← get
+    let on := (w.schedules.filter fun r => r.resident == row.resident && r.enabled).size
+    if on ≥ limit then return .full on
+    let (n, s, k) := w.residentIds
+    let row := { row with id := (Int.ofNat (s + 1) : Int), created_at := Time.secsToIso8601 w.epoch }
+    set { w with residentIds := (n, s + 1, k), schedules := w.schedules.push row }
+    return .added row
+  deleteScheduleRow resident id := modifyGet fun w =>
+    let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
+    ((w.schedules.filter hit).size, { w with schedules := w.schedules.filter (!hit ·) })
+  recordScheduleFire id due next enabled fired := modify fun w =>
+    { w with schedules := w.schedules.map fun r =>
+        if scheduleId r == Int.ofNat id && r.next_fire == some due then
+          { r with next_fire := next, enabled, last_fired := fired.orElse fun _ => r.last_fired }
+        else r }
+  deleteScheduleRows ids := modify fun w =>
+    { w with schedules := w.schedules.filter fun r => !ids.contains (scheduleId r) }
+  watchRows resident :=
+    return ((← get).watches.filter (·.resident == resident)).qsort (watchId · < watchId ·)
+  saveWatchRow resident feed key note expiresAt := do
+    let w ← get
+    let sameKey (r : Store.ResidentWatchRow) := r.resident == resident && r.feed == feed && r.key == key
+    if w.watches.any sameKey then
+      let update (r : Store.ResidentWatchRow) :=
+        if sameKey r then { r with note, expires_at := expiresAt } else r
+      set { w with watches := w.watches.map update }
+      return false
+    let (n, s, k) := w.residentIds
+    set { w with
+      residentIds := (n, s, k + 1)
+      watches := w.watches.push
+        { id := (Int.ofNat (k + 1) : Int), resident, feed, key, note
+          created_at := Time.secsToIso8601 w.epoch, expires_at := expiresAt } }
+    return true
+  deleteWatchRow resident feed key := modifyGet fun w =>
+    let sameKey (r : Store.ResidentWatchRow) := r.resident == resident && r.feed == feed && r.key == key
+    ((w.watches.filter sameKey).size, { w with watches := w.watches.filter (!sameKey ·) })
+  deleteWatchRows ids := modify fun w =>
+    { w with watches := w.watches.filter fun r => !ids.contains (watchId r) }
+
+instance : MonadTimeZones M where
+  zoneNamed name := do
+    let name := name.trimAscii.toString
+    if name == "UTC" || name == "Etc/UTC" || name == "Z" then return .ok { TimeZone.Zone.utc with name }
+    match (← get).zones.find? (·.name == name) with
+    | some z => return .ok z
+    | none => return .error s!"unknown time zone '{name}' (an IANA name such as Europe/Berlin, or UTC)"
 
 /-! ### kleis and the secrets file -/
 

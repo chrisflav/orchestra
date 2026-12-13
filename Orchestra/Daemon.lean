@@ -946,12 +946,11 @@ daemon where they can be, finishing the rest before shutting down."
         -- Nowhere to run it yet, and nothing wrong with it: back in the queue (`Daemon.putBack`).
         -- Unless the daemon is stopping: then it is put back as it was, for the next start to
         -- claim.
-        if ← Exec.stopRequested then
-          IO.println s!"  Queue entry {entry.label} put back to pending: {e}"
-          try finish .pending none none (some s!"put back: the daemon is stopping ({e})") catch _ => pure ()
-        else
-          try putBack entry (Exec.isNoRoomAway e) (toString e) IO.println
-          catch _ => pure ()
+        let stopping ← Exec.stopRequested
+        try
+          putBack entry (Queue.takeCancelNote entry.id) stopping (Exec.isNoRoomAway e)
+            (toString e) IO.println
+        catch _ => pure ()
       else if abandoned then
         -- What it would have been without the hand-off: interrupted by the restart, and resumed in
         -- a new pod from its conversation (`Queue.resumeInterrupted`) — this entry alone, under a
