@@ -192,40 +192,25 @@ initialize registerBuiltinAttribute testAttrImpl
 def testTimeoutSecs : IO Nat := do
   return ((← IO.getEnv "ORCHESTRA_TEST_TIMEOUT").bind (·.trimAscii.toString.toNat?)).getD 300
 
-/-- How one test ended. -/
-inductive TestOutcome where
-  | finished (state : TestState)
-  /-- It threw instead of returning: a failure, with the exception as its message. -/
-  | threw (msg : String)
-  | timedOut (secs : Nat)
+/-- Watch the test named in `current`, started at the time it holds: when it has run for more
+    than `secs` seconds, say which test it is and end the process.
 
-/-- Run `test` on a thread of its own and wait at most `secs` seconds for it.
-
-    A thread cannot be stopped from outside, so a test that times out is left running; the
-    caller is to stop the run there rather than start the next test next to it. -/
-def runOneTest (cfg : AppConfig) (test : Test) (secs : Nat) : IO TestOutcome := do
-  let run ← IO.asTask (prio := .dedicated) do
-    try
-      let (_, state) ← (test.run cfg).run {}
-      return TestOutcome.finished state
-    catch e => return .threw e.toString
-  -- In short steps that end with the test, rather than one sleep: a thread sleeping out the
-  -- whole timeout after every test would leave hundreds of them behind across the suite.
-  let timer ← IO.asTask (prio := .dedicated) do
-    let deadline := (← IO.monoMsNow) + secs * 1000
-    while (← IO.monoMsNow) < deadline do
-      if ← IO.hasFinished run then break
-      IO.sleep 50
-    return TestOutcome.timedOut secs
-  -- The test's own result wins when both are done: a timer that saw it finish breaks out early.
-  match ← IO.waitAny [run, timer] with
-  | .error e => return .threw e.toString
-  | .ok (.timedOut _) =>
-    if !(← IO.hasFinished run) then return .timedOut secs
-    match run.get with
-    | .ok outcome => return outcome
-    | .error e => return .threw e.toString
-  | .ok outcome => return outcome
+    One thread for the whole run, not one per test, so that the tests themselves still run on the
+    main thread as they always have. A test cannot be stopped from outside, so the run cannot go
+    on past it: ending the process is what turns a hang into a failure with a name. Stops once
+    `finished` is set, which the runner does after the last test. -/
+def watchTests (current : IO.Ref (Option (String × Nat))) (finished : IO.Ref Bool) (secs : Nat) :
+    IO Unit := do
+  while !(← finished.get) do
+    IO.sleep 1000
+    if let some (name, started) ← current.get then
+      if (← IO.monoMsNow) - started > secs * 1000 then
+        let stdout ← IO.getStdout
+        stdout.putStrLn s!"  ✗ {name}"
+        stdout.putStrLn s!"    - did not finish within {secs}s (ORCHESTRA_TEST_TIMEOUT); \
+          stopping here, the remaining tests were not run"
+        stdout.flush
+        IO.Process.exit 1
 
 /-- Run all tests that have been registered with `@[test]`, loading the
     `AppConfig` from `configPath` (defaults to `~/.agent/config.json`).
@@ -255,9 +240,18 @@ def runTests (configPath : Option System.FilePath := none) : IO Bool := do
   let mut totalSkipped := 0
   let secs ← testTimeoutSecs
   let stdout ← IO.getStdout
+  let current ← IO.mkRef (none : Option (String × Nat))
+  let finished ← IO.mkRef false
+  let _ ← IO.asTask (prio := .dedicated) (watchTests current finished secs)
   for (name, test) in tests do
-    match ← runOneTest cfg test secs with
-    | .finished state =>
+    current.set (some (name, ← IO.monoMsNow))
+    let outcome ← try
+        let (_, state) ← (test.run cfg).run {}
+        pure (Except.ok state)
+      catch e => pure (Except.error e.toString)
+    current.set none
+    match outcome with
+    | .ok state =>
       if !state.failures.isEmpty then
         allPassed := false
         totalFailed := totalFailed + 1
@@ -270,25 +264,17 @@ def runTests (configPath : Option System.FilePath := none) : IO Bool := do
       else
         IO.println s!"  ✓ {name} ({state.passed} assertions)"
         totalPassed := totalPassed + 1
-    | .threw msg =>
+    | .error msg =>
+      -- A test that throws is a failure like any other: one escaping here would end the run
+      -- with the tests after it never run, and `main` short of the exit it ends on.
       allPassed := false
       totalFailed := totalFailed + 1
       IO.println s!"  ✗ {name}"
       IO.println s!"    - threw: {msg}"
-    | .timedOut secs =>
-      -- The test is still running and may still hold what it set up (a data override, a
-      -- port), so the tests after it are not run next to it.
-      IO.println s!"  ✗ {name}"
-      IO.println s!"    - did not finish within {secs}s (ORCHESTRA_TEST_TIMEOUT); \
-        stopping here, the remaining tests were not run"
-      IO.println ""
-      IO.println s!"Results: {totalPassed} passed, {totalFailed + 1} failed, \
-                   {totalSkipped} skipped, the rest not run, out of {tests.size} tests."
-      stdout.flush
-      return false
     -- Flushed per test: on CI the output is a pipe, and a run that stops making progress
     -- should show which test it stopped in.
     stdout.flush
+  finished.set true
   let skippedNote := if totalSkipped == 0 then "" else s!", {totalSkipped} skipped"
   IO.println ""
   IO.println s!"Results: {totalPassed} passed, {totalFailed} failed{skippedNote} \
