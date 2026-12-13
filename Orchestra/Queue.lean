@@ -7,6 +7,7 @@ import Orchestra.RunState
 import Orchestra.Utils.Time
 import Orchestra.Effects.Clock
 import Orchestra.Effects.Config
+import Orchestra.Effects.DaemonClient
 import Orchestra.Effects.IdGen
 import Orchestra.Effects.Logger
 import Orchestra.Effects.QueueStore
@@ -426,13 +427,11 @@ instance : FromJson QueueEntry where
 -- Directories and paths
 
 -- `queueDir` and `interruptedFile` are in `Orchestra.Effects.QueueStore`, whose `IO` instance
--- reads and writes the latter.
+-- reads and writes the latter; `socketFile` is in `Orchestra.Effects.DaemonClient`, whose `IO`
+-- instance connects to it.
 
 def pidFile : IO System.FilePath :=
   return (← queueDir) / "daemon.pid"
-
-def socketFile : IO System.FilePath :=
-  return (← queueDir) / "daemon.sock"
 
 def daemonLogFile : IO System.FilePath :=
   return (← queueDir) / "daemon.log"

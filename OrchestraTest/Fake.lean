@@ -243,6 +243,11 @@ structure World where
   scheduleReadBackFails : Bool := false
   /-- The zones `zoneNamed` knows besides UTC, by name. -/
   zones : List TimeZone.Zone := []
+  /-- The queue daemon's answers, consumed one per request: the line it answers with, or why
+      there is none. A request with none left is answered as by a socket nothing listens on. -/
+  daemonAnswers : List (Except String String) := []
+  /-- Every request handed to the queue daemon, oldest first. -/
+  daemonRequests : Array Json := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -809,5 +814,16 @@ instance : MonadGitHubPoll M where
     if let some msg := (← get).reactionFailure then throw (IO.userError msg)
     modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
 
+
+/-! ### The queue daemon's socket -/
+
+instance : MonadDaemonClient M where
+  daemonRoundTrip request := do
+    modify fun w => { w with daemonRequests := w.daemonRequests.push request }
+    match (← get).daemonAnswers with
+    | [] => return .error "fake daemon: connection refused"
+    | a :: rest =>
+      modify fun w => { w with daemonAnswers := rest }
+      return a
 
 end Orchestra.Fake
