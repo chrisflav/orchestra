@@ -804,8 +804,7 @@ As a check, moving the revoke out of `openWithKleis`'s session `catch` fails
 The plan's phase 6 listed the daemon's decisions, `resumeInterrupted`, the config reload, the
 interactive store, the residents' stores and the dashboard's handlers. Split once more: this phase
 does the daemon's decisions and `resumeInterrupted`, the two that share a class; the interactive
-store, the residents' stores and the dashboard are phase 6b (§7), and the dashboard later phase
-6c (§5.13).
+store and the residents' stores are phase 6b (§7), and the dashboard phase 6c (§5.13).
 
 - **Classes.** `MonadConfig` reads a configuration file again (`loadConfigAt`): the `config_path`
   a queue entry names, read when the daemon resolves the entry's sources and when a start decides
@@ -956,8 +955,9 @@ made generic.
   to the generic reads as a `HostReads` record, `hostReads` in the server, as `runTick` takes its
   poll and dispatch (§5.5). Listeners and skills are configuration read from files whole. The log
   and completion routes read the task log through `TaskLog`, with a cache of the configuration's
-  secrets. None of these four is converted: they have no store class to stand on, and the plan did
-  not list them.
+  secrets. None of these four is converted here: they have no store class to stand on, and the
+  plan did not list them. The log and completion routes are phase 7's; listener and skill files
+  stay `IO` (§9).
 - **`Resident.today` stays.** 6b left open whether the dashboard's budget day should take the
   zone's offset from `MonadTimeZones`. It does not. The day the dashboard shows is the day the
   delivery loop charges a resident's spend against, and that is `Resident.today` (`date` with `TZ`
@@ -983,7 +983,7 @@ made generic.
   - an unreadable configuration or identity, which leaves a resident unconfigured;
   - the configuration's sources with one blocked, the overview's counts, and the error when the
     configuration cannot be read;
-  - the configuration's kinds left to `renderApi`.
+  - the configuration's kinds, an entry's log and the completions, left to `renderApi`.
 
   `ResidentEffectsTest` gains two for the review: a malformed zone name refused before the store,
   and a schedule that cannot be read back reported.
@@ -1319,21 +1319,42 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **6c** (done, this PR) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
 | **7** | clean-up, below | — | — |
 
-Phase 7, the clean-up, as it stands after 6c:
+Phase 7, as it stands after 6c: the rest of the dashboard's handlers, then the clean-up. After it
+#88 can close. Everything else in `Dashboard` after `renderStoreApi` stays `IO` on purpose (§9).
 
+- **The dashboard's writes.** `renderWrite` and what it dispatches to, except the listener and
+  skill files: the queue's (`queueForClient`, `queueLocked`, `cancelForClient`, `cancelEntry`), the
+  sessions' (`startInteractive`, `sendInteractive`, `interruptInteractive`, `endInteractive`) and
+  the residents' (`sendResident`, `controlResident`, `residentWatch`, `residentSchedule`,
+  `residentUnschedule`). They hold authorisation decisions the reads do not: a client's
+  `max_active`, its `external_id` answered before its policy, a withdraw that lost to a claim and
+  becomes a cancel, the operator refused `POST /queue`, who a schedule is created by. Each of them
+  hands its change to the daemon over its socket (`askDaemon`) and reads stores that are generic
+  already. New class: `MonadDaemonClient`, the socket round trip, whose fake records the requests
+  and answers what the test scripted. The entry's id and time come from `MonadIdGen` and
+  `MonadClock`, a resident's feeds from `HostReads`. `clientQueueLock` stays in an `IO` wrapper
+  around the generic `queueLocked` (rule 8, §8).
+- **The log and completion routes.** `queueEntryLogApi` reads the run's log through `HostReads`
+  (a `taskLog` beside `taskLogLines`), with the secrets to redact handed in as a value; the cache
+  in `readSecrets` stays in `renderApi`. `completionsApi` decides which ends an API client is
+  told of, so it is in scope: `QueueNotify.feed` becomes generic, `MonadQueueRead` grows the
+  event table's reads (`changesAfter`, `latestCursor`) and `MonadQueueStore` the completion cache
+  (`cachedCompletion?`, the write in `completionCached`).
 - **The `*Override` refs.** Phase 6c makes none of them removable: each is still used by a test.
   - `Dirs.dataBaseOverride` and `Store.setUrlOverride` are what `withTempData` sets. Every test of
     a store's `IO` instance against PostgreSQL runs under it, so these two stay as long as those
     tests do (§3.6).
-  - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride`: listener and skill files
-    have no class (§5.13). Used by `ConfigApiTest`, `ResidentFeedTest` and `ResidentReviewTest`.
+  - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride` stay: listener and skill
+    files stay `IO` (§9), and `ConfigApiTest`, `ResidentFeedTest` and `ResidentReviewTest` test
+    them on a temporary directory through these two.
   - `identitiesDirOverride`: `IdentityTest`, `ExamplesTest`, `ResidentTest`, `ResidentTokenTest`,
     `ResidentFeedTest`, `ResidentReviewTest`, `RemovedProjectsTest`.
   - `clientsDirOverride` and `secretsOverride`: `IdentityEffectsTest` (its test of the `IO`
     instance), `QueueLogTest`, `RecordNumberTest`.
 
-  The last three can go once those tests run against the fake world, or against an `IO` instance
-  that takes its directory as a value. Moving them is phase 7's work, and too large for 6c.
+  The three in the last two bullets (`identitiesDirOverride`, `clientsDirOverride`,
+  `secretsOverride`) can go once those tests run against the fake world, or against an `IO`
+  instance that takes its directory as a value. Moving them is phase 7's work, and too large for 6c.
 - **The `IO` instance bodies** of the earlier classes become named functions where the duplication
   they cause is worth the diff (§6.10).
 - **No `MonadGit` at command level.** `Repo`'s git calls are the workspace (§9): the clone, the
@@ -1434,7 +1455,22 @@ What it costs and what it does not settle:
   `kubectl` would test the fake. The decisions *around* them (which backend, which node, what to
   do with an exit code) move out as pure functions or generic code. The spawning itself does not.
 - **Socket and event loops**: `Server`'s accept loop, `Dashboard`'s HTTP server, the daemon's
-  worker pool and signal handling. Their **handlers** become generic.
+  worker pool and signal handling. Their **handlers** become generic: the dashboard's reads in
+  phase 6c, its writes and its log and completion routes in phase 7 (§7). In the dashboard that
+  leaves `IO` for the route itself (`route`, `clientGate`'s answer applied), the SSE and transcript
+  loops, which poll the generic reads, and the dashboard's login: the password, its sessions in
+  an `IO.Ref` and the OIDC flow. The sessions are state shared across requests, which generic code
+  does not hold (§8, rule 8), and what the gate decides is already pure (`clientRoute?`,
+  `clientResidentRoute?`, `clientGate`, `publicPaths`, `staticCandidate`) and tested as such.
+- **Listener and skill files**: `Listener`'s and `Skill`'s files and the dashboard's handlers that
+  read and write them (`listenersApi`, `skillsApi`, their details, `writeListener`,
+  `deleteListener`, `setListenerEnabled`, `writeSkill`, `deleteSkill`). They are configuration
+  that an operator edits, read and written whole, with no store behind them. What decides there
+  is pure already: the path's components (`kindSegments`, `safeSegment`), the name in a body
+  (`nameFromBody`), a skill's content and a listener's parse. What is left is a file written,
+  renamed or removed, and the tests that matter (`ConfigApiTest`) are about the files: that a
+  write lands where it should and a bad name never reaches the disk. They run on a temporary
+  directory through the two overrides. A fake directory would answer what the test put in it.
 - **The transport helpers** that implement the `IO` instances: `Store.Connection`,
   `Utils.Http`, the `GitHub` curl wrappers.
 - **One-off migrations**: `Store.Import`, `Migrate`, `MigrateSqlite`.

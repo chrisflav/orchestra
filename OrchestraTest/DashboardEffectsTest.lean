@@ -90,19 +90,21 @@ private def worldWith (entries : List Queue.QueueEntry) (w : Fake.World := { epo
 
 /-! ## The queue: a client sees its own entries -/
 
-/-- An operator's entry, `pm`'s, another client's, and one resident `secretary` queued itself. -/
+/-- An operator's entry, `pm`'s, another client's (running), and one resident `secretary` queued
+    itself. -/
 private def queueWorld : Fake.World := worldWith [
   entry "q-op" "2026-07-23T10:00:00Z",
   entry "q-pm" "2026-07-23T11:00:00Z" (apiClient := "pm"),
-  entry "q-ci" "2026-07-23T12:00:00Z" (apiClient := "ci"),
+  entry "q-ci" "2026-07-23T12:00:00Z" (apiClient := "ci") (status := .running),
   entry "q-sec" "2026-07-23T13:00:00Z" (spawnedBy := "resident-secretary@2026-07-23")]
 
 @[test]
 def queue_aClientSeesItsOwnEntriesAndTheOperatorAll : Test := do
   let (r, _) ← runFake (do
     return (← read "queue", ← read "queue" pm, ← read "queue" secretaryClient,
-      ← read "queue" pm [("status", "running")])) queueWorld
-  let some (op, mine, sec, running) := r | return
+      ← read "queue" pm [("status", "running")], ← read "queue" pm [("status", "pending")],
+      ← read "queue" none [("status", "running")])) queueWorld
+  let some (op, mine, sec, running, pending, opRunning) := r | return
   TestM.assertEqual (ids op) ["q-sec", "q-ci", "q-pm", "q-op"]
     (msg := "the operator reads them all")
   TestM.assertEqual (ids mine) ["q-pm"] (msg := "pm reads its own and nobody else's")
@@ -111,7 +113,10 @@ def queue_aClientSeesItsOwnEntriesAndTheOperatorAll : Test := do
     (msg := "a resident's client reads what its resident queued, though it names no client")
   TestM.assert (mentions (at? mine ["items"]) "\"history\"")
     (msg := "a client's entries carry their history")
-  TestM.assertEqual (ids running) [] (msg := "the status filter keeps to its own entries too")
+  TestM.assertEqual (ids opRunning) ["q-ci"] (msg := "the status filter keeps to the status")
+  TestM.assertEqual (ids running) []
+    (msg := "the status filter keeps to its own entries too: ci's running entry is not pm's")
+  TestM.assertEqual (ids pending) ["q-pm"] (msg := "and pm's pending entry is")
 
 @[test]
 def queue_aClientMayNotAskSinceAndABadStatusIsRefused : Test := do
@@ -296,7 +301,8 @@ def auth_theSourcesOfTheConfigurationAndWhyItCouldNotBeRead : Test := do
 @[test]
 def renderStoreApi_leavesTheConfigurationAndLogsToTheHost : Test := do
   let (r, _) ← runFake (do
-    return [← read "listeners", ← read "skills/x", ← read "nonsense"]) { epoch := t0 }
-  TestM.assertEqual ((r.getD []).map (at? · [])) (List.replicate 3 "not a store read")
+    return [← read "listeners", ← read "skills/x", ← read "queue/completions",
+      ← read "queue/q-pm/log", ← read "nonsense"]) queueWorld
+  TestM.assertEqual ((r.getD []).map (at? · [])) (List.replicate 5 "not a store read")
 
 end OrchestraTest.DashboardEffects

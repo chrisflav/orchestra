@@ -1697,6 +1697,9 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
     | .error e => return some (.badRequest e)
     | .ok _    => return some (.ok (← f))
 
+  -- `renderApi`'s, matched here too so that `queue/{id}` below does not take them.
+  if kind == "queue/completions" then return none
+  if let ["queue", _, "log"] := kind.splitOn "/" then return none
   if kind == "overview"  then return ← plain (overviewApi h configPath)
   if kind == "auth"      then return ← plain (authApi configPath)
   if kind == "usage"     then
