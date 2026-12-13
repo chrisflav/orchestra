@@ -10,7 +10,7 @@ the secrets file (phase 5b, #262), who a task runs as: its identity, the API cli
 it and the App installation its token comes from (phase 5c, #263), a task's preparation up to
 the sandbox launch, with the entries an agent queues and a resident's Zulip token (phase 5d, #266),
 the daemon's decisions around a run, from its claim to its outcome, with the restart resume
-(phase 6a), the interactive sessions' and the residents' stores, with the scheduler and the
+(phase 6a, #267), the interactive sessions' and the residents' stores, with the scheduler and the
 start-up passes over the sessions (phase 6b, #268), the dashboard's reads of them (phase 6c,
 #269), its writes, with an entry's log and the completions (phase 7a, #270), and the clean-up:
 the test overrides of the configuration's records, the stores' `IO` instances as named functions,
@@ -46,9 +46,9 @@ follow from that:
   existed. About a hundred of the existing tests (`withTempData`) need a real PostgreSQL server for
   the same reason. The rest of the test seams are global `IO.Ref` overrides
   (`Dirs.dataBaseOverride`, `Store.setUrlOverride`, `skillsDirOverride`,
-  `identitiesDirOverride`, `clientsDirOverride`; phase 7b removed the last two) or function arguments added
-  for one test (`GitHub.resolveForkWith`, `Queue.claimDecision`'s callbacks, `Exec.reclaim`'s
-  `isLeftover`).
+  `identitiesDirOverride`, `clientsDirOverride`, `secretsOverride`; phase 7b removed the last
+  three) or function arguments added for one test (`GitHub.resolveForkWith`,
+  `Queue.claimDecision`'s callbacks, `Exec.reclaim`'s `isLeftover`).
 - **The type does not show authority.** "This function can use the GitHub PAT" is a fact a
   reviewer has to find by reading the body.
 

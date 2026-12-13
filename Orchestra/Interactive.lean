@@ -950,7 +950,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
         if tool == "refresh_kleis_token" then refreshKleisToken
         else if Server.scheduleToolNames.contains tool then
           Resident.scheduleTool name (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" tool args
-        else Resident.Zulip.residentTool name tool args)
+        else Resident.Zulip.residentTool name tool args (identities := mgr.identities))
       -- A resident may queue tasks when its block has a policy (`Identity.ResidentSpec`). What
       -- it queues is not the resident: no identity — its memory, tracker token and kleis spec
       -- stay its own — and no repository to inherit, so each task names one the policy lists
