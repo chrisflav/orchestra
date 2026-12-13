@@ -110,14 +110,23 @@ def Store.recordNumberFor (recordId kind now : String) (recorded carried : Optio
 /-- Write `row` over whatever is under its `id`, as `HasModel.save` does, except that a `number`
     already on the stored row stays: the upsert sets it to `COALESCE(<table>.number,
     EXCLUDED.number)`. So a write never replaces a record's number, even one racing the write
-    that gave it. -/
+    that gave it.
+
+    Run a second time if it fails, for the first writes of one record that race each other.
+    `recordNumberFor` gives them one number, but `ON CONFLICT` names only `id`: while neither row
+    is committed, PostgreSQL inserts both, and then fails the second on the unique index on
+    `number` (the first one has the same number) instead of turning it into an update. By then
+    the first is committed, so the same statement again finds it under `id` and updates it,
+    keeping its number. Any other failure fails the same way again, and that one is the
+    caller's. -/
 def Store.saveKeepingNumber {α : Type} [HasModel α] (row : α) : PostgreSQL.M Unit := do
   let ins := SQL.Insert.fromInsert (HasModel.insertData row)
   let set := ins.values.map (·.1) |>.filter fun c => c != "id" && c != "number"
   let table := SQL.quoteIdent ins.intoTable
-  let _ ← PostgreSQL.execCounting <|
+  let upsert := PostgreSQL.execCounting <|
     (({ ins with onConflict := .update ["id"] set } : SQL.Insert).toString .postgres) ++
       s!", \"number\" = COALESCE({table}.\"number\", excluded.\"number\")"
+  let _ ← tryCatch upsert fun _ => upsert
 
 /-! ### The `IO` instance
 

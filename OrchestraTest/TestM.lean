@@ -186,6 +186,47 @@ initialize registerBuiltinAttribute testAttrImpl
 
 /-! ## Test runner -/
 
+/-- How long one test may run before the runner gives up on it, in seconds:
+    `ORCHESTRA_TEST_TIMEOUT`, else five minutes. The slowest test takes about twenty seconds, so
+    this is not a bound on work but on a test that has stopped making progress. -/
+def testTimeoutSecs : IO Nat := do
+  return ((← IO.getEnv "ORCHESTRA_TEST_TIMEOUT").bind (·.trimAscii.toString.toNat?)).getD 300
+
+/-- How one test ended. -/
+inductive TestOutcome where
+  | finished (state : TestState)
+  /-- It threw instead of returning: a failure, with the exception as its message. -/
+  | threw (msg : String)
+  | timedOut (secs : Nat)
+
+/-- Run `test` on a thread of its own and wait at most `secs` seconds for it.
+
+    A thread cannot be stopped from outside, so a test that times out is left running; the
+    caller is to stop the run there rather than start the next test next to it. -/
+def runOneTest (cfg : AppConfig) (test : Test) (secs : Nat) : IO TestOutcome := do
+  let run ← IO.asTask (prio := .dedicated) do
+    try
+      let (_, state) ← (test.run cfg).run {}
+      return TestOutcome.finished state
+    catch e => return .threw e.toString
+  -- In short steps that end with the test, rather than one sleep: a thread sleeping out the
+  -- whole timeout after every test would leave hundreds of them behind across the suite.
+  let timer ← IO.asTask (prio := .dedicated) do
+    let deadline := (← IO.monoMsNow) + secs * 1000
+    while (← IO.monoMsNow) < deadline do
+      if ← IO.hasFinished run then break
+      IO.sleep 50
+    return TestOutcome.timedOut secs
+  -- The test's own result wins when both are done: a timer that saw it finish breaks out early.
+  match ← IO.waitAny [run, timer] with
+  | .error e => return .threw e.toString
+  | .ok (.timedOut _) =>
+    if !(← IO.hasFinished run) then return .timedOut secs
+    match run.get with
+    | .ok outcome => return outcome
+    | .error e => return .threw e.toString
+  | .ok outcome => return outcome
+
 /-- Run all tests that have been registered with `@[test]`, loading the
     `AppConfig` from `configPath` (defaults to `~/.agent/config.json`).
     Returns `true` if every test passed, `false` otherwise. -/
@@ -212,20 +253,42 @@ def runTests (configPath : Option System.FilePath := none) : IO Bool := do
   let mut totalPassed := 0
   let mut totalFailed := 0
   let mut totalSkipped := 0
+  let secs ← testTimeoutSecs
+  let stdout ← IO.getStdout
   for (name, test) in tests do
-    let (_, state) ← (test.run cfg).run {}
-    if !state.failures.isEmpty then
+    match ← runOneTest cfg test secs with
+    | .finished state =>
+      if !state.failures.isEmpty then
+        allPassed := false
+        totalFailed := totalFailed + 1
+        IO.println s!"  ✗ {name}"
+        for msg in state.failures do
+          IO.println s!"    - {msg}"
+      else if let some reason := state.skipped then
+        totalSkipped := totalSkipped + 1
+        IO.println s!"  ○ {name} (skipped: {reason})"
+      else
+        IO.println s!"  ✓ {name} ({state.passed} assertions)"
+        totalPassed := totalPassed + 1
+    | .threw msg =>
       allPassed := false
       totalFailed := totalFailed + 1
       IO.println s!"  ✗ {name}"
-      for msg in state.failures do
-        IO.println s!"    - {msg}"
-    else if let some reason := state.skipped then
-      totalSkipped := totalSkipped + 1
-      IO.println s!"  ○ {name} (skipped: {reason})"
-    else
-      IO.println s!"  ✓ {name} ({state.passed} assertions)"
-      totalPassed := totalPassed + 1
+      IO.println s!"    - threw: {msg}"
+    | .timedOut secs =>
+      -- The test is still running and may still hold what it set up (a data override, a
+      -- port), so the tests after it are not run next to it.
+      IO.println s!"  ✗ {name}"
+      IO.println s!"    - did not finish within {secs}s (ORCHESTRA_TEST_TIMEOUT); \
+        stopping here, the remaining tests were not run"
+      IO.println ""
+      IO.println s!"Results: {totalPassed} passed, {totalFailed + 1} failed, \
+                   {totalSkipped} skipped, the rest not run, out of {tests.size} tests."
+      stdout.flush
+      return false
+    -- Flushed per test: on CI the output is a pipe, and a run that stops making progress
+    -- should show which test it stopped in.
+    stdout.flush
   let skippedNote := if totalSkipped == 0 then "" else s!", {totalSkipped} skipped"
   IO.println ""
   IO.println s!"Results: {totalPassed} passed, {totalFailed} failed{skippedNote} \
