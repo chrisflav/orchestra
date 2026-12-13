@@ -211,11 +211,11 @@ def theSweptEntriesWithASessionAreResumed : Test := do
     let swept ← Queue.markStaleRunningAsUnfinished
     let _ ← Queue.reconcileStaleTaskRecords
     -- As if the daemon had died here and another started: the swept list is all that is passed on.
-    let queued ← Queue.resumeInterrupted {} now
+    let queued ← Queue.resumeInterrupted IO.println {} now
     let pending := (← Queue.loadAllEntries).filter (·.status == .pending)
     -- A second pass finds nothing to do: the list is cleared, and a resume already queued would
     -- count as a live continuation anyway.
-    let again ← Queue.resumeInterrupted {} now
+    let again ← Queue.resumeInterrupted IO.println {} now
     pure (swept, queued, pending, again, ← Queue.loadInterrupted)
   TestM.assertEqual ((swept.map (·.id)).qsort (· < ·)) #["q-ancient", "q-early", "q-live"]
     (msg := "the sweep answers exactly the entries it turned unfinished")

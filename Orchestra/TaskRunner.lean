@@ -536,19 +536,20 @@ def openWithKleis [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] [MonadSecr
     (removeCheckout : m Unit) (say : String → m Unit) :
     m (Option Kleis.Prepared × System.FilePath × σ) := do
   let prepared ← try
-      let p? ← match choice with
+      match choice with
         | none => pure none
         | some c => Kleis.prepareChosen c identityToken facts narrow
-      if let some p := p? then
-        say s!"  kleis token derived from {p.choice.describe} \
-(revocation id {p.minted.revocationId.take 16})"
-      pure p?
     catch e : IO.Error => do removeCheckout; throwThe IO.Error e
   let revoke : m Unit := do
     if let some p := prepared then
       try Kleis.revokeWith p.minted catch e : IO.Error =>
         logLine s!"  Warning: could not revoke the task's kleis token: {e}"
-  let bundle ← try kleisBundle (prepared.bind (·.setup.caPem))
+  -- Said once there is a token to revoke, so a standard output that fails here cannot leave it live.
+  let bundle ← try
+      if let some p := prepared then
+        say s!"  kleis token derived from {p.choice.describe} \
+(revocation id {p.minted.revocationId.take 16})"
+      kleisBundle (prepared.bind (·.setup.caPem))
     catch e : IO.Error => do revoke; removeCheckout; throwThe IO.Error e
   let session ← try openSession bundle
     catch e : IO.Error => do revoke; removeCheckout; throwThe IO.Error e
@@ -584,6 +585,62 @@ def kleisAccess [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m]
     let minted ← Kleis.mintWith facts
     say s!"  kleis token minted (revocation id {minted.revocationId.take 16})"
     return .minted minted
+
+/-- The token a picked-up task keeps: the one its run state recorded, which its agent's proxy
+    settings already carry (derived or minted by the daemon before). -/
+def keptToken (state : Option RunState.KleisToken) : Option Kleis.Minted :=
+  state.map fun k => { token := k.token, revocationId := k.revocationId, expires := k.expires }
+
+/-- How `runIOTask` opens a task's session: behind kleis with `openWithKleis`, run in the kleis
+    `kleis` (`enter`, which is `withKleis` in `IO`), or without one, opened as it is
+    (`openSession none`). Answers what `openWithKleis` does, with no token and no bundle without
+    kleis; `setKleis` is told the derived token, which the task revokes when it ends.
+
+    A task that `kept` a token asks for no new one. Any other's source is decided by
+    `Kleis.planSource` first, with or without a kleis, so a source with nowhere to go is refused,
+    with the checkout removed, before a session is opened. -/
+def openTaskSession {m n : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [Monad n]
+    [MonadExceptOf IO.Error n] [MonadKleis n] [MonadSecrets n] [MonadLogger n] [MonadLiftT m n]
+    {σ : Type} (enter : {α : Type} → KleisConfig → n α → m α) (kleis : Option KleisConfig)
+    (kept : Option Kleis.Minted) (levels : Kleis.SourceLevels) (narrow : List String)
+    (identityToken : Option String) (facts : Kleis.TaskFacts)
+    (openSession : Option System.FilePath → m σ) (removeCheckout : m Unit)
+    (say : String → m Unit) (setKleis : Option Kleis.Minted → m Unit) :
+    m (Option Kleis.Prepared × Option System.FilePath × σ) := do
+  let choice : Option Kleis.Choice ← if kept.isSome then pure none
+    else try
+        match Kleis.planSource kleis levels narrow with
+        | .ok c => pure (c.map (·.2))
+        | .error e => throwThe IO.Error (.userError e)
+      catch e : IO.Error => do removeCheckout; throwThe IO.Error e
+  let (prepared, bundle, session) ← match kleis with
+    | some kc => do
+      let (p, b, s) ← enter kc <| openWithKleis (σ := σ) choice identityToken facts narrow
+        (fun b => liftM (openSession (some b))) (liftM removeCheckout) (fun line => liftM (say line))
+      pure (p, some b, s)
+    | none => do
+      let s ← try openSession none
+        catch e : IO.Error => do removeCheckout; throwThe IO.Error e
+      pure (none, none, s)
+  setKleis (prepared.map (·.minted))
+  return (prepared, bundle, session)
+
+/-- What a task's sandbox gets from kleis once `openTaskSession` has opened its session: nothing
+    without a kleis, else `kleisAccess` in it (`enter`), and `setKleis` told the token when it is
+    one of the legacy path, minted now or `kept`. -/
+def taskKleisLaunch {m n : Type → Type} [Monad m] [Monad n] [MonadExceptOf IO.Error n]
+    [MonadKleis n] [MonadLiftT m n] (enter : {α : Type} → KleisConfig → n α → m α)
+    (kleis : Option KleisConfig) (bundle : Option System.FilePath)
+    (prepared : Option Kleis.Prepared) (kept : Option Kleis.Minted) (facts : Kleis.TaskFacts)
+    (installFiles : Array Kleis.SetupFile → m (Array Exec.PathGrant)) (say : String → m Unit)
+    (setKleis : Option Kleis.Minted → m Unit) : m (Option Kleis.Launch) := do
+  match kleis, bundle with
+  | some kc, some bundle =>
+    let access ← enter kc <| kleisAccess prepared kept facts
+      (fun files => liftM (installFiles files)) (fun line => liftM (say line))
+    if let .minted minted := access then setKleis (some minted)
+    return some (access.launch kc bundle)
+  | _, _ => return none
 
 /-- How a task's attempt loop ended (`attemptLoop`): all its verdict is made from. -/
 structure LoopOutcome where
@@ -1121,19 +1178,10 @@ environment")
   -- the bundle is kleis's own CA, and the token is minted once the session is up, as it always was.
   -- A task picked up from a previous daemon keeps the token its agent is already running with
   -- (`RunState`): a new one would not reach a process started before it.
-  let kleisChoice : Option Kleis.Choice ← if (reattach.bind (·.state.kleis)).isSome then pure none
-    else try pure ((← IO.ofExcept (Kleis.planSource appConfig.kleis kleisLevels kleisNarrow)).map (·.2))
-      catch e => do removeTaskCheckout; throw e
-  let (kleisPrepared, kleisBundle, session) ← match appConfig.kleis with
-    | some kc => do
-      let (p, b, s) ← withKleis kc <| openWithKleis (σ := Exec.Session) kleisChoice
-        (identity.bind (·.kleisToken)) facts kleisNarrow (fun b => (openIt (some b) : IO _))
-        removeTaskCheckout (fun line => (IO.println line : IO _))
-      pure (p, some b, s)
-    | none => do
-      let s ← try openIt none catch e => do removeTaskCheckout; throw e
-      pure (none, none, s)
-  kleisRef.set (kleisPrepared.map (·.minted))
+  let kept := keptToken (reattach.bind (·.state.kleis))
+  let (kleisPrepared, kleisBundle, session) ← openTaskSession (n := KleisT IO)
+    (fun kc x => withKleis kc x) appConfig.kleis kept kleisLevels kleisNarrow
+    (identity.bind (·.kleisToken)) facts openIt removeTaskCheckout IO.println (kleisRef.set ·)
   IO.println s!"  Running in: {session.id}"
   -- The MCP server has to come down however the task ends, not only when it ends well. It holds a
   -- listening socket with the PAT's authority behind it and — off loopback — one port out of
@@ -1167,18 +1215,10 @@ of its own.")
     -- 4. Start MCP server (runs in this process, outside the sandbox)
     -- With kleis the agent reaches the world itself, through the proxy. A derived token's setup
     -- files go into the session's home now that there is one; the legacy token is minted here.
-    let kleisLaunch : Option Kleis.Launch ← match appConfig.kleis, kleisBundle with
-      | some kc, some bundle => do
-        -- A picked-up task goes on with the token its agent's proxy settings already carry
-        -- (derived or minted by the daemon before); it is revoked when the task ends.
-        let kept := (reattach.bind (·.state.kleis)).map fun k =>
-          ({ token := k.token, revocationId := k.revocationId, expires := k.expires } : Kleis.Minted)
-        let access ← withKleis kc <| kleisAccess kleisPrepared kept facts
-          (fun files => (Kleis.installFiles session files : IO _))
-          (fun line => (IO.println line : IO _))
-        if let .minted minted := access then kleisRef.set (some minted)
-        pure (some (access.launch kc bundle))
-      | _, _ => pure none
+    -- A picked-up task goes on with the token it `kept`; it is revoked when the task ends.
+    let kleisLaunch ← taskKleisLaunch (n := KleisT IO) (fun kc x => withKleis kc x)
+      appConfig.kleis kleisBundle kleisPrepared kept facts (Kleis.installFiles session)
+      IO.println (kleisRef.set ·)
     -- What a task this one queues carries as its own source: the same, by name or reference.
     let (inheritedSpec, inheritedToken) :=
       (kleisPrepared.map (·.choice.inherited)).getD (none, none)

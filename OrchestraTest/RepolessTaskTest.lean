@@ -121,8 +121,8 @@ def aRepositoryStillRoundTrips : Test := do
 
 /-- The predecessor lookup `claimDecision` takes, answered out of an array held in memory. The
     daemon passes `Queue.entryForTask`, which is one indexed query for the same question. -/
-private def predIn (entries : Array Queue.QueueEntry) :
-    String → IO (Option Queue.QueueEntry) :=
+private def predIn [Monad m] (entries : Array Queue.QueueEntry) :
+    String → m (Option Queue.QueueEntry) :=
   fun tid => pure (entries.find? (·.taskId == some tid))
 
 @[test]
@@ -167,7 +167,7 @@ def aContinuationAsksForTheWorkspaceItsPredecessorLeft : Test := do
   let ctx : Queue.ClaimContext :=
     { occupiedSlots := Std.HashMap.ofList [], total := 0, exclusiveActive := false
       parallelLimit := 4, perRepoLimit := 4, parallelSafe := fun _ => true }
-  let occupant : Option Repository → Nat → IO (Option String) :=
+  let occupant : Option Repository → Nat → TestM (Option String) :=
     fun fork slot => pure (if fork.isNone && slot == 3 then some "0001" else none)
   let got ← Queue.claimDecision ctx all (predIn all) occupant
   TestM.assertEqual (got.map (·.slot)) (some 3) (msg := "back to the predecessor's workspace")
@@ -186,7 +186,7 @@ def onABackendThatKeepsWorkspacesAContinuationNeitherWaitsNorPrefers : Test := d
     { occupiedSlots := Std.HashMap.ofList [(entryWithout.slotKey, #[3])], total := 1
       exclusiveActive := false, parallelLimit := 4, perRepoLimit := 4
       parallelSafe := fun _ => true, slotsHoldTrees := false }
-  let occupant : Option Repository → Nat → IO (Option String) :=
+  let occupant : Option Repository → Nat → TestM (Option String) :=
     fun _ slot => pure (if slot == 3 then some "0001" else none)
   let got ← Queue.claimDecision ctx all (predIn all) occupant
   TestM.assertEqual (got.map (·.slot)) (some 0) (msg := "any free slot, not a wait for slot 3")

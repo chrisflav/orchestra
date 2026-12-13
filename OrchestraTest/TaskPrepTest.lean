@@ -226,6 +226,70 @@ def kleisAccess_aLegacyTokenIsMintedNowOrKeptByAPickedUpTask : Test := do
   | _ => TestM.fail "the kept token"
   TestM.assertEqual w.kleisCalls.size 0 (msg := "kleis is asked nothing for a kept token")
 
+private def envOf (l : Kleis.Launch) (name : String) : Option String :=
+  (l.env.find? (·.1 == name)).map (·.2)
+
+/-! ## Opening the session in `runIOTask` -/
+
+/-- `openTaskSession` then `taskKleisLaunch` as `runIOTask` calls them, with nothing to enter for
+    kleis (the fake answers kleis itself), the session and the checkout as lines in the log, and
+    the task's kleis token, as `runIOTask`'s `kleisRef` holds it, logged on every change. -/
+private def openAndLaunch (kleis : Option KleisConfig) (levels : Kleis.SourceLevels := {})
+    (kept : Option Kleis.Minted := none) : Fake.M (Option Kleis.Launch) := do
+  let setKleis (m : Option Kleis.Minted) : Fake.M Unit :=
+    logLine s!"kleisRef := {(m.map (·.token)).getD "none"}"
+  let (prepared, bundle, _) ← openTaskSession (n := Fake.M) (σ := String) (fun _ x => x) kleis
+    kept levels [] none facts
+    (fun bundle => do
+      logLine s!"session opened trusting {(bundle.map (·.toString)).getD "nothing"}"
+      return "session-1")
+    (logLine "checkout removed") (fun line => logLine s!"said:{line}") setKleis
+  taskKleisLaunch (n := Fake.M) (fun _ x => x) kleis bundle prepared kept facts install
+    (fun l => logLine l) setKleis
+
+private def workerSpec : Kleis.SourceLevels := { taskSpec := some "worker" }
+
+@[test]
+def openTaskSession_withoutKleisOpensTheSessionAsItIs : Test := do
+  let (r, w) ← runFake (openAndLaunch none)
+  TestM.assertEqual (r.map (·.isSome)) (some false)
+  TestM.assertEqual w.log.toList ["session opened trusting nothing", "kleisRef := none"]
+  TestM.assertEqual w.kleisCalls.size 0
+  TestM.assertEqual w.kleisBundles #[]
+  -- A source with no kleis to derive it from is refused before a session is opened.
+  let (e, w) := errorOf (openAndLaunch none (levels := workerSpec)) {}
+  TestM.assert (mentions e "names a kleis source") s!"refused: {e}"
+  TestM.assertEqual w.log.toList ["checkout removed"]
+
+@[test]
+def openTaskSession_aPickedUpTaskKeepsTheTokenItsRunStateRecorded : Test := do
+  let kept := keptToken (some { token := "kept", revocationId := "r0", expires := 5 })
+  TestM.assertEqual (kept.map fun m => (m.token, m.revocationId, m.expires))
+    (some ("kept", "r0", 5))
+  let (r, w) ← runFake (openAndLaunch (some kleisConfig) (levels := workerSpec) (kept := kept))
+  TestM.assertEqual w.kleisCalls.size 0 (msg := "nothing is derived or minted for a kept token")
+  TestM.assertEqual w.log.toList
+    ["session opened trusting kleis/ca-bundle.pem", "kleisRef := none", "kleisRef := kept"]
+  let proxy := ((r.join).bind (envOf · "HTTPS_PROXY")).getD ""
+  TestM.assert (proxy.startsWith "http://orchestra:kept@")
+    "the sandbox goes on with the kept token"
+
+@[test]
+def openTaskSession_aDerivedTokenIsTheTasksFromTheMomentTheSessionIsOpen : Test := do
+  let (_, w) ← runFake (openAndLaunch (some kleisConfig) (levels := workerSpec))
+    { kleisAnswers := [derived "tk" "r1", setup] }
+  TestM.assertEqual w.log.toList
+    [ "said:  kleis token derived from spec 'worker' (from task) (revocation id r1)"
+    , "session opened trusting kleis/ca-bundle-setup.pem"
+    , "kleisRef := tk"
+    , "installed [.config/mail.toml]" ]
+  -- A legacy token becomes the task's once it is minted, after the session.
+  let (_, w) ← runFake (openAndLaunch (some kleisConfig))
+    { kleisAnswers := [ok "{\"token\": \"legacy\", \"revocation_ids\": [\"r9\"]}"] }
+  TestM.assertEqual w.log.toList
+    [ "session opened trusting kleis/ca-bundle.pem", "kleisRef := none"
+    , "  kleis token minted (revocation id r9)", "kleisRef := legacy" ]
+
 /-! ## A task's preparation end to end -/
 
 /-- The generic steps of a task's preparation in the order `runIOTask` takes them, with the
@@ -240,9 +304,6 @@ private def prepareTask (choice : Option Kleis.Choice) (sessionFails : Bool := f
   let (prepared, bundle, _) ← openSession choice sessionFails
   let access ← kleisAccess prepared none facts install (fun l => logLine l)
   return (auth.appToken, shared.push own.toString, access.launch kleisConfig bundle)
-
-private def envOf (l : Kleis.Launch) (name : String) : Option String :=
-  (l.env.find? (·.1 == name)).map (·.2)
 
 @[test]
 def prepare_aDerivedTokensTaskIsLaunchedWithItsSetup : Test := do

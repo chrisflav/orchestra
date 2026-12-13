@@ -2599,7 +2599,7 @@ execution.options.task_volumes); this one starts every session afresh."
         pure (some (Kleis.launchDerived kc p bundle fileGrants))
       catch e => do revokeKleis; shutdown; session.close; throw e
     | some kc, some m, none =>
-      try some <$> (Kleis.launch kc m <$> Kleis.caBundle kc)
+      try some <$> (Kleis.launch kc m <$> withKleis kc (kleisBundle none))
       catch e => do revokeKleis; shutdown; session.close; throw e
     | _, _, _ => pure none
   let kleisPrompt : Option String := match kleisPrepared with

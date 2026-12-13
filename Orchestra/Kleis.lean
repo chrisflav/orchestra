@@ -191,8 +191,8 @@ def percentEncode (s : String) : String :=
       let hex := "0123456789ABCDEF".toList
       acc.push '%' |>.push (hex.getD (b.toNat / 16) '0') |>.push (hex.getD (b.toNat % 16) '0')
 
-/-! The CA bundle a sandbox trusts (`bundleOf`, `caBundle`) is in `Orchestra.Effects.Kleis`, as
-the `IO` side of `kleisBundle`. -/
+/-! The CA bundle a sandbox trusts is `kleisBundle`'s, whose `IO` side is private to
+`Orchestra.Effects.Kleis`. -/
 
 /-- What the agent is told about reaching GitHub, for its system prompt.
 
@@ -626,11 +626,9 @@ def prepareFor (kleis : Option KleisConfig) (levels : SourceLevels)
   withKleis cfg (prepareChosen c identityToken facts narrow)
 
 /-- The bundle a derived token's sandbox trusts: the system's roots and the CA its setup named,
-    else the one `ca_file` or the daemon gives. -/
+    else the one `ca_file` or the daemon gives (`kleisBundle`). -/
 def setupBundle (cfg : KleisConfig) (s : Setup) : IO System.FilePath :=
-  match s.caPem with
-  | some pem => bundleOf pem
-  | none => caBundle cfg
+  withKleis cfg (kleisBundle s.caPem)
 
 /-- Write the setup's files into the session's home, and the grants that let the agent read them
     there (`Exec.Session.putHomeFile`). Home-relative and supplied by the environment, as far as a

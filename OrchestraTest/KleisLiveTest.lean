@@ -143,7 +143,8 @@ def live_deriveRefusals : Test := do
   TestM.assert (mentions e "may not derive") s!"a spec the issuer may not name: {e}"
   let e ← refusal (.spec "secretary") ["mail: only teleport"]
   TestM.assert (mentions e "neither an operation") s!"an unknown operation in a narrowing: {e}"
-  let issuer ← Kleis.issuerCredential cfg
+  let text ← cfg.issuerTokenFile.mapM fun f => (IO.FS.readFile f : IO String)
+  let issuer ← IO.ofExcept (Kleis.issuerCredentialOf cfg text)
   let e ← refusal (.token issuer) []
   TestM.assert (mentions e "not something to derive") s!"an issuer credential as a source: {e}"
   TestM.assert (!mentions e issuer) "and the refusal does not repeat the credential"

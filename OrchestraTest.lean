@@ -8,6 +8,7 @@ import OrchestraTest.CreateRepositoryTest
 import OrchestraTest.KleisEffectsTest
 import OrchestraTest.IdentityEffectsTest
 import OrchestraTest.TaskPrepTest
+import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest
 import OrchestraTest.KleisLiveTest

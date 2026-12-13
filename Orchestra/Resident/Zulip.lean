@@ -447,7 +447,7 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
           let old ← h.minted.get
           let b ← match ← bundle.get with
             | some b => pure b
-            | none => do let b ← Kleis.caBundle kc; bundle.set (some b); pure b
+            | none => do let b ← withKleis kc (kleisBundle none); bundle.set (some b); pure b
           withKleis kc <| renewTokenWith listener resident feed.name old fun m => (do
             h.minted.set (some m)
             derivedAt.set now

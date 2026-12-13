@@ -5,6 +5,9 @@ import Orchestra.Store
 import Orchestra.TaskStore
 import Orchestra.RunState
 import Orchestra.Utils.Time
+import Orchestra.Effects.Clock
+import Orchestra.Effects.Config
+import Orchestra.Effects.IdGen
 import Orchestra.Effects.Logger
 import Orchestra.Effects.QueueStore
 
@@ -1113,13 +1116,6 @@ structure ClaimContext where
       imported: `TaskRunner` depends on this module, so the dependency cannot run the other
       way, and the queue has no business knowing about agent backends anyway. -/
   parallelSafe : Option String → Bool
-  /-- Which authentication source an entry may run on right now.
-
-      Passed in for the same reason as `parallelSafe`: the queue has no business knowing about
-      subscriptions, and injecting it keeps the usage-limited cases reachable from a test with
-      no config and no network. Defaults to "always claimable on no particular source", which is
-      what every caller that predates multiple auth sources wants. -/
-  resolveAuth : QueueEntry → IO AuthDecision := fun _ => pure (.use none)
   /-- Whether a slot still holds the tree the last task in it left. True for the backends that run
       in the daemon's own clone slots. False for one that keeps each task's workspace itself
       (`Exec.Backend.persistentWorkspaces`): there a continuation is handed its predecessor's
@@ -1163,10 +1159,21 @@ structure Claim where
     pooled and an unrelated task may have taken it and reset it in between. Resuming onto that
     tree would silently hand the agent someone else's branch and edits while its restored
     conversation describes work that is gone — so when the occupant does not match, the
-    continuation is treated as an ordinary entry that resets whatever slot it lands in. -/
-def claimDecision (ctx : ClaimContext) (pending : Array QueueEntry)
-    (predecessorOf : String → IO (Option QueueEntry))
-    (slotOccupant : Option Repository → Nat → IO (Option String)) : IO (Option Claim) := do
+    continuation is treated as an ordinary entry that resets whatever slot it lands in.
+
+    `resolveAuth e` is which authentication source `e` may run on right now. Passed in for the same
+    reason as `ClaimContext.parallelSafe`: the queue has no business knowing about subscriptions.
+    The daemon passes `Daemon.resolveEntryAuth`. It defaults to "always claimable on no particular
+    source", which is what a test that is not about sources wants.
+
+    Generic in its monad, with no class of its own: everything it reads it reads through the
+    three functions, which the daemon answers from the queue store, the clone slots and the usage
+    store. -/
+def claimDecision [Monad m] (ctx : ClaimContext) (pending : Array QueueEntry)
+    (predecessorOf : String → m (Option QueueEntry))
+    (slotOccupant : Option Repository → Nat → m (Option String))
+    (resolveAuth : QueueEntry → m AuthDecision := fun _ => pure (.use none)) :
+    m (Option Claim) := do
   if ctx.total >= ctx.parallelLimit then return none
   -- Once a task on a backend that needs the daemon to itself is running, nothing else may
   -- start alongside it.
@@ -1198,7 +1205,7 @@ def claimDecision (ctx : ClaimContext) (pending : Array QueueEntry)
     let some (slot, reuseTree) := chooseSlot occupied ctx.perRepoLimit preferred | continue
     -- Last, because it is the only check that can cost a network round trip: an entry ruled out
     -- by occupancy never reaches the usage monitor.
-    let .use authSource ← ctx.resolveAuth e | continue
+    let .use authSource ← resolveAuth e | continue
     return some {
       entry := e
       slot
@@ -1705,13 +1712,16 @@ def retryEntryFor (entry : QueueEntry) (continuesFrom : Option String) (id creat
     id on it has been decided; one whose entry cannot be read is decided by being skipped.
 
     `execution` is the daemon's own (`ResumeFacts.sameExecution`), `now` the time in epoch
-    seconds. Every skip is logged with its reason.
+    seconds. Every decision is said with its reason on `say`, the daemon's standard output, and
+    an entry whose decision threw is logged.
 
     `only` decides just those entries instead of the recorded list, and leaves the list alone: for
     a task the daemon tried to pick up after a restart and could not (`Daemon.run`), which is
     resumed on its own the moment that is known, without deciding anybody else's. -/
-def resumeInterrupted (execution : ExecutionConfig) (now : Int)
-    (only : Option (Array String) := none) : IO Nat := do
+def resumeInterrupted [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadIdGen m] [MonadLogger m] [MonadQueueStore m] [MonadTaskRead m]
+    (say : String → m Unit) (execution : ExecutionConfig) (now : Int)
+    (only : Option (Array String) := none) : m Nat := do
   let ids ← match only with
     | some ids => pure ids
     | none => loadInterrupted
@@ -1726,16 +1736,16 @@ def resumeInterrupted (execution : ExecutionConfig) (now : Int)
     try
       let some entry := all.find? (·.id == entryId) | continue
       let some tid := entry.taskId
-        | IO.println s!"  Not resuming entry {entryId}: it never started a run"
+        | say s!"  Not resuming entry {entryId}: it never started a run"
       let some record ← TaskStore.loadTask tid
-        | IO.println s!"  Not resuming entry {entryId}: its run {tid} has no record"
+        | say s!"  Not resuming entry {entryId}: its run {tid} has no record"
       let sameExecution ← match entry.configPath with
         | none    => pure true
         | some cp =>
           try
-            let c ← loadAppConfig (some (System.FilePath.mk cp))
+            let c ← loadConfigAt (System.FilePath.mk cp)
             pure (c.execution.backend == execution.backend && c.execution.options == execution.options)
-          catch _ => pure false
+          catch _ : IO.Error => pure false
       let facts : ResumeFacts := {
         hasSession := (← sessionFor tid).isSome
         continued  := hasLiveContinuation all tid
@@ -1744,24 +1754,24 @@ def resumeInterrupted (execution : ExecutionConfig) (now : Int)
           | some t => now - t ≤ resumeHorizonSeconds
           | none   => false
         sameExecution }
-      match resumeEntryFor entry record facts (← TaskStore.generateId) (← TaskStore.currentIso8601) with
+      match resumeEntryFor entry record facts (← freshId) (Time.secsToIso8601 (← epochSecs)) with
       | .ok e =>
         saveEntry e { actor := "daemon"
                       reason := some s!"resumes entry {entryId} (task {tid}), which a daemon restart interrupted" }
         queued := queued + 1
-        IO.println s!"  Resuming interrupted entry {entryId} (task {tid}) as {e.id}"
+        say s!"  Resuming interrupted entry {entryId} (task {tid}) as {e.id}"
       | .error why =>
-        IO.println s!"  Not resuming entry {entryId} (task {tid}): {why}"
-    catch e =>
-      IO.eprintln s!"  Could not resume interrupted entry {entryId}, keeping it for the next start: {e}"
+        say s!"  Not resuming entry {entryId} (task {tid}): {why}"
+    catch e : IO.Error =>
+      logLine s!"  Could not resume interrupted entry {entryId}, keeping it for the next start: {e}"
       undecided := undecided.push entryId
   if only.isSome then
     unless undecided.isEmpty do
-      IO.eprintln s!"  Left unfinished, undecided: {String.intercalate ", " undecided.toList}"
+      logLine s!"  Left unfinished, undecided: {String.intercalate ", " undecided.toList}"
   else if undecided.isEmpty then clearInterrupted
   else
     try writeInterruptedEntryIds undecided
-    catch e => IO.eprintln s!"  Could not rewrite the list of interrupted entries: {e}"
+    catch e : IO.Error => logLine s!"  Could not rewrite the list of interrupted entries: {e}"
   return queued
 
 /-- Bring task records back in line with the entries that own them, and answer how many needed it.
