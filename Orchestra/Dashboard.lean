@@ -65,8 +65,8 @@ handed to `serve` with `--site`. It is not compiled into the binary: the bundle 
 artifact, so the Docker image builds it in a Node stage and copies it to a fixed path (see
 `docker/Dockerfile`). Nothing here renders HTML.
 
-Adding a page = a Lean `IO Json` builder plus a route arm in `renderApi` (here) + a typed
-client call and a React page under `web/src/pages/`.
+Adding a page = a Lean `Json` builder plus a route arm in `renderStoreApi` or `renderApi` (here)
++ a typed client call and a React page under `web/src/pages/`.
 
 ## What is writable, and what a write costs
 
@@ -345,10 +345,11 @@ ignored, so a later one can add some without breaking a caller that sends them. 
 
 /-- What a read produced. `badRequest` exists so that a rejected parameter is distinguishable
     from a resource that does not exist — the two are different bugs on the caller's side. -/
-private inductive ApiResult
+inductive ApiResult
   | ok (payload : Json)
   | notFound
   | badRequest (why : String)
+deriving BEq
 
 /-- Page size when `limit` is absent. -/
 private def defaultLimit : Nat := 50
@@ -461,7 +462,8 @@ private def collection (p : Page) (total : Nat) (items : Array Json) : Json :=
     each take the `since`, the offset and the limit and answer with the window and the total.
     What is left here is configuration — listeners and skills — which is read from
     files whole because there is no other way to read it. -/
-private def pageOverUnordered (p : Page) (items : Array α) (render : α → IO Json) : IO Json := do
+private def pageOverUnordered [Monad m] (p : Page) (items : Array α) (render : α → m Json) :
+    m Json := do
   let window := (items.toList.drop p.skip |>.take p.size).toArray
   return collection p items.size (← window.mapM render)
 
@@ -654,6 +656,36 @@ private def concertRunJson (r : Queue.ConcertRun) : Json :=
     ("finishedAt",   optNormIso r.finishedAt)
   ]
 
+/-! ## What a read takes from the host
+
+The reads below are generic in their monad (`docs/effects.md` §5.13): the stores they read have
+classes, and the configuration file is `MonadConfig`'s. A few things they show are not in a store:
+a run's log, which is files under the data directory; how many listener files there are; a
+resident's budget day, which is what the delivery loop charges against; and a Zulip feed's
+connection, which only the runner holding it knows. Those stay `IO` and are handed in, as
+`hostReads`. -/
+
+/-- What the dashboard's reads take from the host rather than from a store. -/
+structure HostReads (m : Type → Type) where
+  /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
+  taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- How many listener files there are (`Listener.loadAllListenerConfigs`). -/
+  listenerCount : m Nat
+  /-- Today's budget day in zone `tz` (`Resident.today`). -/
+  residentDay : (tz : String) → m String
+  /-- The Zulip feeds that deliver to a resident (`Resident.Zulip.feedsOf`). -/
+  residentFeeds : (resident : String) → m (List (String × Resident.ZulipFeed))
+  /-- A feed's connection, if its runner is up (`Resident.Zulip.statusOf`). -/
+  feedStatus : (listener : String) → m (Option String)
+
+/-- The host itself. -/
+def hostReads : HostReads IO where
+  taskLogLines := TaskLog.taskLogLines
+  listenerCount := return (← Listener.loadAllListenerConfigs).size
+  residentDay := Resident.today
+  residentFeeds := Resident.Zulip.feedsOf
+  feedStatus := Resident.Zulip.statusOf
+
 -- Authentication sources
 --
 -- The dashboard is a *reader* of `Orchestra.Usage`'s on-disk state, never a poller: the
@@ -691,8 +723,8 @@ private def blockJson (b : Usage.Block) : Json :=
     observed "Fable is spent here" appears in neither `state` (correctly available: other families
     still run) nor `limits`. Without a row of its own it appears nowhere, and an operator asking
     why one family stopped being dispatched has nothing to look at. -/
-private def authSourceJson (backend : String) (src : AuthSource) (isDefault : Bool) (now : Int)
-    : IO Json := do
+private def authSourceJson [Monad m] [MonadUsageStore m] [MonadLogger m] (backend : String)
+    (src : AuthSource) (isDefault : Bool) (now : Int) : m Json := do
   let st ← Usage.loadState backend src.label
   let (kind, baseUrl) := match src.kind with
     | .oauthToken _    => ("oauth", none)
@@ -729,11 +761,12 @@ private def authSourceJson (backend : String) (src : AuthSource) (isDefault : Bo
 
     The config is re-read per request rather than captured at start-up, so a source added to
     `config.json` shows up without restarting the server. -/
-private def authApi (configPath : Option System.FilePath) : IO Json := do
+private def authApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadUsageStore m] [MonadLogger m] (configPath : Option System.FilePath) : m Json := do
   let now ← Usage.nowEpoch
   let cfg ← try
-      pure (Except.ok (← loadAppConfig configPath))
-    catch e => pure (Except.error (toString e))
+      pure (Except.ok (← loadConfigOrDefault configPath))
+    catch e : IO.Error => pure (Except.error (toString e))
   match cfg with
   | .error e => return Json.mkObj [("configError", Json.str e), ("backends", Json.arr #[])]
   | .ok cfg =>
@@ -760,9 +793,10 @@ private def authApi (configPath : Option System.FilePath) : IO Json := do
 
 /-- Available/total across every configured source, for the overview's stat box. Silent about
     failure: the overview must still render when the config is unreadable. -/
-private def authCounts (configPath : Option System.FilePath) : IO (Nat × Nat) := do
+private def authCounts [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadUsageStore m] [MonadLogger m] (configPath : Option System.FilePath) : m (Nat × Nat) := do
   try
-    let cfg ← loadAppConfig configPath
+    let cfg ← loadConfigOrDefault configPath
     let now ← Usage.nowEpoch
     let mut total := 0
     let mut free := 0
@@ -772,7 +806,7 @@ private def authCounts (configPath : Option System.FilePath) : IO (Nat × Nat) :
         let st ← Usage.loadState a.name src.label
         if (Usage.availabilityOf st none now).isAvailable then free := free + 1
     return (free, total)
-  catch _ => return (0, 0)
+  catch _ : IO.Error => return (0, 0)
 
 -- Usage history
 --
@@ -834,8 +868,8 @@ private def usageWindowJson (now : Int) (isLatest : Bool) (w : Usage.Window) : J
     `other` exists so that nothing recorded is unreachable: the poller keeps limit kinds it has
     never heard of rather than dropping them, and a graph that only knows two of them must not
     be the reason the rest cannot be read. -/
-private def usageSourceJson (backend : String) (src : AuthSource) (count : Nat) (now : Int)
-    : IO Json := do
+private def usageSourceJson [Monad m] [MonadUsageStore m] [MonadLogger m] (backend : String)
+    (src : AuthSource) (count : Nat) (now : Int) : m Json := do
   let windows ← Usage.loadHistory backend src.label
   -- Walked newest first, which settles both things this has to get right. `count` bounds each
   -- *series* — a kind, and a model scope where it has one — rather than the array they are
@@ -868,11 +902,13 @@ private def usageSourceJson (backend : String) (src : AuthSource) (count : Nat) 
     Kept apart from `auth` rather than folded into it, because the two answer different
     questions at different rates: `auth` is the current verdict and changes with every poll,
     while this is a log that only grows. A client that wants one does not pay for the other. -/
-private def usageApi (configPath : Option System.FilePath) (count : Nat) : IO Json := do
+private def usageApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadUsageStore m] [MonadLogger m] (configPath : Option System.FilePath) (count : Nat) :
+    m Json := do
   let now ← Usage.nowEpoch
   let cfg ← try
-      pure (Except.ok (← loadAppConfig configPath))
-    catch e => pure (Except.error (toString e))
+      pure (Except.ok (← loadConfigOrDefault configPath))
+    catch e : IO.Error => pure (Except.error (toString e))
   match cfg with
   | .error e => return Json.mkObj [("configError", Json.str e), ("backends", Json.arr #[])]
   | .ok cfg =>
@@ -881,13 +917,15 @@ private def usageApi (configPath : Option System.FilePath) (count : Nat) : IO Js
       return Json.mkObj [("name", a.name), ("sources", Json.arr sources)]
     return Json.mkObj [("configError", Json.null), ("backends", Json.arr backends)]
 
-private def overviewApi (configPath : Option System.FilePath) : IO Json := do
+private def overviewApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadUsageStore m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m] (h : HostReads m)
+    (configPath : Option System.FilePath) : m Json := do
   -- The counts are counted by the database and the two listings are the two the page shows.
   -- This used to read the whole queue and the whole task history to render eight numbers and
   -- ten rows, on every poll of every open tab.
   let byStatus ← Queue.countByStatus
   let entries  ← Queue.activeEntries
-  let lsCfgs   ← Listener.loadAllListenerConfigs
+  let listeners ← h.listenerCount
   let concerts ← Queue.loadAllConcertRuns
   let (authFree, authTotal) ← authCounts configPath
   let rConcerts := concerts.filter (·.status == .running)
@@ -900,7 +938,7 @@ private def overviewApi (configPath : Option System.FilePath) : IO Json := do
       ("pending",    ToJson.toJson (byStatus .pending)),
       ("failed",     ToJson.toJson (byStatus .failed)),
       ("concerts",   ToJson.toJson rConcerts.size),
-      ("listeners",  ToJson.toJson lsCfgs.size),
+      ("listeners",  ToJson.toJson listeners),
       ("totalTasks", ToJson.toJson (← TaskStore.count)),
       ("authFree",   ToJson.toJson authFree),
       ("authTotal",  ToJson.toJson authTotal)
@@ -909,7 +947,8 @@ private def overviewApi (configPath : Option System.FilePath) : IO Json := do
     ("recentTasks", Json.arr (recent.map taskRecJson))
   ]
 
-private def queueApi (status? : Option Queue.QueueStatus) (p : Page) : IO Json := do
+private def queueApi [Monad m] [MonadLogger m] [MonadQueueRead m]
+    (status? : Option Queue.QueueStatus) (p : Page) : m Json := do
   let (entries, total) ← Queue.entriesPage p.since p.skip p.size status?
   return collection p total (entries.map queueEntryJson)
 
@@ -955,14 +994,16 @@ def entryWithHistoryJson (e : Queue.QueueEntry) (history : Array Queue.QueueEven
     |>.setObjVal! "cancelled" cancelled
 
 /-- The number of the run entry `e` became, if it has one. -/
-private def taskNumberOf (e : Queue.QueueEntry) : IO (Option Nat) := do
+private def taskNumberOf [Monad m] [MonadLogger m] [MonadTaskRead m] (e : Queue.QueueEntry) :
+    m (Option Nat) := do
   match e.taskId with
   | some tid => return (← TaskStore.loadTask tid).bind (·.number)
   | none => return none
 
 /-- `entryWithHistoryJson`, with the history read from the store, and the number of the entry's
     run as `taskNumber` and `taskLabel` (`Orchestra.RecordNumber`; `null` with no run). -/
-private def withHistoryJson (e : Queue.QueueEntry) : IO Json := do
+private def withHistoryJson [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (e : Queue.QueueEntry) : m Json := do
   let taskNumber ← taskNumberOf e
   return entryWithHistoryJson e (← Queue.entryHistory e.id)
     |>.setObjVal! "taskNumber" (optNum taskNumber)
@@ -970,16 +1011,17 @@ private def withHistoryJson (e : Queue.QueueEntry) : IO Json := do
 
 /-- The queue as an API client sees it: its own entries and nobody else's
     (`Queue.isClientEntry`), newest first. `since` is not supported here. -/
-private def clientQueueApi (c : ApiClient.ApiClient) (status? : Option Queue.QueueStatus)
-    (p : Page) : IO Json := do
+private def clientQueueApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (c : ApiClient.ApiClient) (status? : Option Queue.QueueStatus) (p : Page) : m Json := do
   let (entries, total) ← Queue.clientEntriesPage c.name c.resident p.skip p.size status?
   return collection p total (← entries.mapM withHistoryJson)
 
-private def concertsApi (p : Page) : IO Json := do
+private def concertsApi [Monad m] [MonadLogger m] [MonadQueueRead m] (p : Page) : m Json := do
   let (runs, total) ← Queue.concertRunsPage p.since p.skip p.size
   return collection p total (runs.map concertRunJson)
 
-private def concertDetailApi (id : String) : IO (Option Json) := do
+private def concertDetailApi [Monad m] [MonadLogger m] [MonadQueueRead m] (id : String) :
+    m (Option Json) := do
   match ← Queue.loadConcertRun id with
   | none => return none
   | some r =>
@@ -1143,17 +1185,13 @@ private def skillDetailApi (name : String) : IO (Option Json) := do
   let some s ← Skill.loadSkill name | return none
   return some ((skillSummaryJson s).mergeObj (Json.mkObj [("content", Json.str s.content)]))
 
-private def tasksApi (p : Page) : IO Json := do
+private def tasksApi [Monad m] [MonadLogger m] [MonadTaskRead m] (p : Page) : m Json := do
   let (tasks, total) ← TaskStore.page p.since p.skip p.size
   return collection p total (tasks.map taskRecJson)
 
-/-- Every attempt's lines of run `id`, concatenated (`TaskLog.taskLogLines`). -/
-private def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) :=
-  TaskLog.taskLogLines repo id
-
-private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
-    : IO (Array Json × Nat) := do
-  let lines ← taskLogLines repo id
+private def loadTaskLog [Monad m] (h : HostReads m) (repo : Option RepoPair) (id : String)
+    (atMost : Nat) : m (Array Json × Nat) := do
+  let lines ← h.taskLogLines repo id
   let total := lines.length
   let kept := if total ≤ atMost then lines else lines.drop (total - atMost)
   let mut out : Array Json := #[]
@@ -1176,7 +1214,8 @@ private def loadTaskLog (repo : Option RepoPair) (id : String) (atMost : Nat)
     there is one, so a run shows under one name whether the URL named it or its entry. Only an
     entry with no run is named as the entry. The entry stays reachable as `entryId`, `entryNumber`
     and `entryLabel`, null when the run came from no queue entry. -/
-private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := do
+private def taskDetailApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (id : String) (logLimit : Nat) : m (Option Json) := do
   let record  ← TaskStore.resolveTask id
   let qEntry  ← Queue.findEntry id
   let infoOpt : Option (Option RepoPair × String × String × String × Option String) :=
@@ -1197,7 +1236,7 @@ private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := d
       | none, none, some q => pure (q.id, q.number)
       | none, none, none => pure (id, none)
     let (log, total) ← match taskId with
-      | some tid => loadTaskLog repo tid logLimit
+      | some tid => loadTaskLog h repo tid logLimit
       | none     => pure (#[], 0)
     return some (Json.mkObj [
       ("id",           ownId),
@@ -1220,10 +1259,11 @@ private def taskDetailApi (id : String) (logLimit : Nat) : IO (Option Json) := d
 /-- The run an entry became, as its `task`: the record's status, what the log says it spent and
     how it ended, the pull requests it mentions, and where it pushes. `null` for an entry that has
     no run yet. -/
-private def taskSummaryJson (e : Queue.QueueEntry) : IO Json := do
+private def taskSummaryJson [Monad m] [MonadLogger m] [MonadTaskRead m] (h : HostReads m)
+    (e : Queue.QueueEntry) : m Json := do
   let some tid := e.taskId | return .null
   let record ← TaskStore.loadTask tid
-  let sum := TaskLog.summarizeLog (← taskLogLines e.repo tid)
+  let sum := TaskLog.summarizeLog (← h.taskLogLines e.repo tid)
   return Json.mkObj [
     ("id",           tid),
     ("number",       optNum (record.bind (·.number))),
@@ -1244,8 +1284,8 @@ private def taskSummaryJson (e : Queue.QueueEntry) : IO Json := do
     queued one — for a client's entry, one that is the client's too. That is how a client that
     only knows the id it was given follows its work past an interrupted run, which ends
     `unfinished` and is continued under a new id. -/
-private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : String) :
-    IO (Option Json) := do
+private def queueEntryDetailApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (client : Option ApiClient.ApiClient) (id : String) : m (Option Json) := do
   let some e ← Queue.findEntry id | return none
   let next ← match e.taskId with
     | some tid =>
@@ -1259,7 +1299,7 @@ private def queueEntryDetailApi (client : Option ApiClient.ApiClient) (id : Stri
   return some ((← withHistoryJson e)
     |>.setObjVal! "continuedBy" (optStr (next.map (·.id)))
     |>.setObjVal! "continuedByLabel" (optStr (next.map (·.label)))
-    |>.setObjVal! "task" (← taskSummaryJson e))
+    |>.setObjVal! "task" (← taskSummaryJson h e))
 
 /-! ### An entry's log, as its client follows it
 
@@ -1454,11 +1494,13 @@ private def interactiveSummaryJson (r : Interactive.SessionRecord) : Json :=
     ("pausedReason",   optStr r.pausedReason)
   ]
 
-private def interactiveApi (p : Page) : IO Json := do
+private def interactiveApi [Monad m] [MonadLogger m] [MonadInteractiveStore m] (p : Page) :
+    m Json := do
   let (sessions, total) ← Interactive.sessionsPage p.since p.skip p.size
   return collection p total (sessions.map interactiveSummaryJson)
 
-private def interactiveDetailApi (id : String) : IO (Option Json) := do
+private def interactiveDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] (id : String) : m (Option Json) := do
   let some r ← Interactive.loadSession id | return none
   return some <| Json.mkObj [
     ("id",             Json.str r.id),
@@ -1494,7 +1536,8 @@ private def interactiveDetailApi (id : String) : IO (Option Json) := do
 
     `none` for a session that does not exist, so the route is a `404` rather than an empty page,
     which would tell a client with a mistyped id that it was merely up to date. -/
-private def interactiveEventsApi (id : String) (after : Nat) (atMost : Nat) : IO (Option Json) := do
+private def interactiveEventsApi [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] (id : String) (after : Nat) (atMost : Nat) : m (Option Json) := do
   let some _ ← Interactive.loadSession id | return none
   let (items, total) ← Interactive.readEvents id after atMost
   return some <| Json.mkObj [
@@ -1511,11 +1554,12 @@ Read here off its session record, its inbox and its spend; the writes go to the 
 
 /-- The residents configuration, and the resident's settings as it gives them — `none` when no
     identity names it a resident any more. -/
-private def residentSettingsFor (configPath : Option System.FilePath) (name : String) :
-    IO (ResidentsConfig × Option Identity.ResidentSettings) := do
-  let cfg := (← try some <$> loadAppConfig configPath catch _ => pure none).map (·.residents)
-    |>.getD {}
-  let idn ← try Identity.loadIdentity name catch _ => pure none
+private def residentSettingsFor [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
+    [MonadIdentityStore m] (configPath : Option System.FilePath) (name : String) :
+    m (ResidentsConfig × Option Identity.ResidentSettings) := do
+  let cfg := (← try some <$> loadConfigOrDefault configPath catch _ : IO.Error => pure none)
+    |>.map (·.residents) |>.getD {}
+  let idn ← try Identity.loadIdentity name catch _ : IO.Error => pure none
   return (cfg, idn.bind (·.resident) |>.map (·.settings cfg))
 
 /-- What a resident is doing, in the words the design uses: running, idle, warm, cold, paused —
@@ -1530,16 +1574,17 @@ def residentState : Interactive.SessionStatus → String
   | .ended    => "ended"
   | .failed   => "failed"
 
-private def residentJson (configPath : Option System.FilePath) (r : Interactive.SessionRecord) :
-    IO Json := do
+private def residentJson [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadResidentStore m] (h : HostReads m)
+    (configPath : Option System.FilePath) (r : Interactive.SessionRecord) : m Json := do
   let name := r.resident.getD ""
   let (cfg, settings) ← residentSettingsFor configPath name
-  let day ← Resident.today cfg.timezone
+  let day ← h.residentDay cfg.timezone
   let spent ← Resident.spentOn name day
   let ready ← Resident.ready name
   -- What the delivery loop records beside the record: failures and backoff, and the token the
   -- running process holds (`Resident.Runtime`).
-  let rt ← try Resident.loadRuntime name catch _ => pure {}
+  let rt ← try Resident.loadRuntime name catch _ : IO.Error => pure {}
   let (latest, _) ← Resident.recent name 1
   let epochIso (t : Int) : Json := Json.str (Usage.secsToIso8601 t)
   return Json.mkObj [
@@ -1576,23 +1621,27 @@ private def residentJson (configPath : Option System.FilePath) (r : Interactive.
     ("model",          optStr r.model)
   ]
 
-private def residentsApi (configPath : Option System.FilePath) (p : Page) : IO Json := do
-  pageOverUnordered p (← Interactive.loadResidentSessions) (residentJson configPath)
+private def residentsApi [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadInteractiveStore m] [MonadResidentStore m] (h : HostReads m)
+    (configPath : Option System.FilePath) (p : Page) : m Json := do
+  pageOverUnordered p (← Interactive.loadResidentSessions) (residentJson h configPath)
 
-private def residentDetailApi (configPath : Option System.FilePath) (name : String) :
-    IO (Option Json) := do
+private def residentDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadConfig m] [MonadIdentityStore m] [MonadInteractiveStore m] [MonadResidentStore m]
+    [MonadListenerStore m] (h : HostReads m) (configPath : Option System.FilePath) (name : String) :
+    m (Option Json) := do
   let some r ← Interactive.loadResidentSession name | return none
-  let base ← residentJson configPath r
+  let base ← residentJson h configPath r
   let (recent, total) ← Resident.recent name 20
   let watches ← Resident.listWatches name
   let schedules ← Resident.listSchedules name
   -- Its feeds and how each stands: the listener they are, connected or not, the last error.
-  let feeds ← (← Resident.Zulip.feedsOf name).mapM fun (listener, f) => do
+  let feeds ← (← h.residentFeeds name).mapM fun (listener, f) => do
     let st ← Listener.loadListenerState listener
     pure (Json.mkObj [
       ("listener", .str listener), ("name", .str f.name), ("site", .str f.site),
       ("enabled", .bool st.enabled),
-      ("connection", .str ((← Resident.Zulip.statusOf listener).getD
+      ("connection", .str ((← h.feedStatus listener).getD
         (if st.enabled then "stopped" else "disabled"))),
       ("checkpoint", optStr st.checkpoint), ("error", optStr st.error),
       ("lastEventAt", optNormIso (if st.lastChecked.isEmpty then none else some st.lastChecked))])
@@ -1610,7 +1659,8 @@ def residentForClient (j : Json) : Json :=
   | .obj kvs => .obj ((kvs.erase "inbox").erase "feeds" |>.erase "lastEvent")
   | j => j
 
-private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) := do
+private def residentInboxApi [Monad m] [MonadLogger m] [MonadInteractiveStore m]
+    [MonadResidentStore m] (name : String) (atMost : Nat) : m (Option Json) := do
   let some _ ← Interactive.loadResidentSession name | return none
   let (items, total) ← Resident.recent name atMost
   return some <| Json.mkObj [
@@ -1618,36 +1668,45 @@ private def residentInboxApi (name : String) (atMost : Nat) : IO (Option Json) :
     ("total", ToJson.toJson total),
     ("limit", ToJson.toJson atMost)]
 
-/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder.
+/-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
+    kind but the configuration (`listeners`, `skills`), an entry's log and the completions, which
+    `renderApi` answers in `IO` before it asks this. `none` for a kind that is none of these.
+    Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
 
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
-private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
-    (client : Option ApiClient.ApiClient) : IO ApiResult := do
+def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadConfig m] [MonadUsageStore m] [MonadQueueRead m] [MonadTaskRead m]
+    [MonadInteractiveStore m] [MonadResidentStore m] [MonadIdentityStore m] [MonadListenerStore m]
+    (h : HostReads m) (configPath : Option System.FilePath) (kind : String)
+    (q : Std.Http.URI.Query) (client : Option ApiClient.ApiClient) : m (Option ApiResult) := do
   -- Paging is parsed before the read so a malformed parameter costs nothing, and so the same
   -- rejection reaches `/api` and `/sse` alike.
-  let paged (f : Page → IO Json) : IO ApiResult := do
+  let paged (f : Page → m Json) : m (Option ApiResult) := do
     match parsePage q with
-    | .error e => return .badRequest e
-    | .ok p    => return .ok (← f p)
-  let unpaged (f : Page → IO Json) : IO ApiResult := do
+    | .error e => return some (.badRequest e)
+    | .ok p    => return some (.ok (← f p))
+  let unpaged (f : Page → m Json) : m (Option ApiResult) := do
     match parseUnorderedPage q with
-    | .error e => return .badRequest e
-    | .ok p    => return .ok (← f p)
-  let plain (f : IO Json) : IO ApiResult := do
+    | .error e => return some (.badRequest e)
+    | .ok p    => return some (.ok (← f p))
+  let plain (f : m Json) : m (Option ApiResult) := do
     match refuse q "limit" "is not supported by this endpoint, which is not a collection" *>
           refuse q "offset" "is not supported by this endpoint, which is not a collection" *>
           refuse q "since" "is not supported by this endpoint, which is not a collection" with
-    | .error e => return .badRequest e
-    | .ok _    => return .ok (← f)
+    | .error e => return some (.badRequest e)
+    | .ok _    => return some (.ok (← f))
 
-  if kind == "overview"  then return ← plain (overviewApi configPath)
+  -- `renderApi`'s, matched here too so that `queue/{id}` below does not take them.
+  if kind == "queue/completions" then return none
+  if let ["queue", _, "log"] := kind.splitOn "/" then return none
+  if kind == "overview"  then return ← plain (overviewApi h configPath)
   if kind == "auth"      then return ← plain (authApi configPath)
   if kind == "usage"     then
     -- Not a collection — there is no envelope and no offset — so `limit` is refused like
     -- everywhere else, and the one thing this endpoint can be asked to bound has its own name.
     match natParam q "windows" defaultWindowCount maxWindowCount with
-    | .error e => return .badRequest e
+    | .error e => return some (.badRequest e)
     | .ok n    => return ← plain (usageApi configPath n)
   if kind == "queue"     then
     -- `status` keeps the entries in that one status; anything that is not a status is refused.
@@ -1657,26 +1716,101 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
         match (FromJson.fromJson? (Json.str raw) : Except String Queue.QueueStatus) with
         | .ok st => pure (some st)
         | .error _ =>
-          return .badRequest s!"'status' must be one of \
-{String.intercalate ", " (Queue.allStatuses.map qStText)}, got '{raw}'"
+          return some (.badRequest s!"'status' must be one of \
+{String.intercalate ", " (Queue.allStatuses.map qStText)}, got '{raw}'")
     match client with
     | some c =>
       -- Refused rather than ignored, as everywhere a collection cannot honour a parameter.
       if let .error e := refuse q "since" "is not supported for an API client's own queue" then
-        return .badRequest e
+        return some (.badRequest e)
       return ← paged (clientQueueApi c status?)
     | none   => return ← paged (queueApi status?)
   if kind == "interactive" then return ← paged interactiveApi
-  if kind == "residents" then return ← unpaged (residentsApi configPath)
+  if kind == "residents" then return ← unpaged (residentsApi h configPath)
   if kind == "concerts"  then return ← paged concertsApi
   if kind == "tasks"     then return ← paged tasksApi
-  if kind == "listeners" then return ← unpaged listenersApi
-  if kind == "skills"    then return ← unpaged skillsApi
 
-  let detail (prefix_ : String) (f : String → IO (Option Json)) : IO (Option ApiResult) := do
+  let detail (prefix_ : String) (f : String → m (Option Json)) : m (Option ApiResult) := do
     unless kind.startsWith prefix_ do return none
     -- An id that could name a directory or an ancestor never reaches a loader; it simply
     -- names nothing, which is a 404 rather than an error.
+    let some seg := safeSegment (kind.drop prefix_.length).toString | return some .notFound
+    match ← f seg with
+    | some j => return some (.ok j)
+    | none   => return some .notFound
+  if let some r ← detail "queue/"     (queueEntryDetailApi h client) then return some r
+  if let some r ← detail "concerts/"  concertDetailApi  then return some r
+  -- Two detail routes under one prefix, so they are matched before the plain `interactive/{id}`
+  -- that `detail` would otherwise claim the whole of.
+  if kind.startsWith "interactive/" then
+    let rest := (kind.drop "interactive/".length).toString
+    if rest.endsWith "/events" then
+      let idPart := (rest.dropEnd "/events".length).toString
+      let some seg := safeSegment idPart | return some .notFound
+      match natParam q "after" 0 maxAfter, natParam q "limit" defaultLimit maxLimit with
+      | .error e, _ | _, .error e => return some (.badRequest e)
+      | .ok after, .ok atMost =>
+        match ← interactiveEventsApi seg after atMost with
+        | some j => return some (.ok j)
+        | none   => return some .notFound
+    let some seg := safeSegment rest | return some .notFound
+    match ← interactiveDetailApi seg with
+    | some j => return some (.ok j)
+    | none   => return some .notFound
+  if kind.startsWith "residents/" then
+    let rest := (kind.drop "residents/".length).toString
+    if rest.endsWith "/watches" then
+      let some seg := safeSegment (rest.dropEnd "/watches".length).toString | return some .notFound
+      if (← Interactive.loadResidentSession seg).isNone then return some .notFound
+      let ws ← Resident.listWatches seg
+      return some (.ok (Json.mkObj [("name", Json.str seg), ("watches", ToJson.toJson ws)]))
+    if rest.endsWith "/schedules" then
+      let some seg := safeSegment (rest.dropEnd "/schedules".length).toString
+        | return some .notFound
+      if (← Interactive.loadResidentSession seg).isNone then return some .notFound
+      let ss ← Resident.listSchedules seg
+      return some (.ok (Json.mkObj [("name", Json.str seg), ("schedules", ToJson.toJson ss)]))
+    if rest.endsWith "/inbox" then
+      let some seg := safeSegment (rest.dropEnd "/inbox".length).toString | return some .notFound
+      match natParam q "limit" defaultLimit maxLimit with
+      | .error e => return some (.badRequest e)
+      | .ok atMost =>
+        match ← residentInboxApi seg atMost with
+        | some j => return some (.ok j)
+        | none   => return some .notFound
+    let some seg := safeSegment rest | return some .notFound
+    match ← residentDetailApi h configPath seg with
+    | some j =>
+      -- For the resident's own client (the gate lets no other client here), its state without
+      -- what the operator reads it for: the inbox -- other people's messages, still waiting, with
+      -- the trust they were given -- the last event's text, and the feeds' internals. The inbox
+      -- route stays the operator's.
+      match client with
+      | some _ => return some (.ok (residentForClient j))
+      | none => return some (.ok j)
+    | none   => return some .notFound
+  if kind.startsWith "tasks/" then
+    match natParam q "logLimit" defaultLogLimit maxLogLimit with
+    | .error e => return some (.badRequest e)
+    | .ok atMost =>
+      let some seg := safeSegment (kind.drop "tasks/".length).toString | return some .notFound
+      match ← taskDetailApi h seg atMost with
+      | some j => return some (.ok j)
+      | none   => return some .notFound
+  return none
+
+/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration, an entry's
+    log and the completions here, in `IO`, and every other kind through `renderStoreApi`. -/
+private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
+    (client : Option ApiClient.ApiClient) : IO ApiResult := do
+  let unpaged (f : Page → IO Json) : IO ApiResult := do
+    match parseUnorderedPage q with
+    | .error e => return .badRequest e
+    | .ok p    => return .ok (← f p)
+  if kind == "listeners" then return ← unpaged listenersApi
+  if kind == "skills"    then return ← unpaged skillsApi
+  let detail (prefix_ : String) (f : String → IO (Option Json)) : IO (Option ApiResult) := do
+    unless kind.startsWith prefix_ do return none
     let some seg := safeSegment (kind.drop prefix_.length).toString | return some .notFound
     match ← f seg with
     | some j => return some (.ok j)
@@ -1687,67 +1821,9 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
   if let ["queue", seg, "log"] := kind.splitOn "/" then
     let some seg := safeSegment seg | return .notFound
     return ← queueEntryLogApi configPath seg q
-  if let some r ← detail "queue/"     (queueEntryDetailApi client) then return r
-  if let some r ← detail "concerts/"  concertDetailApi  then return r
   if let some r ← detail "listeners/" listenerDetailApi then return r
   if let some r ← detail "skills/"    skillDetailApi    then return r
-  -- Two detail routes under one prefix, so they are matched before the plain `interactive/{id}`
-  -- that `detail` would otherwise claim the whole of.
-  if kind.startsWith "interactive/" then
-    let rest := (kind.drop "interactive/".length).toString
-    if rest.endsWith "/events" then
-      let idPart := (rest.dropEnd "/events".length).toString
-      let some seg := safeSegment idPart | return .notFound
-      match natParam q "after" 0 maxAfter, natParam q "limit" defaultLimit maxLimit with
-      | .error e, _ | _, .error e => return .badRequest e
-      | .ok after, .ok atMost =>
-        match ← interactiveEventsApi seg after atMost with
-        | some j => return .ok j
-        | none   => return .notFound
-    let some seg := safeSegment rest | return .notFound
-    match ← interactiveDetailApi seg with
-    | some j => return .ok j
-    | none   => return .notFound
-  if kind.startsWith "residents/" then
-    let rest := (kind.drop "residents/".length).toString
-    if rest.endsWith "/watches" then
-      let some seg := safeSegment (rest.dropEnd "/watches".length).toString | return .notFound
-      if (← Interactive.loadResidentSession seg).isNone then return .notFound
-      let ws ← Resident.listWatches seg
-      return .ok (Json.mkObj [("name", Json.str seg), ("watches", ToJson.toJson ws)])
-    if rest.endsWith "/schedules" then
-      let some seg := safeSegment (rest.dropEnd "/schedules".length).toString | return .notFound
-      if (← Interactive.loadResidentSession seg).isNone then return .notFound
-      let ss ← Resident.listSchedules seg
-      return .ok (Json.mkObj [("name", Json.str seg), ("schedules", ToJson.toJson ss)])
-    if rest.endsWith "/inbox" then
-      let some seg := safeSegment (rest.dropEnd "/inbox".length).toString | return .notFound
-      match natParam q "limit" defaultLimit maxLimit with
-      | .error e => return .badRequest e
-      | .ok atMost =>
-        match ← residentInboxApi seg atMost with
-        | some j => return .ok j
-        | none   => return .notFound
-    let some seg := safeSegment rest | return .notFound
-    match ← residentDetailApi configPath seg with
-    | some j =>
-      -- For the resident's own client (the gate lets no other client here), its state without
-      -- what the operator reads it for: the inbox -- other people's messages, still waiting, with
-      -- the trust they were given -- the last event's text, and the feeds' internals. The inbox
-      -- route stays the operator's.
-      match client with
-      | some _ => return .ok (residentForClient j)
-      | none => return .ok j
-    | none   => return .notFound
-  if kind.startsWith "tasks/" then
-    match natParam q "logLimit" defaultLogLimit maxLogLimit with
-    | .error e => return .badRequest e
-    | .ok atMost =>
-      let some seg := safeSegment (kind.drop "tasks/".length).toString | return .notFound
-      match ← taskDetailApi seg atMost with
-      | some j => return .ok j
-      | none   => return .notFound
-  return .notFound
+  return (← renderStoreApi hostReads configPath kind q client).getD .notFound
 
 /-! ## Writes
 
@@ -2110,8 +2186,10 @@ private def cancelForClient (c : ApiClient.ApiClient) (id : String) (body : Stri
       unless (why.splitOn "is no longer pending").length > 1 do return .conflict why
   cancelEntry id who
 
-/-- Whether client `c` may act on the entry `id` names: only on one it queued. -/
-private def clientOwns (c : ApiClient.ApiClient) (id : String) : IO Bool := do
+/-- Whether client `c` may act on the entry `id` names: only on one it queued. Public, so that
+    `OrchestraTest.DashboardEffects` checks it against a fake queue. -/
+def clientOwns [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (c : ApiClient.ApiClient) (id : String) : m Bool := do
   match ← Queue.findEntry id with
   | some e => return Queue.isClientEntry c.name c.resident e
   | none   => return false

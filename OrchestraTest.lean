@@ -10,6 +10,7 @@ import OrchestraTest.IdentityEffectsTest
 import OrchestraTest.TaskPrepTest
 import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.ResidentEffectsTest
+import OrchestraTest.DashboardEffectsTest
 import OrchestraTest.InteractiveEffectsTest
 import OrchestraTest.KleisTest
 import OrchestraTest.KleisSpecTest

@@ -169,6 +169,31 @@ def schedule_anUnknownZoneIsRefusedAndAZoneThatVanishedIsReadInUtc : Test := do
   TestM.assertEqual inbox 1 (msg := "delivered all the same")
 
 @[test]
+def schedule_aNameThatIsNoZoneNameIsRefusedAsTheHostRefusesIt : Test := do
+  let x : Fake.M _ := do
+    let mut out := #[]
+    for tz in ["../etc/passwd", "/Europe/Berlin", "Europe//Berlin", "Europe/Berlin "] do
+      out := out.push (tz, ← addSchedule "secretary" { cronAtNine with timezone := some tz }
+        "resident" limits)
+    return out
+  let (r, w) ← runFake x { epoch := iso "2030-01-07T12:00:00Z", zones := [berlin] }
+  let some out := r | return
+  for (tz, res) in out.toList.take 3 do
+    TestM.assert (match res with | .error e => mentions e "is not a time zone name" | _ => false)
+      (msg := s!"{tz}: as `TimeZone.loadZone` says it")
+  TestM.assert (out[3]?.any (·.2.toOption.isSome)) (msg := "a name is trimmed first, as there")
+  TestM.assertEqual w.schedules.size 1
+
+@[test]
+def schedule_oneThatCannotBeReadBackIsReportedAsAnError : Test := do
+  let x : Fake.M _ := addSchedule "secretary" cronAtNine "resident" limits
+  let (r, w) ← runFake x
+    { epoch := iso "2030-01-07T12:00:00Z", zones := [berlin], scheduleReadBackFails := true }
+  TestM.assertEqual (r.map fun r => match r with | .error e => e | .ok _ => "added")
+    (some "the schedule could not be read back")
+  TestM.assertEqual w.schedules.size 1 (msg := "the row was written; only the read back failed")
+
+@[test]
 def schedule_aOneShotIsListedDoneForAWeekAndThenPurged : Test := do
   let now := iso "2030-01-07T10:00:00Z"
   let x : Fake.M _ := do
