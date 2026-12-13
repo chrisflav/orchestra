@@ -248,6 +248,10 @@ structure World where
   daemonAnswers : List (Except String String) := []
   /-- Every request handed to the queue daemon, oldest first. -/
   daemonRequests : Array Json := #[]
+  /-- Entries the queue daemon claims while it handles the next request, before it answers: a
+      claim that took the daemon's lock first. Each is `running` in the queue store by the time the
+      answer comes. -/
+  daemonClaims : List String := []
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -825,6 +829,10 @@ instance : MonadGitHubPoll M where
 instance : MonadDaemonClient M where
   daemonRoundTrip request := do
     modify fun w => { w with daemonRequests := w.daemonRequests.push request }
+    modify fun w => { w with
+      daemonClaims := []
+      queueEntries := w.queueEntries.map fun r =>
+        if w.daemonClaims.contains r.id then { r with status := "running" } else r }
     match (← get).daemonAnswers with
     | [] => return .error "fake daemon: connection refused"
     | a :: rest =>

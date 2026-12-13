@@ -65,11 +65,9 @@ def identityExamplesLoad : Test := do
   for entry in ← System.FilePath.readDir dir do
     if ← (entry.path / "identity.json").pathExists then names := names.push entry.fileName
   TestM.assert (names.size ≥ 2) s!"expected the shipped identity examples, found {names.size}"
-  let previous ← Identity.identitiesDirOverride.get
-  Identity.setIdentitiesDirOverride (some dir)
   for name in names do
     let outcome : Except String Identity.Identity ← try
-        match ← Identity.loadIdentity name with
+        match ← withIdentityDir { path? := some dir } (Identity.loadIdentity name) with
         | none   =>
           pure (Except.error "loadIdentity answered none for a directory it just listed")
         | some i => pure (Except.ok i)
@@ -86,6 +84,5 @@ for")
       TestM.assert ((why.splitOn "unsubstituted placeholder").length > 1)
         (msg := s!"{name}: the only reason a shipped example may fail to load is an undefined \
 secret, got: {why}")
-  Identity.setIdentitiesDirOverride previous
 
 end OrchestraTest.Examples

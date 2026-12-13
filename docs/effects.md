@@ -12,9 +12,13 @@ the sandbox launch, with the entries an agent queues and a resident's Zulip toke
 the daemon's decisions around a run, from its claim to its outcome, with the restart resume
 (phase 6a), the interactive sessions' and the residents' stores, with the scheduler and the
 start-up passes over the sessions (phase 6b, #268), the dashboard's reads of them (phase 6c,
-#269), and its writes, with an entry's log and the completions (phase 7a).
-Verification and `Lawful` classes are out of scope here; the last section says where they would
-attach.
+#269), its writes, with an entry's log and the completions (phase 7a, #270), and the clean-up:
+the test overrides of the configuration's records, the stores' `IO` instances as named functions,
+and the closing summary (phase 7b, #271).
+Verification and `Lawful` classes are out of scope here; §10 says where they would attach.
+
+**Status: done.** Every phase of the plan (§7) is merged with phase 7b, and #88 is closed by it.
+§11 sums up what stays `IO` and why, and §6.13 gives the final cost.
 
 **Contents**
 
@@ -22,12 +26,13 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes-the-clean-up)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
 9. [What stays in `IO` on purpose](#9-what-stays-in-io-on-purpose)
 10. [Later: `Lawful` classes](#10-later-lawful-classes)
+11. [Closing summary](#11-closing-summary)
 
 ## 1. Why
 
@@ -41,7 +46,7 @@ follow from that:
   existed. About a hundred of the existing tests (`withTempData`) need a real PostgreSQL server for
   the same reason. The rest of the test seams are global `IO.Ref` overrides
   (`Dirs.dataBaseOverride`, `Store.setUrlOverride`, `skillsDirOverride`,
-  `identitiesDirOverride`, `clientsDirOverride`) or function arguments added
+  `identitiesDirOverride`, `clientsDirOverride`; phase 7b removed the last two) or function arguments added
   for one test (`GitHub.resolveForkWith`, `Queue.claimDecision`'s callbacks, `Exec.reclaim`'s
   `isLeftover`).
 - **The type does not show authority.** "This function can use the GitHub PAT" is a fact a
@@ -206,8 +211,8 @@ preserved by construction. For the slice:
 | `MonadIdGen` | `Orchestra/Effects/IdGen.lean` | `uniqueToken`, which `TaskStore.generateId` is |
 | `MonadKleis` | `Orchestra/Effects/Kleis.lean` | `Kleis`'s `postAdmin` and `getAsBearer` (`curl` straight to kleis, the issuer credential read each time; private to the module again), with the `KleisConfig` from `KleisT`'s reader, which also answers its grants and TTL (`kleisTerms`); and the sandbox's CA bundle (`bundleOf`, `caBundle`, with `caPem` and `systemBundle?`, moved there from `Kleis`) |
 | `MonadSecrets` | `Orchestra/Effects/Secrets.lean` | `loadSecrets` |
-| `MonadIdentityStore` | `Orchestra/Effects/IdentityStore.lean` | `Identity`'s reads of `<config>/identities` (the listing, a record with its secrets filled in, its `AGENTS.md`), with the directory layout they use |
-| `MonadApiClientStore` | `Orchestra/Effects/ApiClientStore.lean` | `ApiClient`'s reads of `<config>/clients` (the listing, a file's text), with `clientsDir` |
+| `MonadIdentityStore` | `Orchestra/Effects/IdentityStore.lean` | `Identity`'s reads of `<config>/identities` (the listing, a record with its secrets filled in, its `AGENTS.md`), with the directory layout they use; since phase 7b also on `IdentityDirT`, the same reads in a directory given as a value (`Identity.Dir`) |
+| `MonadApiClientStore` | `Orchestra/Effects/ApiClientStore.lean` | `ApiClient`'s reads of `<config>/clients` (the listing, a file's text), with `clientsDir`; since phase 7b also on `ClientsDirT`, in a directory given as a value (`ApiClient.Dir`) |
 | `MonadMemoryDirs` | `Orchestra/Effects/MemoryDirs.lean` | `TaskRunner.resolveMemoryDirs`'s `createDirAll` under `<data>/memory`, and `Identity.ensureMemoryDir`, with the layout they use |
 | `MonadConfig` | `Orchestra/Effects/Config.lean` | `loadAppConfig (some path)`: the configuration file a queue entry names, read when the daemon decides on the entry; and `loadAppConfig none`, the process's own `config.json`, which the dashboard reads again per request (`loadDefaultConfig`) |
 | `MonadInteractiveStore` | `Orchestra/Effects/InteractiveStore.lean` | the statements formerly in `Interactive/Store.lean`, one per `SessionQuery` case, the transcript's window and the session tokens, with `TaskStore.currentIso8601` stamping a token |
@@ -245,7 +250,9 @@ preserved by construction. For the slice:
   Phase 6c reads the process's own configuration as `configFiles`' `config.json`, and adds a
   schedule stored but not read back (`scheduleReadBackFails`). Phase 7a added the queue daemon's
   socket: `daemonAnswers` is a script of the lines it answers with, or why there is none, and
-  `daemonRequests` records every request; with no answer left, nothing is listening;
+  `daemonRequests` records every request; with no answer left, nothing is listening. Phase 7b
+  added the daemon's claims made while it handles a request (`daemonClaims`), the race a client's
+  withdraw can lose;
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -326,13 +333,19 @@ layer.
 
 ### 4.4 Global `IO.Ref` overrides
 
-The `*Override` refs exist only so that tests can redirect a store. Each store that gets a class
-no longer needs its override for the tests that move to the fake world. Removing the refs is the
-last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
-instances still use them. As of phase 7a every one of them is still used by some test; §7's phase
-7b says by which.
+The `*Override` refs existed only so that tests could redirect a store. A store that got a class no
+longer needed its override for the tests that moved to the fake world, and removing the refs was
+the last step of the plan. Phase 7b removed those of the configuration's records,
+`identitiesDirOverride`, `clientsDirOverride` and `secretsOverride` (§5.15). Four stay, each for a
+reason that is not a missing class:
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes
+- `Dirs.dataBaseOverride` and `Store.setUrlOverride` are what `withTempData` sets. Every test of a
+  store's `IO` instance against PostgreSQL runs under them, and those tests stay (§3.6): they test
+  the instance, and the fake tests the logic.
+- `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride` redirect the listener and
+  skill files, which stay `IO` (§9) and whose tests are about the files.
+
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up
 
 ### 5.1 Why `Usage`
 
@@ -1056,6 +1069,65 @@ As a check, dropping the ownership lookup from `clientAdmits` (answering `allow`
 fails `cancel_aClientCannotCancelAnothersEntry`, and dropping the client filter in `feed` fails
 `completions_aClientIsToldOfItsOwnEndsOnly`.
 
+### 5.15 Phase 7b: the clean-up
+
+The plan's phase 7b listed the overrides of the configuration's records with their ten test files,
+the instance bodies, `@[nospecialize]` on the dashboard's builders, and the closing summary.
+
+- **The overrides.** `identitiesDirOverride`, `clientsDirOverride` and `secretsOverride` are gone.
+  The `IO` instances of `MonadIdentityStore` and `MonadApiClientStore` take their directory as a
+  value: their operations are named functions of an `Identity.Dir` or an `ApiClient.Dir`, whose
+  default (`{}`) is the process's own directory, found again at each read through
+  `Dirs.configBase` as before. The plain `IO` instance reads the default; `IdentityDirT` and
+  `ClientsDirT` (a `ReaderT`, entered with `withIdentityDir` and `withClientsDir`) read one given as
+  a value. The `MonadSecrets IO` instance is `loadSecrets` and nothing else.
+- **Where `IO` code takes the directory.** The `IO` code a test runs with identities of its own
+  takes an `Identity.Dir`, which defaults to the process's own, and reads through `IdentityDirT`:
+  `Interactive.Manager.new` (kept on the manager, for its sessions' identity, the check before a
+  start and the residents' refresh), `Listener.residentFeedListeners` and the three readers that
+  merge its listeners in (`loadListenerConfig`, `loadAllListenerConfigs`,
+  `validateListenerConfig`), and `Resident.Zulip`'s `feedsOf`, `runFeed` and `residentTool`. The
+  dashboard's server takes the lookup of a bearer token's client as a value instead,
+  `ServeConfig.clientFor`, by default `ApiClient.authenticate`. No production caller passes any of
+  them, so each reads what it read before.
+- **Where the tests went.** To the fake world: `IdentityTest`'s loads, refusals and listing,
+  `RemovedProjectsTest`'s refused `taxis_token`, `ResidentTest`'s resident block, the feed's own-key
+  refusal in `ResidentReviewTest` (now `deriveTokenWith`, which also checks that kleis was asked
+  nothing), and the client lookup of the two tests over HTTP (`QueueLogTest`, `RecordNumberTest`),
+  which hand the server `ApiClient.authenticate` run in `Fake.M`. `secretsOverride` existed for those
+  two only. To a directory given as a value: a new test of the `IO` store in `IdentityTest` (a stray
+  file and an unfinished directory passed over, `AGENTS.md` read beside the record),
+  `ExamplesTest`, `IdentityEffectsTest`'s refusal by the real client store, the session manager's
+  tests in `ResidentTokenTest` and `ResidentReviewTest`, and `ResidentFeedTest`'s feeds, end to end
+  included.
+- **The instance bodies.** The `IO` instances of `MonadQueueStore` (with `MonadQueueRead`),
+  `MonadTaskStore`, `MonadUsageStore`, `MonadRunStateStore` and `MonadListenerStore` had their
+  bodies written into the instance, so every `IO` specialisation of a generic caller inlined them
+  and specialised each `HasModel` call again (§6.10). Each operation is now a named function
+  (`saveQueueEntryRowIO`, …), moved verbatim. Measured one class at a time, each shrank the
+  generated C (§6.13). `MonadMemoryDirs` was measured too and left as it is: 4 KB less C and no
+  smaller binary. The instances of `MonadGitHubApp`, `MonadGitHubPat` and `MonadKleis` already call
+  named helpers (`GitHub.createPullRequest`, …), and the rest are one line each.
+- **`@[nospecialize]`, weighed.** Lean takes the attribute on a declaration or on a class, not on
+  one instance binder. On `renderStoreApi` and `renderStoreWrite` it made things worse: `Dashboard.c`
+  grew by 141 KB and `orchestrad` by 255 KB, because the generic copy calls every store operation
+  through the instance dictionaries, and the copy specialised at `IO` that it replaced was smaller
+  than that. Not adopted.
+- **The phase 7a review.** `renderStoreWrite`'s doc names the test module that runs it,
+  `DashboardWritesTest`, without claiming that it runs every write. `cancelForClient` checks that
+  the entry is the client's itself: for a request through the route the gate has already answered
+  from the same entry, so nothing changes there, and a caller that skipped the gate still cannot
+  cancel another client's entry. §7's paragraph on what stays `IO` in `Dashboard` now matches §9.
+- **Tests.** `DashboardWritesTest` gains four: a withdraw that lost to a claim becomes a cancel,
+  with the client's own actor and reason (the fake daemon claims the entry first, `daemonClaims`);
+  `renderStoreWrite` asked directly, past the gate, to cancel another client's entry or the
+  operator's, answers `404` and asks the daemon nothing; a person's message to a resident, handed
+  over and queued, with a resume and a reset; and a turn posted to a live session, with an
+  interrupt.
+
+As a check, dropping the new ownership check from `cancelForClient` fails
+`cancel_aClientsCancelIsHeldToItsOwnEntriesWithoutTheGate` and nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -1097,7 +1169,8 @@ What this means for the large modules:
   only their decision functions should become generic;
 - if duplication matters later, the remedy is a monomorphic entry point (`def resolveLabelIO :=
   resolveLabel (m := IO)` in the defining module, called from the skeleton) or
-  `@[nospecialize]` on the instance binder. Neither is worth it at +0.1%. Measure each phase again
+  `@[nospecialize]` on the instance binder (which Lean does not take; phase 7b found it applies to
+  a whole declaration or a class, and measured it, §5.15). Neither is worth it at +0.1%. Measure each phase again
   against these numbers.
 
 ### 6.1 Phase 2
@@ -1388,6 +1461,49 @@ slower; the whole build does not move. `orchestrad` grows by 37 KB, and `orchest
 import the dashboard, by 15 KB: the queue store's two new reads and the new class, which `Queue`
 imports.
 
+### 6.13 Phase 7b, and the total
+
+Measured on another sandbox (16 cores, Lean v4.31.0). The host was loaded by other work when the
+first cold build started (a load average of 12.8, falling to 3 by the last) and stayed near 2.5
+for the per-module timings. Master (after #270) and this branch side by side, each cold build
+twice, alternating.
+
+| | master | phase 7b |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 81 s / 78 s | 79 s / 80 s |
+| `lean -c Orchestra/Dashboard.lean` / `Interactive.lean` / `TaskRunner.lean` alone (best of 3) | 5.4 / 5.5 / 5.0 s | 5.4 / 5.5 / 4.5 s |
+| `Orchestra/Effects/QueueStore.lean` / `TaskStore.lean` / `IdentityStore.lean` alone (best of 3) | 1.8 / 1.6 / 0.9 s | 1.9 / 1.8 / 1.0 s |
+| generated C of `TaskRunner` / `Dashboard` / `Daemon` / `Queue` | 2.37 / 6.65 / 2.70 / 1.56 MB | 1.76 / 6.21 / 2.45 / 1.42 MB |
+| generated C of `Effects.QueueStore` / `TaskStore` / `UsageStore` / `RunStateStore` / `ListenerStore` | 0.39 / 0.22 / 0.10 / 0.05 / 0.07 MB | 0.58 / 0.36 / 0.22 / 0.13 / 0.13 MB |
+| generated C of all of `Orchestra/` | 46.97 MB | 46.01 MB (−2.0%) |
+| `orchestrad` binary | 136,042,560 B | 135,653,464 B (−0.29%) |
+| `orchestra` binary | 130,883,912 B | 130,662,904 B (−0.17%) |
+
+The overrides' replacement is near neutral: 57 KB more C, most of it `Resident.Zulip`'s feed
+runner specialised over `IdentityDirT`, and 4 KB less `orchestrad`. The rest is the instance
+bodies (§6.10), measured one class at a time on top of each other:
+
+| named `IO` operations of | generated C | `orchestrad` |
+|---|---:|---:|
+| `MonadQueueStore` | −403 KB | −168 KB |
+| `MonadTaskStore` | −214 KB | −62 KB |
+| `MonadUsageStore` | −283 KB | −94 KB |
+| `MonadRunStateStore` | −42 KB | −24 KB |
+| `MonadListenerStore` | −79 KB | −37 KB |
+| `MonadMemoryDirs` (not kept) | −4 KB | +12 KB |
+
+Each class's module grows by its operations compiled once, and its callers (`TaskRunner`,
+`Dashboard`, `Daemon`, `Queue`, `Store.Import`, `Resident.Zulip`) shrink by more, because they no
+longer hold the bodies inlined into every specialisation. Compile times do not move.
+
+**The total.** Summing the phases' own measurements (§6 to §6.12, each against the master of its
+day; phase 5c's was not taken), the plan added about 6.6 MB of generated C and 0.72 MB of
+`orchestrad`, and 7b took back 1.0 MB and 0.39 MB. Net, about +6 MB of C (some 14%, nearly all of
+it generic functions held twice, generic for the tests and specialised at `IO`) and about +0.3 MB
+of `orchestrad` (+0.25%). Whole builds took the same time throughout, within the noise of the
+machines they were measured on, and the runtime cost is nil: at `IO` every generic function is
+specialised, as §6 explains, so nothing goes through a dictionary.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -1408,36 +1524,25 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **6a** (done, #267) | the daemon's decisions (the source an entry resolves to, the claim including `Queue.claimDecision`'s callbacks, the outcome, the put-back), `Queue.resumeInterrupted` and the entry's config they read; 5d's review: kleis's CA helpers private, `runIOTask`'s glue around the session | `MonadConfig` (reading an entry's config file only) | daemon scenarios as pure tests: a source that hits its limit mid-run, an entry put back that resumes on another source, the restart resume (§5.11) |
 | **6b** (done, #268) | the interactive store, with `reconcile` and the leftover session tokens' revocation; the residents' inbox, spend, runtime, schedules (with the scheduler and the tools) and watches; 6a's review: the stopping daemon's put-back | `MonadInteractiveStore`, `MonadResidentStore`, `MonadTimeZones` | a session's record and transcript, a resident's inbox, schedules and watches without PostgreSQL or a zone database; the start-up passes over the sessions (§5.12) |
 | **6c** (done, #269) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
-| **7a** (done, this PR) | the dashboard's writes (queue, sessions, residents), with an API client's gate (`clientAdmits`); an entry's log and the completions, with `QueueNotify.feed` | `MonadDaemonClient`; `MonadQueueRead` grows the event table's reads | who may write what, the refusals made before the daemon is asked and what its answers become, against a fake daemon; which ends a client is told of (§5.14) |
-| **7b** | the clean-up, below | — | — |
+| **7a** (done, #270) | the dashboard's writes (queue, sessions, residents), with an API client's gate (`clientAdmits`); an entry's log and the completions, with `QueueNotify.feed` | `MonadDaemonClient`; `MonadQueueRead` grows the event table's reads | who may write what, the refusals made before the daemon is asked and what its answers become, against a fake daemon; which ends a client is told of (§5.14) |
+| **7b** (done, #271) | the clean-up: the overrides of the configuration's records, the stores' `IO` instances as named functions, `@[nospecialize]` weighed, the closing summary; 7a's review: `cancelForClient`'s own ownership check | none; `MonadIdentityStore` and `MonadApiClientStore` gain instances on a directory given as a value (`IdentityDirT`, `ClientsDirT`) | the identities, clients and secrets of the tests that used the overrides, in the fake world or a directory of their own; a withdraw lost to a claim, a resident's message, resume and reset, a session's turn and interrupt (§5.15) |
 
 Phase 7 was planned as one phase: the rest of the dashboard's handlers, then the clean-up. It is
 two PRs, to keep each reviewable. 7a did the handlers (§5.14). In `Dashboard`, what is `IO` after
-it is what §9 keeps there on purpose: the listener and skill files, the server's loop and routing,
-the SSE and transcript loops, and the login. 7b is the clean-up, and after it #88 can close:
+it is what §9 keeps there on purpose: the route itself and the gate's answer applied, the lock a
+client's queueing runs under (`clientQueueLock`), the caches of the configuration's secrets
+(`readSecrets`) and of the completions built (`QueueNotify.host`), the listener and skill files,
+the server's loop, the SSE and transcript loops, and the login. 7b did the clean-up (§5.15), and
+with it #88 closes:
 
-- **The `*Override` refs.** Phases 6c and 7a make none of them removable: each is still used by a
-  test.
-  - `Dirs.dataBaseOverride` and `Store.setUrlOverride` are what `withTempData` sets. Every test of
-    a store's `IO` instance against PostgreSQL runs under it, so these two stay as long as those
-    tests do (§3.6).
-  - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride` stay: listener and skill
-    files stay `IO` (§9), and `ConfigApiTest`, `ResidentFeedTest` and `ResidentReviewTest` test
-    them on a temporary directory through these two.
-  - `identitiesDirOverride`: `IdentityTest`, `ExamplesTest`, `ResidentTest`, `ResidentTokenTest`,
-    `ResidentFeedTest`, `ResidentReviewTest`, `RemovedProjectsTest`.
-  - `clientsDirOverride` and `secretsOverride`: `IdentityEffectsTest` (its test of the `IO`
-    instance), `QueueLogTest`, `RecordNumberTest`.
-
-  The three in the last two bullets (`identitiesDirOverride`, `clientsDirOverride`,
-  `secretsOverride`) can go once those tests run against the fake world, or against an `IO`
-  instance that takes its directory as a value. Moving them is 7b's work: ten test files, most of
-  them of `IO` code (`Interactive.Manager`, `Identity.loadIdentity`) that reads the directory
-  through the instance, so the instance has to take its directory as a value first.
-- **The `IO` instance bodies** of the earlier classes become named functions where the duplication
-  they cause is worth the diff (§6.10), and `@[nospecialize]` on the dashboard builders' instance
-  binders is weighed (§6.11, §6.12).
-- **The closing summary** of this document: phase 7 done, the final cost, and what stays `IO`.
+- **The `*Override` refs.** `identitiesDirOverride`, `clientsDirOverride` and `secretsOverride` are
+  gone; their tests run in the fake world or on a directory given as a value. The four that stay
+  are kept for reasons §4.4 gives: `withTempData`'s two, and the listener and skill files' two
+  (§9).
+- **The `IO` instance bodies** of the five stores whose callers are many are named functions
+  (§6.13); `@[nospecialize]` on the dashboard's builders was weighed and measured, and not adopted
+  (§5.15).
+- **The closing summary** is §11.
 - **No `MonadGit` at command level.** `Repo`'s git calls are the workspace (§9): the clone, the
   slots, the checkout, the hardening configuration, the scripts' snapshot. The decisions in it are
   already pure (`credentialArgs`, `hardeningArgs`, `parseTree`). What decides around it takes its
@@ -1462,7 +1567,8 @@ runs next, on which source, and what its entry says once it has run or found no 
 of `Daemon.run` is its skeleton. After phase 6b every store the daemon and the session manager
 write has a class, and what decides over a session's record or a resident's inbox, schedules and
 watches runs against fakes. After phase 6c so does what the dashboard answers from those stores,
-and to whom, and after 7a what it lets each caller change. The clean-up (7b) is what is left.
+and to whom, and after 7a what it lets each caller change. After 7b no test redirects a store
+through a global but the database and the listener and skill files.
 
 The "config reload" the plan's phase 6 once listed needs nothing more. The daemon reads its own
 configuration once, at its start, and has no reload; the only configuration read after that is a
@@ -1572,3 +1678,32 @@ A `LawfulMonadUsageStore` would state them. `Fake.M`'s instance should satisfy t
 construction, and proving that would be a useful first exercise. Properties of `Usage`, such as
 "`markOk` never removes a block that does not apply to the model", can then be proved against any
 lawful instance. That is why row-level operations (§3.2) are preferable: the laws stay small.
+
+## 11. Closing summary
+
+Phases 1 to 7b put every store and remote service that orchestra decides over behind a class: the
+usage store and probes, GitHub through the PAT and the App, the queue, task, run-state and listener
+stores, the listener's polling, kleis and the secrets file, the identities and API clients, the
+memory directories, the configuration a queue entry names, the interactive and resident stores,
+the time zones and the queue daemon's socket. What a function may touch is in its type (§3.1), and
+the decisions made over those effects run against `Fake.M`, with no database, network or waiting:
+which source a run uses and when a limit lifts, what a pull request may be, which entry runs next
+and what it says afterwards, what a task is launched with and what is revoked when it cannot be,
+what a listener dispatches, what a resident's inbox, schedules and watches hold, and what the
+dashboard answers and lets each caller change.
+
+What stays `IO` stays on purpose (§9, §4.3):
+
+- **The real world itself**: the entry points, the FFI, the sandbox and process layer, and the
+  git workspace. Their job is to be the real thing, and a fake of `kubectl` or `git` would test the
+  fake. The decisions around them are pure functions or generic code.
+- **The concurrent skeleton**: the daemon's worker pool and signal handling, the servers' accept
+  loops, the session manager, the SSE and transcript loops, and the dashboard's login sessions, its
+  queueing lock and its caches. They hold state shared across threads, which generic code does not
+  (§8, rule 8). They call the generic code at `m := IO` and hand it what they know as values.
+- **Configuration edited by an operator**: the listener and skill files, read and written whole,
+  whose tests are about the files (§9).
+- **The transport helpers** behind the `IO` instances, and the one-off migrations.
+
+Four test overrides remain, each for a reason other than a missing class (§4.4). What it cost is
+in §6, phase by phase, and in total at the end of §6.13.

@@ -226,7 +226,15 @@ private def QueueEntryQuery.querySet : QueueEntryQuery → QuerySet Store.QueueE
 /-- The event table's key is an `Int` underneath; the cursor compares it as one. -/
 private instance : LT AutoKey := inferInstanceAs (LT Int)
 
-open Db.Query.DSL in
+/-! ### The `IO` instance
+
+Each operation is a named function, compiled once here and called from the instance, rather
+than a body written into it that every `IO` specialisation of a generic caller would inline and
+specialise again (`docs/effects.md` §6.10). -/
+
+section
+open Db.Query.DSL
+
 private def queueEventRowsAfterIO (after limit : Nat) : IO (Array Store.QueueEntryEventRow) := do
   let key : AutoKey := (Int.ofNat after : Int)
   Store.run <| HasModel.fetch <| (query% do
@@ -235,91 +243,117 @@ private def queueEventRowsAfterIO (after limit : Nat) : IO (Array Store.QueueEnt
       select ev
       order_by ev.id).limit limit
 
-open Db.Query.DSL in
 private def latestQueueEventRowsIO (n : Nat) : IO (Array Store.QueueEntryEventRow) :=
   Store.run <| HasModel.fetch <| (query% do
       let ev ← from Store.QueueEntryEventRow
       select ev
       order_by_desc ev.id).limit n
 
-open Db.Query.DSL in
+private def queueEntryRowsIO (q : QueueEntryQuery) : IO (Array Store.QueueEntryRow) :=
+  Store.run <| HasModel.fetch q.querySet
+
+private def countQueueEntriesIO (qs : Array QueueEntryQuery) : IO (Array Nat) :=
+  Store.run do
+    let mut out : Array Nat := #[]
+    for q in qs do
+      out := out.push (← HasModel.count q.querySet).toNat
+    pure out
+
+private def queueEntryPageIO (q : QueueEntryQuery) (skip take : Nat) : IO (Array Store.QueueEntryRow × Nat) := do
+  let matching := q.querySet
+  let (rows, total) ← Store.run do
+    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
+    let total ← HasModel.count matching
+    pure (rows, total)
+  return (rows, total.toNat)
+
+private def queueEntryEventRowsIO (entryId : String) : IO (Array Store.QueueEntryEventRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let ev ← from Store.QueueEntryEventRow
+    guard ev.entry_id = entryId
+    select ev
+    order_by ev.id
+
+private def concertRunRowsWithIdIO (id : String) : IO (Array Store.ConcertRunRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let c ← from Store.ConcertRunRow
+    guard c.id = id
+    select c
+
+private def concertRunRowsIO : IO (Array Store.ConcertRunRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let c ← from Store.ConcertRunRow
+    select c
+    order_by_desc c.started_at
+    order_by_desc c.id
+
+private def concertRunPageIO (bound : String) (skip take : Nat) : IO (Array Store.ConcertRunRow × Nat) := do
+  let matching : QuerySet Store.ConcertRunRow := query% do
+    let c ← from Store.ConcertRunRow
+    guard c.started_at ≥ bound
+    select c
+    order_by_desc c.started_at
+    order_by_desc c.id
+  let (rows, total) ← Store.run do
+    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
+    let total ← HasModel.count matching
+    pure (rows, total)
+  return (rows, total.toNat)
+
+private def interruptedEntryIdsIO : IO (Array String) := do
+  let f ← Queue.interruptedFile
+  unless ← f.pathExists do return #[]
+  let lines := (← IO.FS.readFile f).splitOn "\n" |>.map (·.trimAscii.toString)
+  return (lines.filter (!·.isEmpty)).toArray
+
+private def saveQueueEntryRowIO (row : Store.QueueEntryRow) (change : Option String → Option QueueEntryChange) : IO Unit := do
+  let now ← TaskStore.currentIso8601
+  Store.run do
+    let prev ← HasModel.fetch <| query% do
+      let e ← from Store.QueueEntryRow
+      guard e.id = row.id
+      select e
+    let number ← Store.recordNumberFor row.id "queue_entry" now
+      (prev[0]?.bind (·.number)) row.number
+    let row := { row with number }
+    Store.saveKeepingNumber row
+    if let some t := change (prev[0]?.map (·.status)) then
+      HasModel.insert ({ id := 0, entry_id := row.id, changed_at := now, status := row.status
+                         actor := t.actor, reason := t.reason } : Store.QueueEntryEventRow)
+
+private def saveConcertRunRowIO (row : Store.ConcertRunRow) : IO Unit :=
+  Store.run <| HasModel.save row
+
+private def appendInterruptedEntryIdsIO (ids : Array String) : IO Unit := do
+  IO.FS.createDirAll (← Queue.queueDir)
+  let h ← IO.FS.Handle.mk (← Queue.interruptedFile) .append
+  for id in ids do h.putStrLn id
+  h.flush
+
+private def writeInterruptedEntryIdsIO (ids : Array String) : IO Unit := do
+  IO.FS.writeFile (← Queue.interruptedFile) (String.intercalate "\n" ids.toList ++ "\n")
+
+private def clearInterruptedEntryIdsIO : IO Unit := do
+  try IO.FS.removeFile (← Queue.interruptedFile) catch _ => pure ()
+
+end
+
 instance : MonadQueueStore IO where
   queueEventRowsAfter := queueEventRowsAfterIO
   latestQueueEventRows := latestQueueEventRowsIO
-  queueEntryRows q :=
-    Store.run <| HasModel.fetch q.querySet
-  countQueueEntries qs :=
-    Store.run do
-      let mut out : Array Nat := #[]
-      for q in qs do
-        out := out.push (← HasModel.count q.querySet).toNat
-      pure out
-  queueEntryPage q skip take := do
-    let matching := q.querySet
-    let (rows, total) ← Store.run do
-      let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-      let total ← HasModel.count matching
-      pure (rows, total)
-    return (rows, total.toNat)
-  queueEntryEventRows entryId :=
-    Store.run <| HasModel.fetch <| query% do
-      let ev ← from Store.QueueEntryEventRow
-      guard ev.entry_id = entryId
-      select ev
-      order_by ev.id
-  concertRunRowsWithId id :=
-    Store.run <| HasModel.fetch <| query% do
-      let c ← from Store.ConcertRunRow
-      guard c.id = id
-      select c
-  concertRunRows :=
-    Store.run <| HasModel.fetch <| query% do
-      let c ← from Store.ConcertRunRow
-      select c
-      order_by_desc c.started_at
-      order_by_desc c.id
-  concertRunPage bound skip take := do
-    let matching : QuerySet Store.ConcertRunRow := query% do
-      let c ← from Store.ConcertRunRow
-      guard c.started_at ≥ bound
-      select c
-      order_by_desc c.started_at
-      order_by_desc c.id
-    let (rows, total) ← Store.run do
-      let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-      let total ← HasModel.count matching
-      pure (rows, total)
-    return (rows, total.toNat)
-  interruptedEntryIds := do
-    let f ← Queue.interruptedFile
-    unless ← f.pathExists do return #[]
-    let lines := (← IO.FS.readFile f).splitOn "\n" |>.map (·.trimAscii.toString)
-    return (lines.filter (!·.isEmpty)).toArray
-  saveQueueEntryRow row change := do
-    let now ← TaskStore.currentIso8601
-    Store.run do
-      let prev ← HasModel.fetch <| query% do
-        let e ← from Store.QueueEntryRow
-        guard e.id = row.id
-        select e
-      let number ← Store.recordNumberFor row.id "queue_entry" now
-        (prev[0]?.bind (·.number)) row.number
-      let row := { row with number }
-      Store.saveKeepingNumber row
-      if let some t := change (prev[0]?.map (·.status)) then
-        HasModel.insert ({ id := 0, entry_id := row.id, changed_at := now, status := row.status
-                           actor := t.actor, reason := t.reason } : Store.QueueEntryEventRow)
-  saveConcertRunRow row :=
-    Store.run <| HasModel.save row
-  appendInterruptedEntryIds ids := do
-    IO.FS.createDirAll (← Queue.queueDir)
-    let h ← IO.FS.Handle.mk (← Queue.interruptedFile) .append
-    for id in ids do h.putStrLn id
-    h.flush
-  writeInterruptedEntryIds ids := do
-    IO.FS.writeFile (← Queue.interruptedFile) (String.intercalate "\n" ids.toList ++ "\n")
-  clearInterruptedEntryIds := do
-    try IO.FS.removeFile (← Queue.interruptedFile) catch _ => pure ()
+  queueEntryRows := queueEntryRowsIO
+  countQueueEntries := countQueueEntriesIO
+  queueEntryPage := queueEntryPageIO
+  queueEntryEventRows := queueEntryEventRowsIO
+  concertRunRowsWithId := concertRunRowsWithIdIO
+  concertRunRows := concertRunRowsIO
+  concertRunPage := concertRunPageIO
+  interruptedEntryIds := interruptedEntryIdsIO
+  saveQueueEntryRow := saveQueueEntryRowIO
+  saveConcertRunRow := saveConcertRunRowIO
+  appendInterruptedEntryIds := appendInterruptedEntryIdsIO
+  writeInterruptedEntryIds := writeInterruptedEntryIdsIO
+  clearInterruptedEntryIds := clearInterruptedEntryIdsIO
 
 instance (priority := low) (m n) [MonadLift m n] [MonadQueueRead m] : MonadQueueRead n where
   queueEntryRows q := liftM (queueEntryRows q : m _)

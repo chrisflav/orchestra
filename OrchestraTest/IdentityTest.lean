@@ -1,4 +1,5 @@
 import OrchestraTest.TestM
+import OrchestraTest.Fake
 import Orchestra
 
 open Lean (Json FromJson ToJson)
@@ -9,48 +10,39 @@ open Orchestra.Identity
 
 namespace OrchestraTest.Identities
 
-private def withIdentities (act : IO α) : IO α := do
-  let root : System.FilePath :=
-    System.FilePath.mk "/tmp" / s!"orchestra-identity-test-{← IO.monoNanosNow}"
-  IO.FS.createDirAll root
-  let previous ← identitiesDirOverride.get
-  setIdentitiesDirOverride (some root)
-  try act
-  finally
-    setIdentitiesDirOverride previous
-    try IO.FS.removeDirAll root catch _ => pure ()
-
-private def writeIdentity (name : String) (json : String) (agents : Option String := none) :
-    IO Unit := do
-  let dir := (← identitiesDir) / name
-  IO.FS.createDirAll dir
-  IO.FS.writeFile (dir / "identity.json") json
-  if let some body := agents then IO.FS.writeFile (dir / "AGENTS.md") body
+/-- Run `x` against the identity records `records` — a name, its `identity.json` and its
+    `AGENTS.md` — in the fake world: its result, or the message it threw. -/
+private def inFake (records : List (String × String × Option String)) (x : Fake.M α) :
+    Except String α :=
+  match Fake.run x { identities := records } with
+  | (.ok a, _)    => .ok a
+  | (.error e, _) => .error (toString e)
 
 /-- Whether `needle` occurs in `hay`. Used to check that an error message names the thing it is
     about, without pinning the whole sentence. -/
 private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
 
-/-- Run `act`, returning either its result or the message it threw. -/
-private def outcomeOf (act : IO String) : IO String := do
-  try act catch e => return toString e
+/-- The message `r` failed with, or `ok` if it did not fail. -/
+private def outcomeOf (r : Except String α) (ok : String) : String :=
+  match r with
+  | .ok _    => ok
+  | .error e => e
 
 @[test]
 def loadsTheRecordAsConfigured : Test := do
-  let got ← (withIdentities do
-    writeIdentity "maintainer"
-      r#"{"name":"maintainer","description":"Keeps the tracker tidy."}"#
+  let got := inFake [("maintainer",
+      r#"{"name":"maintainer","description":"Keeps the tracker tidy."}"#, none)] do
     let record ← loadIdentity "maintainer"
-    return record.map fun r => (r.name, r.description))
-  TestM.assertEqual got (some ("maintainer", some "Keeps the tracker tidy."))
+    return record.map fun r => (r.name, r.description)
+  TestM.assertEqual got.toOption (some (some ("maintainer", some "Keeps the tracker tidy.")))
     (msg := "name and description as written")
 
 @[test]
 def anAbsentIdentityIsNone : Test := do
-  let got ← (withIdentities do
+  let got := inFake [] do
     let record ← loadIdentity "nobody"
-    return record.map (·.name))
-  TestM.assertEqual got none (msg := "no record, no identity")
+    return record.map (·.name)
+  TestM.assertEqual got.toOption (some none) (msg := "no record, no identity")
 
 /-- A record stored under a name it does not agree with is refused rather than loaded under
     either. Every other surface — a task, a listener action, a workflow step — names an identity by the
@@ -58,11 +50,8 @@ def anAbsentIdentityIsNone : Test := do
     under another. -/
 @[test]
 def aMisnamedRecordIsRefused : Test := do
-  let outcome ← (withIdentities do
-    writeIdentity "reviewer" r#"{"name":"maintainer"}"#
-    outcomeOf do
-      let _ ← loadIdentity "reviewer"
-      return "loaded")
+  let outcome := outcomeOf (inFake [("reviewer", r#"{"name":"maintainer"}"#, none)]
+    (loadIdentity "reviewer")) "loaded"
   TestM.assert (outcome != "loaded") (msg := "a misnamed record must not load")
   TestM.assert (mentions outcome "maintainer" && mentions outcome "reviewer")
     (msg := s!"the refusal should name both spellings, got: {outcome}")
@@ -73,25 +62,39 @@ def aMisnamedRecordIsRefused : Test := do
     look like it had worked. -/
 @[test]
 def requiringAMissingIdentityNamesTheOnesThereAre : Test := do
-  let outcome ← (withIdentities do
-    writeIdentity "maintainer" r#"{"name":"maintainer"}"#
-    writeIdentity "reviewer"   r#"{"name":"reviewer"}"#
-    outcomeOf do
-      let _ ← requireIdentity "planner"
-      return "resolved")
+  let outcome := outcomeOf (inFake [("maintainer", r#"{"name":"maintainer"}"#, none),
+      ("reviewer", r#"{"name":"reviewer"}"#, none)] (requireIdentity "planner")) "resolved"
   TestM.assert (outcome != "resolved") (msg := "an unconfigured identity must not resolve")
   TestM.assert (mentions outcome "maintainer" && mentions outcome "reviewer")
     (msg := s!"the refusal should list the configured identities, got: {outcome}")
 
 @[test]
 def listingSkipsWhatItCannotRead : Test := do
-  let names ← (withIdentities do
-    writeIdentity "maintainer" r#"{"name":"maintainer"}"#
-    writeIdentity "broken"     r#"{"nome":"broken"}"#
-    let ids ← loadAllIdentities
-    return ids.map (·.name))
-  TestM.assertEqual names #["maintainer"]
+  let names := inFake [("maintainer", r#"{"name":"maintainer"}"#, none),
+      ("broken", r#"{"nome":"broken"}"#, none)] do
+    return (← loadAllIdentities).map (·.name)
+  TestM.assertEqual names.toOption (some #["maintainer"])
     (msg := "one unreadable record must not stop the listing answering")
+
+/-- The `IO` store, on a directory given as a value (`withIdentityDir`): what it lists is the
+    directories holding an `identity.json`, a stray file or an unfinished directory beside them
+    is passed over, and the `AGENTS.md` is read beside the record. -/
+@[test]
+def theFilesAreReadFromTheDirectoryGiven : Test := do
+  let root ← IO.FS.createTempDir
+  let got ← try
+      IO.FS.createDirAll (root / "maintainer")
+      IO.FS.writeFile (root / "maintainer" / "identity.json") r#"{"name":"maintainer"}"#
+      IO.FS.writeFile (root / "maintainer" / "AGENTS.md") "You look after the tracker.\n"
+      IO.FS.createDirAll (root / "unfinished")
+      IO.FS.writeFile (root / "stray.json") r#"{"name":"stray"}"#
+      withIdentityDir { path? := some root } do
+        let names ← identityNames
+        let record ← loadIdentity "maintainer"
+        return (names, record.map (·.name), record.bind (·.agents))
+    finally
+      IO.FS.removeDirAll root
+  TestM.assertEqual got (#["maintainer"], some "maintainer", some "You look after the tracker.\n")
 
 /-! ## The token
 
@@ -124,21 +127,17 @@ def printingAnIdentityLeavesTheTokenBehind : Test := do
 
 @[test]
 def theAgentsFileIsReadBesideTheRecord : Test := do
-  let got ← (withIdentities do
-    writeIdentity "maintainer" r#"{"name":"maintainer"}"#
-      (agents := some "# maintainer\n\nYou look after the tracker.\n")
-    let record ← loadIdentity "maintainer"
-    return record.bind (·.agents))
-  TestM.assertEqual got (some "# maintainer\n\nYou look after the tracker.\n")
+  let got := inFake [("maintainer", r#"{"name":"maintainer"}"#,
+      some "# maintainer\n\nYou look after the tracker.\n")] do
+    return (← loadIdentity "maintainer").bind (·.agents)
+  TestM.assertEqual got.toOption (some (some "# maintainer\n\nYou look after the tracker.\n"))
     (msg := "AGENTS.md arrives verbatim")
 
 @[test]
 def anIdentityNeedNotHaveInstructions : Test := do
-  let got ← (withIdentities do
-    writeIdentity "archivist" r#"{"name":"archivist"}"#
-    let record ← loadIdentity "archivist"
-    return record.bind (·.agents))
-  TestM.assertEqual got none (msg := "a name and a memory is a whole identity")
+  let got := inFake [("archivist", r#"{"name":"archivist"}"#, none)] do
+    return (← loadIdentity "archivist").bind (·.agents)
+  TestM.assertEqual got.toOption (some none) (msg := "a name and a memory is a whole identity")
 
 /-- The instructions reach the agent as a section of its system prompt, under a heading naming
     whose they are, with the operator's file inside it unedited. -/

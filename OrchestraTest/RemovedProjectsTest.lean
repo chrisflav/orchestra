@@ -1,4 +1,5 @@
 import OrchestraTest.TestM
+import OrchestraTest.Fake
 import Orchestra
 
 open Lean (Json FromJson ToJson)
@@ -49,20 +50,10 @@ def aTaxisSectionInConfigJsonIsRefused : Test := do
 
 @[test]
 def aTaxisTokenOnAnIdentityIsRefused : Test := do
-  let root : System.FilePath :=
-    System.FilePath.mk "/tmp" / s!"orchestra-removed-projects-{← IO.monoNanosNow}"
-  IO.FS.createDirAll (root / "maintainer")
-  IO.FS.writeFile (root / "maintainer" / "identity.json")
-    r#"{"name":"maintainer","taxis_token":"t-123"}"#
-  let previous ← Identity.identitiesDirOverride.get
-  Identity.setIdentitiesDirOverride (some root)
-  let outcome ← try
-      let _ ← Identity.loadIdentity "maintainer"
-      pure "loaded"
-    catch e => pure (toString e)
-  finally
-    Identity.setIdentitiesDirOverride previous
-    try IO.FS.removeDirAll root catch _ => pure ()
+  let outcome := match Fake.run (Identity.loadIdentity "maintainer")
+      { identities := [("maintainer", r#"{"name":"maintainer","taxis_token":"t-123"}"#, none)] } with
+    | (.ok _, _)    => "loaded"
+    | (.error e, _) => toString e
   TestM.assert (mentions outcome "projects subsystem was removed" && mentions outcome "taxis_token")
     (msg := s!"expected the removal message, got: {outcome}")
 

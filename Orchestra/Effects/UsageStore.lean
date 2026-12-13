@@ -38,50 +38,70 @@ class MonadUsageStore (m : Type → Type) where
 export MonadUsageStore
   (usageSourceRow saveUsageSourceRow usageWindowRows writeUsageWindowRows replaceUsageWindowRows)
 
-open Db.Query.DSL in
-instance : MonadUsageStore IO where
-  usageSourceRow backend label := do
-    let rows ← Store.run <| HasModel.fetch <| query% do
-      let s ← from Store.UsageSourceRow
-      guard s.backend = backend
-      guard s.label = label
-      select s
-    return rows[0]?
-  saveUsageSourceRow row :=
-    Store.run <| HasModel.save row
-  usageWindowRows backend label :=
-    Store.run <| HasModel.fetch <| query% do
-      let w ← from Store.UsageWindowRow
-      guard w.backend = backend
-      guard w.label = label
-      select w
-      order_by w.id
-  writeUsageWindowRows drop change add :=
-    Store.transaction do
-      unless drop.isEmpty do
-        let _ ← HasModel.delete (α := Store.UsageWindowRow)
-          (.inList (.var Store.UsageWindowRowIndex.id .int) drop.toList)
-      for r in change do
-        let _ ← HasModel.update (α := Store.UsageWindowRow)
-          { value
-              | .reset_epoch  => some (match r.reset_epoch with
-                                       | some e => .int e
-                                       | none   => .null .int)
-              | .last_epoch   => some (.int r.last_epoch)
-              | .peak_percent => some (.int r.peak_percent)
-              | .last_percent => some (.int r.last_percent)
-              | .samples      => some (.int r.samples)
-              | _             => none
-            condition := .eq (.var Store.UsageWindowRowIndex.id .int) (.int r.id) }
-      for r in add do
-        HasModel.insert r
-  replaceUsageWindowRows backend label rows :=
-    Store.transaction do
+/-! ### The `IO` instance
+
+Each operation is a named function, compiled once here and called from the instance, rather
+than a body written into it that every `IO` specialisation of a generic caller would inline and
+specialise again (`docs/effects.md` §6.10). -/
+
+section
+open Db.Query.DSL
+
+private def usageSourceRowIO (backend label : String) : IO (Option Store.UsageSourceRow) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let s ← from Store.UsageSourceRow
+    guard s.backend = backend
+    guard s.label = label
+    select s
+  return rows[0]?
+
+private def saveUsageSourceRowIO (row : Store.UsageSourceRow) : IO Unit :=
+  Store.run <| HasModel.save row
+
+private def usageWindowRowsIO (backend label : String) : IO (Array Store.UsageWindowRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let w ← from Store.UsageWindowRow
+    guard w.backend = backend
+    guard w.label = label
+    select w
+    order_by w.id
+
+private def writeUsageWindowRowsIO (drop : Array Int) (change add : Array Store.UsageWindowRow) : IO Unit :=
+  Store.transaction do
+    unless drop.isEmpty do
       let _ ← HasModel.delete (α := Store.UsageWindowRow)
-        (.and (.eq (.var Store.UsageWindowRowIndex.backend .text) (.text backend))
-              (.eq (.var Store.UsageWindowRowIndex.label .text) (.text label)))
-      for r in rows do
-        HasModel.insert r
+        (.inList (.var Store.UsageWindowRowIndex.id .int) drop.toList)
+    for r in change do
+      let _ ← HasModel.update (α := Store.UsageWindowRow)
+        { value
+            | .reset_epoch  => some (match r.reset_epoch with
+                                     | some e => .int e
+                                     | none   => .null .int)
+            | .last_epoch   => some (.int r.last_epoch)
+            | .peak_percent => some (.int r.peak_percent)
+            | .last_percent => some (.int r.last_percent)
+            | .samples      => some (.int r.samples)
+            | _             => none
+          condition := .eq (.var Store.UsageWindowRowIndex.id .int) (.int r.id) }
+    for r in add do
+      HasModel.insert r
+
+private def replaceUsageWindowRowsIO (backend label : String) (rows : Array Store.UsageWindowRow) : IO Unit :=
+  Store.transaction do
+    let _ ← HasModel.delete (α := Store.UsageWindowRow)
+      (.and (.eq (.var Store.UsageWindowRowIndex.backend .text) (.text backend))
+            (.eq (.var Store.UsageWindowRowIndex.label .text) (.text label)))
+    for r in rows do
+      HasModel.insert r
+
+end
+
+instance : MonadUsageStore IO where
+  usageSourceRow := usageSourceRowIO
+  saveUsageSourceRow := saveUsageSourceRowIO
+  usageWindowRows := usageWindowRowsIO
+  writeUsageWindowRows := writeUsageWindowRowsIO
+  replaceUsageWindowRows := replaceUsageWindowRowsIO
 
 instance (priority := low) (m n) [MonadLift m n] [MonadUsageStore m] : MonadUsageStore n where
   usageSourceRow b l := liftM (usageSourceRow b l : m _)

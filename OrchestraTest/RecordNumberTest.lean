@@ -198,40 +198,40 @@ private def clientFile (secret : String) : String :=
   "{\"token\": \"{{" ++ secret ++ "}}\", \"backend\": \"claude\", \"model\": \"sonnet\",
     \"queue_policy\": {\"repos\": [\"acme/widgets\"], \"models\": [\"sonnet\"], \"max_budget\": 3.0}}"
 
+/-- The client a token belongs to, as `ApiClient.authenticate` finds it among the files `pm.json`
+    and `other.json`, in the fake world: what the server is given to look its clients up with. -/
+private def clientFor (token : String) : IO (Option ApiClient.ApiClient) :=
+  let w : Fake.World := { clients := [("pm", clientFile "pm_token"), ("other", clientFile "other_token")]
+                          secrets := [("pm_token", pmTok), ("other_token", otherTok)] }
+  match Fake.run (ApiClient.authenticate token) w with
+  | (.ok c, _)    => pure c
+  | (.error e, _) => throw e
+
 /-- `GET /api/v1/queue/orchestra%23N` against a running server: a client reads its own entry by
     number in every spelling; another client's entry by number, a number no record has and one
     past the range of the column are all a `404`, never a `500`. -/
 @[test]
 def aClientReachesItsOwnEntryByNumberOverHttpAndNoOneElses : Test := do
   let got : List (String × String) ← withTempData do
-    let dir ← IO.FS.createTempDir
-    ApiClient.setClientsDirOverride (some dir)
-    setSecretsOverride (some [("pm_token", pmTok), ("other_token", otherTok)])
-    try
-      IO.FS.writeFile (dir / "pm.json") (clientFile "pm_token")
-      IO.FS.writeFile (dir / "other.json") (clientFile "other_token")
-      Queue.saveEntry { entry "q-own" with apiClient := some "pm" }
-      Queue.saveEntry { entry "q-other" with apiClient := some "other" }
-      let ((port : UInt16), (stop : IO Unit)) ←
-        Dashboard.serve { password := "operator-password-0123456789", port := 0 }
-      -- The status, and the label the answer gives, if any.
-      let get (path : String) : IO (String × String) := do
-        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-w", "\n%{http_code}",
-          "-m", "5", "-H", s!"Authorization: Bearer {pmTok}", s!"http://127.0.0.1:{port}{path}"] }
-        let lines := out.stdout.trimAscii.toString.splitOn "\n"
-        let code := lines.getLast?.getD ""
-        let body := "\n".intercalate lines.dropLast
-        let label := match Json.parse body with
-          | .ok j => (j.getObjValAs? String "label").toOption.getD ""
-          | .error _ => ""
-        pure (code, label)
-      tryFinally (["/api/v1/queue/orchestra%231", "/api/v1/queue/%231", "/api/v1/queue/1",
-          "/api/v1/queue/orchestra%232", "/api/v1/queue/orchestra%2377",
-          "/api/v1/queue/orchestra%239999999999999999999", "/api/v1/queue/9999999999999999999",
-          "/api/v1/queue/orchestra%2399999999999999999999/log"].mapM get) stop
-    finally
-      ApiClient.setClientsDirOverride none
-      setSecretsOverride none
+    Queue.saveEntry { entry "q-own" with apiClient := some "pm" }
+    Queue.saveEntry { entry "q-other" with apiClient := some "other" }
+    let ((port : UInt16), (stop : IO Unit)) ←
+      Dashboard.serve { password := "operator-password-0123456789", port := 0, clientFor }
+    -- The status, and the label the answer gives, if any.
+    let get (path : String) : IO (String × String) := do
+      let out ← IO.Process.output { cmd := "curl", args := #["-s", "-w", "\n%{http_code}",
+        "-m", "5", "-H", s!"Authorization: Bearer {pmTok}", s!"http://127.0.0.1:{port}{path}"] }
+      let lines := out.stdout.trimAscii.toString.splitOn "\n"
+      let code := lines.getLast?.getD ""
+      let body := "\n".intercalate lines.dropLast
+      let label := match Json.parse body with
+        | .ok j => (j.getObjValAs? String "label").toOption.getD ""
+        | .error _ => ""
+      pure (code, label)
+    tryFinally (["/api/v1/queue/orchestra%231", "/api/v1/queue/%231", "/api/v1/queue/1",
+        "/api/v1/queue/orchestra%232", "/api/v1/queue/orchestra%2377",
+        "/api/v1/queue/orchestra%239999999999999999999", "/api/v1/queue/9999999999999999999",
+        "/api/v1/queue/orchestra%2399999999999999999999/log"].mapM get) stop
   TestM.assertEqual got
     [("200", "orchestra#1"), ("200", "orchestra#1"), ("200", "orchestra#1"),
      ("404", ""), ("404", ""), ("404", ""), ("404", ""), ("404", "")]

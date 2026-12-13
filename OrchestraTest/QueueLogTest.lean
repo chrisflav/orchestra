@@ -1,4 +1,5 @@
 import OrchestraTest.TestM
+import OrchestraTest.Fake
 import Orchestra
 
 open Lean (Json FromJson ToJson)
@@ -498,32 +499,32 @@ private def clientFile (secret : String) : String :=
   "{\"token\": \"{{" ++ secret ++ "}}\", \"backend\": \"claude\", \"model\": \"sonnet\",
     \"queue_policy\": {\"repos\": [\"acme/widgets\"], \"models\": [\"sonnet\"], \"max_budget\": 3.0}}"
 
+/-- The client a token belongs to, as `ApiClient.authenticate` finds it among the files `pm.json`
+    and `other.json`, in the fake world: what the server is given to look its clients up with. -/
+private def clientFor (token : String) : IO (Option ApiClient.ApiClient) :=
+  let w : Fake.World := { clients := [("pm", clientFile "pm_token"), ("other", clientFile "other_token")]
+                          secrets := [("pm_token", pmTok), ("other_token", otherTok)] }
+  match Fake.run (ApiClient.authenticate token) w with
+  | (.ok c, _)    => pure c
+  | (.error e, _) => throw e
+
 @[test]
 def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
   let codes : List String ← withTempData do
-    let dir ← IO.FS.createTempDir
-    ApiClient.setClientsDirOverride (some dir)
-    setSecretsOverride (some [("pm_token", pmTok), ("other_token", otherTok)])
-    try
-      IO.FS.writeFile (dir / "pm.json") (clientFile "pm_token")
-      IO.FS.writeFile (dir / "other.json") (clientFile "other_token")
-      Queue.saveEntry (entry "q-own" (apiClient := some "pm") (taskId := some "t1"))
-      let ((port : UInt16), (stop : IO Unit)) ←
-        Dashboard.serve { password := "operator-password-0123456789", port := 0 }
-      let get (tok path : String) : IO String := do
-        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-o", "/dev/null",
-          "-w", "%{http_code}", "-m", "2", "-H", s!"Authorization: Bearer {tok}",
-          s!"http://127.0.0.1:{port}{path}"] }
-        pure out.stdout.trimAscii.toString
-      let codes : List String ← tryFinally (do
-          let a ← get otherTok "/api/v1/queue/q-own/log"
-          let b ← get otherTok "/sse/v1/queue/q-own/log"
-          let c ← get pmTok "/api/v1/queue/q-own/log"
-          pure [a, b, c]) stop
-      pure codes
-    finally
-      ApiClient.setClientsDirOverride none
-      setSecretsOverride none
+    Queue.saveEntry (entry "q-own" (apiClient := some "pm") (taskId := some "t1"))
+    let ((port : UInt16), (stop : IO Unit)) ←
+      Dashboard.serve { password := "operator-password-0123456789", port := 0, clientFor }
+    let get (tok path : String) : IO String := do
+      let out ← IO.Process.output { cmd := "curl", args := #["-s", "-o", "/dev/null",
+        "-w", "%{http_code}", "-m", "2", "-H", s!"Authorization: Bearer {tok}",
+        s!"http://127.0.0.1:{port}{path}"] }
+      pure out.stdout.trimAscii.toString
+    let codes : List String ← tryFinally (do
+        let a ← get otherTok "/api/v1/queue/q-own/log"
+        let b ← get otherTok "/sse/v1/queue/q-own/log"
+        let c ← get pmTok "/api/v1/queue/q-own/log"
+        pure [a, b, c]) stop
+    pure codes
   TestM.assertEqual codes ["404", "404", "200"]
     (msg := "another client is told there is nothing there, over HTTP and SSE; the owner reads it")
 

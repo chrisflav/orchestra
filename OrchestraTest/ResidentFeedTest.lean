@@ -22,18 +22,17 @@ namespace OrchestraTest.ResidentFeeds
 
 private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
 
-private def withDirs (act : IO α) : IO α := do
+/-- Run `act` with a listeners directory of its own and an identities directory of its own, which
+    it is handed (`Identity.Dir`); both are removed afterwards. -/
+private def withDirs (act : Identity.Dir → IO α) : IO α := do
   let root : System.FilePath :=
     System.FilePath.mk "/tmp" / s!"orchestra-feed-test-{← IO.monoNanosNow}"
   IO.FS.createDirAll (root / "identities")
   IO.FS.createDirAll (root / "listeners")
-  let prevI ← Identity.identitiesDirOverride.get
   let prevL ← Listener.listenersConfigDirOverride.get
-  Identity.setIdentitiesDirOverride (some (root / "identities"))
   Listener.setListenersConfigDirOverride (some (root / "listeners"))
-  try act
+  try act { path? := some (root / "identities") }
   finally
-    Identity.setIdentitiesDirOverride prevI
     Listener.setListenersConfigDirOverride prevL
     try IO.FS.removeDirAll root catch _ => pure ()
 
@@ -378,10 +377,10 @@ def aZulipFeedSourceRoundTripsAndNeedsAResident : Test := do
     match (FromJson.fromJson? (ToJson.toJson c.source) : Except String Listener.SourceConfig) with
     | .ok (.zulipFeed f) => TestM.assertEqual f.site "zulip.example.org" (msg := "round trip")
     | _ => TestM.fail "the source round-trips"
-  let (ok, noResident) ← withDirs do
-    let ok ← Listener.validateListenerConfig "feed" raw
+  let (ok, noResident) ← withDirs fun ids => do
+    let ok ← Listener.validateListenerConfig "feed" raw ids
     let noResident ← Listener.validateListenerConfig "feed"
-      "{\"source\": {\"type\": \"zulip-feed\", \"site\": \"z\"}, \"action\": {\"prompt_template\": \"\"}}"
+      "{\"source\": {\"type\": \"zulip-feed\", \"site\": \"z\"}, \"action\": {\"prompt_template\": \"\"}}" ids
     pure (ok, noResident)
   TestM.assert ok.toOption.isSome (msg := "a feed delivering to a resident is a listener")
   match noResident with
@@ -390,15 +389,15 @@ def aZulipFeedSourceRoundTripsAndNeedsAResident : Test := do
 
 @[test]
 def aResidentsFeedsBecomeItsListeners : Test := do
-  let (all, one, clash) ← withDirs do
-    let dir ← Identity.identitiesDir
+  let (all, one, clash) ← withDirs fun ids => do
+    let dir ← ids.resolve
     IO.FS.createDirAll (dir / "secretary")
     IO.FS.writeFile (dir / "secretary" / "identity.json")
       "{\"name\": \"secretary\", \"kleis_spec\": \"secretary\", \"resident\": {\"feeds\": [{\"kind\": \"zulip\", \"site\": \"zulip.example.org\"}]}}"
-    let all ← Listener.loadAllListenerConfigs
-    let one ← Listener.loadListenerConfig "resident-secretary-zulip"
+    let all ← Listener.loadAllListenerConfigs ids
+    let one ← Listener.loadListenerConfig "resident-secretary-zulip" ids
     let clash ← Listener.validateListenerConfig "resident-secretary-zulip"
-      "{\"source\": {\"type\": \"shell\", \"command\": \"true\"}, \"action\": {\"prompt_template\": \"\"}}"
+      "{\"source\": {\"type\": \"shell\", \"command\": \"true\"}, \"action\": {\"prompt_template\": \"\"}}" ids
     pure (all, one, clash)
   TestM.assertEqual (all.map (·.1)).toList ["resident-secretary-zulip"]
   match one with
@@ -491,8 +490,8 @@ def zulipFeedEndToEnd : Test := do
   let privateStream ← env "ORCHESTRA_E2E_PRIVATE_STREAM" "castor"
   let kc : KleisConfig := { url, issuerTokenFile := some issuerFile }
   let listener := Listener.residentFeedListenerName "e2e" "zulip"
-  let result ← withDirs <| withTempData "feed-e2e" do
-    let dir ← Identity.identitiesDir
+  let result ← withDirs fun ids => withTempData "feed-e2e" do
+    let dir ← ids.resolve
     IO.FS.createDirAll (dir / "e2e")
     IO.FS.writeFile (dir / "e2e" / "identity.json") (Json.mkObj [
       ("name", "e2e"), ("kleis_spec", .str spec),
@@ -502,17 +501,17 @@ def zulipFeedEndToEnd : Test := do
                                           revocations := #["not-a-real-revocation-id"] }
     let stop ← IO.mkRef false
     let started ← Usage.nowEpoch
-    let task ← IO.asTask (prio := .dedicated) (Zulip.runFeed kc listener stop.get)
+    let task ← IO.asTask (prio := .dedicated) (Zulip.runFeed kc listener stop.get ids)
     let connected ← waitFor 60 do return (← Zulip.statusOf listener) == some "connected"
     let st ← Listener.loadListenerState listener
     let items := (← Resident.recent "e2e" 200).1
     -- The watch tool, through the feed's own token: a private stream the bot is in is visible.
     let watched ← Zulip.residentTool "e2e" "watch"
       (Json.mkObj [("key", Json.mkObj [("stream", .str privateStream), ("topic", "e2e-test")]),
-                   ("until", "1h")])
+                   ("until", "1h")]) ids
     let refused ← Zulip.residentTool "e2e" "watch"
-      (Json.mkObj [("key", Json.mkObj [("stream", "no-such-stream-orchestra-e2e")])])
-    let listed ← Zulip.residentTool "e2e" "list_watches" (Json.mkObj [])
+      (Json.mkObj [("key", Json.mkObj [("stream", "no-such-stream-orchestra-e2e")])]) ids
+    let listed ← Zulip.residentTool "e2e" "list_watches" (Json.mkObj []) ids
     -- One long poll answered: a heartbeat within ~90s, held open through kleis.
     let polled ← waitFor 130 do return ((← Zulip.lastPollOf listener).getD 0) > 0
     let pollSecs := ((← Zulip.lastPollOf listener).getD 0) - started

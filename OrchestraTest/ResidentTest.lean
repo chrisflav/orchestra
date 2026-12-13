@@ -1,4 +1,5 @@
 import OrchestraTest.TestM
+import OrchestraTest.Fake
 import Orchestra
 
 open Lean (Json FromJson ToJson)
@@ -15,17 +16,6 @@ action that delivers into an inbox, and the command line.
 -/
 
 namespace OrchestraTest.Residents
-
-private def withIdentities (act : IO α) : IO α := do
-  let root : System.FilePath :=
-    System.FilePath.mk "/tmp" / s!"orchestra-resident-test-{← IO.monoNanosNow}"
-  IO.FS.createDirAll root
-  let previous ← Identity.identitiesDirOverride.get
-  Identity.setIdentitiesDirOverride (some root)
-  try act
-  finally
-    Identity.setIdentitiesDirOverride previous
-    try IO.FS.removeDirAll root catch _ => pure ()
 
 private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
 
@@ -171,13 +161,12 @@ def aResidentsAccountsAreReadStrictly : Test := do
 
 @[test]
 def anIdentityFileCarriesItsResidentBlock : Test := do
-  let (plain, resident) ← withIdentities do
-    for (name, body) in [("plain", "{\"name\": \"plain\"}"),
-        ("secretary", "{\"name\": \"secretary\", \"resident\": {\"budget_per_day\": 2}}")] do
-      let dir := (← Identity.identitiesDir) / name
-      IO.FS.createDirAll dir
-      IO.FS.writeFile (dir / "identity.json") body
-    pure (← Identity.loadIdentity "plain", ← Identity.loadIdentity "secretary")
+  let (plain, resident) ← match Fake.run
+      (return (← Identity.loadIdentity "plain", ← Identity.loadIdentity "secretary"))
+      { identities := [("plain", "{\"name\": \"plain\"}", none),
+          ("secretary", "{\"name\": \"secretary\", \"resident\": {\"budget_per_day\": 2}}", none)] } with
+    | (.ok r, _) => pure r
+    | (.error e, _) => do TestM.fail s!"the records should load: {e}"; pure (none, none)
   TestM.assert ((plain.bind (·.resident)).isNone) (msg := "an identity without the block is not one")
   TestM.assert (((resident.bind (·.resident)).bind (·.budgetPerDay)) == some 2.0)
     (msg := "the block is read off identity.json")

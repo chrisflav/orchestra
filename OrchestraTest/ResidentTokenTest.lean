@@ -242,15 +242,11 @@ def watchesSurviveAReset : Test := do
 
 /-! ## Waking without a repository -/
 
-private def withIdentities (act : IO α) : IO α := do
-  let root : System.FilePath :=
-    System.FilePath.mk "/tmp" / s!"orchestra-resident-token-test-{← IO.monoNanosNow}"
-  IO.FS.createDirAll root
-  let previous ← Identity.identitiesDirOverride.get
-  Identity.setIdentitiesDirOverride (some root)
-  try act
+/-- Run `act` on an empty identities directory of its own, removed afterwards. -/
+private def withIdentities (act : Identity.Dir → IO α) : IO α := do
+  let root ← IO.FS.createTempDir
+  try act { path? := some root }
   finally
-    Identity.setIdentitiesDirOverride previous
     try IO.FS.removeDirAll root catch _ => pure ()
 
 @[test]
@@ -258,11 +254,11 @@ def aResidentWakesWithoutReadingTheGitHubAppKey : Test := do
   -- Before phase 3 a repository-less session signed a JWT on every wake, and a daemon whose App
   -- key could not be read could wake no resident at all. Behind kleis it signs none: what fails
   -- here is kleis (nobody listens on port 9), not the key.
-  let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
   let cfg : AppConfig := { appId := 1, privateKeyPath := "/nonexistent/orchestra-app-key.pem"
                            kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" } }
-  let outcome ← withIdentities <| withTempData "resident-nokey" do
-    let dir := (← Identity.identitiesDir) / "secretary"
+  let outcome ← withIdentities fun ids => withTempData "resident-nokey" do
+    let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ()) ids
+    let dir ← Identity.identityDir "secretary" ids
     IO.FS.createDirAll dir
     IO.FS.writeFile (dir / "identity.json") "{\"name\": \"secretary\", \"resident\": {}}"
     let _ ← ensureResidentSession "secretary" settings
