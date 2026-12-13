@@ -153,7 +153,8 @@ def scenario_anEntryPutBackWhileItsSourceRunsOutResumesOnAnother : Test := do
   let x : ClaimM (List (Option (String × Option String))) := do
     let some c ← claim | throw (IO.userError "nothing claimed")
     -- The run: its node is away, so the backend has nowhere to put it.
-    putBack c.entry (away := true) "no room: the node is away" (fun l => logLine s!"said:{l}")
+    putBack c.entry noNote (stopping := false) (away := true) "no room: the node is away"
+      (fun l => logLine s!"said:{l}")
     -- Meanwhile another run reports source `a` spent for a day.
     Usage.markLimited "claude" "a" none "hit" (resetHint := some (Time.secsToIso8601 (t0 + 86400)))
     let held ← claim
@@ -165,6 +166,43 @@ def scenario_anEntryPutBackWhileItsSourceRunsOutResumesOnAnother : Test := do
   TestM.assertEqual r (some [some ("q-1", some "a"), none, some ("q-1", some "b")])
   TestM.assert ((said w).any (mentions · "not claimed again for 5 min")) s!"{said w}"
   TestM.assertEqual ((loaded w "q-1").bind (·.resolvedAuthSource)) (some "b")
+
+@[test]
+def putBack_anEntryWhoseNodeIsOnlyBusyIsClaimableAtOnce : Test := do
+  let x : ClaimM (Option String) := do
+    let some c ← claim | throw (IO.userError "nothing claimed")
+    putBack c.entry noNote (stopping := false) (away := false) "no room: the node is full"
+      (fun l => logLine s!"said:{l}")
+    return (← claim).map (·.entry.id)
+  let (r, w) ← runFake (x.run' {}) (worldWith [entry "q-1"])
+  TestM.assertEqual r (some (some "q-1")) (msg := "claimed again on the next pass, not held")
+  TestM.assertEqual (said w) ["  Queue entry orchestra#1 put back to pending: no room: the node is full"]
+  let events := w.queueEvents.toList.map fun ev => (ev.status, ev.reason)
+  TestM.assertEqual events
+    [ ("running", some "claimed into slot 0, on auth source a")
+    , ("pending", some "put back: no room to run it yet (no room: the node is full)")
+    , ("running", some "claimed into slot 0, on auth source a") ]
+
+@[test]
+def putBack_whenTheDaemonIsStoppingTheEntryGoesBackAsItIsForTheNextStart : Test := do
+  let note : ClaimM (Option Transition) := do
+    logLine "note taken"
+    return some { actor := "alice", reason := some "not needed" }
+  let x : ClaimM Unit := do
+    let some c ← claim | throw (IO.userError "nothing claimed")
+    putBack c.entry note (stopping := true) (away := true) "no room: the node is away"
+      (fun l => logLine s!"said:{l}")
+  let (_, w) ← runFake (x.run' {}) (worldWith [entry "q-1"])
+  let e := loaded w "q-1"
+  TestM.assertEqual (e.map fun e => (Store.enumColumn e.status, e.putBacks, e.notBefore))
+    (some ("pending", 0, none)) (msg := "pending, and not held although its node is away")
+  TestM.assertEqual (said w) ["  Queue entry orchestra#1 put back to pending: no room: the node is away"]
+  TestM.assertEqual (w.log.toList.filter (· == "note taken")).length 1
+    (msg := "the cancel note is taken, as for any terminal write")
+  TestM.assertEqual (w.queueEvents.back?.map fun ev => (ev.status, ev.actor, ev.reason))
+    (some ("pending", some "daemon",
+      some "put back: the daemon is stopping (no room: the node is away)"))
+    (msg := "recorded as the daemon's, the note being no cancel's")
 
 /-! ## How a run ends -/
 

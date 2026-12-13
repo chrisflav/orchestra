@@ -1,4 +1,5 @@
 import Orchestra.Store
+import Orchestra.Effects.ResidentStore
 import Orchestra.Usage
 import Orchestra.TaskStore
 import Orchestra.Resident.Feed
@@ -75,110 +76,49 @@ def InboxItem.text (i : InboxItem) : String :=
 
 /-- Put one item in the inbox. Answers its id, or `none` when the same `(source, eventId)` is
     already there — which is not an error: it is the deduplication doing its job. -/
-def insert (resident source eventId : String) (trusted : Bool) (payload : Json) :
-    IO (Option Nat) := do
-  let now ← TaskStore.currentIso8601
-  let row : Store.ResidentInboxRow := {
-    id := 0, resident, source, event_id := eventId, trusted, received_at := now
-    payload := payload.compress, sent_in := none, sent_seq := none, confirmed := false }
-  Store.transaction do
-    let inserted ← HasModel.insertIfAbsent row
-    if !inserted then return none
-    -- Read back by its key, the only way to learn the id the database assigned.
-    let rows ← HasModel.fetch <| query% do
-      let r ← from Store.ResidentInboxRow
-      guard r.resident = resident
-      guard r.source = source
-      guard r.event_id = eventId
-      select r
-    return rows[0]?.map (·.id.toNat)
+def insert [MonadResidentStore m] (resident source eventId : String) (trusted : Bool)
+    (payload : Json) : m (Option Nat) :=
+  insertInboxRow resident source eventId trusted payload.compress
 
-open Db.Query.DSL in
 /-- Every item not yet confirmed, oldest first: what the next turn carries. -/
-def ready (resident : String) : IO (Array InboxItem) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.ResidentInboxRow
-    guard r.resident = resident
-    guard r.confirmed = false
-    select r
-    order_by r.id
-  return rows.map ofRow
+def ready [Monad m] [MonadResidentStore m] (resident : String) : m (Array InboxItem) := do
+  return (← inboxRows (.ready resident)).map ofRow
 
-open Db.Query.DSL in
 /-- The most recent `atMost` items, newest first, and how many there are in all. -/
-def recent (resident : String) (atMost : Nat := 50) : IO (Array InboxItem × Nat) := do
-  let (rows, total) ← Store.run do
-    let matching := query% do
-      let r ← from Store.ResidentInboxRow
-      guard r.resident = resident
-      select r
-      order_by_desc r.id
-    let rows ← HasModel.fetch (matching.limit atMost)
-    let total ← HasModel.count matching
-    pure (rows, total)
-  return (rows.map ofRow, total.toNat)
+def recent [Monad m] [MonadResidentStore m] (resident : String) (atMost : Nat := 50) :
+    m (Array InboxItem × Nat) := do
+  let (rows, total) ← recentInboxRows resident atMost
+  return (rows.map ofRow, total)
 
-open Db.Query.DSL in
 /-- One item, by id. -/
-def find? (id : Nat) : IO (Option InboxItem) := do
-  let key : Int := Int.ofNat id
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.ResidentInboxRow
-    guard r.id = key
-    select r
-  return rows[0]?.map ofRow
+def find? [Monad m] [MonadResidentStore m] (id : Nat) : m (Option InboxItem) := do
+  return (← inboxRows (.byId id))[0]?.map ofRow
 
 /-- Mark `ids` as written into turn `turn`, whose text is at transcript seq `seq`. -/
-def markSent (ids : List Nat) (turn seq : Nat) : IO Unit := do
+def markSent [Monad m] [MonadResidentStore m] (ids : List Nat) (turn seq : Nat) : m Unit := do
   if ids.isEmpty then return
-  let _ ← Store.run <| HasModel.update (α := Store.ResidentInboxRow)
-    { value
-        | .sent_in  => some (.int (Int.ofNat turn))
-        | .sent_seq => some (.int (Int.ofNat seq))
-        | _         => none
-      condition := .inList (.var Store.ResidentInboxRowIndex.id .int) (ids.map Int.ofNat) }
+  markInboxRowsSent ids turn seq
 
 /-- The turn `turn` of `resident` produced a result: everything it carried has been handed over. -/
-def confirm (resident : String) (turn : Nat) : IO Nat := do
-  Store.run <| HasModel.update (α := Store.ResidentInboxRow)
-    { value
-        | .confirmed => some .true
-        | _          => none
-      condition := .and (.eq (.var Store.ResidentInboxRowIndex.resident .text) (.text resident))
-        (.and (.eq (.var Store.ResidentInboxRowIndex.sent_in .int) (.int (Int.ofNat turn)))
-              (.eq (.var Store.ResidentInboxRowIndex.confirmed .bool) .false)) }
+def confirm [MonadResidentStore m] (resident : String) (turn : Nat) : m Nat :=
+  confirmInboxRows resident turn
 
 /-- Forget what a resident's inbox held: for `orchestra resident reset`, whose fresh conversation
     should not open with the last one's leftovers. Answers how many items went. -/
-def clear (resident : String) : IO Nat :=
-  Store.run <| HasModel.delete (α := Store.ResidentInboxRow)
-    (.eq (.var Store.ResidentInboxRowIndex.resident .text) (.text resident))
+def clear [MonadResidentStore m] (resident : String) : m Nat :=
+  deleteInboxRows resident
 
 /-! ## Spend -/
 
-open Db.Query.DSL in
 /-- What `resident` has spent on budget day `day`. -/
-def spentOn (resident day : String) : IO Float := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.ResidentSpendRow
-    guard r.resident = resident
-    guard r.day = day
-    select r
-  return rows[0]?.map (·.usd) |>.getD 0.0
+def spentOn [Monad m] [MonadResidentStore m] (resident day : String) : m Float := do
+  return (← spendRows resident day)[0]?.map (·.usd) |>.getD 0.0
 
 /-- Add `usd` to what `resident` has spent on `day`. Read and write in one transaction; only the
     daemon writes it, one result at a time per resident. -/
-def addSpend (resident day : String) (usd : Float) : IO Unit := do
+def addSpend [Monad m] [MonadResidentStore m] (resident day : String) (usd : Float) : m Unit := do
   if !(usd > 0.0) then return
-  Store.transaction do
-    let rows ← HasModel.fetch <| query% do
-      let r ← from Store.ResidentSpendRow
-      guard r.resident = resident
-      guard r.day = day
-      select r
-    let before := rows[0]?.map (·.usd) |>.getD 0.0
-    HasModel.save ({ resident, day, usd := Store.floatColumn (before + usd) } :
-      Store.ResidentSpendRow)
+  addSpendRow resident day usd
 
 /-! ## The budget day -/
 
@@ -203,14 +143,9 @@ structure Runtime where
   capacityWaits : Nat := 0
 deriving Repr, BEq, Inhabited
 
-open Db.Query.DSL in
 /-- Resident `resident`'s runtime, or the empty one when nothing was ever recorded. -/
-def loadRuntime (resident : String) : IO Runtime := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let r ← from Store.ResidentRuntimeRow
-    guard r.resident = resident
-    select r
-  let some row := rows[0]? | return {}
+def loadRuntime [Monad m] [MonadResidentStore m] (resident : String) : m Runtime := do
+  let some row := (← runtimeRows resident)[0]? | return {}
   let stamps : Array Int := match Json.parse row.turn_stamps with
     | .ok (.arr xs) => xs.filterMap fun x => (x.getInt?).toOption
     | _ => #[]
@@ -219,12 +154,12 @@ def loadRuntime (resident : String) : IO Runtime := do
 
 /-- Record resident `resident`'s runtime. Turn stamps older than an hour are dropped: nothing reads
     them. -/
-def saveRuntime (resident : String) (rt : Runtime) (now : Int) : IO Unit := do
+def saveRuntime [MonadResidentStore m] (resident : String) (rt : Runtime) (now : Int) : m Unit :=
   let stamps := rt.turnStamps.filter (· > now - 3600)
-  Store.run <| HasModel.save ({
+  saveRuntimeRow {
     resident, failures := Int.ofNat rt.failures, retry_after := rt.retryAfter
     turn_stamps := (Json.arr (stamps.map fun s => Json.num (Lean.JsonNumber.fromInt s))).compress
-    token_expires := rt.tokenExpires } : Store.ResidentRuntimeRow)
+    token_expires := rt.tokenExpires }
 
 /-- The budget day an instant falls on, `YYYY-MM-DD`, for a zone `offsetSeconds` east of UTC. -/
 def dayAt (epoch : Int) (offsetSeconds : Int := 0) : String :=

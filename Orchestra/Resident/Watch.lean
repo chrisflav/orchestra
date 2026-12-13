@@ -1,4 +1,5 @@
 import Orchestra.Store
+import Orchestra.Effects.ResidentStore
 import Orchestra.Usage
 import Orchestra.TaskStore
 import Orchestra.Resident.Feed
@@ -137,57 +138,33 @@ private def ofRow (r : Store.ResidentWatchRow) : Option Watch := do
   return { id := r.id.toNat, resident := r.resident, feed := r.feed, key, note := r.note,
            createdAt := r.created_at, expiresAt := r.expires_at }
 
-open Db.Query.DSL in
-private def rowsOf (resident : String) : IO (Array Store.ResidentWatchRow) :=
-  Store.run <| HasModel.fetch <| query% do
-    let w ← from Store.ResidentWatchRow
-    guard w.resident = resident
-    select w
-    order_by w.id
-
 /-- Add a watch, or — for a key already watched — replace its note and expiry. Answers whether it
     is new. -/
-def addWatch (resident feed : String) (key : WatchKey) (note expiresAt : Option String) :
-    IO Bool := do
-  let now ← TaskStore.currentIso8601
-  let keyStr := key.toJsonString
-  let row : Store.ResidentWatchRow := {
-    id := 0, resident, feed, key := keyStr, note, created_at := now, expires_at := expiresAt }
-  Store.transaction do
-    if ← HasModel.insertIfAbsent row then return true
-    let _ ← HasModel.update (α := Store.ResidentWatchRow)
-      { value
-          | .note       => some (match note with | some n => .text n | none => .null .text)
-          | .expires_at => some (match expiresAt with | some e => .text e | none => .null .text)
-          | _           => none
-        condition := .and (.eq (.var Store.ResidentWatchRowIndex.resident .text) (.text resident))
-          (.and (.eq (.var Store.ResidentWatchRowIndex.feed .text) (.text feed))
-                (.eq (.var Store.ResidentWatchRowIndex.key .text) (.text keyStr))) }
-    return false
+def addWatch [MonadResidentStore m] (resident feed : String) (key : WatchKey)
+    (note expiresAt : Option String) : m Bool :=
+  saveWatchRow resident feed key.toJsonString note expiresAt
 
 /-- Remove a watch. Answers whether there was one. -/
-def removeWatch (resident feed : String) (key : WatchKey) : IO Bool := do
-  let n ← Store.run <| HasModel.delete (α := Store.ResidentWatchRow)
-    (.and (.eq (.var Store.ResidentWatchRowIndex.resident .text) (.text resident))
-      (.and (.eq (.var Store.ResidentWatchRowIndex.feed .text) (.text feed))
-            (.eq (.var Store.ResidentWatchRowIndex.key .text) (.text key.toJsonString))))
-  return n > 0
+def removeWatch [Monad m] [MonadResidentStore m] (resident feed : String) (key : WatchKey) :
+    m Bool := do
+  return (← deleteWatchRow resident feed key.toJsonString) > 0
 
 /-- A resident's watches that have not lapsed, on one feed or all of them. Lapsed ones are removed
     on the way. -/
-def listWatches (resident : String) (feed : Option String := none) : IO (Array Watch) := do
+def listWatches [Monad m] [MonadClock m] [MonadResidentStore m] (resident : String)
+    (feed : Option String := none) : m (Array Watch) := do
   let now ← Usage.nowEpoch
-  let all := (← rowsOf resident).filterMap ofRow
+  let all := (← watchRows resident).filterMap ofRow
   let lapsed := all.filter (·.expired now)
   unless lapsed.isEmpty do
-    let _ ← Store.run <| HasModel.delete (α := Store.ResidentWatchRow)
-      (.inList (.var Store.ResidentWatchRowIndex.id .int) (lapsed.toList.map (Int.ofNat ·.id)))
+    deleteWatchRows (lapsed.toList.map (Int.ofNat ·.id))
   return all.filter fun w => !w.expired now && (feed.map (· == w.feed)).getD true
 
 /-- The keys a feed is watching now: what `classify` and the catch-up read. -/
-def activeWatchKeys (resident feed : String) : IO (List WatchKey) := do
+def activeWatchKeys [Monad m] [MonadClock m] [MonadResidentStore m] (resident feed : String) :
+    m (List WatchKey) := do
   let now ← Usage.nowEpoch
-  let ws := ((← rowsOf resident).filterMap ofRow).toList.filter fun (w : Watch) =>
+  let ws := ((← watchRows resident).filterMap ofRow).toList.filter fun (w : Watch) =>
     w.feed == feed && !w.expired now
   return ws.map (·.key)
 

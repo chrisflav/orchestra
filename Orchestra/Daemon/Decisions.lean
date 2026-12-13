@@ -230,10 +230,17 @@ def recordOutcome [Monad m] [MonadLogger m] [MonadQueueStore m] (entry : Queue.Q
     back to this one; when the node is only busy or the quota full, it is claimable at once in its
     turn. The task record this attempt made is left `running`, and closed as unfinished by
     `announceTask` when the entry is next claimed, or by the startup sweep. A pre-claimed issue
-    stays with the entry, which still means to work on it. -/
+    stays with the entry, which still means to work on it.
+
+    Unless the daemon is `stopping`: then the entry is written back `pending` as it is, with no
+    hold, for the next start to claim (`finishEntry`, with the cancel note `takeNote` takes). -/
 def putBack [Monad m] [MonadClock m] [MonadLogger m] [MonadQueueStore m]
-    (entry : Queue.QueueEntry) (away : Bool) (error : String) (say : String → m Unit) :
-    m Unit := do
+    (entry : Queue.QueueEntry) (takeNote : m (Option Queue.Transition)) (stopping away : Bool)
+    (error : String) (say : String → m Unit) : m Unit := do
+  if stopping then
+    say s!"  Queue entry {entry.label} put back to pending: {error}"
+    finishEntry entry takeNote .pending none none (some s!"put back: the daemon is stopping ({error})")
+    return
   let cur := (← Queue.loadEntry entry.id).getD entry
   let back := cur.putBackFor away (← Usage.nowEpoch)
   Queue.saveEntry back

@@ -5,6 +5,7 @@ import Orchestra.Dirs
 import Orchestra.Store
 import Orchestra.StreamFormat
 import Orchestra.TaskStore
+import Orchestra.Effects.InteractiveStore
 import Lean.Data.Json
 
 open Lean (Json ToJson FromJson)
@@ -318,8 +319,10 @@ def legacySessionsDir : IO System.FilePath :=
     URL path segment, a line of `orchestra interactive list` — and the check is what says so. Not
     every id reaching this module comes from a path segment the HTTP layer has already looked at;
     `resumeFrom` arrives in a request *body*. -/
-private def checkId (id : String) : IO Unit :=
-  Utils.ensureConfigName "session" id
+private def checkId [Monad m] [MonadExceptOf IO.Error m] (id : String) : m Unit :=
+  match Utils.checkConfigName "session" id with
+  | .ok _    => pure ()
+  | .error e => throwThe IO.Error (.userError e)
 
 /-! ## The record as a row -/
 
@@ -405,78 +408,54 @@ def SessionRecord.ofRow? (row : Store.InteractiveSessionRow) : Except String Ses
 
     One statement, so a reader in the other container never sees half a record — which is what
     the write-and-rename this replaces was for. -/
-def saveSession (r : SessionRecord) : IO Unit := do
+def saveSession [Monad m] [MonadExceptOf IO.Error m] [MonadInteractiveStore m]
+    (r : SessionRecord) : m Unit := do
   checkId r.id
-  Store.run <| HasModel.save r.toRow
+  saveSessionRow r.toRow
 
-open Db.Query.DSL in
 /-- The record, or `none` when there is none.
 
     A row that exists but cannot be read is reported before it is dropped. Silence there is
     expensive in a specific way: `loadAllSessions` feeds the startup reconciliation, so a record
     an older binary cannot read — a status added by a newer one, say — would be a session that
     never gets closed and a clone slot pinned for the life of the daemon, with nothing said. -/
-def loadSession (id : String) : IO (Option SessionRecord) := do
+def loadSession [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadInteractiveStore m]
+    (id : String) : m (Option SessionRecord) := do
   checkId id
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.InteractiveSessionRow
-    guard s.id = id
-    select s
+  let rows ← sessionRows (.byId id)
   return (← Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- The session of resident `name`, if it has one. -/
-def loadResidentSession (name : String) : IO (Option SessionRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.InteractiveSessionRow
-    guard s.resident = name
-    select s
+def loadResidentSession [Monad m] [MonadLogger m] [MonadInteractiveStore m] (name : String) :
+    m (Option SessionRecord) := do
+  let rows ← sessionRows (.resident name)
   return (← Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows)[0]?
 
-open Db.Query.DSL in
 /-- Every resident's session, in name order. -/
-def loadResidentSessions : IO (Array SessionRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.InteractiveSessionRow
-    guard s.resident.isSome
-    select s
-    order_by s.resident
+def loadResidentSessions [Monad m] [MonadLogger m] [MonadInteractiveStore m] :
+    m (Array SessionRecord) := do
+  let rows ← sessionRows .residents
   Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows
 
-open Db.Query.DSL in
 /-- Every session, newest first.
 
     By `created_at`, not by id — a monotone clock restarts at boot, so ids only order sessions
     within one, and the id is here only to break ties. The same thing `TaskStore.loadAllTasks`
     does, and for the same reason. -/
-def loadAllSessions : IO (Array SessionRecord) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.InteractiveSessionRow
-    select s
-    order_by_desc s.created_at
-    order_by_desc s.id
+def loadAllSessions [Monad m] [MonadLogger m] [MonadInteractiveStore m] :
+    m (Array SessionRecord) := do
+  let rows ← sessionRows .all
   Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows
 
-open Db.Query.DSL in
 /-- One page of the session list, newest first, and how many sessions the filter matched.
 
     `since?` is epoch seconds and keeps the sessions created at or after it; `skip` and `take`
     are the window, and the total counts what `since?` matched before the window was applied. The
     same shape as `TaskStore.page`, and for the same caller. -/
-def sessionsPage (since? : Option Int) (skip take : Nat) :
-    IO (Array SessionRecord × Nat) := do
-  let bound := Store.sinceBound since?
-  let matching : QuerySet Store.InteractiveSessionRow := query% do
-    let s ← from Store.InteractiveSessionRow
-    guard s.created_at ≥ bound
-    select s
-    order_by_desc s.created_at
-    order_by_desc s.id
-  let (rows, total) ← Store.run do
-    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-    let total ← HasModel.count matching
-    pure (rows, total)
-  return (← Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows, total.toNat)
+def sessionsPage [Monad m] [MonadLogger m] [MonadInteractiveStore m] (since? : Option Int)
+    (skip take : Nat) : m (Array SessionRecord × Nat) := do
+  let (rows, total) ← sessionPage (Store.sinceBound since?) skip take
+  return (← Store.keepConvertible "session" (·.id) SessionRecord.ofRow? rows, total)
 
 /-! ## Reading and writing the transcript -/
 
@@ -490,17 +469,15 @@ def sessionsPage (since? : Option Int) (skip take : Nat) :
     `doc` is the whole event as JSON — exactly the text a transcript line held — rather than a
     column per field, so a reader hands the document straight back to the client and a field a
     newer orchestra writes is not lost on the way through. -/
-def appendEvent (id : String) (seq : Nat) (occurredAt : String) (kind : TranscriptKind)
-    : IO Unit := do
+def appendEvent [Monad m] [MonadExceptOf IO.Error m] [MonadInteractiveStore m] (id : String)
+    (seq : Nat) (occurredAt : String) (kind : TranscriptKind) : m Unit := do
   checkId id
-  Store.run <| HasModel.save
-    ({ session_id  := id
-       seq         := Store.natColumn seq
-       occurred_at := occurredAt
-       doc         := Json.compress (ToJson.toJson ({ seq, occurredAt, kind } : TranscriptEvent)) } :
-      Store.InteractiveEventRow)
+  saveEventRow
+    { session_id  := id
+      seq         := Store.natColumn seq
+      occurred_at := occurredAt
+      doc         := Json.compress (ToJson.toJson ({ seq, occurredAt, kind } : TranscriptEvent)) }
 
-open Db.Query.DSL in
 /-- The transcript events after `after`, at most `atMost` of them, and how many there are in
     total after `after`.
 
@@ -515,25 +492,15 @@ open Db.Query.DSL in
     Documents are handed back as parsed JSON rather than re-serialised from a typed value, so a
     field written by a newer orchestra survives being read by an older one. One that does not
     parse is skipped rather than refused, as a torn line was. -/
-def readEvents (id : String) (after : Nat := 0) (atMost : Nat := 500)
-    : IO (Array Json × Nat) := do
+def readEvents [Monad m] [MonadExceptOf IO.Error m] [MonadInteractiveStore m] (id : String)
+    (after : Nat := 0) (atMost : Nat := 500) : m (Array Json × Nat) := do
   checkId id
-  let afterSeq : Int := Store.natColumn after
-  let (rows, total) ← Store.run do
-    let matching := query% do
-      let e ← from Store.InteractiveEventRow
-      guard e.session_id = id
-      guard e.seq > afterSeq
-      select e
-      order_by e.seq
-    let rows ← HasModel.fetch (matching.limit atMost)
-    let total ← HasModel.count matching
-    return (rows, total)
+  let (rows, total) ← eventRows id (Store.natColumn after) atMost
   let mut docs : Array Json := #[]
   for row in rows do
     if let .ok j := Json.parse row.doc then
       docs := docs.push j
-  return (docs, total.toNat)
+  return (docs, total)
 
 /-! ## The kleis tokens a session holds
 
@@ -542,23 +509,15 @@ daemon that died holding some has them revoked by the next one at its start
 (`revokeLeftoverSessionTokens`). -/
 
 /-- Record that session `sessionId` holds the token with `revocationId`. -/
-def recordSessionToken (sessionId revocationId : String) : IO Unit := do
-  let now ← TaskStore.currentIso8601
-  Store.run <| HasModel.save
-    ({ revocation_id := revocationId, session_id := sessionId, recorded_at := now } :
-      Store.SessionTokenRow)
+def recordSessionToken [MonadInteractiveStore m] (sessionId revocationId : String) : m Unit :=
+  saveSessionTokenRow sessionId revocationId
 
 /-- Forget a token once it is revoked. -/
-def forgetSessionToken (revocationId : String) : IO Unit := do
-  let _ ← Store.run <| HasModel.delete (α := Store.SessionTokenRow)
-    (.eq (.var Store.SessionTokenRowIndex.revocation_id .text) (.text revocationId))
+def forgetSessionToken [MonadInteractiveStore m] (revocationId : String) : m Unit :=
+  deleteSessionTokenRow revocationId
 
-open Db.Query.DSL in
 /-- Every token a session was recorded holding and not since revoked: `(session, revocation id)`. -/
-def recordedSessionTokens : IO (Array (String × String)) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let t ← from Store.SessionTokenRow
-    select t
-  return rows.map fun r => (r.session_id, r.revocation_id)
+def recordedSessionTokens [Monad m] [MonadInteractiveStore m] : m (Array (String × String)) := do
+  return (← sessionTokenRows).map fun r => (r.session_id, r.revocation_id)
 
 end Orchestra.Interactive

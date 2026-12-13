@@ -5,6 +5,8 @@ import Orchestra.Resident.Cron
 import Orchestra.Resident.Inbox
 import Orchestra.Utils.TimeZone
 import Orchestra.Config
+import Orchestra.Effects.ResidentStore
+import Orchestra.Effects.TimeZones
 import Lean.Data.Json
 
 open Lean (Json ToJson FromJson)
@@ -266,25 +268,13 @@ private def ofRow (r : Store.ResidentScheduleRow) : Schedule :=
     createdAt := r.created_at, nextFire := r.next_fire, lastFired := r.last_fired
     enabled := r.enabled, missed := r.missed }
 
-open Db.Query.DSL in
 /-- Every schedule of `resident`, by id. -/
-def listSchedules (resident : String) : IO (Array Schedule) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.ResidentScheduleRow
-    guard s.resident = resident
-    select s
-    order_by s.id
-  return rows.map ofRow
+def listSchedules [Monad m] [MonadResidentStore m] (resident : String) : m (Array Schedule) := do
+  return (← scheduleRows (.resident resident)).map ofRow
 
-open Db.Query.DSL in
 /-- Every schedule that is on, of every resident. -/
-def enabledSchedules : IO (Array Schedule) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.ResidentScheduleRow
-    guard s.enabled = true
-    select s
-    order_by s.id
-  return rows.map ofRow
+def enabledSchedules [Monad m] [MonadResidentStore m] : m (Array Schedule) := do
+  return (← scheduleRows .enabled).map ofRow
 
 /-- What bounds a resident's schedules: `residents.max_schedules`, `…min_schedule_interval`, and
     the zone a schedule naming none is read in. -/
@@ -303,80 +293,56 @@ def scheduleLimits (cfg : ResidentsConfig) (timezone : String) : ScheduleLimits 
 /-- Add a schedule for `resident`, checked: the zone exists, the time or expression reads and
     keeps to the minimum interval, and the resident has fewer than `maxSchedules` on. `now?` is
     the clock, for a test. -/
-def addSchedule (resident : String) (req : ScheduleRequest) (createdBy : String)
-    (limits : ScheduleLimits) (now? : Option Int := none) : IO (Except String Schedule) := do
+def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
+    (resident : String) (req : ScheduleRequest) (createdBy : String)
+    (limits : ScheduleLimits) (now? : Option Int := none) : m (Except String Schedule) := do
   let tzName := req.timezone.getD limits.defaultTimezone
-  let z ← match ← loadZone tzName with
+  let z ← match ← zoneNamed tzName with
     | .ok z => pure z
     | .error e => return .error e
   let now ← match now? with | some t => pure t | none => Usage.nowEpoch
   let (spec, first) ← match planSchedule req z now limits.minIntervalSeconds with
     | .ok p => pure p
     | .error e => return .error e
-  let createdAt ← TaskStore.currentIso8601
   let row : Store.ResidentScheduleRow := {
     id := 0, resident, kind := req.kind, spec, timezone := z.name, prompt := req.prompt
-    created_by := createdBy, created_at := createdAt, next_fire := some first, last_fired := none
+    created_by := createdBy, created_at := "", next_fire := some first, last_fired := none
     enabled := true, missed := req.missed }
-  Store.transaction do
-    let mine ← HasModel.fetch <| query% do
-      let s ← from Store.ResidentScheduleRow
-      guard s.resident = resident
-      select s
-    let on := (mine.filter (·.enabled)).size
-    if on ≥ limits.maxSchedules then
-      return .error s!"{resident} already has {on} schedules, the most it may \
+  match ← addScheduleRow row limits.maxSchedules with
+  | .full on =>
+    return .error s!"{resident} already has {on} schedules, the most it may \
 (residents.max_schedules); unschedule one first"
-    HasModel.insert row
-    let after ← HasModel.fetch <| query% do
-      let s ← from Store.ResidentScheduleRow
-      guard s.resident = resident
-      select s
-    let known := mine.map (·.id)
-    match after.toList.filter (fun r => !known.contains r.id) with
-    | r :: _ => return .ok (ofRow r)
-    | [] => return .error "the schedule could not be read back"
+  | .added r => return .ok (ofRow r)
+  | .unreadable => return .error "the schedule could not be read back"
 
 /-- Remove schedule `id` of `resident` — only `resident`'s: another resident's schedule with that
     id is not found. Answers whether there was one. -/
-def removeSchedule (resident : String) (id : Nat) : IO Bool := do
-  let n ← Store.run <| HasModel.delete (α := Store.ResidentScheduleRow)
-    (.and (.eq (.var Store.ResidentScheduleRowIndex.resident .text) (.text resident))
-          (.eq (.var Store.ResidentScheduleRowIndex.id .int) (.int (Int.ofNat id))))
-  return n > 0
+def removeSchedule [Monad m] [MonadResidentStore m] (resident : String) (id : Nat) : m Bool := do
+  return (← deleteScheduleRow resident id) > 0
 
 /-- Record what a firing made of schedule `id`. Conditional on it still being due at `due`, so an
     `unschedule` or a second loop in between is not undone. -/
-private def recordFire (id : Nat) (due : Int) (plan : FirePlan) (fired : Option Int) : IO Unit := do
-  let _ ← Store.run <| HasModel.update (α := Store.ResidentScheduleRow)
-    { value
-        | .next_fire  => some (match plan.next with | some t => .int t | none => .null .int)
-        | .enabled    => some (if plan.enabled then .true else .false)
-        | .last_fired => fired.map .int
-        | _           => none
-      condition := .and (.eq (.var Store.ResidentScheduleRowIndex.id .int) (.int (Int.ofNat id)))
-        (.eq (.var Store.ResidentScheduleRowIndex.next_fire .int) (.int due)) }
+private def recordFire [MonadResidentStore m] (id : Nat) (due : Int) (plan : FirePlan)
+    (fired : Option Int) : m Unit :=
+  recordScheduleFire id due plan.next plan.enabled fired
 
 /-- Drop the one-shots that fired more than `doneRetentionSeconds` ago. -/
-private def purgeDone (now : Int) : IO Unit := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let s ← from Store.ResidentScheduleRow
-    guard s.enabled = false
-    select s
+private def purgeDone [Monad m] [MonadResidentStore m] (now : Int) : m Unit := do
+  let rows ← scheduleRows .disabled
   let old := rows.filter fun r =>
     match r.last_fired with
     | some t => t < now - Int.ofNat doneRetentionSeconds
     | none => false
   unless old.isEmpty do
-    let _ ← Store.run <| HasModel.delete (α := Store.ResidentScheduleRow)
-      (.inList (.var Store.ResidentScheduleRowIndex.id .int) (old.toList.map (·.id)))
+    deleteScheduleRows (old.toList.map (·.id))
 
 /-- One pass of the scheduler, at `now`: every enabled schedule of the residents in `residents`
     that is due is fired — into its resident's inbox, or folded into a delivery still waiting
     there, or dropped under `skip` — and moved on to its next run. Answers a line per schedule
     for the daemon's log. A resident not in `residents` (no longer configured, or residents are
     off) keeps its schedules as they are: they fire, late, once it is back. -/
-def fireDue (residents : List String) (now : Int) : IO (Array String) := do
+def fireDue [Monad m] [MonadTimeZones m] [MonadResidentStore m] (residents : List String)
+    (now : Int) : m (Array String) := do
   let mut log : Array String := #[]
   let mut zones : List (String × Zone) := []
   for s in ← enabledSchedules do
@@ -385,7 +351,7 @@ def fireDue (residents : List String) (now : Int) : IO (Array String) := do
     if due > now then continue
     let z ← match zones.lookup s.timezone with
       | some z => pure z
-      | none => match ← loadZone s.timezone with
+      | none => match ← zoneNamed s.timezone with
         | .ok z => zones := (s.timezone, z) :: zones; pure z
         | .error e =>
           log := log.push s!"schedule {s.id} of {s.resident}: {e}; read in UTC"
@@ -432,8 +398,8 @@ def renderSchedules (ss : Array Schedule) : String :=
     s!"- {s.id}: {what}{next}{last}{missed}{state} — {prompt}")
 
 /-- The sentence a new schedule is acknowledged with. -/
-def describeNew (s : Schedule) : IO String := do
-  let z ← match ← loadZone s.timezone with
+def describeNew [Monad m] [MonadTimeZones m] (s : Schedule) : m String := do
+  let z ← match ← zoneNamed s.timezone with
     | .ok z => pure z
     | .error _ => pure Zone.utc
   let when := match s.nextFire with
@@ -444,8 +410,9 @@ def describeNew (s : Schedule) : IO String := do
 
 /-- One of a resident's schedule tools (`schedule`, `unschedule`, `list_schedules`), or the API
     routes that do the same. Answers the text the agent is shown, or why the call was refused. -/
-def scheduleTool (resident : String) (limits : ScheduleLimits) (createdBy : String) (tool : String)
-    (args : Json) : IO (Except String String) := do
+def scheduleTool [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
+    (resident : String) (limits : ScheduleLimits) (createdBy : String) (tool : String)
+    (args : Json) : m (Except String String) := do
   match tool with
   | "schedule" =>
     let req ← match parseScheduleArgs args with

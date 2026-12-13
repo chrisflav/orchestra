@@ -2196,14 +2196,20 @@ where
 /-- Revoke the kleis tokens a session was recorded holding (`session_token`) that no session of
     this daemon holds: a daemon that died — killed, crashed — before revoking them left them live
     until they expire. Run at start-up, when no session is live, so every one recorded is one. -/
-def revokeLeftoverSessionTokens (kleis : Option KleisConfig) : IO Unit := do
-  let some kc := kleis | return
+def revokeLeftoverSessionTokensWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadKleis m] [MonadInteractiveStore m] (say : String → m Unit) : m Unit := do
   for (session, rid) in ← recordedSessionTokens do
     try
-      Kleis.revokeId kc rid
+      Kleis.revokeIdWith rid
       forgetSessionToken rid
-      IO.println s!"  Session {session}: revoked a kleis token the previous daemon left"
-    catch e => IO.eprintln s!"  Session {session}: could not revoke a leftover kleis token: {e}"
+      say s!"  Session {session}: revoked a kleis token the previous daemon left"
+    catch e : IO.Error =>
+      logLine s!"  Session {session}: could not revoke a leftover kleis token: {e}"
+
+/-- `revokeLeftoverSessionTokensWith` against the kleis `kleis` configures, if any. -/
+def revokeLeftoverSessionTokens (kleis : Option KleisConfig) : IO Unit := do
+  let some kc := kleis | return
+  withKleis kc (revokeLeftoverSessionTokensWith fun l => (IO.println l : IO Unit))
 
 /-- Close every live session. The daemon's shutdown path. -/
 def Manager.closeAll (mgr : Manager) : IO Unit := do
@@ -2223,10 +2229,11 @@ conversation up")
     posted to one starts an agent and resumes it. A session already dormant is left alone, or
     every restart would append the same notice to a transcript nobody was adding to — and so is a
     paused resident, whose pause a restart does not lift. -/
-def reconcile : IO Unit := do
+def reconcile [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadInteractiveStore m] : m Unit := do
   for r in ← loadAllSessions do
     unless r.status.isTerminal || r.status == .dormant || r.status == .paused do
-      let now ← TaskStore.currentIso8601
+      let now := Time.secsToIso8601 (← epochSecs)
       let seq := r.lastEventSeq + 1
       appendEvent r.id seq now (.notice "info"
         "the daemon restarted, so this session's agent is gone; say something to pick the \
