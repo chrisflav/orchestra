@@ -61,34 +61,15 @@ private def ofRow (r : Store.QueueEntryEventRow) : Ended :=
   { cursor := r.id.toNat, entryId := r.entry_id, status := r.status, changedAt := r.changed_at
     actor := r.actor, reason := r.reason }
 
-/-- The event table's key is an `Int` underneath; the cursor compares it as one. -/
-private instance : LT AutoKey := inferInstanceAs (LT Int)
-
-open Db.Query.DSL in
 /-- The status changes after `after`, oldest first, at most `scanPage`, final or not: the caller
     advances its cursor over all of them. -/
-def changesAfter (after : Nat) : IO (Array Ended) := do
-  let key : AutoKey := (Int.ofNat after : Int)
-  let rows ← Store.run <| HasModel.fetch <| (query% do
-      let ev ← from Store.QueueEntryEventRow
-      guard ev.id > key
-      select ev
-      order_by ev.id).limit scanPage
-  return rows.map ofRow
-
-open Db.Query.DSL in
-/-- The newest status changes, newest first, at most `n`. -/
-private def latestChanges (n : Nat) : IO (Array Ended) := do
-  let rows ← Store.run <| HasModel.fetch <| (query% do
-      let ev ← from Store.QueueEntryEventRow
-      select ev
-      order_by_desc ev.id).limit n
-  return rows.map ofRow
+def changesAfter [Monad m] [MonadQueueRead m] (after : Nat) : m (Array Ended) := do
+  return (← queueEventRowsAfter after scanPage).map ofRow
 
 /-- The cursor that skips everything recorded so far: for a client that wants only what ends from
     now on (`after=latest`). -/
-def latestCursor : IO Nat := do
-  return ((← latestChanges 1)[0]?.map (·.cursor)).getD 0
+def latestCursor [Monad m] [MonadQueueRead m] : m Nat := do
+  return ((← latestQueueEventRows 1)[0]?.map (ofRow · |>.cursor)).getD 0
 
 /-- The name the residents' sweep keeps its cursor under (`queue_notify_cursor`). -/
 def residentsCursorName : String := "residents"
@@ -156,10 +137,29 @@ def promptLine (prompt : String) : String :=
   let line := (line.trimAscii.toString.dropWhile (· == '#')).trimAscii.toString
   if line.length ≤ 100 then line else (line.take 99).toString ++ "…"
 
+/-! ### What a completion takes from the host
+
+A completion is built from its run's log, which is files under the data directory (`TaskLog.load`),
+and is kept once built in the process's memory (`completionCache`). Both stay `IO`, and the
+generic code below is handed them as a `CompletionHost`, as the dashboard's reads are handed
+`Dashboard.HostReads` (`docs/effects.md` §5.14). -/
+
+/-- What building a completion takes from the host. -/
+structure CompletionHost (m : Type → Type) where
+  /-- Every item of run `id`'s log, with `secrets` scrubbed from it (`TaskLog.load`). -/
+  taskLog : (repo : Option RepoPair) → (id : String) → (secrets : List String) →
+    m (Array TaskLog.Item)
+  /-- The completion already built for the change `ev`, if there is one. -/
+  cached? : (ev : Ended) → m (Option Completion)
+  /-- Keep the completion built for the change `ev`. -/
+  keep : (ev : Ended) → Completion → m Unit
+
 /-- What the run's log says, read and redacted: the final answer, the pull requests, the spend. -/
-def completionOf (ev : Ended) (e : QueueEntry) (secrets : List String := []) : IO Completion := do
+def completionOf [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : CompletionHost m) (ev : Ended) (e : QueueEntry) (secrets : List String := []) :
+    m Completion := do
   let items ← match e.taskId with
-    | some tid => TaskLog.load e.repo tid secrets
+    | some tid => h.taskLog e.repo tid secrets
     | none => pure #[]
   let summary := TaskLog.summarizeLog
     ((items.filter (·.kind == "agent")).toList.map (·.event.compress))
@@ -250,13 +250,25 @@ private def cacheKey (ev : Ended) : IO String :=
 def cachedCompletion? (ev : Ended) : IO (Option Completion) := do
   return (← completionCache.get)[← cacheKey ev]?
 
-/-- `completionOf`, built at most once per change of status. -/
-def completionCached (ev : Ended) (e : QueueEntry) (secrets : List String := []) : IO Completion := do
-  if let some c ← cachedCompletion? ev then return c
-  let c ← completionOf ev e secrets
+/-- Keep `c` as the completion of the change `ev`. -/
+private def keepCompletion (ev : Ended) (c : Completion) : IO Unit := do
   let key ← cacheKey ev
   completionCache.modify fun m =>
     (if m.size ≥ maxCachedCompletions then {} else m).insert key c
+
+/-- The host: the run logs on disk, and the cache in this process. -/
+def host : CompletionHost IO where
+  taskLog repo id secrets := TaskLog.load repo id secrets
+  cached? := cachedCompletion?
+  keep := keepCompletion
+
+/-- `completionOf`, built at most once per change of status. -/
+def completionCached [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : CompletionHost m) (ev : Ended) (e : QueueEntry) (secrets : List String := []) :
+    m Completion := do
+  if let some c ← h.cached? ev then return c
+  let c ← completionOf h ev e secrets
+  h.keep ev c
   return c
 
 /-- The inbox item for `c`: `(eventId, payload)`. -/
@@ -291,7 +303,7 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
               | none => client n
 
             if let some resident ← residentFor lookup e then
-              let c ← completionCached ev e secrets
+              let c ← completionCached host ev e secrets
               let (eventId, payload) := inboxItem c
               -- Not trusted: the notice is orchestra's, but it quotes the run's prompt and the
               -- end of its agent's answer, and either may carry text written to look like an
@@ -311,9 +323,12 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
 def maxBuiltPerFeed : Nat := 10
 
 /-- A page of client `c`'s completions after `after`: at most `limit` of them, and the cursor to
-    ask from next — past every change read, so a client is not handed the same scan twice. -/
-def feed (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List String := []) :
-    IO (Array Completion × Nat) := do
+    ask from next — past every change read, so a client is not handed the same scan twice. Which
+    ends a client is told of is decided here: only those of its own entries (`Queue.isClientEntry`),
+    and the operator (`none`) is told of all. -/
+def feed [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m] (h : CompletionHost m)
+    (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List String := []) :
+    m (Array Completion × Nat) := do
   let mut out : Array Completion := #[]
   let mut cursor := after
   let mut scanned := 0
@@ -334,7 +349,7 @@ def feed (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List St
             | some c => Queue.isClientEntry c.name c.resident e
             | none => true
           if mine && wantsNotice e then
-            match ← cachedCompletion? ev with
+            match ← h.cached? ev with
             | some done => out := out.push done
             | none =>
               -- Left for the next request, which starts at it.
@@ -342,7 +357,7 @@ def feed (c : Option ApiClient.ApiClient) (after limit : Nat) (secrets : List St
                 full := true
                 break
               built := built + 1
-              out := out.push (← completionCached ev e secrets)
+              out := out.push (← completionCached h ev e secrets)
       cursor := ev.cursor
     scanned := scanned + changes.size
     if changes.size < scanPage then break

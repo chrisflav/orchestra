@@ -661,9 +661,23 @@ private def concertRunJson (r : Queue.ConcertRun) : Json :=
 The reads below are generic in their monad (`docs/effects.md` §5.13): the stores they read have
 classes, and the configuration file is `MonadConfig`'s. A few things they show are not in a store:
 a run's log, which is files under the data directory; how many listener files there are; a
-resident's budget day, which is what the delivery loop charges against; and a Zulip feed's
-connection, which only the runner holding it knows. Those stay `IO` and are handed in, as
-`hostReads`. -/
+resident's budget day, which is what the delivery loop charges against; a Zulip feed's
+connection, which only the runner holding it knows; and the configuration's secrets and the
+completions already built, both kept in this process's memory. Those stay `IO` and are handed in,
+as `hostReads`. -/
+
+/-- The credentials of this instance's configuration, scrubbed by value from every log a client
+    reads (`Redact.configSecrets`). Re-read once a minute rather than on every request and every
+    tick of a stream; a configuration that cannot be read leaves the shapes pass to do the work. -/
+private initialize secretsCache : IO.Ref (Option (Int × List String)) ← IO.mkRef none
+
+private def readSecrets (configPath : Option System.FilePath) : IO (List String) := do
+  let now ← Usage.nowEpoch
+  if let some (at_, ss) ← secretsCache.get then
+    if now < at_ + 60 then return ss
+  let ss ← try pure (Redact.configSecrets (← loadAppConfig configPath)) catch _ => pure []
+  secretsCache.set (some (now, ss))
+  return ss
 
 /-- What the dashboard's reads take from the host rather than from a store. -/
 structure HostReads (m : Type → Type) where
@@ -677,9 +691,16 @@ structure HostReads (m : Type → Type) where
   residentFeeds : (resident : String) → m (List (String × Resident.ZulipFeed))
   /-- A feed's connection, if its runner is up (`Resident.Zulip.statusOf`). -/
   feedStatus : (listener : String) → m (Option String)
+  /-- The configuration's credentials, scrubbed from every log a client reads (`readSecrets`). -/
+  secrets : m (List String)
+  /-- A run's numbered log items, and the completions built from them and kept
+      (`QueueNotify.host`). -/
+  completions : QueueNotify.CompletionHost m
 
-/-- The host itself. -/
-def hostReads : HostReads IO where
+/-- The host itself, for the configuration at `configPath`. -/
+def hostReads (configPath : Option System.FilePath) : HostReads IO where
+  secrets := readSecrets configPath
+  completions := QueueNotify.host
   taskLogLines := TaskLog.taskLogLines
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
@@ -1307,19 +1328,6 @@ private def queueEntryDetailApi [Monad m] [MonadLogger m] [MonadQueueRead m] [Mo
 items (`TaskLog.load`) and the entry's status history, in one of the views a reading agent asks for
 so as not to flood its context (`LogView`). -/
 
-/-- The credentials of this instance's configuration, scrubbed by value from every log a client
-    reads (`Redact.configSecrets`). Re-read once a minute rather than on every request and every
-    tick of a stream; a configuration that cannot be read leaves the shapes pass to do the work. -/
-private initialize secretsCache : IO.Ref (Option (Int × List String)) ← IO.mkRef none
-
-private def readSecrets (configPath : Option System.FilePath) : IO (List String) := do
-  let now ← Usage.nowEpoch
-  if let some (at_, ss) ← secretsCache.get then
-    if now < at_ + 60 then return ss
-  let ss ← try pure (Redact.configSecrets (← loadAppConfig configPath)) catch _ => pure []
-  secretsCache.set (some (now, ss))
-  return ss
-
 /-- How much of an entry's log `GET /api/v1/queue/{id}/log` answers with (`?view=`). -/
 inductive LogView where
   /-- The default: `final` once the entry has ended, `tail` while it has not. -/
@@ -1416,11 +1424,11 @@ private def logQuery (q : Query) : Except String (LogView × Nat × Nat × Nat) 
 
 /-- The log of the run entry `id` became (`queueLogView`), redacted. `?logLimit=` without `?view=`
     is the shape `orchestra queue task` reads: the last `logLimit` agent events as `log`. -/
-private def queueEntryLogApi (configPath : Option System.FilePath) (id : String) (q : Query) :
-    IO ApiResult := do
+private def queueEntryLogApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (id : String) (q : Query) : m ApiResult := do
   let some e ← Queue.findEntry id | return .notFound
   let items ← match e.taskId with
-    | some tid => TaskLog.load e.repo tid (← readSecrets configPath)
+    | some tid => h.completions.taskLog e.repo tid (← h.secrets)
     | none => pure #[]
   if (q.get "logLimit").isSome && (q.get "view").isNone then
     match natParam q "logLimit" defaultLogLimit maxLogLimit with
@@ -1447,8 +1455,8 @@ private def queueEntryLogApi (configPath : Option System.FilePath) (id : String)
 /-- `GET /api/v1/queue/completions`: the completions of the caller's entries after `?after=` (a
     cursor, or `latest` for none of those already recorded), at most `?limit=`, and the cursor to
     ask from next (`QueueNotify.feed`). -/
-private def completionsApi (configPath : Option System.FilePath)
-    (client : Option ApiClient.ApiClient) (q : Query) : IO ApiResult := do
+private def completionsApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (client : Option ApiClient.ApiClient) (q : Query) : m ApiResult := do
   let after ← match q.get "after" with
     | none => pure 0
     | some "latest" => QueueNotify.latestCursor
@@ -1458,7 +1466,7 @@ private def completionsApi (configPath : Option System.FilePath)
   match natParam q "limit" 50 200 with
   | .error err => return .badRequest err
   | .ok limit =>
-    let (cs, cursor) ← QueueNotify.feed client after limit (← readSecrets configPath)
+    let (cs, cursor) ← QueueNotify.feed h.completions client after limit (← h.secrets)
     return .ok (Json.mkObj [("items", Json.arr (cs.map (·.toJson))),
                             ("cursor", ToJson.toJson cursor)])
 
@@ -1669,8 +1677,8 @@ private def residentInboxApi [Monad m] [MonadLogger m] [MonadInteractiveStore m]
     ("limit", ToJson.toJson atMost)]
 
 /-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
-    kind but the configuration (`listeners`, `skills`), an entry's log and the completions, which
-    `renderApi` answers in `IO` before it asks this. `none` for a kind that is none of these.
+    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
+    asks this. `none` for a kind that is none of these.
     Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
 
     Detail kinds run their component through `safeSegment` first: every one of them ends up
@@ -1697,9 +1705,12 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
     | .error e => return some (.badRequest e)
     | .ok _    => return some (.ok (← f))
 
-  -- `renderApi`'s, matched here too so that `queue/{id}` below does not take them.
-  if kind == "queue/completions" then return none
-  if let ["queue", _, "log"] := kind.splitOn "/" then return none
+  -- The caller's completions, and an entry's log: both matched before `queue/{id}`, which would
+  -- otherwise take the whole of them.
+  if kind == "queue/completions" then return some (← completionsApi h client q)
+  if let ["queue", seg, "log"] := kind.splitOn "/" then
+    let some seg := safeSegment seg | return some .notFound
+    return some (← queueEntryLogApi h seg q)
   if kind == "overview"  then return ← plain (overviewApi h configPath)
   if kind == "auth"      then return ← plain (authApi configPath)
   if kind == "usage"     then
@@ -1799,8 +1810,8 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
       | none   => return some .notFound
   return none
 
-/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration, an entry's
-    log and the completions here, in `IO`, and every other kind through `renderStoreApi`. -/
+/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration here, in
+    `IO`, and every other kind through `renderStoreApi`. -/
 private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
     (client : Option ApiClient.ApiClient) : IO ApiResult := do
   let unpaged (f : Page → IO Json) : IO ApiResult := do
@@ -1815,15 +1826,9 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
-  -- The caller's completions, and an entry's log: both matched before `queue/{id}`, which would
-  -- otherwise take the whole of them.
-  if kind == "queue/completions" then return ← completionsApi configPath client q
-  if let ["queue", seg, "log"] := kind.splitOn "/" then
-    let some seg := safeSegment seg | return .notFound
-    return ← queueEntryLogApi configPath seg q
   if let some r ← detail "listeners/" listenerDetailApi then return r
   if let some r ← detail "skills/"    skillDetailApi    then return r
-  return (← renderStoreApi hostReads configPath kind q client).getD .notFound
+  return (← renderStoreApi (hostReads configPath) configPath kind q client).getD .notFound
 
 /-! ## Writes
 
@@ -2528,7 +2533,7 @@ PUT /api/v1/listeners/{name}")
   | ["skills", name],               .put    => return some (← writeSkill name body false)
   | ["skills", name],               .delete => return some (← deleteSkill name)
   | _, _ =>
-    renderStoreWrite hostReads underClientQueueLock configPath principal method kind body
+    renderStoreWrite (hostReads configPath) underClientQueueLock configPath principal method kind body
 
 /-! ## Server configuration and session state -/
 
@@ -3264,7 +3269,7 @@ private def completionsKeepAliveTicks : Nat := 4
 private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
     (client : Option ApiClient.ApiClient) (cursor idleTicks : Nat) : Async Unit := do
   let outcome ← try
-      Except.ok <$> QueueNotify.feed client cursor 50 (← readSecrets configPath)
+      Except.ok <$> QueueNotify.feed (m := IO) QueueNotify.host client cursor 50 (← readSecrets configPath)
     catch err => pure (Except.error (toString err))
   let (cursor, idleTicks) ← match outcome with
     | .ok (cs, next) =>
@@ -3284,7 +3289,7 @@ private def completionsResponse (configPath : Option System.FilePath) (kind : St
   unless kind == "queue/completions" do return none
   let after ← match q.get "after" with
     | none => pure 0
-    | some "latest" => QueueNotify.latestCursor
+    | some "latest" => QueueNotify.latestCursor (m := IO)
     | some raw => match raw.toNat? with
       | some n => pure n
       | none => return some (← errorResp s!"'after' must be a cursor (a number) or 'latest', \

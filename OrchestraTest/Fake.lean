@@ -507,6 +507,11 @@ instance : MonadQueueStore M where
     let all := runsNewestFirst ((← get).concertRuns.filter fun r => decide (bound ≤ r.started_at))
     return (all.extract skip (skip + take), all.size)
   interruptedEntryIds := return (← get).interrupted.getD #[]
+  queueEventRowsAfter after limit := do
+    let rows := (← get).queueEvents.filter fun r => decide (r.id.toNat > after)
+    return (rows.qsort (·.id.toNat < ·.id.toNat)).extract 0 limit
+  latestQueueEventRows n := do
+    return ((← get).queueEvents.qsort (·.id.toNat > ·.id.toNat)).extract 0 n
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
     let (row, w) := numbered w "queue_entry" row.id (prev.bind (·.number)) row.number

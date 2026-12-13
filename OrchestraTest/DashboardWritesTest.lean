@@ -39,6 +39,9 @@ private def host : HostReads Fake.M where
   residentDay _ := return "2026-07-24"
   residentFeeds _ := return [("feed-a", { name := "zulip", site := "zulip.example" })]
   feedStatus _ := return none
+  secrets := return []
+  completions := { taskLog := fun _ _ _ => return #[], cached? := fun _ => return none
+                   keep := fun _ _ => return () }
 
 /-- `kind` written by `who` with `body`, as the server answers it: an API client's request through
     the gate first (`clientAdmits`), then the write. The lock is the identity: the fake is single

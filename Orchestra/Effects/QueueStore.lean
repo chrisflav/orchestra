@@ -85,6 +85,11 @@ class MonadQueueRead (m : Type → Type) where
   /-- The entry ids recorded as interrupted by a startup sweep and not yet decided, in the order
       recorded. Empty when there is no list. -/
   interruptedEntryIds : m (Array String)
+  /-- The recorded status changes of every entry with an id after `after`, oldest first (by
+      `id`), at most `limit` of them. -/
+  queueEventRowsAfter : (after limit : Nat) → m (Array Store.QueueEntryEventRow)
+  /-- The newest recorded status changes of every entry, newest first (by `id`), at most `n`. -/
+  latestQueueEventRows : (n : Nat) → m (Array Store.QueueEntryEventRow)
 
 /-- Writing the queue's records, and reading them. -/
 class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
@@ -108,7 +113,7 @@ class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
 
 export MonadQueueRead
   (queueEntryRows countQueueEntries queueEntryPage queueEntryEventRows concertRunRowsWithId
-   concertRunRows concertRunPage interruptedEntryIds)
+   concertRunRows concertRunPage interruptedEntryIds queueEventRowsAfter latestQueueEventRows)
 export MonadQueueStore
   (saveQueueEntryRow saveConcertRunRow appendInterruptedEntryIds writeInterruptedEntryIds
    clearInterruptedEntryIds)
@@ -218,8 +223,29 @@ private def QueueEntryQuery.querySet : QueueEntryQuery → QuerySet Store.QueueE
     guard e.number = some (Int.ofNat n)
     select e
 
+/-- The event table's key is an `Int` underneath; the cursor compares it as one. -/
+private instance : LT AutoKey := inferInstanceAs (LT Int)
+
+open Db.Query.DSL in
+private def queueEventRowsAfterIO (after limit : Nat) : IO (Array Store.QueueEntryEventRow) := do
+  let key : AutoKey := (Int.ofNat after : Int)
+  Store.run <| HasModel.fetch <| (query% do
+      let ev ← from Store.QueueEntryEventRow
+      guard ev.id > key
+      select ev
+      order_by ev.id).limit limit
+
+open Db.Query.DSL in
+private def latestQueueEventRowsIO (n : Nat) : IO (Array Store.QueueEntryEventRow) :=
+  Store.run <| HasModel.fetch <| (query% do
+      let ev ← from Store.QueueEntryEventRow
+      select ev
+      order_by_desc ev.id).limit n
+
 open Db.Query.DSL in
 instance : MonadQueueStore IO where
+  queueEventRowsAfter := queueEventRowsAfterIO
+  latestQueueEventRows := latestQueueEventRowsIO
   queueEntryRows q :=
     Store.run <| HasModel.fetch q.querySet
   countQueueEntries qs :=
@@ -304,6 +330,8 @@ instance (priority := low) (m n) [MonadLift m n] [MonadQueueRead m] : MonadQueue
   concertRunRows := liftM (concertRunRows : m _)
   concertRunPage b s t := liftM (concertRunPage b s t : m _)
   interruptedEntryIds := liftM (interruptedEntryIds : m _)
+  queueEventRowsAfter a l := liftM (queueEventRowsAfter a l : m _)
+  latestQueueEventRows n := liftM (latestQueueEventRows n : m _)
 
 instance (priority := low) (m n) [MonadLift m n] [MonadQueueStore m] : MonadQueueStore n where
   saveQueueEntryRow r c := liftM (saveQueueEntryRow r c : m Unit)
