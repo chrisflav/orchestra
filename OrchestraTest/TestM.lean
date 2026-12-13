@@ -186,6 +186,32 @@ initialize registerBuiltinAttribute testAttrImpl
 
 /-! ## Test runner -/
 
+/-- How long one test may run before the runner gives up on it, in seconds:
+    `ORCHESTRA_TEST_TIMEOUT`, else five minutes. The slowest test takes about twenty seconds, so
+    this is not a bound on work but on a test that has stopped making progress. -/
+def testTimeoutSecs : IO Nat := do
+  return ((← IO.getEnv "ORCHESTRA_TEST_TIMEOUT").bind (·.trimAscii.toString.toNat?)).getD 300
+
+/-- Watch the test named in `current`, started at the time it holds: when it has run for more
+    than `secs` seconds, say which test it is and end the process.
+
+    One thread for the whole run, not one per test, so that the tests themselves still run on the
+    main thread as they always have. A test cannot be stopped from outside, so the run cannot go
+    on past it: ending the process is what turns a hang into a failure with a name. Stops once
+    `finished` is set, which the runner does after the last test. -/
+def watchTests (current : IO.Ref (Option (String × Nat))) (finished : IO.Ref Bool) (secs : Nat) :
+    IO Unit := do
+  while !(← finished.get) do
+    IO.sleep 1000
+    if let some (name, started) ← current.get then
+      if (← IO.monoMsNow) - started > secs * 1000 then
+        let stdout ← IO.getStdout
+        stdout.putStrLn s!"  ✗ {name}"
+        stdout.putStrLn s!"    - did not finish within {secs}s (ORCHESTRA_TEST_TIMEOUT); \
+          stopping here, the remaining tests were not run"
+        stdout.flush
+        IO.Process.exit 1
+
 /-- Run all tests that have been registered with `@[test]`, loading the
     `AppConfig` from `configPath` (defaults to `~/.agent/config.json`).
     Returns `true` if every test passed, `false` otherwise. -/
@@ -212,20 +238,43 @@ def runTests (configPath : Option System.FilePath := none) : IO Bool := do
   let mut totalPassed := 0
   let mut totalFailed := 0
   let mut totalSkipped := 0
+  let secs ← testTimeoutSecs
+  let stdout ← IO.getStdout
+  let current ← IO.mkRef (none : Option (String × Nat))
+  let finished ← IO.mkRef false
+  let _ ← IO.asTask (prio := .dedicated) (watchTests current finished secs)
   for (name, test) in tests do
-    let (_, state) ← (test.run cfg).run {}
-    if !state.failures.isEmpty then
+    current.set (some (name, ← IO.monoMsNow))
+    let outcome ← try
+        let (_, state) ← (test.run cfg).run {}
+        pure (Except.ok state)
+      catch e => pure (Except.error e.toString)
+    current.set none
+    match outcome with
+    | .ok state =>
+      if !state.failures.isEmpty then
+        allPassed := false
+        totalFailed := totalFailed + 1
+        IO.println s!"  ✗ {name}"
+        for msg in state.failures do
+          IO.println s!"    - {msg}"
+      else if let some reason := state.skipped then
+        totalSkipped := totalSkipped + 1
+        IO.println s!"  ○ {name} (skipped: {reason})"
+      else
+        IO.println s!"  ✓ {name} ({state.passed} assertions)"
+        totalPassed := totalPassed + 1
+    | .error msg =>
+      -- A test that throws is a failure like any other: one escaping here would end the run
+      -- with the tests after it never run, and `main` short of the exit it ends on.
       allPassed := false
       totalFailed := totalFailed + 1
       IO.println s!"  ✗ {name}"
-      for msg in state.failures do
-        IO.println s!"    - {msg}"
-    else if let some reason := state.skipped then
-      totalSkipped := totalSkipped + 1
-      IO.println s!"  ○ {name} (skipped: {reason})"
-    else
-      IO.println s!"  ✓ {name} ({state.passed} assertions)"
-      totalPassed := totalPassed + 1
+      IO.println s!"    - threw: {msg}"
+    -- Flushed per test: on CI the output is a pipe, and a run that stops making progress
+    -- should show which test it stopped in.
+    stdout.flush
+  finished.set true
   let skippedNote := if totalSkipped == 0 then "" else s!", {totalSkipped} skipped"
   IO.println ""
   IO.println s!"Results: {totalPassed} passed, {totalFailed} failed{skippedNote} \

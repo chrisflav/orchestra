@@ -156,8 +156,11 @@ def firstWritesRacingEachOtherKeepOneNumber : Test := do
   let (numbers, ledger) ← withTempData do
     let writes ← (List.range 8).mapM fun k =>
       IO.asTask (TaskStore.saveTask { task "t-race" with prompt := s!"write {k}" })
-    for w in writes do
-      if let .error e := w.get then throw e
+    -- Every write waited for before any failure is thrown: one still running when the throw
+    -- leaves `withTempData` would go on writing into the schema it drops.
+    let results ← writes.mapM fun w => (IO.wait w : IO _)
+    for r in results do
+      if let .error e := r then throw e
     let ledger ← Store.run <| HasModel.fetch (QuerySet.all (α := Store.RecordNumberRow))
     pure ((← TaskStore.loadTask "t-race").bind (·.number), ledger.map fun r => (r.id : Int))
   -- Which number it is depends on the interleaving: an insert that lost the race still drew
