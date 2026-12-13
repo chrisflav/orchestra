@@ -221,8 +221,9 @@ def statusOf (listener : String) : IO (Option String) := do
   | none => return none
 
 /-- The Zulip feeds that deliver to `resident`: its own and any listener file's, by feed name. -/
-def feedsOf (resident : String) : IO (List (String × ZulipFeed)) := do
-  let cfgs ← Listener.loadAllListenerConfigs
+def feedsOf (resident : String) (identities : Identity.Dir := {}) :
+    IO (List (String × ZulipFeed)) := do
+  let cfgs ← Listener.loadAllListenerConfigs identities
   return cfgs.toList.filterMap fun (n, c) => match c.source with
     | .zulipFeed f => if c.action.deliverTo == some resident then some (n, f) else none
     | _ => none
@@ -385,8 +386,9 @@ def takeEvents (evs : Array (Int × Option ZulipMessage)) (lastEvent : IO.Ref In
 
 /-- Run one feed until its listener goes away or the daemon stops: the long-poll loop. `stop`
     says the daemon is shutting down; `enabled` whether residents are on at all. -/
-partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO Unit := do
-  let some cfg ← Listener.loadListenerConfig listener | return
+partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool)
+    (identities : Identity.Dir := {}) : IO Unit := do
+  let some cfg ← Listener.loadListenerConfig listener identities | return
   let .zulipFeed feed := cfg.source | return
   let some resident := cfg.action.deliverTo | return
   let h : Handle := { listener, resident, feed, conn := ← IO.mkRef none, minted := ← IO.mkRef none
@@ -409,7 +411,7 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
   let body : IO Unit := do
     while !(← stop) do
       -- The feed as configured now: a changed block takes effect, a removed one ends the runner.
-      let some live ← Listener.loadListenerConfig listener | break
+      let some live ← Listener.loadListenerConfig listener identities | break
       let .zulipFeed feedNow := live.source | break
       unless live.action.deliverTo == some resident && feedNow.site == feed.site do break
       let h := { h with feed := feedNow }
@@ -425,7 +427,8 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
       -- The resident's own key or nothing: a feed whose identity has no kleis source of its own is
       -- not started — said on the listener, and looked at again a minute later, so one added to
       -- the identity is picked up without a restart.
-      if let some why := missingSource (← Identity.loadIdentity resident) resident then
+      if let some why := missingSource (← withIdentityDir identities (Identity.loadIdentity resident))
+          resident then
         if (← h.status.get) != "refused" then
           IO.eprintln s!"  Feed '{listener}': {why}"
           release kc h
@@ -448,12 +451,13 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
           let b ← match ← bundle.get with
             | some b => pure b
             | none => do let b ← withKleis kc (kleisBundle none); bundle.set (some b); pure b
-          withKleis kc <| renewTokenWith listener resident feed.name old fun m => (do
-            h.minted.set (some m)
-            derivedAt.set now
-            -- The queue belongs to the account, not the token: it carries on under the new one.
-            h.conn.set (some { kleis := kc, bundle := b, token := m.token, site := feedNow.site })
-            : IO Unit)
+          withKleis kc <| withIdentityDir identities <|
+            renewTokenWith listener resident feed.name old fun m => (do
+              h.minted.set (some m)
+              derivedAt.set now
+              -- The queue belongs to the account, not the token: it carries on under the new one.
+              h.conn.set (some { kleis := kc, bundle := b, token := m.token, site := feedNow.site })
+              : IO Unit)
         let some c ← h.conn.get | throw (.userError "no connection")
         let bot ← match ← botRef.get with
           | some b => pure b
@@ -548,8 +552,9 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool) : IO
 
 /-- One of a resident's own tools (`watch`, `unwatch`, `list_watches`). Answers the text the agent
     is shown, or why the call was refused. -/
-def residentTool (resident tool : String) (args : Json) : IO (Except String String) := do
-  let feeds ← feedsOf resident
+def residentTool (resident tool : String) (args : Json) (identities : Identity.Dir := {}) :
+    IO (Except String String) := do
+  let feeds ← feedsOf resident identities
   let names := feeds.map (·.2.name)
   match tool with
   | "watch" =>

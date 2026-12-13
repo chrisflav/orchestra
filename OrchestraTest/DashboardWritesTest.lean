@@ -223,6 +223,36 @@ def cancel_aRunningEntryIsStoppedByTheDaemon : Test := do
   TestM.assert (mentions (answer r3.join) "is pending, not running") (msg := answer r3.join)
   TestM.assertEqual (sentTypes w3) []
 
+/-- The daemon claims the entry before it handles the withdraw: the withdraw is refused as no
+    longer pending, and the client's cancel stops the entry as a running one, under the client's
+    own actor and reason. -/
+@[test]
+def cancel_aWithdrawThatLostToAClaimBecomesACancel : Test := do
+  let (r, w) ← runFake (write (.client pm) .post "queue/q-pm/cancel" "{\"reason\": \"obsolete\"}")
+    { queueWorld with daemonClaims := ["q-pm"]
+                      daemonAnswers := [.ok "{\"error\": \"entry q-pm is no longer pending\"}", ok] }
+  TestM.assertEqual (status r.join) "200" (msg := answer r.join)
+  TestM.assertEqual (sentTypes w) ["withdraw", "cancel"]
+  let cancel := w.daemonRequests[1]!
+  TestM.assertEqual ((cancel.getObjValAs? String "id").toOption) (some "q-pm")
+  TestM.assertEqual ((cancel.getObjValAs? String "actor").toOption) (some "client:pm")
+  TestM.assertEqual ((cancel.getObjValAs? String "reason").toOption)
+    (some "withdrawn by client pm: obsolete")
+
+/-- `renderStoreWrite` holds a client to its own entries itself, not only through the gate: asked
+    directly, past `clientAdmits`, to cancel another client's entry or the operator's, it answers
+    as the gate does and asks the daemon nothing. -/
+@[test]
+def cancel_aClientsCancelIsHeldToItsOwnEntriesWithoutTheGate : Test := do
+  let (r, w) ← runFake (do
+    return (← renderStoreWrite host id none (.client pm) .post "queue/q-ci/cancel" "",
+      ← renderStoreWrite host id none (.client pm) .post "queue/q-op/cancel" ""))
+    { queueWorld with daemonAnswers := [ok, ok] }
+  let some (ci, op) := r | return
+  TestM.assertEqual (status ci) "404" (msg := answer ci)
+  TestM.assertEqual (status op) "404" (msg := answer op)
+  TestM.assertEqual (sentTypes w) [] (msg := "the daemon was asked nothing")
+
 /-! ## Residents -/
 
 private def residentWorld : Fake.World :=
@@ -298,7 +328,51 @@ def residents_aWatchOnAFeedItDoesNotHaveIsRefusedBeforeTheDaemon : Test := do
   TestM.assertEqual (status r2.join) "404"
   TestM.assertEqual (sentTypes w2) []
 
+/-- A person's message to a resident, handed over or queued behind a busy turn, and the operator's
+    resume and reset: each forwarded to the daemon, and its answer relayed. -/
+@[test]
+def residents_aMessageIsHandedOverOrQueuedAndAResidentIsResumedAndReset : Test := do
+  let (r, w) ← runFake (do
+    return (← write .operator .post "residents/secretary/messages" "{\"text\": \"hi\"}",
+      ← write .operator .post "residents/secretary/messages" "{\"text\": \"and this\"}",
+      ← write .operator .post "residents/secretary/resume",
+      ← write .operator .post "residents/secretary/reset"))
+    { residentWorld with
+      daemonAnswers := [.ok "{\"id\": \"7\"}", .ok "{\"queued\": 3, \"why\": \"it is busy\"}", ok, ok] }
+  let some (handed, queued, resume, reset) := r | return
+  TestM.assertEqual (answer handed)
+    "200 {\"name\":\"secretary\",\"queued\":false,\"seq\":7,\"sessionId\":\"resident-secretary\"}"
+  TestM.assertEqual (answer queued)
+    "200 {\"inboxItem\":3,\"name\":\"secretary\",\"queued\":true,\"sessionId\":\"resident-secretary\",\"why\":\"it is busy\"}"
+  TestM.assertEqual (answer resume) "200 {\"action\":\"resume\",\"name\":\"secretary\"}"
+  TestM.assertEqual (answer reset) "200 {\"action\":\"reset\",\"name\":\"secretary\"}"
+  TestM.assertEqual (sentTypes w)
+    ["resident_message", "resident_message", "resident_control", "resident_control"]
+  TestM.assertEqual ((w.daemonRequests[0]!.getObjValAs? String "text").toOption) (some "hi")
+  TestM.assertEqual ((w.daemonRequests.toList.drop 2).map fun j =>
+      ((j.getObjValAs? String "name").toOption, (j.getObjValAs? String "action").toOption))
+    [(some "secretary", some "resume"), (some "secretary", some "reset")]
+
 /-! ## Sessions -/
+
+/-- A turn posted to a live session, and an interrupt: forwarded to the daemon, which answers the
+    seq the turn was written at. -/
+@[test]
+def interactive_aTurnIsPostedAndATurnInterrupted : Test := do
+  let w0 := (Fake.run (Interactive.saveSession
+      { id := "s-2", createdAt := "2026-07-23T10:00:00Z", lastActivityAt := "2026-07-23T10:05:00Z"
+        status := .idle }) { epoch := t0 }).2
+  let (r, w) ← runFake (do
+    return (← write .operator .post "interactive/s-2/messages" "{\"text\": \"go on\"}",
+      ← write .operator .post "interactive/s-2/interrupt"))
+    { w0 with daemonAnswers := [.ok "{\"id\": \"12\"}", ok] }
+  let some (turn, interrupt) := r | return
+  TestM.assertEqual (answer turn) "200 {\"id\":\"s-2\",\"seq\":12}"
+  TestM.assertEqual (answer interrupt) "200 {\"id\":\"s-2\"}"
+  TestM.assertEqual (sentTypes w) ["interactive_message", "interactive_interrupt"]
+  TestM.assertEqual (w.daemonRequests.toList.map fun j =>
+      ((j.getObjValAs? String "id").toOption, (j.getObjValAs? String "text").toOption))
+    [(some "s-2", some "go on"), (some "s-2", none)]
 
 @[test]
 def interactive_refusalsBeforeTheDaemonAndAnEndedSession : Test := do

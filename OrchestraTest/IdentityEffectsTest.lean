@@ -105,14 +105,13 @@ def loadClient_refusesAnUnusableNameAndSoDoesTheRealStore : Test := do
   let dir ← IO.FS.createTempDir
   IO.FS.createDirAll (dir / "clients")
   IO.FS.writeFile (dir / "ci.json") (clientFile "ci_token")
-  ApiClient.setClientsDirOverride (some (dir / "clients"))
   let e ← try
-      match ← (clientRecord "../ci" : IO (Option (System.FilePath × String))) with
+      match ← (withClientsDir { path? := some (dir / "clients") } (clientRecord "../ci") :
+          IO (Option (System.FilePath × String))) with
       | some (p, _) => pure s!"read {p}"
       | none => pure "no error"
     catch e => pure (toString e)
     finally
-      ApiClient.setClientsDirOverride none
       IO.FS.removeDirAll dir
   TestM.assert (mentions e "is not a usable client name") s!"the IO store refused: {e}"
 

@@ -193,6 +193,9 @@ structure Manager where
       configure, with those accounts: so the refusal is logged when it starts or changes, not on
       every refresh. -/
   private refused : IO.Ref (List (String × List String))
+  /-- Where the identities its sessions run as are read from: the process's own unless a test
+      names a directory of its own. -/
+  private identities : Identity.Dir := {}
 
 /-- Resident `name`'s runtime: from memory, else from the database (`Resident.loadRuntime`) — so a
     restarted daemon picks up the backoff and failure count where the last one left them. -/
@@ -471,11 +474,11 @@ def allOptionalTools : List String :=
 
 def Manager.new (cfg : Config)
     (reserveSlot : Repository → IO (Option Nat))
-    (releaseSlot : Repository → Nat → IO Unit) : IO Manager := do
+    (releaseSlot : Repository → Nat → IO Unit) (identities : Identity.Dir := {}) : IO Manager := do
   return { sessions := ← Std.Mutex.new #[], starting := ← IO.mkRef 0, cfg, reserveSlot,
            releaseSlot, residentState := ← Std.Mutex.new {}, residentWaking := ← IO.mkRef 0
            configured := ← IO.mkRef #[]
-           refused := ← IO.mkRef [] }
+           refused := ← IO.mkRef [], identities }
 
 /-- Close a live session: stop the agent, shut down its MCP server, release its slot, and stamp
     the record terminal.
@@ -715,7 +718,7 @@ without a repository ({e}); starting it without one"
     -- the conversation on the tracker under orchestra's own actor.
     let identity ← match record.identity with
       | none      => pure none
-      | some name => some <$> Identity.requireIdentity name
+      | some name => some <$> withIdentityDir mgr.identities (Identity.requireIdentity name)
     let identityMemory : Option String ← match identity with
       | none     => pure none
       | some idn => pure (some (← Identity.ensureMemoryDir idn.name).toString)
@@ -1194,7 +1197,7 @@ streaming input mode. Backends that can: claude."
   -- the request, and finding that out after reserving a slot would hold one for the length of a
   -- clone before saying so.
   if let some name := spec.identity then
-    try let _ ← Identity.requireIdentity name
+    try let _ ← withIdentityDir mgr.identities (Identity.requireIdentity name)
     catch e => return .error (toString e)
   if spec.upstream.isSome != spec.fork.isSome then
     return .error "a session names both an upstream and a fork, or neither"
@@ -1910,7 +1913,7 @@ def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit :
   let mut found : Array (String × Identity.ResidentSettings) := #[]
   let mut refused : List (String × List String) := []
   let refusedBefore ← mgr.refused.get
-  for idn in ← Identity.loadAllIdentities do
+  for idn in ← withIdentityDir mgr.identities Identity.loadAllIdentities do
     let some spec := idn.resident | continue
     let settings := spec.settings mgr.cfg.residents
     let unknown := settings.unknownAuthSources appConfig

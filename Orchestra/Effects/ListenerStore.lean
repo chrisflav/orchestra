@@ -51,21 +51,37 @@ private def fetchListenerStateRows (name : String) : IO (Array Store.ListenerSta
     guard s.name = name
     select s
 
-open Db.Query.DSL in
+/-! ### The `IO` instance
+
+Each operation is a named function, compiled once here and called from the instance, rather
+than a body written into it that every `IO` specialisation of a generic caller would inline and
+specialise again (`docs/effects.md` §6.10). -/
+
+section
+open Db.Query.DSL
+
+private def saveListenerStateRowIO (row : Store.ListenerStateRow) : IO Unit :=
+  Store.run <| HasModel.save row
+
+private def modifyListenerStateRowIO (name : String) (f : Option Store.ListenerStateRow → Store.ListenerStateRow) : IO (Option Store.ListenerStateRow) := do
+  Listener.listenerStateLock.lock
+  try
+    let prev := (← fetchListenerStateRows name)[0]?
+    Store.run <| HasModel.save (f prev)
+    return prev
+  finally Listener.listenerStateLock.unlock
+
+private def deleteListenerStateRowIO (name : String) : IO Unit := do
+  let _ ← Store.run <| HasModel.delete (α := Store.ListenerStateRow)
+    (.eq (.var Store.ListenerStateRowIndex.name .text) (.text name))
+
+end
+
 instance : MonadListenerStore IO where
   listenerStateRows name := fetchListenerStateRows name
-  saveListenerStateRow row :=
-    Store.run <| HasModel.save row
-  modifyListenerStateRow name f := do
-    Listener.listenerStateLock.lock
-    try
-      let prev := (← fetchListenerStateRows name)[0]?
-      Store.run <| HasModel.save (f prev)
-      return prev
-    finally Listener.listenerStateLock.unlock
-  deleteListenerStateRow name := do
-    let _ ← Store.run <| HasModel.delete (α := Store.ListenerStateRow)
-      (.eq (.var Store.ListenerStateRowIndex.name .text) (.text name))
+  saveListenerStateRow := saveListenerStateRowIO
+  modifyListenerStateRow := modifyListenerStateRowIO
+  deleteListenerStateRow := deleteListenerStateRowIO
 
 instance (priority := low) (m n) [MonadLift m n] [MonadListenerStore m] : MonadListenerStore n where
   listenerStateRows name := liftM (listenerStateRows name : m _)

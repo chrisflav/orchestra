@@ -1,4 +1,5 @@
 import OrchestraTest.TestM
+import OrchestraTest.Fake
 import Orchestra
 
 open Lean (Json FromJson ToJson)
@@ -23,18 +24,17 @@ private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length
 private def settings : Identity.ResidentSettings :=
   (({} : Identity.ResidentSpec).settings {})
 
-private def withDirs (act : IO α) : IO α := do
+/-- Run `act` with a listeners directory of its own and an identities directory of its own, which
+    it is handed (`Identity.Dir`); both are removed afterwards. -/
+private def withDirs (act : Identity.Dir → IO α) : IO α := do
   let root : System.FilePath :=
     System.FilePath.mk "/tmp" / s!"orchestra-review-test-{← IO.monoNanosNow}"
   IO.FS.createDirAll (root / "identities")
   IO.FS.createDirAll (root / "listeners")
-  let prevI ← Identity.identitiesDirOverride.get
   let prevL ← Listener.listenersConfigDirOverride.get
-  Identity.setIdentitiesDirOverride (some (root / "identities"))
   Listener.setListenersConfigDirOverride (some (root / "listeners"))
-  try act
+  try act { path? := some (root / "identities") }
   finally
-    Identity.setIdentitiesDirOverride prevI
     Listener.setListenersConfigDirOverride prevL
     try IO.FS.removeDirAll root catch _ => pure ()
 
@@ -130,19 +130,13 @@ def aFeedWithoutAKleisSourceOfItsOwnIsNotStarted : Test := do
   TestM.assert (Resident.Zulip.missingSource (some { none_ with kleisToken := some "t" }) "secretary"
     |>.isNone)
   TestM.assert (Resident.Zulip.missingSource none "secretary" |>.isSome)
-  -- And `deriveToken` refuses before asking kleis anything.
-  let refused ← withDirs <| withTempData "feed-own-key" do
-    let dir := (← Identity.identitiesDir) / "secretary"
-    IO.FS.createDirAll dir
-    IO.FS.writeFile (dir / "identity.json") "{\"name\": \"secretary\", \"resident\": {}}"
-    try
-      let _ ← Resident.Zulip.deriveToken { url := "http://127.0.0.1:9", defaultSpec := some "worker" }
-        "resident-secretary-zulip" "secretary" "zulip"
-      pure none
-    catch e => pure (some (toString e))
-  match refused with
-  | some e => TestM.assert (mentions e "own" && !mentions e "connect") (msg := e)
-  | none => TestM.fail "a feed on kleis.default_spec"
+  -- And `deriveTokenWith` refuses before asking kleis anything.
+  match Fake.run (Resident.Zulip.deriveTokenWith "resident-secretary-zulip" "secretary" "zulip")
+      { identities := [("secretary", "{\"name\": \"secretary\", \"resident\": {}}", none)] } with
+  | (.error e, w) =>
+    TestM.assert (mentions (toString e) "own") (msg := toString e)
+    TestM.assertEqual w.kleisCalls.size 0 (msg := "kleis was asked nothing")
+  | (.ok _, _) => TestM.fail "a feed on kleis.default_spec"
 
 /-! ## The turn timeout, the refresh limit -/
 
@@ -194,11 +188,11 @@ def aPauseForFailuresLiftsAfterHalfAnHourAndOneMoreFailurePausesAgain : Test := 
   -- A resident paused for failures whose half hour is over: the next delivery lifts the pause and
   -- tries it — here it fails at kleis (nobody listens on port 9) — and that one failure pauses it
   -- again, for another half hour.
-  let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
   let cfg : AppConfig := { appId := 1, privateKeyPath := "/nonexistent/key.pem"
                            kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" } }
-  let (outcome, record, failures, opOutcome) ← withDirs <| withTempData "resident-failed-pause" do
-    let dir := (← Identity.identitiesDir) / "secretary"
+  let (outcome, record, failures, opOutcome) ← withDirs fun ids => withTempData "resident-failed-pause" do
+    let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ()) ids
+    let dir ← Identity.identityDir "secretary" ids
     IO.FS.createDirAll dir
     IO.FS.writeFile (dir / "identity.json") "{\"name\": \"secretary\", \"resident\": {}}"
     let r ← ensureResidentSession "secretary" settings
@@ -213,7 +207,7 @@ def aPauseForFailuresLiftsAfterHalfAnHourAndOneMoreFailurePausesAgain : Test := 
     -- An operator's pause is never lifted on its own.
     saveSession { r with status := .paused, pausedReason := some "operator" }
     let _ ← Resident.saveRuntime "secretary" { failures := 0, retryAfter := 0 } now
-    let mgr2 ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
+    let mgr2 ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ()) ids
     mgr2.setConfigured #[("secretary", settings)]
     let opOutcome ← mgr2.deliver cfg "secretary" (urgent := true)
     pure (outcome, record, failures, opOutcome)
@@ -252,8 +246,9 @@ def aZulipFeedListenerFileNeedsNoInterval : Test := do
 \"action\": {\"prompt_template\": \"\", \"deliver_to\": \"secretary\"}, \"interval_seconds\": 0}"
   let polled := "{\"source\": {\"type\": \"shell\", \"command\": \"true\"}, \
 \"action\": {\"prompt_template\": \"x\"}, \"interval_seconds\": 0}"
-  let (feed, shell) ← withDirs <| withTempData "feed-no-interval" do
-    pure (← Listener.validateListenerConfig "zf" body, ← Listener.validateListenerConfig "sh" polled)
+  let (feed, shell) ← withDirs fun ids => withTempData "feed-no-interval" do
+    pure (← Listener.validateListenerConfig "zf" body ids,
+      ← Listener.validateListenerConfig "sh" polled ids)
   match feed with
   | .ok c => TestM.assert c.source.isLongPoll
   | .error e => TestM.fail s!"a long-polled source has no interval to give: {e}"

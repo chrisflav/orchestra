@@ -12,25 +12,29 @@ token from `secrets.json` (`MonadSecrets`), and which client a token belongs to,
 `Orchestra.ApiClient`'s generic code.
 
 The `IO` instance is the code `ApiClient` had inline before, over the same directory, which moved
-here with it.
+here with it. It reads the process's own directory; `ClientsDirT` reads one given as a value
+(`ApiClient.Dir`).
 -/
 
 namespace Orchestra
 
 namespace ApiClient
 
-/-- Optional override for the clients directory (tests redirect this, as they do for
-    identities). -/
-initialize clientsDirOverride : IO.Ref (Option System.FilePath) ← IO.mkRef none
-
-def setClientsDirOverride (p : Option System.FilePath) : IO Unit :=
-  clientsDirOverride.set p
-
 /-- Where the clients live: `<config>/clients`. -/
-def clientsDir : IO System.FilePath := do
-  match ← clientsDirOverride.get with
+def clientsDir : IO System.FilePath :=
+  return (← Dirs.configBase) / "clients"
+
+/-- Where a store of client files is. The default, `none`, is the process's own, `clientsDir`,
+    found again at each read as `Dirs.configBase` finds it; a test names a directory of its own
+    (`withClientsDir`). -/
+structure Dir where
+  path? : Option System.FilePath := none
+
+/-- The directory `d` names. -/
+def Dir.resolve (d : Dir) : IO System.FilePath :=
+  match d.path? with
   | some p => return p
-  | none   => return (← Dirs.configBase) / "clients"
+  | none   => clientsDir
 
 end ApiClient
 
@@ -46,22 +50,48 @@ class MonadApiClientStore (m : Type → Type) where
 
 export MonadApiClientStore (clientNames clientRecord)
 
+/-! ## The `IO` instance
+
+Each operation is a named function of the directory, compiled once here and called from the
+instances (`docs/effects.md` §6.10). -/
+
+namespace ApiClient
+
+private def clientNamesIn (d : Dir) : IO (Array String) := do
+  let dir ← d.resolve
+  if !(← dir.pathExists) then return #[]
+  let mut out := #[]
+  for entry in ← dir.readDir do
+    let some stem := entry.fileName.dropSuffix? ".json" | continue
+    let name := stem.toString
+    unless Utils.validConfigName name do continue
+    out := out.push name
+  return out
+
+private def clientRecordIn (d : Dir) (name : String) :
+    IO (Option (System.FilePath × String)) := do
+  Utils.ensureConfigName "client" name
+  let path := (← d.resolve) / s!"{name}.json"
+  if !(← path.pathExists) then return none
+  return some (path, ← IO.FS.readFile path)
+
+end ApiClient
+
+/-- The process's own clients, `<config>/clients`. -/
 instance : MonadApiClientStore IO where
-  clientNames := do
-    let dir ← ApiClient.clientsDir
-    if !(← dir.pathExists) then return #[]
-    let mut out := #[]
-    for entry in ← dir.readDir do
-      let some stem := entry.fileName.dropSuffix? ".json" | continue
-      let name := stem.toString
-      unless Utils.validConfigName name do continue
-      out := out.push name
-    return out
-  clientRecord name := do
-    Utils.ensureConfigName "client" name
-    let path := (← ApiClient.clientsDir) / s!"{name}.json"
-    if !(← path.pathExists) then return none
-    return some (path, ← IO.FS.readFile path)
+  clientNames := ApiClient.clientNamesIn {}
+  clientRecord name := ApiClient.clientRecordIn {} name
+
+/-- Reading the client files in a directory given as a value, as `IdentityDirT` does for
+    identities. -/
+abbrev ClientsDirT := ReaderT ApiClient.Dir
+
+/-- Run `x` against the client files in `d`. -/
+def withClientsDir (d : ApiClient.Dir) (x : ClientsDirT m α) : m α := x.run d
+
+instance [Monad m] [MonadLiftT IO m] : MonadApiClientStore (ClientsDirT m) where
+  clientNames := do liftM (ApiClient.clientNamesIn (← read))
+  clientRecord name := do liftM (ApiClient.clientRecordIn (← read) name)
 
 instance (priority := low) (m n) [MonadLift m n] [MonadApiClientStore m] :
     MonadApiClientStore n where

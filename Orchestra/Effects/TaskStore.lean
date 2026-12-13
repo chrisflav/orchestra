@@ -119,52 +119,78 @@ def Store.saveKeepingNumber {α : Type} [HasModel α] (row : α) : PostgreSQL.M 
     (({ ins with onConflict := .update ["id"] set } : SQL.Insert).toString .postgres) ++
       s!", \"number\" = COALESCE({table}.\"number\", excluded.\"number\")"
 
-open Db.Query.DSL in
+/-! ### The `IO` instance
+
+Each operation is a named function, compiled once here and called from the instance, rather
+than a body written into it that every `IO` specialisation of a generic caller would inline and
+specialise again (`docs/effects.md` §6.10). -/
+
+section
+open Db.Query.DSL
+
+private def taskRowsIO (q : TaskQuery) : IO (Array Store.TaskRow) :=
+  Store.run <| HasModel.fetch q.querySet
+
+private def recentTaskRowsIO (n : Nat) : IO (Array Store.TaskRow) :=
+  Store.run <| HasModel.fetch <| (query% do
+    let t ← from Store.TaskRow
+    select t
+    order_by_desc t.created_at
+    order_by_desc t.id).limit n
+
+private def countTaskRowsIO : IO Nat := do
+  let n ← Store.run <| HasModel.count (QuerySet.all (α := Store.TaskRow))
+  return n.toNat
+
+private def taskPageIO (bound : String) (skip take : Nat) : IO (Array Store.TaskRow × Nat) := do
+  let matching : QuerySet Store.TaskRow := query% do
+    let t ← from Store.TaskRow
+    guard t.created_at ≥ bound
+    select t
+    order_by_desc t.created_at
+    order_by_desc t.id
+  let (rows, total) ← Store.run do
+    let rows ← HasModel.fetch (matching.offset skip |>.limit take)
+    let total ← HasModel.count matching
+    pure (rows, total)
+  return (rows, total.toNat)
+
+private def seriesRowsNamedIO (seriesName : String) : IO (Array Store.SeriesRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let s ← from Store.SeriesRow
+    guard s.name = seriesName
+    select s
+
+private def seriesRowsIO : IO (Array Store.SeriesRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let s ← from Store.SeriesRow
+    select s
+    order_by s.name
+
+private def saveTaskRowIO (row : Store.TaskRow) : IO Unit := do
+  let now := Time.secsToIso8601 (← epochSecs)
+  Store.run do
+    let prev ← HasModel.fetch <| query% do
+      let t ← from Store.TaskRow
+      guard t.id = row.id
+      select t
+    let number ← Store.recordNumberFor row.id "task" now (prev[0]?.bind (·.number)) row.number
+    Store.saveKeepingNumber { row with number }
+
+private def saveSeriesRowIO (row : Store.SeriesRow) : IO Unit :=
+  Store.run <| HasModel.save row
+
+end
+
 instance : MonadTaskStore IO where
-  taskRows q :=
-    Store.run <| HasModel.fetch q.querySet
-  recentTaskRows n :=
-    Store.run <| HasModel.fetch <| (query% do
-      let t ← from Store.TaskRow
-      select t
-      order_by_desc t.created_at
-      order_by_desc t.id).limit n
-  countTaskRows := do
-    let n ← Store.run <| HasModel.count (QuerySet.all (α := Store.TaskRow))
-    return n.toNat
-  taskPage bound skip take := do
-    let matching : QuerySet Store.TaskRow := query% do
-      let t ← from Store.TaskRow
-      guard t.created_at ≥ bound
-      select t
-      order_by_desc t.created_at
-      order_by_desc t.id
-    let (rows, total) ← Store.run do
-      let rows ← HasModel.fetch (matching.offset skip |>.limit take)
-      let total ← HasModel.count matching
-      pure (rows, total)
-    return (rows, total.toNat)
-  seriesRowsNamed seriesName :=
-    Store.run <| HasModel.fetch <| query% do
-      let s ← from Store.SeriesRow
-      guard s.name = seriesName
-      select s
-  seriesRows :=
-    Store.run <| HasModel.fetch <| query% do
-      let s ← from Store.SeriesRow
-      select s
-      order_by s.name
-  saveTaskRow row := do
-    let now := Time.secsToIso8601 (← epochSecs)
-    Store.run do
-      let prev ← HasModel.fetch <| query% do
-        let t ← from Store.TaskRow
-        guard t.id = row.id
-        select t
-      let number ← Store.recordNumberFor row.id "task" now (prev[0]?.bind (·.number)) row.number
-      Store.saveKeepingNumber { row with number }
-  saveSeriesRow row :=
-    Store.run <| HasModel.save row
+  taskRows := taskRowsIO
+  recentTaskRows := recentTaskRowsIO
+  countTaskRows := countTaskRowsIO
+  taskPage := taskPageIO
+  seriesRowsNamed := seriesRowsNamedIO
+  seriesRows := seriesRowsIO
+  saveTaskRow := saveTaskRowIO
+  saveSeriesRow := saveSeriesRowIO
 
 instance (priority := low) (m n) [MonadLift m n] [MonadTaskRead m] : MonadTaskRead n where
   taskRows q := liftM (taskRows q : m _)

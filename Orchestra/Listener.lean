@@ -714,10 +714,14 @@ def residentFeedListener (resident : String) (feed : Resident.ZulipFeed) : Liste
     intervalSeconds := 0 }
 
 /-- Every listener a resident's `feeds` make, by name. Read from the identities each time, so a
-    feed added to or removed from a `resident` block is picked up the way a listener file is. -/
-def residentFeedListeners : IO (Array (String × ListenerConfig)) := do
+    feed added to or removed from a `resident` block is picked up the way a listener file is.
+
+    The identities are the process's own unless `identities` names a directory, as a test does;
+    so for the readers below that take it. -/
+def residentFeedListeners (identities : Identity.Dir := {}) :
+    IO (Array (String × ListenerConfig)) := do
   let mut out := #[]
-  for idn in ← (try Identity.loadAllIdentities catch _ => pure #[]) do
+  for idn in ← (try withIdentityDir identities Identity.loadAllIdentities catch _ => pure #[]) do
     let some r := idn.resident | continue
     for f in r.feeds do
       out := out.push (residentFeedListenerName idn.name f.name, residentFeedListener idn.name f)
@@ -728,12 +732,13 @@ def residentFeedListeners : IO (Array (String × ListenerConfig)) := do
 def listenerConfigFile (name : String) : IO System.FilePath := do
   return (← listenersConfigDir) / s!"{name}.json"
 
-def loadListenerConfig (name : String) : IO (Option ListenerConfig) := do
+def loadListenerConfig (name : String) (identities : Identity.Dir := {}) :
+    IO (Option ListenerConfig) := do
   Utils.ensureConfigName "listener" name
   let path := (← listenersConfigDir) / s!"{name}.json"
   if !(← path.pathExists) then
     -- Not a file: perhaps one of a resident's feeds, which its identity defines.
-    return (← residentFeedListeners).find? (·.1 == name) |>.map (·.2)
+    return (← residentFeedListeners identities).find? (·.1 == name) |>.map (·.2)
   let secrets ← loadSecrets
   let raw := applySecrets secrets (← IO.FS.readFile path)
   match Json.parse raw with
@@ -757,9 +762,10 @@ def listenerNameOfFile (fileName : String) : String :=
     Pairs rather than a `name` field on the config: the name belongs to the store, not to the
     document, and returning it beside the document is what stops a caller from having to decide
     which of two spellings to trust. -/
-def loadAllListenerConfigs : IO (Array (String × ListenerConfig)) := do
+def loadAllListenerConfigs (identities : Identity.Dir := {}) :
+    IO (Array (String × ListenerConfig)) := do
   let dir ← listenersConfigDir
-  if !(← dir.pathExists) then return ← residentFeedListeners
+  if !(← dir.pathExists) then return ← residentFeedListeners identities
   let secrets ← loadSecrets
   let entries ← System.FilePath.readDir dir
   let mut configs : Array (String × ListenerConfig) := #[]
@@ -781,7 +787,7 @@ def loadAllListenerConfigs : IO (Array (String × ListenerConfig)) := do
       match FromJson.fromJson? j (α := ListenerConfig) with
       | .error e => IO.eprintln s!"Warning: failed to load listener config {file}: {e}"
       | .ok cfg  => configs := configs.push (name, cfg)
-  return configs ++ (← residentFeedListeners).filter fun (n, _) => !configs.any (·.1 == n)
+  return configs ++ (← residentFeedListeners identities).filter fun (n, _) => !configs.any (·.1 == n)
 
 /-! ### Editing a listener config
 
@@ -808,7 +814,7 @@ def loadListenerConfigRaw (name : String) : IO (Option String) := do
     Returns the config as the daemon would read it, so a caller can report what it accepted.
     Everything that can be wrong is reported as a sentence naming the field, because the only
     consumer of these is a person who has just typed something wrong. -/
-def validateListenerConfig (name : String) (raw : String) :
+def validateListenerConfig (name : String) (raw : String) (identities : Identity.Dir := {}) :
     IO (Except String ListenerConfig) := do
   match Utils.checkConfigName "listener" name with
   | .error e => return .error e
@@ -828,7 +834,7 @@ def validateListenerConfig (name : String) (raw : String) :
       return .error s!"the body carries a legacy 'name' field of '{stale}', but it is being \
 stored as '{name}'. A listener is named by its file; drop the field, or store this under \
 '{stale}'"
-  if (← residentFeedListeners).any (·.1 == name) then
+  if (← residentFeedListeners identities).any (·.1 == name) then
     return .error s!"'{name}' is the listener of a resident's feed, which its identity's \
 'resident' block defines; edit that, or name this listener otherwise"
   if cfg.source.isLongPoll && cfg.action.deliverTo.isNone then

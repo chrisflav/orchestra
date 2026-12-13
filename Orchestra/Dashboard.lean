@@ -2163,7 +2163,12 @@ private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen 
 
     Withdrawn by the daemon (`withdraw` over its socket), under the lock its claims take, so the
     entry is either withdrawn or claimed and never both; this server writes no queue entry. One
-    claimed in the meantime is no longer pending, and is cancelled as a running one. -/
+    claimed in the meantime is no longer pending, and is cancelled as a running one.
+
+    Only an entry `c` queued: another's is `notFound`, as if it did not exist. The gate has already
+    said so for a request that reaches this through the route (`clientAdmits`), from the same
+    entry, so for those this changes nothing; it is checked here as well so that what a client may
+    cancel does not rest on every caller having asked the gate first. -/
 private def cancelForClient [Monad m] [MonadLogger m] [MonadTaskStore m] [MonadQueueRead m]
     [MonadDaemonClient m] (c : ApiClient.ApiClient) (id : String) (body : String) :
     m WriteResult := do
@@ -2171,6 +2176,7 @@ private def cancelForClient [Monad m] [MonadLogger m] [MonadTaskStore m] [MonadQ
     | .error e => return .badRequest e
     | .ok r    => pure r
   let some entry ← Queue.findEntry id | return .notFound
+  unless Queue.isClientEntry c.name c.resident entry do return .notFound
   let why := match reason with
     | some r => s!"withdrawn by client {c.name}: {r}"
     | none   => s!"withdrawn by client {c.name}"
@@ -2434,8 +2440,8 @@ private def endInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
 
 /-- Dispatch a non-`GET` `/api/v1/…` request that changes the queue, a session or a resident:
     every write but the listener and skill files, which `renderWrite` answers first. Generic in its
-    monad, so `OrchestraTest.DashboardEffects` runs every one of them against the fake stores and
-    a fake daemon (`docs/effects.md` §5.14). `none` for a path this method does not serve, which
+    monad, so `OrchestraTest.DashboardWrites` runs it against the fake stores and a fake daemon
+    (`docs/effects.md` §5.14). `none` for a path this method does not serve, which
     the caller turns into a `405`. The server's lock around a client's count and queueing is
     `underLock`; a resident's feeds come from `h`. -/
 def renderStoreWrite [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
@@ -2561,6 +2567,9 @@ structure ServeConfig where
   /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
       the password. `none` — the default — leaves the password the only way in. -/
   oidc : Option Oidc.Config := none
+  /-- The API client a bearer token belongs to, if any: by default `ApiClient.authenticate`, over
+      the process's own client files and `secrets.json`. A test serves clients it made up. -/
+  clientFor : String → IO (Option ApiClient.ApiClient) := ApiClient.authenticate
 
 /-- Live server state: the config plus the set of issued sessions.
 
@@ -2606,7 +2615,7 @@ private def authenticate (st : ServeState) (req : Request Body.Stream) : IO (Opt
       let token := (auth.drop "Bearer ".length).trimAscii.toString
       if constantTimeEq token st.cfg.password then
         return some .operator
-      if let some c ← ApiClient.authenticate token then
+      if let some c ← st.cfg.clientFor token then
         return some (.client c)
   if let some sid := requestSession req then
     if ← sessionValid st sid then return some .operator
