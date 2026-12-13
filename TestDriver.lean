@@ -10,7 +10,10 @@
 import OrchestraTest
 
 def main : IO UInt32 := do
-  let passed ← Orchestra.runTests
+  -- Caught, so that a failure of the runner itself still reaches the exit below.
+  let passed ← try Orchestra.runTests catch e => do
+    IO.eprintln s!"[orchestra-test] the test run failed: {e}"
+    pure false
   (← IO.getStdout).flush
   -- Exited rather than returned, for the same reason the queue daemon exits (`Daemon.run`): a
   -- test that started an MCP server leaves a listening socket behind, and the TCP API this is
