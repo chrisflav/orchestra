@@ -1,6 +1,7 @@
 import Orchestra.Effects.ApiClientStore
 import Orchestra.Effects.Clock
 import Orchestra.Effects.Config
+import Orchestra.Effects.DaemonClient
 import Orchestra.Effects.GitHubApp
 import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.GitHubPoll

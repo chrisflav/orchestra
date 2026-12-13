@@ -11,7 +11,8 @@ it and the App installation its token comes from (phase 5c, #263), a task's prep
 the sandbox launch, with the entries an agent queues and a resident's Zulip token (phase 5d, #266),
 the daemon's decisions around a run, from its claim to its outcome, with the restart resume
 (phase 6a), the interactive sessions' and the residents' stores, with the scheduler and the
-start-up passes over the sessions (phase 6b, #268), and the dashboard's reads of them (phase 6c).
+start-up passes over the sessions (phase 6b, #268), the dashboard's reads of them (phase 6c,
+#269), and its writes, with an entry's log and the completions (phase 7a).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -21,7 +22,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -212,6 +213,7 @@ preserved by construction. For the slice:
 | `MonadInteractiveStore` | `Orchestra/Effects/InteractiveStore.lean` | the statements formerly in `Interactive/Store.lean`, one per `SessionQuery` case, the transcript's window and the session tokens, with `TaskStore.currentIso8601` stamping a token |
 | `MonadResidentStore` | `Orchestra/Effects/ResidentStore.lean` | the statements and transactions formerly in `Resident/Inbox.lean`, `Resident/Schedule.lean` and `Resident/Watch.lean`, with `TaskStore.currentIso8601` stamping an item, a schedule and a watch |
 | `MonadTimeZones` | `Orchestra/Effects/TimeZones.lean` | `TimeZone.loadZone`, the host's zone database |
+| `MonadDaemonClient` | `Orchestra/Effects/DaemonClient.lean` | the dashboard's round trip to the queue daemon's control socket (`askDaemon`'s connect, send, read and close), with `Queue.socketFile` |
 
 ### 3.6 Test instances: a fake world
 
@@ -241,7 +243,9 @@ preserved by construction. For the slice:
   `residentRuntimes`, `schedules`, `watches`, with `residentIds` counting the ids handed out as a
   sequence does) and the zones the host knows besides UTC (`zones`, built with `Zone.ofPosix`).
   Phase 6c reads the process's own configuration as `configFiles`' `config.json`, and adds a
-  schedule stored but not read back (`scheduleReadBackFails`);
+  schedule stored but not read back (`scheduleReadBackFails`). Phase 7a added the queue daemon's
+  socket: `daemonAnswers` is a script of the lines it answers with, or why there is none, and
+  `daemonRequests` records every request; with no answer left, nothing is listening;
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -325,10 +329,10 @@ layer.
 The `*Override` refs exist only so that tests can redirect a store. Each store that gets a class
 no longer needs its override for the tests that move to the fake world. Removing the refs is the
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
-instances still use them. As of phase 6c every one of them is still used by some test; §7's phase
-7 row says by which.
+instances still use them. As of phase 7a every one of them is still used by some test; §7's phase
+7b says by which.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes
 
 ### 5.1 Why `Usage`
 
@@ -991,6 +995,67 @@ made generic.
 As a check, dropping the client filter on `continuedBy` in `queueEntryDetailApi` fails
 `queueEntry_aClientIsPointedOnlyAtAContinuationItMayRead`, and nothing else.
 
+### 5.14 Phase 7a: the dashboard's writes, an entry's log and the completions
+
+The plan's phase 7 listed the dashboard's writes, its log and completion routes, and the clean-up.
+Split: this phase does the handlers, 7b the clean-up (§7).
+
+- **What is generic.** `Dashboard.renderStoreWrite` answers every write but the listener and skill
+  files: the queue's (`queueForClient` with `queueLocked`, `cancelForClient`, `cancelEntry`), the
+  sessions' (`startInteractive`, `sendInteractive`, `interruptInteractive`, `endInteractive`) and
+  the residents' (`sendResident`, `controlResident`, `residentWatch`, `residentSchedule`,
+  `residentUnschedule`). `renderWrite` keeps its type and its place in the server: it answers the
+  listener and skill files in `IO` and hands every other write to `renderStoreWrite`, as `renderApi`
+  does with `renderStoreApi`. `clientAdmits` is `clientGate` with the entry's ownership looked up
+  (`clientOwns`), so the whole of an API client's gate is generic and `route` applies its answer.
+  `renderStoreApi` now answers an entry's log (`queueEntryLogApi`) and the completions
+  (`completionsApi`) too. The bodies are as they were, so the JSON, the status codes and who may
+  do what are unchanged.
+- **Classes.** `MonadDaemonClient` is the right to hand the queue daemon a request over its control
+  socket: one operation, the round trip, answering the daemon's line or why there is none. What the
+  line means, a refusal or something that is not JSON, stays in the generic `askDaemon`, so the
+  fake answers with lines and the sentences a caller gets are the code's. `Queue.socketFile` moved
+  into its module, as `queueDir` did into `Effects.QueueStore`. `MonadQueueRead` grows the event
+  table's two reads that `QueueNotify` made inline, `queueEventRowsAfter` and
+  `latestQueueEventRows`; `changesAfter` and `latestCursor` are generic over them.
+- **What the writes take from the host.** A new entry's id and time come from `MonadIdGen` and
+  `MonadClock` (`freshId`, `Time.secsToIso8601 epochSecs`, the format `date -u` wrote), a resident's
+  feeds from `HostReads`, as for the reads. `clientQueueLock` stays in the server: `queueForClient`
+  takes the lock as `underLock`, a function the server makes from the mutex and a test passes as
+  `id` (§8, rule 8).
+- **What the log and completions take from the host.** A run's log is files under the data
+  directory (`TaskLog.load`) and a completion once built is kept in the process's memory
+  (`completionCache`). Both stay `IO` and are handed to `QueueNotify`'s generic `completionOf`,
+  `completionCached` and `feed` as a `CompletionHost`, which `HostReads` carries
+  (`completions`), with the configuration's secrets (`secrets`, the server's `readSecrets` and its
+  cache). The plan had the completion cache join `MonadQueueStore`. It does not: the cache is
+  memory shared across requests, not a table, and a class in `Effects` cannot name `Completion`,
+  which is `QueueNotify`'s. The residents' sweep (`QueueNotify.sweep`) stays `IO`, as the daemon's
+  loop around it does, and calls the generic functions with the host.
+- **Tests.** `DashboardWritesTest` (12), each through `clientAdmits` first, as the server does:
+  - queueing: the entry is stamped with the client's own name, a fresh id and the clock, and a body
+    naming another client is refused; `max_active` counts only the client's own entries, and a full
+    client is refused before the daemon; an `external_id` already used is answered with its entry,
+    and only for the client that used it; the operator is refused `POST /queue`; the daemon being
+    unreachable, refusing, or answering what is not JSON;
+  - cancelling: a client cannot cancel another client's entry or the operator's, and the daemon
+    is asked nothing; a client's pending entry is withdrawn with who and why, and a refusal that is
+    not "no longer pending" is reported; a running entry is cancelled, the operator's with its own
+    actor, and one not running is not the daemon's to stop;
+  - residents: a resident's client writes to its own resident's watches and schedules and to no
+    other's, and a client of no resident to none; pausing and writing to it as a person are the
+    operator's; a schedule says who created it, and one of another resident's ids is not found; a
+    watch on a feed the resident does not have is refused before the daemon;
+  - sessions: a budget out of bounds or not a number, an empty turn, a session that does not exist,
+    and an ended one, all without the daemon; a backend that cannot host a session is a `400`.
+
+  `DashboardEffectsTest` gains two: a client is told of its own ends only, and the operator of all,
+  with `after=latest` and the cursor; and an entry's log, read from the host with the secrets.
+
+As a check, dropping the ownership lookup from `clientAdmits` (answering `allow` for `ownEntry`)
+fails `cancel_aClientCannotCancelAnothersEntry`, and dropping the client filter in `feed` fails
+`completions_aClientIsToldOfItsOwnEndsOnly`.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -1297,6 +1362,32 @@ duplication matters, `@[nospecialize]` on the builders' instance binders would l
 generic copy, called through dictionaries at a cost a dashboard request cannot notice (§6). That
 is phase 7's to weigh with the instance bodies (§6.10).
 
+### 6.12 Phase 7a
+
+Measured on another sandbox (16 cores, Lean v4.31.0) with a load average of 15 to 21 from other
+work on the host while timing, so the wall clocks are less comparable than in §6.10 and §6.11.
+Master (after #269) and this branch side by side, each cold build twice, alternating.
+
+| | master | phase 7a |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 91 s / 88 s | 87 s / 89 s |
+| `lean -c Orchestra/Dashboard.lean` alone (best of 3) | 6.0 s | 6.4 s |
+| `Orchestra/QueueNotify.lean` / `Effects/QueueStore.lean` alone (best of 3) | 2.2 s / 1.9 s | 2.2 s / 2.0 s |
+| generated C of `Dashboard` | 6.01 MB | 6.65 MB (+11%) |
+| generated C of `QueueNotify` / `Effects.QueueStore` / new `Effects.DaemonClient` | 0.46 / 0.35 MB / — | 0.50 / 0.39 / 0.01 MB |
+| generated C of `Daemon` / `Interactive` / `Queue` | 2.70 / 2.33 / 1.56 MB | unchanged |
+| generated C of all of `Orchestra/` | 46.25 MB | 46.97 MB (+1.6%) |
+| `orchestrad` binary | 136,005,312 B | 136,042,560 B (+0.03%) |
+| `orchestra` binary | 130,869,072 B | 130,883,912 B (+0.01%) |
+
+The pattern of 6c (§6.11): the writes have one caller, `renderWrite`, in their own module, so
+`Dashboard.c` holds each twice, generic and at `IO`, and no other module's C moves. `QueueNotify.c`
+grows by the generic copy of `feed` and its helpers beside the residents' sweep at `IO`. The new
+class's `IO` instance is a named function (§6.10), compiled once. `Dashboard` elaborates 0.4 s
+slower; the whole build does not move. `orchestrad` grows by 37 KB, and `orchestra`, which does not
+import the dashboard, by 15 KB: the queue store's two new reads and the new class, which `Queue`
+imports.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -1316,31 +1407,17 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **5d** (done, #266) | `TaskRunner`'s preparation up to the sandbox launch on top of 5b and 5c (the token retries, the kleis launch, the memory directories), `enqueueTaskImpl`; `Resident.Zulip`'s token renewal | `MonadMemoryDirs`; `MonadClock` grows `sleepMs`, `MonadKleis` grows `kleisBundle` | a task's preparation end to end against fakes: what it is launched with, what is revoked when a step fails (§5.10) |
 | **6a** (done, #267) | the daemon's decisions (the source an entry resolves to, the claim including `Queue.claimDecision`'s callbacks, the outcome, the put-back), `Queue.resumeInterrupted` and the entry's config they read; 5d's review: kleis's CA helpers private, `runIOTask`'s glue around the session | `MonadConfig` (reading an entry's config file only) | daemon scenarios as pure tests: a source that hits its limit mid-run, an entry put back that resumes on another source, the restart resume (§5.11) |
 | **6b** (done, #268) | the interactive store, with `reconcile` and the leftover session tokens' revocation; the residents' inbox, spend, runtime, schedules (with the scheduler and the tools) and watches; 6a's review: the stopping daemon's put-back | `MonadInteractiveStore`, `MonadResidentStore`, `MonadTimeZones` | a session's record and transcript, a resident's inbox, schedules and watches without PostgreSQL or a zone database; the start-up passes over the sessions (§5.12) |
-| **6c** (done, this PR) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
-| **7** | clean-up, below | — | — |
+| **6c** (done, #269) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
+| **7a** (done, this PR) | the dashboard's writes (queue, sessions, residents), with an API client's gate (`clientAdmits`); an entry's log and the completions, with `QueueNotify.feed` | `MonadDaemonClient`; `MonadQueueRead` grows the event table's reads | who may write what, the refusals made before the daemon is asked and what its answers become, against a fake daemon; which ends a client is told of (§5.14) |
+| **7b** | the clean-up, below | — | — |
 
-Phase 7, as it stands after 6c: the rest of the dashboard's handlers, then the clean-up. After it
-#88 can close. Everything else in `Dashboard` after `renderStoreApi` stays `IO` on purpose (§9).
+Phase 7 was planned as one phase: the rest of the dashboard's handlers, then the clean-up. It is
+two PRs, to keep each reviewable. 7a did the handlers (§5.14). In `Dashboard`, what is `IO` after
+it is what §9 keeps there on purpose: the listener and skill files, the server's loop and routing,
+the SSE and transcript loops, and the login. 7b is the clean-up, and after it #88 can close:
 
-- **The dashboard's writes.** `renderWrite` and what it dispatches to, except the listener and
-  skill files: the queue's (`queueForClient`, `queueLocked`, `cancelForClient`, `cancelEntry`), the
-  sessions' (`startInteractive`, `sendInteractive`, `interruptInteractive`, `endInteractive`) and
-  the residents' (`sendResident`, `controlResident`, `residentWatch`, `residentSchedule`,
-  `residentUnschedule`). They hold authorisation decisions the reads do not: a client's
-  `max_active`, its `external_id` answered before its policy, a withdraw that lost to a claim and
-  becomes a cancel, the operator refused `POST /queue`, who a schedule is created by. Each of them
-  hands its change to the daemon over its socket (`askDaemon`) and reads stores that are generic
-  already. New class: `MonadDaemonClient`, the socket round trip, whose fake records the requests
-  and answers what the test scripted. The entry's id and time come from `MonadIdGen` and
-  `MonadClock`, a resident's feeds from `HostReads`. `clientQueueLock` stays in an `IO` wrapper
-  around the generic `queueLocked` (rule 8, §8).
-- **The log and completion routes.** `queueEntryLogApi` reads the run's log through `HostReads`
-  (a `taskLog` beside `taskLogLines`), with the secrets to redact handed in as a value; the cache
-  in `readSecrets` stays in `renderApi`. `completionsApi` decides which ends an API client is
-  told of, so it is in scope: `QueueNotify.feed` becomes generic, `MonadQueueRead` grows the
-  event table's reads (`changesAfter`, `latestCursor`) and `MonadQueueStore` the completion cache
-  (`cachedCompletion?`, the write in `completionCached`).
-- **The `*Override` refs.** Phase 6c makes none of them removable: each is still used by a test.
+- **The `*Override` refs.** Phases 6c and 7a make none of them removable: each is still used by a
+  test.
   - `Dirs.dataBaseOverride` and `Store.setUrlOverride` are what `withTempData` sets. Every test of
     a store's `IO` instance against PostgreSQL runs under it, so these two stay as long as those
     tests do (§3.6).
@@ -1354,9 +1431,13 @@ Phase 7, as it stands after 6c: the rest of the dashboard's handlers, then the c
 
   The three in the last two bullets (`identitiesDirOverride`, `clientsDirOverride`,
   `secretsOverride`) can go once those tests run against the fake world, or against an `IO`
-  instance that takes its directory as a value. Moving them is phase 7's work, and too large for 6c.
+  instance that takes its directory as a value. Moving them is 7b's work: ten test files, most of
+  them of `IO` code (`Interactive.Manager`, `Identity.loadIdentity`) that reads the directory
+  through the instance, so the instance has to take its directory as a value first.
 - **The `IO` instance bodies** of the earlier classes become named functions where the duplication
-  they cause is worth the diff (§6.10).
+  they cause is worth the diff (§6.10), and `@[nospecialize]` on the dashboard builders' instance
+  binders is weighed (§6.11, §6.12).
+- **The closing summary** of this document: phase 7 done, the final cost, and what stays `IO`.
 - **No `MonadGit` at command level.** `Repo`'s git calls are the workspace (§9): the clone, the
   slots, the checkout, the hardening configuration, the scripts' snapshot. The decisions in it are
   already pure (`credentialArgs`, `hardeningArgs`, `parseTree`). What decides around it takes its
@@ -1381,7 +1462,7 @@ runs next, on which source, and what its entry says once it has run or found no 
 of `Daemon.run` is its skeleton. After phase 6b every store the daemon and the session manager
 write has a class, and what decides over a session's record or a resident's inbox, schedules and
 watches runs against fakes. After phase 6c so does what the dashboard answers from those stores,
-and to whom. The clean-up (7) is what is left.
+and to whom, and after 7a what it lets each caller change. The clean-up (7b) is what is left.
 
 The "config reload" the plan's phase 6 once listed needs nothing more. The daemon reads its own
 configuration once, at its start, and has no reload; the only configuration read after that is a
@@ -1456,9 +1537,12 @@ What it costs and what it does not settle:
   do with an exit code) move out as pure functions or generic code. The spawning itself does not.
 - **Socket and event loops**: `Server`'s accept loop, `Dashboard`'s HTTP server, the daemon's
   worker pool and signal handling. Their **handlers** become generic: the dashboard's reads in
-  phase 6c, its writes and its log and completion routes in phase 7 (§7). In the dashboard that
-  leaves `IO` for the route itself (`route`, `clientGate`'s answer applied), the SSE and transcript
-  loops, which poll the generic reads, and the dashboard's login: the password, its sessions in
+  phase 6c, its writes and its log and completion routes in phase 7a (§5.14). In the dashboard
+  that leaves `IO` for the route itself (`route`, `clientAdmits`' answer applied), the lock a
+  client's queueing runs under (`clientQueueLock`, handed to `renderStoreWrite` as `underLock`),
+  the cache of the configuration's secrets (`readSecrets`) and of the completions built
+  (`QueueNotify.host`), the SSE and transcript loops, which poll the generic reads, and the
+  dashboard's login: the password, its sessions in
   an `IO.Ref` and the OIDC flow. The sessions are state shared across requests, which generic code
   does not hold (§8, rule 8), and what the gate decides is already pure (`clientRoute?`,
   `clientResidentRoute?`, `clientGate`, `publicPaths`, `staticCandidate`) and tested as such.

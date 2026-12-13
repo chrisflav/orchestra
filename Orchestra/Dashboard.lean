@@ -661,9 +661,23 @@ private def concertRunJson (r : Queue.ConcertRun) : Json :=
 The reads below are generic in their monad (`docs/effects.md` §5.13): the stores they read have
 classes, and the configuration file is `MonadConfig`'s. A few things they show are not in a store:
 a run's log, which is files under the data directory; how many listener files there are; a
-resident's budget day, which is what the delivery loop charges against; and a Zulip feed's
-connection, which only the runner holding it knows. Those stay `IO` and are handed in, as
-`hostReads`. -/
+resident's budget day, which is what the delivery loop charges against; a Zulip feed's
+connection, which only the runner holding it knows; and the configuration's secrets and the
+completions already built, both kept in this process's memory. Those stay `IO` and are handed in,
+as `hostReads`. -/
+
+/-- The credentials of this instance's configuration, scrubbed by value from every log a client
+    reads (`Redact.configSecrets`). Re-read once a minute rather than on every request and every
+    tick of a stream; a configuration that cannot be read leaves the shapes pass to do the work. -/
+private initialize secretsCache : IO.Ref (Option (Int × List String)) ← IO.mkRef none
+
+private def readSecrets (configPath : Option System.FilePath) : IO (List String) := do
+  let now ← Usage.nowEpoch
+  if let some (at_, ss) ← secretsCache.get then
+    if now < at_ + 60 then return ss
+  let ss ← try pure (Redact.configSecrets (← loadAppConfig configPath)) catch _ => pure []
+  secretsCache.set (some (now, ss))
+  return ss
 
 /-- What the dashboard's reads take from the host rather than from a store. -/
 structure HostReads (m : Type → Type) where
@@ -677,9 +691,16 @@ structure HostReads (m : Type → Type) where
   residentFeeds : (resident : String) → m (List (String × Resident.ZulipFeed))
   /-- A feed's connection, if its runner is up (`Resident.Zulip.statusOf`). -/
   feedStatus : (listener : String) → m (Option String)
+  /-- The configuration's credentials, scrubbed from every log a client reads (`readSecrets`). -/
+  secrets : m (List String)
+  /-- A run's numbered log items, and the completions built from them and kept
+      (`QueueNotify.host`). -/
+  completions : QueueNotify.CompletionHost m
 
-/-- The host itself. -/
-def hostReads : HostReads IO where
+/-- The host itself, for the configuration at `configPath`. -/
+def hostReads (configPath : Option System.FilePath) : HostReads IO where
+  secrets := readSecrets configPath
+  completions := QueueNotify.host
   taskLogLines := TaskLog.taskLogLines
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
@@ -1307,19 +1328,6 @@ private def queueEntryDetailApi [Monad m] [MonadLogger m] [MonadQueueRead m] [Mo
 items (`TaskLog.load`) and the entry's status history, in one of the views a reading agent asks for
 so as not to flood its context (`LogView`). -/
 
-/-- The credentials of this instance's configuration, scrubbed by value from every log a client
-    reads (`Redact.configSecrets`). Re-read once a minute rather than on every request and every
-    tick of a stream; a configuration that cannot be read leaves the shapes pass to do the work. -/
-private initialize secretsCache : IO.Ref (Option (Int × List String)) ← IO.mkRef none
-
-private def readSecrets (configPath : Option System.FilePath) : IO (List String) := do
-  let now ← Usage.nowEpoch
-  if let some (at_, ss) ← secretsCache.get then
-    if now < at_ + 60 then return ss
-  let ss ← try pure (Redact.configSecrets (← loadAppConfig configPath)) catch _ => pure []
-  secretsCache.set (some (now, ss))
-  return ss
-
 /-- How much of an entry's log `GET /api/v1/queue/{id}/log` answers with (`?view=`). -/
 inductive LogView where
   /-- The default: `final` once the entry has ended, `tail` while it has not. -/
@@ -1416,11 +1424,11 @@ private def logQuery (q : Query) : Except String (LogView × Nat × Nat × Nat) 
 
 /-- The log of the run entry `id` became (`queueLogView`), redacted. `?logLimit=` without `?view=`
     is the shape `orchestra queue task` reads: the last `logLimit` agent events as `log`. -/
-private def queueEntryLogApi (configPath : Option System.FilePath) (id : String) (q : Query) :
-    IO ApiResult := do
+private def queueEntryLogApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (id : String) (q : Query) : m ApiResult := do
   let some e ← Queue.findEntry id | return .notFound
   let items ← match e.taskId with
-    | some tid => TaskLog.load e.repo tid (← readSecrets configPath)
+    | some tid => h.completions.taskLog e.repo tid (← h.secrets)
     | none => pure #[]
   if (q.get "logLimit").isSome && (q.get "view").isNone then
     match natParam q "logLimit" defaultLogLimit maxLogLimit with
@@ -1447,8 +1455,8 @@ private def queueEntryLogApi (configPath : Option System.FilePath) (id : String)
 /-- `GET /api/v1/queue/completions`: the completions of the caller's entries after `?after=` (a
     cursor, or `latest` for none of those already recorded), at most `?limit=`, and the cursor to
     ask from next (`QueueNotify.feed`). -/
-private def completionsApi (configPath : Option System.FilePath)
-    (client : Option ApiClient.ApiClient) (q : Query) : IO ApiResult := do
+private def completionsApi [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (h : HostReads m) (client : Option ApiClient.ApiClient) (q : Query) : m ApiResult := do
   let after ← match q.get "after" with
     | none => pure 0
     | some "latest" => QueueNotify.latestCursor
@@ -1458,7 +1466,7 @@ private def completionsApi (configPath : Option System.FilePath)
   match natParam q "limit" 50 200 with
   | .error err => return .badRequest err
   | .ok limit =>
-    let (cs, cursor) ← QueueNotify.feed client after limit (← readSecrets configPath)
+    let (cs, cursor) ← QueueNotify.feed h.completions client after limit (← h.secrets)
     return .ok (Json.mkObj [("items", Json.arr (cs.map (·.toJson))),
                             ("cursor", ToJson.toJson cursor)])
 
@@ -1669,8 +1677,8 @@ private def residentInboxApi [Monad m] [MonadLogger m] [MonadInteractiveStore m]
     ("limit", ToJson.toJson atMost)]
 
 /-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
-    kind but the configuration (`listeners`, `skills`), an entry's log and the completions, which
-    `renderApi` answers in `IO` before it asks this. `none` for a kind that is none of these.
+    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
+    asks this. `none` for a kind that is none of these.
     Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
 
     Detail kinds run their component through `safeSegment` first: every one of them ends up
@@ -1697,9 +1705,12 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
     | .error e => return some (.badRequest e)
     | .ok _    => return some (.ok (← f))
 
-  -- `renderApi`'s, matched here too so that `queue/{id}` below does not take them.
-  if kind == "queue/completions" then return none
-  if let ["queue", _, "log"] := kind.splitOn "/" then return none
+  -- The caller's completions, and an entry's log: both matched before `queue/{id}`, which would
+  -- otherwise take the whole of them.
+  if kind == "queue/completions" then return some (← completionsApi h client q)
+  if let ["queue", seg, "log"] := kind.splitOn "/" then
+    let some seg := safeSegment seg | return some .notFound
+    return some (← queueEntryLogApi h seg q)
   if kind == "overview"  then return ← plain (overviewApi h configPath)
   if kind == "auth"      then return ← plain (authApi configPath)
   if kind == "usage"     then
@@ -1799,8 +1810,8 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
       | none   => return some .notFound
   return none
 
-/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration, an entry's
-    log and the completions here, in `IO`, and every other kind through `renderStoreApi`. -/
+/-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration here, in
+    `IO`, and every other kind through `renderStoreApi`. -/
 private def renderApi (configPath : Option System.FilePath) (kind : String) (q : Query)
     (client : Option ApiClient.ApiClient) : IO ApiResult := do
   let unpaged (f : Page → IO Json) : IO ApiResult := do
@@ -1815,15 +1826,9 @@ private def renderApi (configPath : Option System.FilePath) (kind : String) (q :
     match ← f seg with
     | some j => return some (.ok j)
     | none   => return some .notFound
-  -- The caller's completions, and an entry's log: both matched before `queue/{id}`, which would
-  -- otherwise take the whole of them.
-  if kind == "queue/completions" then return ← completionsApi configPath client q
-  if let ["queue", seg, "log"] := kind.splitOn "/" then
-    let some seg := safeSegment seg | return .notFound
-    return ← queueEntryLogApi configPath seg q
   if let some r ← detail "listeners/" listenerDetailApi then return r
   if let some r ← detail "skills/"    skillDetailApi    then return r
-  return (← renderStoreApi hostReads configPath kind q client).getD .notFound
+  return (← renderStoreApi (hostReads configPath) configPath kind q client).getD .notFound
 
 /-! ## Writes
 
@@ -1841,11 +1846,12 @@ Every arm validates the text it was given and only then touches the disk. -/
 
 /-- Who a request is from, once it has been authenticated: the operator (the password, or a
     session obtained with it), or an API client (`Orchestra.ApiClient`). -/
-private inductive Principal
+inductive Principal
   | operator
   | client (c : ApiClient.ApiClient)
 
-private inductive WriteResult
+/-- What a write produced, before it is a response (`writeResponse`). -/
+inductive WriteResult
   | created (payload : Json)
   | ok (payload : Json)
   | noContent
@@ -1956,25 +1962,14 @@ private def deleteSkill (name : String) : IO WriteResult := do
 
     Every route that does something rather than storing something goes through here, because
     "doing" means a live process and this server is not it. The daemon may be another container
-    entirely; the socket is the thing the two share.
+    entirely; the socket is the thing the two share (`MonadDaemonClient`).
 
     An `error` is a sentence for a `409`: either nothing is listening, or the daemon considered
     the request and refused it. Both are statements about the daemon rather than about the
     server answering, which is why neither is a `500`. -/
-private def askDaemon (request : Json) : IO (Except String Json) := do
-  let reply : Except String String ← try
-      let conn ← Orchestra.Utils.UnixSocket.Connection.connect (← Queue.socketFile)
-      -- The round trip is its own `try` so that the descriptor is closed on the way out of a
-      -- failure as well as a success. A daemon that dies mid-request throws here, and a handler
-      -- that leaks a descriptor per attempt is a server that stops answering eventually.
-      let answer : Except String String ← try
-          conn.sendLine request.compress
-          Except.ok <$> conn.recvLine
-        catch e => pure (Except.error (toString e))
-      conn.close
-      pure answer
-    catch e => pure (Except.error (toString e))
-  match reply with
+private def askDaemon [Monad m] [MonadDaemonClient m] (request : Json) :
+    m (Except String Json) := do
+  match ← daemonRoundTrip request with
   -- Nothing is listening on the socket, or something was and stopped mid-request. Either way
   -- the request did not happen, and it is the daemon that is missing rather than this server.
   | .error e => return .error s!"could not reach the queue daemon: {e}"
@@ -2055,7 +2050,8 @@ def cancelReason (body : String) : Except String (Option String) := do
     the record's status and the record is the half that was never repaired. Answering "not
     running" and leaving the page still saying `running` is a dead end a reader can do nothing
     with, so the mismatch is closed on the way out. -/
-private def cancelEntry (id : String) (who : Queue.Transition) : IO WriteResult := do
+private def cancelEntry [Monad m] [MonadLogger m] [MonadTaskStore m] [MonadQueueRead m]
+    [MonadDaemonClient m] (id : String) (who : Queue.Transition) : m WriteResult := do
   let some entry ← Queue.findEntry id
     | return .notFound
   unless entry.status == .running do
@@ -2076,21 +2072,19 @@ the task record still said running and has been marked unfinished"
       ("taskId", optStr entry.taskId)
     ])
 
-/-- The lock `queueForClient` counts and queues under. -/
-private initialize clientQueueLock : Std.BaseMutex ← Std.BaseMutex.new
-
-/-- The half of `queueForClient` that runs under `clientQueueLock`: count the client's active
-    entries and hand the entry to the daemon — one local query and one socket round trip, so the
-    lock is never held across GitHub. -/
-private def queueLocked (c : ApiClient.ApiClient) (r : ApiClient.QueueRequest)
-    (resolved : ResolvedSpawn) (fork : Option Repository) (existing : IO (Option Json)) :
-    IO WriteResult := do
+/-- The half of `queueForClient` that runs under the server's lock (`clientQueueLock`): count the
+    client's active entries and hand the entry to the daemon — one local query and one socket
+    round trip, so the lock is never held across GitHub. -/
+private def queueLocked [Monad m] [MonadClock m] [MonadIdGen m] [MonadLogger m] [MonadQueueRead m]
+    [MonadDaemonClient m] (c : ApiClient.ApiClient) (r : ApiClient.QueueRequest)
+    (resolved : ResolvedSpawn) (fork : Option Repository) (existing : m (Option Json)) :
+    m WriteResult := do
   let active ← Queue.countActiveOfClient c.name
   if active ≥ c.maxActive then
     return .tooManyRequests s!"client '{c.name}' already has {active} task(s) pending or running, \
 which is all it may have at once (max_active {c.maxActive})"
-  let id ← TaskStore.generateId
-  let createdAt ← TaskStore.currentIso8601
+  let id ← freshId
+  let createdAt := Time.secsToIso8601 (← epochSecs)
   let entry := c.entry r resolved fork id createdAt
   match ← askDaemon (Json.mkObj [("type", Json.str "add_task"), ("entry", ToJson.toJson entry)]) with
   -- Read back for the number the store gave it on its first write.
@@ -2111,14 +2105,18 @@ which is all it may have at once (max_active {c.maxActive})"
 
     `max_active` is counted and the entry queued under one lock, so parallel requests cannot all
     pass the same count. `external_id` is also held by the store: the pair is unique, so the
-    second of two racing requests fails to be saved and is answered with the first one's entry. -/
-private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.ApiClient)
-    (body : String) : IO WriteResult := do
+    second of two racing requests fails to be saved and is answered with the first one's entry.
+    The lock is the server's (`clientQueueLock`), handed in as `underLock`: generic code holds no
+    concurrency primitive (`docs/effects.md` §8, rule 8). -/
+private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen m] [MonadLogger m]
+    [MonadQueueRead m] [MonadDaemonClient m] (underLock : m WriteResult → m WriteResult)
+    (configPath : Option System.FilePath) (c : ApiClient.ApiClient) (body : String) :
+    m WriteResult := do
   let some j := (Json.parse body).toOption | return .badRequest "the body is not JSON"
   let r ← match ApiClient.parseRequest j with
     | .error e => return .badRequest e
     | .ok r    => pure r
-  let existing : IO (Option Json) := do
+  let existing : m (Option Json) := do
     match r.externalId with
     | none     => return none
     | some ext => return (← Queue.findByExternalId c.name ext).map queueEntryJson
@@ -2130,13 +2128,13 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     | .ok x    => pure x
   -- Refused here as well as when it runs: a client should hear it now, not from a failed task.
   if resolved.checkout.isSome then
-    let appConfig ← loadAppConfig configPath
+    let appConfig ← loadConfigOrDefault configPath
     if let some e := appConfig.execution.checkoutRefusal? resolved.checkout resolved.backend then
       return .badRequest e
   -- Sources the request named are chosen between in the backend's `default_auth_mode`: a request
   -- has no field for a mode (`ResolvedSpawn.withDefaultAuthMode`).
   let resolved ← if resolved.authSources.isEmpty then pure resolved
-    else pure (resolved.withDefaultAuthMode (← loadAppConfig configPath))
+    else pure (resolved.withDefaultAuthMode (← loadConfigOrDefault configPath))
   -- A read-only task works in the upstream itself and pushes nothing, as the auto-reviewer does;
   -- forking for it would create a repository per reviewed upstream for nothing. A writable one
   -- gets its fork by the rule every other dispatch path uses — outside the lock, since probing
@@ -2157,9 +2155,7 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
           | none => return .conflict "no task was queued: the queue daemon named no fork"
   -- One lock for every client rather than one each: what it covers is a local count and a
   -- socket round trip.
-  clientQueueLock.lock
-  try queueLocked c r resolved fork existing
-  finally clientQueueLock.unlock
+  underLock (queueLocked c r resolved fork existing)
 
 /-- Cancel for an API client: a running entry is stopped by the daemon, as for the operator, and
     a pending one is withdrawn — which is the case a client has most often, since it is what
@@ -2168,8 +2164,9 @@ private def queueForClient (configPath : Option System.FilePath) (c : ApiClient.
     Withdrawn by the daemon (`withdraw` over its socket), under the lock its claims take, so the
     entry is either withdrawn or claimed and never both; this server writes no queue entry. One
     claimed in the meantime is no longer pending, and is cancelled as a running one. -/
-private def cancelForClient (c : ApiClient.ApiClient) (id : String) (body : String) :
-    IO WriteResult := do
+private def cancelForClient [Monad m] [MonadLogger m] [MonadTaskStore m] [MonadQueueRead m]
+    [MonadDaemonClient m] (c : ApiClient.ApiClient) (id : String) (body : String) :
+    m WriteResult := do
   let reason ← match cancelReason body with
     | .error e => return .badRequest e
     | .ok r    => pure r
@@ -2205,7 +2202,8 @@ all things only the process holding it can do. -/
     A `400` for a body that does not name both repositories, and for a backend that cannot host
     a session — that second one is the daemon's judgement, relayed, because only it knows which
     backends it was built with. -/
-private def startInteractive (body : String) : IO WriteResult := do
+private def startInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] [MonadDaemonClient m] (body : String) : m WriteResult := do
   let some j := (Json.parse body).toOption | return .badRequest "the body is not JSON"
   let field (name : String) : Option String := j.getObjValAs? String name |>.toOption
   let some upstreamStr := field "upstream"
@@ -2299,7 +2297,9 @@ private def startInteractive (body : String) : IO WriteResult := do
 
     Answers the seq the turn was written at, so a client can start reading from exactly there
     rather than from wherever the transcript happens to be by the time it asks. -/
-private def sendInteractive (id : String) (body : String) : IO WriteResult := do
+private def sendInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) (body : String) :
+    m WriteResult := do
   let some j := (Json.parse body).toOption | return .badRequest "the body is not JSON"
   let some text := j.getObjValAs? String "text" |>.toOption
     | return .badRequest "the body must carry the turn as \"text\""
@@ -2322,7 +2322,8 @@ private def sendInteractive (id : String) (body : String) : IO WriteResult := do
 
 /-- A person's message to a resident, by name: through its inbox, as `sendInteractive` does for
     its session. Answers the seq once it is handed over, or the inbox item while it waits. -/
-private def sendResident (name : String) (body : String) : IO WriteResult := do
+private def sendResident [Monad m] [MonadLogger m] [MonadInteractiveStore m] [MonadDaemonClient m]
+    (name : String) (body : String) : m WriteResult := do
   let some j := (Json.parse body).toOption | return .badRequest "the body is not JSON"
   let some text := j.getObjValAs? String "text" |>.toOption
     | return .badRequest "the body must carry the message as \"text\""
@@ -2341,7 +2342,8 @@ private def sendResident (name : String) (body : String) : IO WriteResult := do
       ("queued", Json.bool false), ("seq", ToJson.toJson seq)])
 
 /-- Pause, resume or reset a resident. -/
-private def controlResident (name action : String) : IO WriteResult := do
+private def controlResident [Monad m] [MonadLogger m] [MonadInteractiveStore m]
+    [MonadDaemonClient m] (name action : String) : m WriteResult := do
   if (← Interactive.loadResidentSession name).isNone then return .notFound
   match ← askDaemon (Json.mkObj [
       ("type", Json.str "resident_control"), ("name", Json.str name),
@@ -2353,7 +2355,8 @@ private def controlResident (name action : String) : IO WriteResult := do
     takes (`feed`, `key`, `until`, `note`), and the answer carries the sentence the tool would have
     shown. Forwarded to the daemon, which checks a new watch against what the bot sees on its live
     feed connection — the API cannot add a watch the tool would refuse. -/
-private def residentWatch (name action body : String) : IO WriteResult := do
+private def residentWatch [Monad m] [MonadClock m] [MonadLogger m] [MonadInteractiveStore m]
+    [MonadDaemonClient m] (h : HostReads m) (name action body : String) : m WriteResult := do
   let args ← match Json.parse body with
     | .ok j@(.obj _) => pure j
     | _ => return .badRequest s!"the body must be a JSON object: the arguments of `{action}` \
@@ -2361,7 +2364,7 @@ private def residentWatch (name action body : String) : IO WriteResult := do
   if (← Interactive.loadResidentSession name).isNone then return .notFound
   -- The caller's own mistakes — no key, an unknown feed, an `until` that does not read — are a
   -- `400` here rather than the daemon's `409`: only what needs the live feed is left to it.
-  let feeds := (← Resident.Zulip.feedsOf name).map (·.2.name)
+  let feeds := (← h.residentFeeds name).map (·.2.name)
   if let .error e := Resident.checkWatchArgs action args feeds (← Usage.nowEpoch) then
     return .badRequest e
   match ← askDaemon (Json.mkObj [
@@ -2377,8 +2380,9 @@ private def residentWatch (name action body : String) : IO WriteResult := do
     `prompt`, and optionally `tz`, `missed`). Written to the store here rather than forwarded to
     the daemon: nothing about a schedule needs a live connection, and the daemon's scheduler reads
     the store. `createdBy` says whose it is: `operator`, or `resident` for its own client. -/
-private def residentSchedule (configPath : Option System.FilePath) (name body createdBy : String) :
-    IO WriteResult := do
+private def residentSchedule [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadLogger m] [MonadInteractiveStore m] [MonadResidentStore m] [MonadTimeZones m]
+    (configPath : Option System.FilePath) (name body createdBy : String) : m WriteResult := do
   let args ← match Json.parse body with
     | .ok j@(.obj _) => pure j
     | _ => return .badRequest "the body must be a JSON object: the arguments of `schedule` \
@@ -2397,7 +2401,8 @@ private def residentSchedule (configPath : Option System.FilePath) (name body cr
 
 /-- Remove one of a resident's schedules, by id. Another resident's schedule of that id is not
     found: the id is looked up among `name`'s own. -/
-private def residentUnschedule (name idStr : String) : IO WriteResult := do
+private def residentUnschedule [Monad m] [MonadLogger m] [MonadInteractiveStore m]
+    [MonadResidentStore m] (name idStr : String) : m WriteResult := do
   if (← Interactive.loadResidentSession name).isNone then return .notFound
   let some id := idStr.toNat? | return .notFound
   if ← Resident.removeSchedule name id then
@@ -2406,7 +2411,8 @@ private def residentUnschedule (name idStr : String) : IO WriteResult := do
   return .notFound
 
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
-private def interruptInteractive (id : String) : IO WriteResult := do
+private def interruptInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) : m WriteResult := do
   if (← Interactive.loadSession id).isNone then return .notFound
   match ← askDaemon (Json.mkObj [
       ("type", Json.str "interactive_interrupt"), ("id", Json.str id)]) with
@@ -2418,20 +2424,91 @@ private def interruptInteractive (id : String) : IO WriteResult := do
     A session the daemon is no longer holding but that is already terminal on disk is a `204`
     rather than a `409`: ending something that has ended is a request that no longer applies,
     not a request that failed. -/
-private def endInteractive (id : String) : IO WriteResult := do
+private def endInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) : m WriteResult := do
   let some r ← Interactive.loadSession id | return .notFound
   if r.status.isTerminal then return .noContent
   match ← askDaemon (Json.mkObj [("type", Json.str "interactive_end"), ("id", Json.str id)]) with
   | .error why => return .conflict why
   | .ok _      => return .noContent
 
+/-- Dispatch a non-`GET` `/api/v1/…` request that changes the queue, a session or a resident:
+    every write but the listener and skill files, which `renderWrite` answers first. Generic in its
+    monad, so `OrchestraTest.DashboardEffects` runs every one of them against the fake stores and
+    a fake daemon (`docs/effects.md` §5.14). `none` for a path this method does not serve, which
+    the caller turns into a `405`. The server's lock around a client's count and queueing is
+    `underLock`; a resident's feeds come from `h`. -/
+def renderStoreWrite [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadIdGen m] [MonadLogger m] [MonadQueueRead m] [MonadTaskStore m] [MonadInteractiveStore m]
+    [MonadResidentStore m] [MonadTimeZones m] [MonadDaemonClient m] (h : HostReads m)
+    (underLock : m WriteResult → m WriteResult) (configPath : Option System.FilePath)
+    (principal : Principal) (method : Method) (kind : String) (body : String) :
+    m (Option WriteResult) := do
+  let some segs := kindSegments kind | return some .notFound
+  match segs, method with
+  -- Not a resource: an action on one running entry, which is why it is a `POST` to a verb
+  -- under it rather than a `PUT` to a thing. The entry is named by the path; the body carries at
+  -- most a `reason`, recorded in the entry's history beside who cancelled it (`cancelReason`).
+  | ["queue", id, "cancel"],        .post   =>
+    match principal with
+    | .client c => return some (← cancelForClient c id body)
+    | .operator =>
+      let reason ← match cancelReason body with
+        | .error e => return some (.badRequest e)
+        | .ok r    => pure r
+      let why := match reason with
+        | some r => s!"cancelled by the operator: {r}"
+        | none   => "cancelled by the operator, over the API"
+      return some (← cancelEntry id { actor := "operator", reason := some why })
+  -- An API client's route alone: the operator queues over the socket, from a shell, and a
+  -- request made with the password would have no policy to be held to (`Orchestra.ApiClient`).
+  | ["queue"],                      .post   =>
+    match principal with
+    | .client c => return some (← queueForClient underLock configPath c body)
+    | .operator =>
+      return some (.forbidden "POST /api/v1/queue is for API clients, each held to the policy in \
+its client file; queue as the operator with `orchestra queue add`")
+  -- The interactive routes. None of them writes a file; each forwards to the daemon, which is
+  -- the only process that can hold a live session. `POST /interactive` is the one route in this
+  -- API that starts an agent — see the module docs.
+  | ["interactive"],                .post   => return some (← startInteractive body)
+  | ["interactive", id],            .delete => return some (← endInteractive id)
+  | ["interactive", id, "messages"], .post  => return some (← sendInteractive id body)
+  | ["interactive", id, "interrupt"], .post => return some (← interruptInteractive id)
+  -- A resident, by name: a person's message through its inbox, and the three things an operator
+  -- does to one. None of them ends it — a resident's session does not end.
+  | ["residents", name, "messages"], .post  => return some (← sendResident name body)
+  | ["residents", name, "pause"], .post     => return some (← controlResident name "pause")
+  | ["residents", name, "resume"], .post    => return some (← controlResident name "resume")
+  | ["residents", name, "reset"], .post     => return some (← controlResident name "reset")
+  -- A resident's watches, for the resident itself through its API client (`clientResidentRoute?`)
+  -- as much as for the operator: what its `watch` and `unwatch` tools do, over HTTP.
+  | ["residents", name, "watches"], .post   => return some (← residentWatch h name "watch" body)
+  | ["residents", name, "unwatch"], .post   => return some (← residentWatch h name "unwatch" body)
+  -- Its scheduled wake-ups, for the operator and for its own client alike (§16).
+  | ["residents", name, "schedules"], .post =>
+    let createdBy := match principal with | .operator => "operator" | .client _ => "resident"
+    return some (← residentSchedule configPath name body createdBy)
+  | ["residents", name, "schedules", id], .delete => return some (← residentUnschedule name id)
+  | _, _ => return none
+
+/-- The lock `queueForClient` counts and queues under. -/
+private initialize clientQueueLock : Std.BaseMutex ← Std.BaseMutex.new
+
+/-- `act` under `clientQueueLock`. -/
+private def underClientQueueLock (act : IO WriteResult) : IO WriteResult := do
+  clientQueueLock.lock
+  try act
+  finally clientQueueLock.unlock
+
 /-- Dispatch a non-`GET` `/api/v1/…` request.
 
-    Mirrors `renderApi`'s shape: one function, every route in it, so that the set of writes the
-    server performs can be read in one place and cross-checked against `docs/openapi.json`. A
-    path that exists but not for this method answers `405`, which is reported by the `none` case
-    the caller turns into one — telling a client that `PATCH /api/v1/skills/x` is the wrong verb
-    is more useful than telling it the skill does not exist. -/
+    Mirrors `renderApi`'s shape: the listener and skill files here, in `IO`, and every other
+    write through `renderStoreWrite`, so that the set of writes the server performs can be read in
+    two adjacent places and cross-checked against `docs/openapi.json`. A path that exists but not
+    for this method answers `405`, which is reported by the `none` case the caller turns into
+    one — telling a client that `PATCH /api/v1/skills/x` is the wrong verb is more useful than
+    telling it the skill does not exist. -/
 private def renderWrite (configPath : Option System.FilePath) (principal : Principal)
     (method : Method) (kind : String) (body : String) : IO (Option WriteResult) := do
   -- The name comes from the body for a `POST`, so a body that does not carry one is a `400`
@@ -2455,51 +2532,8 @@ PUT /api/v1/listeners/{name}")
   | ["skills"],                     .post   => return some (← create "skill" writeSkill)
   | ["skills", name],               .put    => return some (← writeSkill name body false)
   | ["skills", name],               .delete => return some (← deleteSkill name)
-  -- Not a resource: an action on one running entry, which is why it is a `POST` to a verb
-  -- under it rather than a `PUT` to a thing. The entry is named by the path; the body carries at
-  -- most a `reason`, recorded in the entry's history beside who cancelled it (`cancelReason`).
-  | ["queue", id, "cancel"],        .post   =>
-    match principal with
-    | .client c => return some (← cancelForClient c id body)
-    | .operator =>
-      let reason ← match cancelReason body with
-        | .error e => return some (.badRequest e)
-        | .ok r    => pure r
-      let why := match reason with
-        | some r => s!"cancelled by the operator: {r}"
-        | none   => "cancelled by the operator, over the API"
-      return some (← cancelEntry id { actor := "operator", reason := some why })
-  -- An API client's route alone: the operator queues over the socket, from a shell, and a
-  -- request made with the password would have no policy to be held to (`Orchestra.ApiClient`).
-  | ["queue"],                      .post   =>
-    match principal with
-    | .client c => return some (← queueForClient configPath c body)
-    | .operator =>
-      return some (.forbidden "POST /api/v1/queue is for API clients, each held to the policy in \
-its client file; queue as the operator with `orchestra queue add`")
-  -- The interactive routes. None of them writes a file; each forwards to the daemon, which is
-  -- the only process that can hold a live session. `POST /interactive` is the one route in this
-  -- API that starts an agent — see the module docs.
-  | ["interactive"],                .post   => return some (← startInteractive body)
-  | ["interactive", id],            .delete => return some (← endInteractive id)
-  | ["interactive", id, "messages"], .post  => return some (← sendInteractive id body)
-  | ["interactive", id, "interrupt"], .post => return some (← interruptInteractive id)
-  -- A resident, by name: a person's message through its inbox, and the three things an operator
-  -- does to one. None of them ends it — a resident's session does not end.
-  | ["residents", name, "messages"], .post  => return some (← sendResident name body)
-  | ["residents", name, "pause"], .post     => return some (← controlResident name "pause")
-  | ["residents", name, "resume"], .post    => return some (← controlResident name "resume")
-  | ["residents", name, "reset"], .post     => return some (← controlResident name "reset")
-  -- A resident's watches, for the resident itself through its API client (`clientResidentRoute?`)
-  -- as much as for the operator: what its `watch` and `unwatch` tools do, over HTTP.
-  | ["residents", name, "watches"], .post   => return some (← residentWatch name "watch" body)
-  | ["residents", name, "unwatch"], .post   => return some (← residentWatch name "unwatch" body)
-  -- Its scheduled wake-ups, for the operator and for its own client alike (§16).
-  | ["residents", name, "schedules"], .post =>
-    let createdBy := match principal with | .operator => "operator" | .client _ => "resident"
-    return some (← residentSchedule configPath name body createdBy)
-  | ["residents", name, "schedules", id], .delete => return some (← residentUnschedule name id)
-  | _, _ => return none
+  | _, _ =>
+    renderStoreWrite (hostReads configPath) underClientQueueLock configPath principal method kind body
 
 /-! ## Server configuration and session state -/
 
@@ -3235,7 +3269,7 @@ private def completionsKeepAliveTicks : Nat := 4
 private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
     (client : Option ApiClient.ApiClient) (cursor idleTicks : Nat) : Async Unit := do
   let outcome ← try
-      Except.ok <$> QueueNotify.feed client cursor 50 (← readSecrets configPath)
+      Except.ok <$> QueueNotify.feed (m := IO) QueueNotify.host client cursor 50 (← readSecrets configPath)
     catch err => pure (Except.error (toString err))
   let (cursor, idleTicks) ← match outcome with
     | .ok (cs, next) =>
@@ -3255,7 +3289,7 @@ private def completionsResponse (configPath : Option System.FilePath) (kind : St
   unless kind == "queue/completions" do return none
   let after ← match q.get "after" with
     | none => pure 0
-    | some "latest" => QueueNotify.latestCursor
+    | some "latest" => QueueNotify.latestCursor (m := IO)
     | some raw => match raw.toNat? with
       | some n => pure n
       | none => return some (← errorResp s!"'after' must be a cursor (a number) or 'latest', \
@@ -3414,6 +3448,14 @@ def clientGate (c : ApiClient.ApiClient) (method : Method) (path : String) : Cli
     | some name => if c.resident == some name then .allow else .notFound
     | none => .forbidden
 
+/-- `clientGate`, with the ownership it asks about looked up (`clientOwns`): an entry the client
+    did not queue is `notFound`, as if it did not exist. Never `ownEntry`. -/
+def clientAdmits [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    (c : ApiClient.ApiClient) (method : Method) (path : String) : m ClientGate := do
+  match clientGate c method path with
+  | .ownEntry id => return if ← clientOwns c id then .allow else .notFound
+  | g => return g
+
 /-- Everything the dashboard answers, in one place.
 
     The credential is required **first**, before any arm runs, with two exemptions: the six
@@ -3440,14 +3482,13 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
     unless publicPaths.contains path || isSite do
       -- A resident's client also reaches that resident's watches, and no other resident's: a
       -- name that is not its own is a `404`, as an entry it did not queue is.
-      match clientGate c method path with
+      match ← clientAdmits c method path with
       | .allow => pure ()
       | .notFound => return ← notFoundJsonResp
       | .forbidden =>
         return ← errorResp "an API client may only queue tasks and read and cancel its own, and \
 a resident's client its resident's watches" .forbidden
-      | .ownEntry id =>
-        unless ← clientOwns c id do return ← notFoundJsonResp
+      | .ownEntry _ => return ← notFoundJsonResp
   let principal := principal.getD .operator
   -- Who a read is for: a client's `queue` is its own entries (`clientQueueApi`), its entries'
   -- `continuedBy` only ever names its own, and its resident's state leaves out the inbox.

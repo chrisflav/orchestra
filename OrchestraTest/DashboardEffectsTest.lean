@@ -31,6 +31,16 @@ private def runFake (x : Fake.M α) (w : Fake.World) : TestM (Option α × Fake.
     TestM.fail s!"the fake run threw: {e}"
     return (none, w')
 
+/-- A run's log as a test sees it: one final answer, which says the secrets it was read with, and
+    no cache, so every completion is built. -/
+private def completionHost : QueueNotify.CompletionHost Fake.M where
+  taskLog _ id secrets :=
+    let event := Json.mkObj [("type", "result"), ("subtype", "success"),
+      ("result", Json.str s!"{id} done, redacting {secrets}")]
+    return #[{ seq := 1, attempt := 0, kind := "agent", event }]
+  cached? _ := return none
+  keep _ _ := return ()
+
 /-- The host as a test sees it: one log line per run, three listener files, a fixed budget day,
     and feed `feed-a` connected. -/
 private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads Fake.M where
@@ -39,6 +49,9 @@ private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads
   residentDay _ := return "2026-07-24"
   residentFeeds _ := return feeds
   feedStatus l := return if l == "feed-a" then some "connected" else none
+  secrets := return ["s3cret"]
+  completions := completionHost
+
 
 private def query (ps : List (String × String)) : Std.Http.URI.Query :=
   ps.foldl (fun q (k, v) => q.insert k v) .empty
@@ -299,10 +312,63 @@ def auth_theSourcesOfTheConfigurationAndWhyItCouldNotBeRead : Test := do
     (msg := "the overview still renders without a configuration")
 
 @[test]
-def renderStoreApi_leavesTheConfigurationAndLogsToTheHost : Test := do
+def renderStoreApi_leavesTheConfigurationToTheHost : Test := do
   let (r, _) ← runFake (do
-    return [← read "listeners", ← read "skills/x", ← read "queue/completions",
-      ← read "queue/q-pm/log", ← read "nonsense"]) queueWorld
-  TestM.assertEqual ((r.getD []).map (at? · [])) (List.replicate 5 "not a store read")
+    return [← read "listeners", ← read "skills/x", ← read "nonsense"]) queueWorld
+  TestM.assertEqual ((r.getD []).map (at? · [])) (List.replicate 3 "not a store read")
+
+/-! ## An entry's log and the completions -/
+
+/-- `pm`'s entry and `ci`'s, both run and ended, and the operator's, still pending; then one of
+    `pm`'s that asked not to be told. -/
+private def endedWorld : Fake.World :=
+  let w := worldWith [
+    entry "q-pm" "2026-07-23T11:00:00Z" (apiClient := "pm") (taskId := "t-pm"),
+    entry "q-ci" "2026-07-23T12:00:00Z" (apiClient := "ci") (taskId := "t-ci"),
+    entry "q-op" "2026-07-23T13:00:00Z",
+    { entry "q-quiet" "2026-07-23T14:00:00Z" (apiClient := "pm") with notify := some false }]
+  worldWith [
+    entry "q-pm" "2026-07-23T11:00:00Z" (apiClient := "pm") (taskId := "t-pm") (status := .done),
+    entry "q-ci" "2026-07-23T12:00:00Z" (apiClient := "ci") (taskId := "t-ci") (status := .failed),
+    { entry "q-quiet" "2026-07-23T14:00:00Z" (apiClient := "pm") (status := .cancelled) with
+      notify := some false }] w
+
+private def completionIds (r : Option ApiResult) : List String :=
+  match payload r with
+  | .ok j => match j.getObjValAs? (Array Json) "items" with
+    | .ok items => items.toList.filterMap fun i => (i.getObjValAs? String "entryId").toOption
+    | .error _ => []
+  | .error _ => []
+
+@[test]
+def completions_aClientIsToldOfItsOwnEndsOnly : Test := do
+  let (r, _) ← runFake (do
+    return (← read "queue/completions" pm, ← read "queue/completions",
+      ← read "queue/completions" pm [("after", "latest")],
+      ← read "queue/completions" none [("after", "x")])) endedWorld
+  let some (mine, all, latest, bad) := r | return
+  TestM.assertEqual (completionIds mine) ["q-pm"]
+    (msg := "pm hears of its own end, not ci's, and not of the one that asked for silence")
+  TestM.assertEqual (completionIds all) ["q-pm", "q-ci"] (msg := "the operator hears of every end")
+  TestM.assertEqual (at? all ["cursor"]) "7" (msg := "past every change read")
+  TestM.assert (mentions (at? mine ["items"]) "t-pm done, redacting [s3cret]")
+    (msg := "the answer is read from the host's log, with the configuration's secrets")
+  TestM.assertEqual (completionIds latest) [] (msg := "`latest` skips what has ended so far")
+  TestM.assertEqual (at? latest ["cursor"]) "7"
+  TestM.assertEqual (at? bad [])
+    "badRequest: 'after' must be a cursor (a number) or 'latest', got 'x'"
+
+@[test]
+def queueEntryLog_isReadFromTheHostWithTheSecrets : Test := do
+  let (r, _) ← runFake (do
+    return (← read "queue/q-pm/log", ← read "queue/q-pm/log" none [("view", "nope")],
+      ← read "queue/nothing/log", ← read "queue/q-op/log")) endedWorld
+  let some (log, badView, nothing, unrun) := r | return
+  TestM.assertEqual (at? log ["view"]) "\"final\"" (msg := "an ended entry's default view")
+  TestM.assertEqual (at? log ["final", "text"]) "\"t-pm done, redacting [s3cret]\""
+  TestM.assert (mentions (at? log ["history"]) "\"done\"") (msg := "with the entry's history")
+  TestM.assert (mentions (at? badView []) "badRequest: 'view' must be one of") (msg := at? badView [])
+  TestM.assertEqual (at? nothing []) "notFound"
+  TestM.assertEqual (at? unrun ["total"]) "0" (msg := "an entry that never ran has no log")
 
 end OrchestraTest.DashboardEffects

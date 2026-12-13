@@ -243,6 +243,11 @@ structure World where
   scheduleReadBackFails : Bool := false
   /-- The zones `zoneNamed` knows besides UTC, by name. -/
   zones : List TimeZone.Zone := []
+  /-- The queue daemon's answers, consumed one per request: the line it answers with, or why
+      there is none. A request with none left is answered as by a socket nothing listens on. -/
+  daemonAnswers : List (Except String String) := []
+  /-- Every request handed to the queue daemon, oldest first. -/
+  daemonRequests : Array Json := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -502,6 +507,11 @@ instance : MonadQueueStore M where
     let all := runsNewestFirst ((← get).concertRuns.filter fun r => decide (bound ≤ r.started_at))
     return (all.extract skip (skip + take), all.size)
   interruptedEntryIds := return (← get).interrupted.getD #[]
+  queueEventRowsAfter after limit := do
+    let rows := (← get).queueEvents.filter fun r => decide (r.id.toNat > after)
+    return (rows.qsort (·.id.toNat < ·.id.toNat)).extract 0 limit
+  latestQueueEventRows n := do
+    return ((← get).queueEvents.qsort (·.id.toNat > ·.id.toNat)).extract 0 n
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
     let (row, w) := numbered w "queue_entry" row.id (prev.bind (·.number)) row.number
@@ -809,5 +819,16 @@ instance : MonadGitHubPoll M where
     if let some msg := (← get).reactionFailure then throw (IO.userError msg)
     modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
 
+
+/-! ### The queue daemon's socket -/
+
+instance : MonadDaemonClient M where
+  daemonRoundTrip request := do
+    modify fun w => { w with daemonRequests := w.daemonRequests.push request }
+    match (← get).daemonAnswers with
+    | [] => return .error "fake daemon: connection refused"
+    | a :: rest =>
+      modify fun w => { w with daemonAnswers := rest }
+      return a
 
 end Orchestra.Fake

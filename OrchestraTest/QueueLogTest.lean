@@ -170,7 +170,7 @@ def onlyTheQueuingClientReadsTheLogAndTheCompletions : Test := do
     Queue.saveEntry { entry "theirs" (apiClient := some "reviews") with status := .done }
     Queue.saveEntry (entry "mine" (apiClient := some "pm"))
     Queue.saveEntry { entry "mine" (apiClient := some "pm") with status := .failed }
-    let (cs, _) ← QueueNotify.feed (some c) 0 50
+    let (cs, _) ← QueueNotify.feed QueueNotify.host (some c) 0 50
     return cs.map (·.entry.id)
   TestM.assertEqual theirs.toList ["mine"] (msg := "another client's completion is never in the feed")
 
@@ -205,7 +205,7 @@ def aResidentIsToldOfEveryFinalStatusOnce : Test := do
     let log ← QueueNotify.sweep cursor [] lookup
     let items ← Resident.ready "pm"
     let again ← QueueNotify.sweep (← IO.mkRef 0) [] lookup
-    let (cs, _) ← QueueNotify.feed (some (client "pm-client" (some "pm"))) 0 50
+    let (cs, _) ← QueueNotify.feed QueueNotify.host (some (client "pm-client" (some "pm"))) 0 50
     return (log, items, again, cs.map (·.entry.id))
   TestM.assertEqual log.size 5 (msg := s!"four statuses and the queue_task entry: {log}")
   TestM.assertEqual (items.map (·.source)).toList (List.replicate 5 "queue")
@@ -483,8 +483,8 @@ def aFeedBuildsABoundedNumberOfCompletionsAtATime : Test := do
   let (firstIds, allIds) ← withTempData do
     for k in [0:n] do endEntry s!"e{k}"
     let c := some (client "pm-client" (some "pm"))
-    let (a, cur) ← QueueNotify.feed c 0 50
-    let (b, _) ← QueueNotify.feed c cur 50
+    let (a, cur) ← QueueNotify.feed QueueNotify.host c 0 50
+    let (b, _) ← QueueNotify.feed QueueNotify.host c cur 50
     return (a.map (·.entry.id), (a ++ b).map (·.entry.id))
   TestM.assertEqual firstIds.size QueueNotify.maxBuiltPerFeed
   TestM.assertEqual allIds.toList ((List.range n).map (s!"e{·}")) (msg := "the next call goes on from there")
