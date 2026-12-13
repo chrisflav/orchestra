@@ -217,8 +217,8 @@ structure World where
   kleisBundles : Array (Option String) := #[]
   /-- When set, every CA bundle fails with this message and records nothing. -/
   bundleFailure : Option String := none
-  /-- The configuration files `loadConfigAt` reads, by path. Reading one not listed throws, as
-      reading a missing file does. -/
+  /-- The configuration files `loadConfigAt` reads, by path, and `loadDefaultConfig` reads as
+      `config.json`. Reading one not listed throws, as reading a missing file does. -/
   configFiles : List (String × AppConfig) := []
   /-- The `interactive_session` table, in insertion order. -/
   sessions : Array Store.InteractiveSessionRow := #[]
@@ -239,6 +239,8 @@ structure World where
   /-- How many ids each of `resident_inbox`, `resident_schedule` and `resident_watch` has handed
       out; the next row takes one more, as a sequence does, whatever was deleted since. -/
   residentIds : Nat × Nat × Nat := (0, 0, 0)
+  /-- Whether a schedule added is stored but cannot be read back (`ScheduleAdd.unreadable`). -/
+  scheduleReadBackFails : Bool := false
   /-- The zones `zoneNamed` knows besides UTC, by name. -/
   zones : List TimeZone.Zone := []
 
@@ -378,11 +380,14 @@ instance : MonadGitHubApp M where
       modify fun w => { w with tokensMinted := w.tokensMinted.push id }
       return some (id, s!"ghs-fake-{id}-{(← get).tokensMinted.size}")
 
+private def configFile (path : String) : M AppConfig := do
+  match (← get).configFiles.lookup path with
+  | some c => return c
+  | none => throw (IO.userError s!"no such file: {path}")
+
 instance : MonadConfig M where
-  loadConfigAt path := do
-    match (← get).configFiles.lookup path.toString with
-    | some c => return c
-    | none => throw (IO.userError s!"no such file: {path}")
+  loadConfigAt path := configFile path.toString
+  loadDefaultConfig := configFile "config.json"
 
 instance : MonadIdGen M where
   freshId := modifyGet fun w => (s!"id-{100001 + w.idsMinted}", { w with idsMinted := w.idsMinted + 1 })
@@ -692,7 +697,7 @@ instance : MonadResidentStore M where
     let (n, s, k) := w.residentIds
     let row := { row with id := (Int.ofNat (s + 1) : Int), created_at := Time.secsToIso8601 w.epoch }
     set { w with residentIds := (n, s + 1, k), schedules := w.schedules.push row }
-    return .added row
+    return if w.scheduleReadBackFails then .unreadable else .added row
   deleteScheduleRow resident id := modifyGet fun w =>
     let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
     ((w.schedules.filter hit).size, { w with schedules := w.schedules.filter (!hit ·) })
@@ -730,6 +735,9 @@ instance : MonadTimeZones M where
   zoneNamed name := do
     let name := name.trimAscii.toString
     if name == "UTC" || name == "Etc/UTC" || name == "Z" then return .ok { TimeZone.Zone.utc with name }
+    unless TimeZone.validZoneName name do
+      return .error
+        s!"'{name}' is not a time zone name (an IANA name such as Europe/Berlin, or UTC)"
     match (← get).zones.find? (·.name == name) with
     | some z => return .ok z
     | none => return .error s!"unknown time zone '{name}' (an IANA name such as Europe/Berlin, or UTC)"

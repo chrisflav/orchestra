@@ -10,8 +10,8 @@ the secrets file (phase 5b, #262), who a task runs as: its identity, the API cli
 it and the App installation its token comes from (phase 5c, #263), a task's preparation up to
 the sandbox launch, with the entries an agent queues and a resident's Zulip token (phase 5d, #266),
 the daemon's decisions around a run, from its claim to its outcome, with the restart resume
-(phase 6a), and the interactive sessions' and the residents' stores, with the scheduler and the
-start-up passes over the sessions (phase 6b).
+(phase 6a), the interactive sessions' and the residents' stores, with the scheduler and the
+start-up passes over the sessions (phase 6b, #268), and the dashboard's reads of them (phase 6c).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -21,7 +21,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -208,7 +208,7 @@ preserved by construction. For the slice:
 | `MonadIdentityStore` | `Orchestra/Effects/IdentityStore.lean` | `Identity`'s reads of `<config>/identities` (the listing, a record with its secrets filled in, its `AGENTS.md`), with the directory layout they use |
 | `MonadApiClientStore` | `Orchestra/Effects/ApiClientStore.lean` | `ApiClient`'s reads of `<config>/clients` (the listing, a file's text), with `clientsDir` |
 | `MonadMemoryDirs` | `Orchestra/Effects/MemoryDirs.lean` | `TaskRunner.resolveMemoryDirs`'s `createDirAll` under `<data>/memory`, and `Identity.ensureMemoryDir`, with the layout they use |
-| `MonadConfig` | `Orchestra/Effects/Config.lean` | `loadAppConfig (some path)`: the configuration file a queue entry names, read when the daemon decides on the entry |
+| `MonadConfig` | `Orchestra/Effects/Config.lean` | `loadAppConfig (some path)`: the configuration file a queue entry names, read when the daemon decides on the entry; and `loadAppConfig none`, the process's own `config.json`, which the dashboard reads again per request (`loadDefaultConfig`) |
 | `MonadInteractiveStore` | `Orchestra/Effects/InteractiveStore.lean` | the statements formerly in `Interactive/Store.lean`, one per `SessionQuery` case, the transcript's window and the session tokens, with `TaskStore.currentIso8601` stamping a token |
 | `MonadResidentStore` | `Orchestra/Effects/ResidentStore.lean` | the statements and transactions formerly in `Resident/Inbox.lean`, `Resident/Schedule.lean` and `Resident/Watch.lean`, with `TaskStore.currentIso8601` stamping an item, a schedule and a watch |
 | `MonadTimeZones` | `Orchestra/Effects/TimeZones.lean` | `TimeZone.loadZone`, the host's zone database |
@@ -239,7 +239,9 @@ preserved by construction. For the slice:
   configuration files a queue entry may name, `configFiles`, by path. Phase 6b added the sessions'
   tables (`sessions`, `sessionEvents`, `sessionTokens`), the residents' (`inbox`, `spend`,
   `residentRuntimes`, `schedules`, `watches`, with `residentIds` counting the ids handed out as a
-  sequence does) and the zones the host knows besides UTC (`zones`, built with `Zone.ofPosix`);
+  sequence does) and the zones the host knows besides UTC (`zones`, built with `Zone.ofPosix`).
+  Phase 6c reads the process's own configuration as `configFiles`' `config.json`, and adds a
+  schedule stored but not read back (`scheduleReadBackFails`);
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -323,9 +325,10 @@ layer.
 The `*Override` refs exist only so that tests can redirect a store. Each store that gets a class
 no longer needs its override for the tests that move to the fake world. Removing the refs is the
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
-instances still use them.
+instances still use them. As of phase 6c every one of them is still used by some test; §7's phase
+7 row says by which.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads
 
 ### 5.1 Why `Usage`
 
@@ -801,7 +804,8 @@ As a check, moving the revoke out of `openWithKleis`'s session `catch` fails
 The plan's phase 6 listed the daemon's decisions, `resumeInterrupted`, the config reload, the
 interactive store, the residents' stores and the dashboard's handlers. Split once more: this phase
 does the daemon's decisions and `resumeInterrupted`, the two that share a class; the interactive
-store, the residents' stores and the dashboard are phase 6b (§7).
+store, the residents' stores and the dashboard are phase 6b (§7), and the dashboard later phase
+6c (§5.13).
 
 - **Classes.** `MonadConfig` reads a configuration file again (`loadConfigAt`): the `config_path`
   a queue entry names, read when the daemon resolves the entry's sources and when a start decides
@@ -901,7 +905,7 @@ phase 6c (§7).
   processes, and the resident runtime it caches in memory and writes through. `Resident.today`,
   which asks `date` for a zone's offset and caches it in a global ref, is read by the manager and
   the dashboard only; it is for 6c to decide whether the dashboard's read takes the offset from
-  `MonadTimeZones` instead.
+  `MonadTimeZones` instead (it does not, §5.13).
 - **6a's review.** `putBack` also does what the daemon did when the daemon is stopping: the entry is
   written back `pending` as it was, through `finishEntry` with the cancel note, rather than held.
   Whether the daemon is stopping (`Exec.stopRequested`) is the skeleton's to read and is passed in
@@ -924,6 +928,68 @@ phase 6c (§7).
   store; the transcript's window after a cursor, a seq written twice and a torn line; a resident's
   session and the page. `DaemonEffectsTest` gains two for the put-back: an entry whose node is only
   busy claimable at once, and the stopping daemon's `pending`.
+
+### 5.13 Phase 6c: the dashboard's reads
+
+The plan's phase 6c listed the dashboard's read-only handlers, on top of the stores phases 3 to 6b
+made generic.
+
+- **What is generic.** `Dashboard.renderStoreApi` answers every read of a store: the overview, the
+  authentication sources and the usage history, the queue (the operator's and an API client's
+  own), an entry with its history, its run and its continuation, concert runs, tasks with their
+  log, sessions with their transcript, and residents with their inbox, watches, schedules and
+  feeds. The builders it dispatches to are generic over the classes they read, with the paging,
+  the `400`s and the `404`s where they were. `renderApi` keeps its type and its place in the
+  server. It answers the listeners, the skills, an entry's log and the completions in `IO`, before
+  the rest, so `queue/completions` and `queue/{id}/log` are still matched before `queue/{id}`. Every
+  other kind goes to `renderStoreApi` at `IO`. `clientOwns`, which decides whether an API client
+  may reach an entry, is generic too. The JSON, the status codes and who sees what are unchanged:
+  the builders' bodies are as they were, and their store calls resolve to the classes' `IO`
+  instances, which are the former code (§3.5).
+- **Classes.** None new. `MonadConfig` grows `loadDefaultConfig`, `loadAppConfig none`. A dashboard
+  started without `--config` reads the process's own `config.json` per request, so a source added
+  to it shows without a restart. With `--config` it reads that path through `loadConfigAt`, as
+  before (`loadConfigOrDefault`).
+- **What the reads take from the host.** Some of what the reads show is not in a store: a run's
+  log (files under the data directory), how many listener files there are, a resident's budget
+  day, and a Zulip feed's connection (held in memory by the runner). These stay `IO` and are handed
+  to the generic reads as a `HostReads` record, `hostReads` in the server, as `runTick` takes its
+  poll and dispatch (§5.5). Listeners and skills are configuration read from files whole. The log
+  and completion routes read the task log through `TaskLog`, with a cache of the configuration's
+  secrets. None of these four is converted: they have no store class to stand on, and the plan did
+  not list them.
+- **`Resident.today` stays.** 6b left open whether the dashboard's budget day should take the
+  zone's offset from `MonadTimeZones`. It does not. The day the dashboard shows is the day the
+  delivery loop charges a resident's spend against, and that is `Resident.today` (`date` with `TZ`
+  set). A second computation from the zone database could disagree with it for a zone the two
+  read differently, and the page would then show the spend of a day the budget is not held to.
+  The day is one of the `HostReads`.
+- **6b's review.** The fake's `zoneNamed` refuses a malformed zone name as `TimeZone.loadZone`
+  does (`validZoneName`). The fake resident store can store a schedule that it cannot read back
+  (`ScheduleAdd.unreadable`).
+- **Tests.** `DashboardEffectsTest` (11):
+  - the queue: the operator reads all of it and a client only its own entries, by status too; a
+    resident's client reads what its resident queued;
+  - refusals: a client's `since`, a bad status, a bad limit;
+  - `clientOwns`, by an entry's id or its run's, for a client and for a resident's client;
+  - continuations: a client is not pointed at an operator's continuation of its entry, and the
+    operator is;
+  - a task's page reached through its entry with the log from the host, an entry without a run,
+    and an id that names nothing;
+  - concert runs and their steps;
+  - a session, its transcript after a cursor, and a session that does not exist;
+  - a resident's state with its budget, spend, inbox and feeds for the operator, and without the
+    inbox, the feeds and the last event for its own client;
+  - an unreadable configuration or identity, which leaves a resident unconfigured;
+  - the configuration's sources with one blocked, the overview's counts, and the error when the
+    configuration cannot be read;
+  - the configuration's kinds left to `renderApi`.
+
+  `ResidentEffectsTest` gains two for the review: a malformed zone name refused before the store,
+  and a schedule that cannot be read back reported.
+
+As a check, dropping the client filter on `continuedBy` in `queueEntryDetailApi` fails
+`queueEntry_aClientIsPointedOnlyAtAContinuationItMayRead`, and nothing else.
 
 ## 6. Cost: build time and specialisation
 
@@ -1206,6 +1272,31 @@ bodies inline, `Interactive.c` grew by 1.0 MB (+51%), `Dashboard.c` by 0.45 MB a
 class's module, and called. The earlier phases' instances, whose callers are fewer, were left as they
 are; phase 7 can do the same to them if it is worth the diff.
 
+### 6.11 Phase 6c
+
+Measured on another sandbox (16 cores, Lean v4.31.0, a load average under 3 while timing), master
+(after #268) and this branch side by side, each cold build twice, alternating.
+
+| | master | phase 6c |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 80 s / 78 s | 78 s / 78 s |
+| `lean -c Orchestra/Dashboard.lean` alone (best of 3) | 4.5 s | 5.4 s |
+| `Orchestra/Effects/Config.lean` alone (best of 3) | 0.9 s | 0.9 s |
+| generated C of `Dashboard` | 5.01 MB | 6.00 MB (+20%) |
+| generated C of `Daemon` / `Interactive` | 2.70 / 2.33 MB | unchanged |
+| generated C of all of `Orchestra/` | 45.24 MB | 46.24 MB (+2.2%) |
+| `orchestrad` binary | 135,926,104 B | 136,003,592 B (+0.06%) |
+| `orchestra` binary | 130,869,072 B | 130,869,072 B (unchanged) |
+
+The pattern of phases 4b and 5b (§6.4, §6.6): the generic reads have one caller, `renderApi`, in
+their own module, so `Dashboard.c` holds each builder twice, generic (for the tests) and
+specialised at `IO`, and no other module's C moves. `Dashboard` elaborates 0.9 s slower, about
+20%, from the instance arguments of the builders. The whole build does not move. `orchestrad`
+grows by 77 KB; `orchestra`, which does not import the dashboard, not at all. If the
+duplication matters, `@[nospecialize]` on the builders' instance binders would leave only the
+generic copy, called through dictionaries at a cost a dashboard request cannot notice (§6). That
+is phase 7's to weigh with the instance bodies (§6.10).
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -1224,9 +1315,35 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **5c** (done, #263) | who a task runs as: identities, API clients, the App installation a task's token comes from (`TaskRunner`'s installation fallback); the phase 5b review's two kleis fixes | `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows `installationFor`; `MonadKleis` grows `kleisTerms` | which identity and client a task runs as, without files; which installation a task's token comes from, and the fallback, without a real App (§5.9) |
 | **5d** (done, #266) | `TaskRunner`'s preparation up to the sandbox launch on top of 5b and 5c (the token retries, the kleis launch, the memory directories), `enqueueTaskImpl`; `Resident.Zulip`'s token renewal | `MonadMemoryDirs`; `MonadClock` grows `sleepMs`, `MonadKleis` grows `kleisBundle` | a task's preparation end to end against fakes: what it is launched with, what is revoked when a step fails (§5.10) |
 | **6a** (done, #267) | the daemon's decisions (the source an entry resolves to, the claim including `Queue.claimDecision`'s callbacks, the outcome, the put-back), `Queue.resumeInterrupted` and the entry's config they read; 5d's review: kleis's CA helpers private, `runIOTask`'s glue around the session | `MonadConfig` (reading an entry's config file only) | daemon scenarios as pure tests: a source that hits its limit mid-run, an entry put back that resumes on another source, the restart resume (§5.11) |
-| **6b** (done, this PR) | the interactive store, with `reconcile` and the leftover session tokens' revocation; the residents' inbox, spend, runtime, schedules (with the scheduler and the tools) and watches; 6a's review: the stopping daemon's put-back | `MonadInteractiveStore`, `MonadResidentStore`, `MonadTimeZones` | a session's record and transcript, a resident's inbox, schedules and watches without PostgreSQL or a zone database; the start-up passes over the sessions (§5.12) |
-| **6c** | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage), on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig` | possibly none; `Resident.today`'s offset through `MonadTimeZones` | the dashboard's answers against a fake queue, task, session and resident store |
-| **7** | clean-up: remove the `*Override` refs that no remaining test uses; the earlier classes' `IO` instance bodies as named functions where the duplication they cause is worth the diff (§6.10); possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
+| **6b** (done, #268) | the interactive store, with `reconcile` and the leftover session tokens' revocation; the residents' inbox, spend, runtime, schedules (with the scheduler and the tools) and watches; 6a's review: the stopping daemon's put-back | `MonadInteractiveStore`, `MonadResidentStore`, `MonadTimeZones` | a session's record and transcript, a resident's inbox, schedules and watches without PostgreSQL or a zone database; the start-up passes over the sessions (§5.12) |
+| **6c** (done, this PR) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
+| **7** | clean-up, below | — | — |
+
+Phase 7, the clean-up, as it stands after 6c:
+
+- **The `*Override` refs.** Phase 6c makes none of them removable: each is still used by a test.
+  - `Dirs.dataBaseOverride` and `Store.setUrlOverride` are what `withTempData` sets. Every test of
+    a store's `IO` instance against PostgreSQL runs under it, so these two stay as long as those
+    tests do (§3.6).
+  - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride`: listener and skill files
+    have no class (§5.13). Used by `ConfigApiTest`, `ResidentFeedTest` and `ResidentReviewTest`.
+  - `identitiesDirOverride`: `IdentityTest`, `ExamplesTest`, `ResidentTest`, `ResidentTokenTest`,
+    `ResidentFeedTest`, `ResidentReviewTest`, `RemovedProjectsTest`.
+  - `clientsDirOverride` and `secretsOverride`: `IdentityEffectsTest` (its test of the `IO`
+    instance), `QueueLogTest`, `RecordNumberTest`.
+
+  The last three can go once those tests run against the fake world, or against an `IO` instance
+  that takes its directory as a value. Moving them is phase 7's work, and too large for 6c.
+- **The `IO` instance bodies** of the earlier classes become named functions where the duplication
+  they cause is worth the diff (§6.10).
+- **No `MonadGit` at command level.** `Repo`'s git calls are the workspace (§9): the clone, the
+  slots, the checkout, the hardening configuration, the scripts' snapshot. The decisions in it are
+  already pure (`credentialArgs`, `hardeningArgs`, `parseTree`). What decides around it takes its
+  answer as a value or a callback (`Repo.poolOccupant` in the claim, §5.11). The tests that matter
+  there (`RepoHardeningTest`, `CheckoutTest`) are about git's own behaviour: a hook that must not
+  run, a symlink that must not be followed. They run the real `git` in a temporary directory. A
+  fake at command level would answer what the test scripted and check an argv. That tests the
+  fake, which is the reason §9 gives for the process layer.
 
 Ordering rationale (as of phase 1): phase 2 is next because the PR path is the main example in the issue
 and its fakes, the "PR stack", are the most reusable. It also settles the credential-carrying design
@@ -1242,7 +1359,8 @@ backend and the attempt loop. After phase 6a so is what the daemon decides aroun
 runs next, on which source, and what its entry says once it has run or found no room. What is left
 of `Daemon.run` is its skeleton. After phase 6b every store the daemon and the session manager
 write has a class, and what decides over a session's record or a resident's inbox, schedules and
-watches runs against fakes. Phase 6c is next: the dashboard's reads, then the clean-up (7).
+watches runs against fakes. After phase 6c so does what the dashboard answers from those stores,
+and to whom. The clean-up (7) is what is left.
 
 The "config reload" the plan's phase 6 once listed needs nothing more. The daemon reads its own
 configuration once, at its start, and has no reload; the only configuration read after that is a
