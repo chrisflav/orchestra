@@ -1362,6 +1362,32 @@ duplication matters, `@[nospecialize]` on the builders' instance binders would l
 generic copy, called through dictionaries at a cost a dashboard request cannot notice (§6). That
 is phase 7's to weigh with the instance bodies (§6.10).
 
+### 6.12 Phase 7a
+
+Measured on another sandbox (16 cores, Lean v4.31.0) with a load average of 15 to 21 from other
+work on the host while timing, so the wall clocks are less comparable than in §6.10 and §6.11.
+Master (after #269) and this branch side by side, each cold build twice, alternating.
+
+| | master | phase 7a |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 91 s / 88 s | 87 s / 89 s |
+| `lean -c Orchestra/Dashboard.lean` alone (best of 3) | 6.0 s | 6.4 s |
+| `Orchestra/QueueNotify.lean` / `Effects/QueueStore.lean` alone (best of 3) | 2.2 s / 1.9 s | 2.2 s / 2.0 s |
+| generated C of `Dashboard` | 6.01 MB | 6.65 MB (+11%) |
+| generated C of `QueueNotify` / `Effects.QueueStore` / new `Effects.DaemonClient` | 0.46 / 0.35 MB / — | 0.50 / 0.39 / 0.01 MB |
+| generated C of `Daemon` / `Interactive` / `Queue` | 2.70 / 2.33 / 1.56 MB | unchanged |
+| generated C of all of `Orchestra/` | 46.25 MB | 46.97 MB (+1.6%) |
+| `orchestrad` binary | 136,005,312 B | 136,042,560 B (+0.03%) |
+| `orchestra` binary | 130,869,072 B | 130,883,912 B (+0.01%) |
+
+The pattern of 6c (§6.11): the writes have one caller, `renderWrite`, in their own module, so
+`Dashboard.c` holds each twice, generic and at `IO`, and no other module's C moves. `QueueNotify.c`
+grows by the generic copy of `feed` and its helpers beside the residents' sweep at `IO`. The new
+class's `IO` instance is a named function (§6.10), compiled once. `Dashboard` elaborates 0.4 s
+slower; the whole build does not move. `orchestrad` grows by 37 KB, and `orchestra`, which does not
+import the dashboard, by 15 KB: the queue store's two new reads and the new class, which `Queue`
+imports.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
