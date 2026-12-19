@@ -66,9 +66,17 @@ jobs:
       # the same image instead of quietly differing by whatever `latest` meant that morning.
       - name: Resolve the claude-code version
         id: cli
+        # The input reaches the script through the environment, never spliced into its text: a
+        # quote in it would otherwise end the string and run the rest as shell.
+        env:
+          REQUESTED: ${{ github.event.inputs.claude_code_version || 'latest' }}
         run: |
           set -euo pipefail
-          requested='${{ github.event.inputs.claude_code_version || 'latest' }}'
+          requested="$REQUESTED"
+          if ! printf '%s' "$requested" | grep -Eqx 'latest|[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?'; then
+            echo "not a claude-code version: ${requested}" >&2
+            exit 1
+          fi
           resolved="$(npm view "@anthropic-ai/claude-code@${requested}" version)"
           # `npm view` prints nothing for a version that does not exist, and a build against an
           # empty string would install `@latest` under a tag claiming otherwise.
