@@ -124,11 +124,14 @@ private structure Idle where
   conn : PostgreSQL.Connection
   since : Nat
 
-/-- How many idle connections are kept, across every URL. A handful covers the threads that
-    use the store at once; more would only hold server backends nobody is using. Shared across
-    URLs because the tests move the store to a fresh schema per case, and a pool per URL would
-    keep a few connections to every one of them. -/
-def maxIdle : Nat := 8
+/-- How many idle connections are kept, across every URL: about as many as there are threads
+    that use the store at once — a dashboard with a few pages open has a stream per page, all of
+    them reading on the same two-second tick. Fewer than that and every tick opens the difference
+    afresh (eight here still opened some twenty-five connections a second for five open tabs);
+    more would only hold server backends nobody uses. Shared across URLs because the tests move
+    the store to a fresh schema per case, and a pool per URL would keep a few connections to every
+    one of them. -/
+def maxIdle : Nat := 16
 
 /-- How long a connection may sit idle before it is closed rather than reused, in milliseconds.
     Well inside any idle timeout a server or a pooler in front of it is likely to impose. -/

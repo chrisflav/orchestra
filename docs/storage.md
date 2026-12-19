@@ -67,7 +67,7 @@ reading a directory of JSON files is what was slow, not this.
 Against PostgreSQL a connection is a TCP handshake, an authentication and three `SET`s, which is
 several milliseconds against well under one for a typical query here; the dashboard, which reads
 a row per listener, per resident and per usage source on every render, opened dozens a render. So
-`run` keeps the connections it is done with in a small pool (`Store.maxIdle`, eight across all
+`run` keeps the connections it is done with in a small pool (`Store.maxIdle`, sixteen across all
 URLs) and hands one to the next call. A connection is still held by one call at a time, so nothing
 above changes; only one that is healthy and outside a transaction goes back, a pooled one is
 pinged before it is reused, and one idle for a minute is closed (`Orchestra.Store.Connection`).
