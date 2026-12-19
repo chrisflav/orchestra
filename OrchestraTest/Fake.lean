@@ -153,7 +153,7 @@ structure GitCommit where
   message : String
   /-- The whole tree it holds: path, content. -/
   files : List (String × String)
-deriving BEq, Repr
+deriving BEq, Repr, Inhabited
 
 /-- A directory on the fake disk, which may be a git repository. -/
 structure FakeDir where
@@ -1154,6 +1154,16 @@ private def resolve (d : FakeDir) (rev : String) : M (Option String) := do
   if let some c := d.branches.lookup rev then return some c
   return if (commitOf (← get) rev).isSome then some rev else none
 
+/-- Write `content` at `path` in the directory `dir`, as a person or an agent editing it would. -/
+def writeFile (dir : System.FilePath) (path content : String) : M Unit := do
+  let some d ← dirAt? dir | throw (IO.userError s!"fake: {dir} does not exist")
+  setDir dir { d with files := d.files.filter (·.1 != path) ++ [(path, content)] }
+
+/-- Delete `path` in the directory `dir`. -/
+def removeFile (dir : System.FilePath) (path : String) : M Unit := do
+  let some d ← dirAt? dir | throw (IO.userError s!"fake: {dir} does not exist")
+  setDir dir { d with files := d.files.filter (·.1 != path) }
+
 /-- `d` switched to commit `id`, keeping the files `HEAD` does not track. -/
 private def switchTo (d : FakeDir) (id : String) (branch : Option String) : M FakeDir := do
   let old ← treeOf d.head
@@ -1216,7 +1226,10 @@ instance : MonadGit M where
     let d ← repoAt dir
     let some c ← resolve d start | throw (IO.userError s!"fatal: '{start}' is not a commit")
     let d := { d with branches := d.branches.filter (·.1 != name) ++ [(name, c)] }
-    setDir dir (← switchTo d c (some name))
+    if d.head == some c then setDir dir { d with branch := some name }
+    else if (← statusOf d).any (!·.startsWith "??") then
+      throw (IO.userError s!"error: your local changes would be overwritten by checking out {start}")
+    else setDir dir (← switchTo d c (some name))
   gitConfigGet dir key := return (← repoAt dir).config.lookup key
   gitConfigSet dir key value := do
     let d ← repoAt dir
@@ -1403,12 +1416,8 @@ private def actOut (workdir : System.FilePath) (steps : List AgentStep) :
   let mut out := #[]
   for step in steps do
     match step with
-    | .write path content =>
-      let some d ← dirAt? workdir | throw (IO.userError s!"fake agent: {workdir} does not exist")
-      setDir workdir { d with files := d.files.filter (·.1 != path) ++ [(path, content)] }
-    | .remove path =>
-      let some d ← dirAt? workdir | throw (IO.userError s!"fake agent: {workdir} does not exist")
-      setDir workdir { d with files := d.files.filter (·.1 != path) }
+    | .write path content => writeFile workdir path content
+    | .remove path => removeFile workdir path
     | .branch name => gitCreateBranch workdir name "HEAD"
     | .commit message => discard <| gitCommitAll workdir message
     | .push branch remote force =>

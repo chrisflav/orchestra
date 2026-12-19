@@ -41,14 +41,16 @@ class MonadGit (m : Type → Type) where
   /-- Switch the tree to `rev` (a branch, which `HEAD` is then on, or a commit, detached),
       discarding uncommitted changes to tracked files. Untracked files stay. -/
   gitCheckout : (dir : System.FilePath) → (rev : String) → m Unit
-  /-- Create (or move) branch `name` at `start` and switch to it, as `gitCheckout` does. -/
+  /-- Create (or move) branch `name` at `start` and switch to it. Uncommitted changes stay in the
+      tree; when they would be overwritten by `start`'s, nothing changes and this throws. -/
   gitCreateBranch : (dir : System.FilePath) → (name start : String) → m Unit
   /-- The repository's own configuration value for `key`, or `none` when it has none. -/
   gitConfigGet : (dir : System.FilePath) → (key : String) → m (Option String)
   /-- Set the repository's own configuration value for `key`. -/
   gitConfigSet : (dir : System.FilePath) → (key value : String) → m Unit
   /-- What differs between the tree and `HEAD`, one `git status --porcelain` line per path:
-      ` M path` changed, ` D path` deleted, `?? path` untracked. Empty for a clean tree. -/
+      ` M path` changed, ` D path` deleted, `?? path` untracked, sorted by path. Empty for a
+      clean tree. -/
   gitStatus : (dir : System.FilePath) → m (Array String)
   /-- The tracked paths whose content in the tree differs from commit `base`, sorted. -/
   gitDiffNames : (dir : System.FilePath) → (base : String) → m (Array String)
@@ -95,7 +97,7 @@ def checkoutIO (dir : System.FilePath) (rev : String) : IO Unit :=
   discard <| Repo.runGit #["checkout", "--quiet", "--force", rev, "--"] dir
 
 def createBranchIO (dir : System.FilePath) (name start : String) : IO Unit :=
-  discard <| Repo.runGit #["checkout", "--quiet", "--force", "-B", name, start, "--"] dir
+  discard <| Repo.runGit #["checkout", "--quiet", "-B", name, start, "--"] dir
 
 def configGetIO (dir : System.FilePath) (key : String) : IO (Option String) :=
   gitMaybe #["config", "--local", "--get", key] dir
@@ -103,8 +105,9 @@ def configGetIO (dir : System.FilePath) (key : String) : IO (Option String) :=
 def configSetIO (dir : System.FilePath) (key value : String) : IO Unit :=
   discard <| Repo.runGit #["config", "--local", key, value] dir
 
-def statusIO (dir : System.FilePath) : IO (Array String) :=
-  return linesOf (← Repo.runGitOutput #["status", "--porcelain", "--untracked-files=all"] dir)
+def statusIO (dir : System.FilePath) : IO (Array String) := do
+  let lines := linesOf (← Repo.runGitOutput #["status", "--porcelain", "--untracked-files=all"] dir)
+  return lines.qsort fun a b => a.drop 3 < b.drop 3
 
 def diffNamesIO (dir : System.FilePath) (base : String) : IO (Array String) := do
   let names := linesOf (← Repo.runGitOutput #["diff", "--name-only", base, "--"] dir)
