@@ -55,9 +55,10 @@ def resolveForkWith [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m] [Mon
     rememberFork target fork
   return resolved
 
-/-- `resolveForkWith` as the App configured in `appConfig`, with its `default_organization`. -/
+/-- `resolveForkWith` as the App configured in `appConfig`, with its `default_organization`,
+    creating a fork the App cannot with the repository's PAT (`AppConfig.patFor`). -/
 def resolveFork (appConfig : AppConfig) (target : Repository) : IO (Option Repository) :=
-  withApp appConfig.appId appConfig.privateKeyPath <|
+  withApp appConfig.appId appConfig.privateKeyPath (forkPat := appConfig.patFor) <|
     resolveForkWith appConfig.defaultOrganization target
 
 end Orchestra.GitHub

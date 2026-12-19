@@ -111,7 +111,7 @@ spawn policy allows ({resolved.maxTasks})"
 /-- `enqueueTaskWith` as the App configured in `appConfig`: the `enqueueTask` hook. -/
 def enqueueTaskImpl (appConfig : AppConfig) (resolved : ResolvedSpawn) (spawnerTaskId : String) :
     IO (Except String (String × String)) :=
-  withApp appConfig.appId appConfig.privateKeyPath <|
+  withApp appConfig.appId appConfig.privateKeyPath (forkPat := appConfig.patFor) <|
     enqueueTaskWith appConfig resolved spawnerTaskId
 
 /-- Run a triage task: add and/or remove labels on a GitHub issue or pull request.
