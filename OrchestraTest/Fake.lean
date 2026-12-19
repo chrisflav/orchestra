@@ -107,6 +107,8 @@ structure ScriptedProcess where
   hangs : Bool := false
   /-- What it writes in answer to each text written to its standard input. -/
   replies : String → Array (ProcessStream × String) := fun _ => #[]
+  /-- It does not stop when it is asked to (`SIGTERM`); only a kill ends it. -/
+  ignoresTerm : Bool := false
 
 /-- Which spawns a script answers. -/
 structure ProcessRule where
@@ -213,6 +215,8 @@ inductive AgentStep where
       turn written to its input. The steps after the first `turn` are all `turn`s; they are
       answered one per turn, in order. -/
   | turn (lines : List String)
+  /-- From here on the agent does not stop when it is asked to (`SIGTERM`); only a kill ends it. -/
+  | ignoreTerm
   /-- The task is cancelled while the agent works (`Fake.World.cancelled`): a run started with a
       cancel to watch (`RunSpec.cancel`) is killed there, and nothing after it happens. -/
   | cancel
@@ -1086,7 +1090,8 @@ private def tryWaitFake (i : Nat) : M (Option UInt32) := do
 /-- Stop process `i` with `signal`, unless it has stopped already. -/
 private def signalFake (i : Nat) (signal : Nat) : M Unit := do
   let p ← processAt i
-  if p.running then setProcess i ({ · with signal := some signal })
+  if p.running && !(signal == 15 && p.script.ignoresTerm) then
+    setProcess i ({ · with signal := some signal })
 
 instance : MonadProcess M where
   Proc := Nat
@@ -1479,6 +1484,7 @@ private structure ActedOut where
   output : Array (ProcessStream × String) := #[]
   exitCode : UInt32 := 0
   hangs : Bool := false
+  ignoresTerm : Bool := false
   /-- Killed (`SIGKILL`) for a cancel it was watched for. -/
   killed : Bool := false
   /-- What it answers each turn written to its input with (`AgentStep.turn`). -/
@@ -1489,6 +1495,7 @@ private def actOut (workdir : System.FilePath) (steps : List AgentStep) (watched
     M ActedOut := do
   let mut out := #[]
   let mut turns := #[]
+  let mut ignoresTerm := false
   for step in steps do
     match step with
     | .write path content => writeFile workdir path content
@@ -1500,7 +1507,8 @@ private def actOut (workdir : System.FilePath) (steps : List AgentStep) (watched
       catch e => out := out.push (.stderr, toString e)
     | .say line => out := out.push (.stdout, line)
     | .sayErr line => out := out.push (.stderr, line)
-    | .hang => return { output := out, hangs := true, turns := turns.toList }
+    | .hang => return { output := out, hangs := true, turns := turns.toList, ignoresTerm }
+    | .ignoreTerm => ignoresTerm := true
     | .exit code => return { output := out, exitCode := code, turns := turns.toList }
     | .turn lines => turns := turns.push (lines.toArray.map (ProcessStream.stdout, ·))
     | .cancel =>
@@ -1533,7 +1541,9 @@ instance : MonadSandbox M where
       cwd := some spec.workdir, stdin := if spec.stdio == .stream then .piped else .null }
     -- A run given orchestra's terminal has no streams to read: what it says goes to the terminal.
     let output := if spec.stdio == .inherit then #[] else acted.output
-    let i ← startProcess pspec { output, exitCode := acted.exitCode, hangs := acted.hangs || acted.killed }
+    let i ← startProcess pspec
+      { output, exitCode := acted.exitCode, hangs := acted.hangs || acted.killed
+        ignoresTerm := acted.ignoresTerm }
     setProcess i fun p => { p with
       turnReplies := acted.turns, signal := if acted.killed then some 9 else none }
     return { process := i, label := s!"fake-run-{i}" }

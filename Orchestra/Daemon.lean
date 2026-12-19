@@ -474,6 +474,9 @@ def run (cfg : Config) : IO UInt32 := do
   -- Read before the sweep, which now depends on it: what a task can be carried on in is the
   -- execution backend's business.
   let appConfig ← loadAppConfig (cfg.configPath.map System.FilePath.mk)
+  -- Before anything is started: from here on the programs the daemon runs itself are found only
+  -- where no agent can write (`Exec.hardenPath`).
+  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
   -- The execution backend's own settings, read once now. A backend whose `execution.options`
   -- cannot be read fails every task it is given, and some of what it reads strictly is a statement
   -- of what must not happen — an `absolute` image pin, an `allowed_task_images` list — so a daemon

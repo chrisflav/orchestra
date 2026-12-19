@@ -54,7 +54,7 @@ def landrunArgvIsGrantsThenPortsThenEnvThenCommand : Test := do
   TestM.assertEqual (Landrun.argv sampleSpec)
     #["--rwx", "/work/repo", "--rox", "/usr",
       "--connect-tcp", "8080", "--connect-tcp", "443", "--bind-tcp", "11434",
-      "--env", "GH_TOKEN=t", "--env", "PATH",
+      "--env", "GH_TOKEN", "--env", "PATH",
       "--", "claude", "-p", "do it"]
     (msg := "landrun argv")
 
@@ -65,6 +65,15 @@ def passthroughVariablesTravelByNameNotByValue : Test := do
   let argv := Landrun.argv sampleSpec
   TestM.assert (argv.contains "PATH") "PATH is passed by name"
   TestM.assert (!argv.any (·.startsWith "PATH=")) "PATH is not passed by value"
+
+@[test]
+def landrunNeverHasAValueOnItsCommandLine : Test := do
+  -- A command line is readable by every process on the machine; a task's token is not to be.
+  let argv := Landrun.argv sampleSpec
+  TestM.assert (!argv.any (·.contains '=')) "no `NAME=value` in argv"
+  TestM.assert (!argv.any (·.startsWith "GH_TOKEN=")) "the token is not on the command line"
+  TestM.assertEqual (Landrun.envOf sampleSpec) #[("GH_TOKEN", some "t")]
+    (msg := "it is in landrun's own environment instead")
 
 /-! ## Home-relative grants -/
 

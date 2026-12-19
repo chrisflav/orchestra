@@ -1,6 +1,7 @@
 import Std.Sync
 import Std.Data.HashSet
 import Orchestra.Exec.Spec
+import Orchestra.Utils.Signals
 import Lean.Data.Json
 
 /-!
@@ -25,6 +26,62 @@ namespace Orchestra.Exec
 initialize stopRequestedRef : IO.Ref Bool ← IO.mkRef false
 
 def requestStop : IO Unit := stopRequestedRef.set true
+
+/-- The `PATH` this process started with, once `hardenPath` replaced its own. -/
+initialize startPathRef : IO.Ref (Option String) ← IO.mkRef none
+
+/-- `path` without the entries a run could have written to: those inside a directory of
+    `writable` (what an agent is granted to write), and the empty and relative ones, which name
+    whatever directory a program happens to be started in. -/
+def hardenedPath (path : String) (writable : List String) : String :=
+  let inside (e w : String) : Bool :=
+    let w := if w.endsWith "/" then (w.dropEnd 1).toString else w
+    e == w || e.startsWith (w ++ "/")
+  ":".intercalate ((path.splitOn ":").filter fun e =>
+    e.startsWith "/" && !writable.any (inside e ·))
+
+/-- Make the programs the daemon runs itself — `git`, `gh`, `kubectl`, `landrun`, `kill`, `env` —
+    resolve only through directories no agent can write: this process's `PATH` becomes
+    `hardenedPath` of itself, and every program started from here on inherits that. Otherwise a
+    `git` an agent left in `~/.elan/bin`, which is first on `PATH` in the container image and
+    which every agent may write, would be what the daemon runs next with its tokens.
+
+    What the process started with is kept (`agentPath`): agents and the repository's scripts are
+    given it, since their toolchains are exactly what lives there. At startup only, before any
+    other thread reads the environment. -/
+def hardenPath (writable : List String) : IO Unit := do
+  let start ← match ← startPathRef.get with
+    | some p => pure (some p)
+    | none => IO.getEnv "PATH"
+  let some path := start | return
+  startPathRef.set (some path)
+  Utils.Signals.setEnv "PATH" (hardenedPath path writable)
+
+/-- `cmd` resolved on this process's own `PATH`, to an absolute path; `cmd` itself when it has a
+    slash or is not found. For a program the daemon starts with an environment of its own: a program
+    is looked up on the `PATH` of the environment it is started with, and a run's is `agentPath`,
+    which an agent can write to. -/
+def resolveOnPath (cmd : String) : IO String := do
+  if cmd.contains '/' then return cmd
+  let some path ← IO.getEnv "PATH" | return cmd
+  for dir in path.splitOn ":" do
+    if dir.isEmpty then continue
+    let candidate := System.FilePath.mk dir / cmd
+    if ← candidate.pathExists then
+      unless ← candidate.isDir do return candidate.toString
+  return cmd
+
+/-- The `PATH` a run on this machine is given: the one this process started with, when
+    `hardenPath` has replaced its own; `none` when it has not, and a run inherits it. -/
+def agentPath : IO (Option String) := startPathRef.get
+
+/-- The environment entry that gives a run started on this machine `agentPath`, when `spec` passes
+    `PATH` through. -/
+def agentPathEnv (spec : RunSpec) : IO (Array (String × Option String)) := do
+  unless spec.envPassthrough.contains "PATH" do return #[]
+  return match ← agentPath with
+    | some p => #[("PATH", some p)]
+    | none => #[]
 def stopRequested : IO Bool := stopRequestedRef.get
 
 /-- Set when the stop that was asked for is one that may hand tasks over: a termination signal, or
@@ -716,8 +773,8 @@ end Handle
     a watcher or a `nohup`ed loop running, still writing into the checkout — which the next task
     in the slot is then handed, with a stranger still editing it. Each run is started in a session
     and process group of its own (`setsid`), and `killAll` kills every one of those groups. What a
-    descendant moved out of its group by calling `setsid` itself is beyond this; a cgroup would be
-    needed for that.
+    descendant moved out of its group by calling `setsid` itself is found by the mark every run
+    carries in its environment (`tag`), which `killAll` looks for once the groups are gone.
 
     A group id is a process id, and once the group is empty the kernel may hand that id to a new
     process, which can make itself a group leader under it. So a group is forgotten once it is
@@ -727,10 +784,25 @@ end Handle
     be needed to rule that out. -/
 structure ProcessGroups where
   private groups : IO.Ref (Array UInt32)
+  /-- What every run of the session carries in its environment as `ProcessGroups.markerVar`
+      (`tag`): how `killAll` finds what left the run's group. -/
+  marker : String
 
 namespace ProcessGroups
 
-def new : IO ProcessGroups := return ⟨← IO.mkRef #[]⟩
+/-- The environment variable a session's runs are marked with (`tag`). -/
+def markerVar : String := "ORCHESTRA_SESSION"
+
+initialize markerCounter : IO.Ref Nat ← IO.mkRef 0
+
+def new : IO ProcessGroups := do
+  let n ← markerCounter.modifyGet fun n => (n, n + 1)
+  return ⟨← IO.mkRef #[], s!"{← IO.Process.getPID}-{← IO.monoNanosNow}-{n}"⟩
+
+/-- `spec`, marked as one of this session's runs: whatever it starts inherits the mark, including
+    what leaves its process group. -/
+def tag (g : ProcessGroups) (spec : RunSpec) : RunSpec :=
+  { spec with env := spec.env.push (markerVar, g.marker) }
 
 /-- Record a run's process group, and forget the recorded ones that are empty by now. -/
 def add (g : ProcessGroups) (pgid : UInt32) : IO Unit := do
@@ -742,10 +814,45 @@ def add (g : ProcessGroups) (pgid : UInt32) : IO Unit := do
 /-- The groups recorded and not yet forgotten. -/
 def recorded (g : ProcessGroups) : IO (Array UInt32) := g.groups.get
 
-/-- Kill every recorded group, and forget them. -/
+/-- Whether `needle` occurs in `hay`. -/
+private def containsBytes (hay needle : ByteArray) : Bool := Id.run do
+  if needle.size == 0 then return true
+  if hay.size < needle.size then return false
+  for i in [0:hay.size - needle.size + 1] do
+    let mut same := true
+    for j in [0:needle.size] do
+      if hay[i + j]! != needle[j]! then
+        same := false
+        break
+    if same then return true
+  return false
+
+/-- The processes of this machine whose environment holds `markerVar=marker`, as far as this user
+    may read them (`/proc/<pid>/environ`). -/
+def marked (marker : String) : IO (Array UInt32) := do
+  let needle := (markerVar ++ "=" ++ marker ++ "\x00").toUTF8
+  let own ← IO.Process.getPID
+  let mut out := #[]
+  let entries ← try System.FilePath.readDir "/proc" catch _ => pure #[]
+  for e in entries do
+    let some pid := e.fileName.toNat? | continue
+    if pid == own.toNat then continue
+    let env ← try IO.FS.readBinFile (e.path / "environ") catch _ => continue
+    if containsBytes env needle then out := out.push pid.toUInt32
+  return out
+
+/-- Kill every recorded group, and forget them; then every process still carrying the session's
+    mark (`tag`), which is what left its run's group by calling `setsid` itself — a daemon an
+    agent started on purpose to outlive it. Asked again a few times, for what was being forked
+    while the first ones were killed. A process that both left its group and cleared its
+    environment is beyond this; a PID namespace or a cgroup would be needed for that. -/
 def killAll (g : ProcessGroups) : IO Unit := do
   for pgid in ← g.groups.modifyGet fun gs => (gs, #[]) do
     Handle.killGroup pgid
+  for _ in [0:3] do
+    let pids ← marked g.marker
+    if pids.isEmpty then break
+    for pid in pids do Handle.killPid pid
 
 end ProcessGroups
 
@@ -786,17 +893,25 @@ def hostScriptEnvKeep : List String := [
 def hostScriptEnvArgs : IO (Array String) := do
   let mut out := #["-i"]
   for k in hostScriptEnvKeep do
-    if let some v ← IO.getEnv k then out := out.push s!"{k}={v}"
+    -- `PATH` as the daemon started with it: a script builds with the toolchains `hardenPath` keeps
+    -- off the daemon's own.
+    let v ← if k == "PATH" then do
+        match ← agentPath with
+        | some p => pure (some p)
+        | none => IO.getEnv k
+      else IO.getEnv k
+    if let some v := v then out := out.push s!"{k}={v}"
   return out
 
 /-- Run a repository script on this machine, as `bash <script>` in the checkout, with a scrubbed
-    environment (`hostScriptEnvKeep`).
+    environment (`hostScriptEnvKeep`) and `extraEnv`.
 
     Shared by the two backends that run the agent here: the hooks inherit the daemon's streams,
     and `validation.sh` has its output captured for the retry prompt. The script is the daemon's
     copy of the default branch's (`RepoConfig`), never the checkout's. -/
-def hostRunScript (spec : ScriptSpec) : IO ScriptResult := do
-  let envArgs ← hostScriptEnvArgs
+def hostRunScript (spec : ScriptSpec) (extraEnv : Array (String × String) := #[]) :
+    IO ScriptResult := do
+  let envArgs := (← hostScriptEnvArgs) ++ extraEnv.map fun (k, v) => s!"{k}={v}"
   -- A script that can be cancelled gets a process group of its own, so that the build it started
   -- goes with it and lets go of the pipes read below.
   let setsid := spec.cancel.isSome

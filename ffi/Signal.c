@@ -1,5 +1,6 @@
 #include <lean/lean.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
@@ -70,4 +71,15 @@ LEAN_EXPORT lean_obj_res lean_orchestra_exit_now(uint8_t code, lean_obj_arg worl
     fflush(stderr);
     _exit(code);
     return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Set an environment variable of this process. Called once, at startup, before any thread that
+   reads the environment exists: `setenv` is not safe against a concurrent `getenv`. */
+LEAN_EXPORT lean_obj_res lean_orchestra_setenv(b_lean_obj_arg name, b_lean_obj_arg value,
+                                               lean_obj_arg w) {
+  (void)w;
+  if (setenv(lean_string_cstr(name), lean_string_cstr(value), 1) != 0) {
+    return lean_io_result_mk_error(lean_decode_io_error(errno, NULL));
+  }
+  return lean_io_result_mk_ok(lean_box(0));
 }

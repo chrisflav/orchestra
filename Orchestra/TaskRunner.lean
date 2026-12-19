@@ -150,6 +150,19 @@ def agentDefOfBackend (backend : Option String) : AgentDef :=
   | some "agy"  => AgentDef.agy
   | _           => AgentDef.claude
 
+/-- Every directory an agent may be granted to write on this machine: each agent backend's writable
+    paths and the configured extra ones (in `$HOME` or absolute), the shared scratch directories and
+    orchestra's data directory, where the checkouts and memories are. What `Exec.hardenPath` keeps
+    off the daemon's own `PATH`. -/
+def agentWritableDirs (appConfig : AppConfig) : IO (List String) := do
+  let home := (← IO.getEnv "HOME").getD "/"
+  let inHome (p : String) : String := (System.FilePath.mk home / p).toString
+  let of (paths : SandboxPaths) : List String :=
+    paths.rw ++ (paths.homeRw ++ paths.homeRwx).map inHome
+  let agents := [AgentDef.claude, AgentDef.pi, AgentDef.vibe, AgentDef.agy]
+  return agents.flatMap (of ·.sandboxPaths) ++ of appConfig.additionalSandboxPaths
+    ++ ["/tmp", "/var/tmp", "/dev/shm", (← Dirs.dataBase).toString]
+
 /-- Whether a queue entry's backend tolerates another task running beside it.
     The one non-agent backend, `triage`, never launches a sandbox at all, so it is
     unconditionally safe rather than falling through to claude's answer. -/
@@ -973,14 +986,14 @@ toolchain file say runs as the daemon's user."
   -- No build output carried in or out of an isolated checkout (`seedDir` below): what a seed holds
   -- was built from later commits, and what this task built from its commit is no one else's.
   let isolated := (checkout.map (·.isolate)).getD false
-  -- An isolated task's agent gets a scratch directory of its own instead of `/tmp`, on a backend
-  -- that runs it on this machine: `/tmp` is shared with every other task and what they leave in
-  -- it. A pod's `/tmp` is the pod's own already.
-  let tmpDir : Option System.FilePath ← match isolated, ioTask.repo with
-    | true, some repo =>
+  -- A task's agent gets a scratch directory of its own instead of `/tmp`, on a backend that runs
+  -- it on this machine: `/tmp` is shared with every other task, every identity and what they leave
+  -- in it. A pod's `/tmp` is the pod's own already.
+  let tmpDir : Option System.FilePath ← match ioTask.repo with
+    | some repo =>
       if appConfig.execution.scriptsRunOnHost then some <$> ensureCheckoutTmp repo.fork taskId
       else pure none
-    | _, _ => pure none
+    | none => pure none
   -- A per-task checkout is this task's alone, and goes when the task does — however it ends, and
   -- for a picked-up task too. A checkout task's tree, source and configuration copy likewise. A
   -- continuation of a checkout task gets a fresh tree at the same commit: the conversation is
@@ -990,6 +1003,7 @@ toolchain file say runs as the daemon's user."
     | some _, some repo => removeCheckoutDirs repo.fork taskId
     | _, _ =>
       if let some c := configRoot then removeTaskDir c
+      if let some t := tmpDir then removeTaskDir t
       if taskCheckout then removeTaskDir repoPath
   -- Every step between here and the session that can throw goes through this, so a task that fails
   -- in setup takes its checkout with it rather than leaving it for the startup sweep.
