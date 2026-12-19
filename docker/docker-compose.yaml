@@ -119,8 +119,9 @@ services:
       # Published on the loopback interface of the *host* by default: the API is plain HTTP and
       # gated only by a password, so it should not be on a LAN — let alone the internet —
       # without a reverse proxy terminating TLS in front of it. Set ORCHESTRA_DASHBOARD_BIND to
-      # 0.0.0.0 (or a specific interface address) once something is doing that, and add
-      # `--secure-cookie` to the command above so the session cookie is HTTPS-only.
+      # 0.0.0.0 (or a specific interface address) once something is doing that, and list the
+      # proxy in ORCHESTRA_TRUSTED_PROXIES. The session cookie is Secure (HTTPS-only, and
+      # http://localhost); `--insecure-cookie` turns that off for local plain-HTTP development.
       - "${ORCHESTRA_DASHBOARD_BIND:-127.0.0.1}:${ORCHESTRA_DASHBOARD_PORT:-8080}:8080"
     # Deliberately *not* `<<: *orchestra-env`. This is the one container reachable from outside,
     # and it needs none of the daemon's credentials: it dispatches nothing, opens no PR, and
@@ -145,6 +146,9 @@ services:
       ORCHESTRA_OIDC_NAME: ${ORCHESTRA_OIDC_NAME:-}
       ORCHESTRA_OIDC_SCOPES: ${ORCHESTRA_OIDC_SCOPES:-}
       ORCHESTRA_OIDC_ALLOW: ${ORCHESTRA_OIDC_ALLOW:-}
+      # The reverse proxies whose X-Forwarded-For/-Proto are believed (addresses or IPv4
+      # networks, comma-separated). Empty: none, and the connection's peer is the client.
+      ORCHESTRA_TRUSTED_PROXIES: ${ORCHESTRA_TRUSTED_PROXIES:-}
       ORCHESTRA_OIDC_GROUPS_CLAIM: ${ORCHESTRA_OIDC_GROUPS_CLAIM:-}
       # Where browsers reach the dashboard; the redirect URI is <this>/api/oidc/callback.
       ORCHESTRA_PUBLIC_URL: ${ORCHESTRA_PUBLIC_URL:-}

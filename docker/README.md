@@ -219,14 +219,15 @@ pyle's mandatory PKCE (S256) is always sent, and its ES256-signed ID tokens need
 token is authenticated by the TLS connection it arrives on, as below.
 
 Starting a login is limited to ten a minute per client address. Behind a reverse proxy — which
-reaches the container from Docker's private network — that is the address the proxy appends last
-to `X-Forwarded-For`, so have the proxy set it (Caddy, nginx's `proxy_add_x_forwarded_for` and
-Traefik all do).
+reaches the container from Docker's private network — list the proxy's address (or its network,
+e.g. `172.16.0.0/12`) in `ORCHESTRA_TRUSTED_PROXIES` or `--trusted-proxy`: then the address the
+proxy appends last to `X-Forwarded-For` is used, so have the proxy set it (Caddy, nginx's
+`proxy_add_x_forwarded_for` and Traefik all do). From a peer not listed, the header is ignored.
 
 The issuer has to be `https://`. That is what the server relies on instead of checking the ID
 token's signature: it receives the token directly from the provider's token endpoint over a TLS
 connection it made itself, which OpenID Connect Core §3.1.3.7 allows in place of a signature
-check. The dashboard itself should be behind TLS too, with `--secure-cookie` (see below). A
+check. The dashboard itself should be behind TLS too (see below). A
 provider login ends in the same in-memory session as the password, so a restart signs those people
 out as well.
 
@@ -260,12 +261,15 @@ A few deliberate choices:
   answers both, so there is no second web server, no CORS header anywhere, and nothing for a
   cross-origin page to reach.
 - **Published on loopback.** The API is plain HTTP behind a password. Put TLS in front of it
-  before setting `ORCHESTRA_DASHBOARD_BIND` to anything wider, and add `--secure-cookie` to the
-  service's `command` so the session cookie is only ever sent over HTTPS:
+  before setting `ORCHESTRA_DASHBOARD_BIND` to anything wider, and list the proxy in
+  `ORCHESTRA_TRUSTED_PROXIES`. The session cookie is `Secure`, so it is only ever sent over HTTPS
+  (and to `http://localhost`); `--insecure-cookie` in the service's `command` turns that off for
+  plain-HTTP local development:
 
   ```sh
   ORCHESTRA_DASHBOARD_BIND=0.0.0.0     # only behind a reverse proxy
   ORCHESTRA_DASHBOARD_PORT=8080
+  ORCHESTRA_TRUSTED_PROXIES=172.16.0.0/12   # the proxy's address or network
   ```
 
 To run without it, `docker compose up orchestra` starts the daemon alone.

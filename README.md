@@ -797,7 +797,7 @@ Fields:
 - `budget` — maximum spend in USD (default `4.0`)
 - `read_only` — mount the clone read-only; used by review tasks
 - `memory` — which shared memory directories the agent may persist to: `"none"`, `"global"`,
-  `"project"`, or `"both"` (default)
+  `"project"`, or `"both"` (default). See [memory directories](#memory-directories)
 - `identity` — name of the [identity](#identities) this task is performed under. The task gets
   that identity's own memory. Naming one that is not configured fails the task
 - `priority` — queue priority, higher runs first (default `10`)
@@ -1220,10 +1220,9 @@ manual is a thing you will hear about.
 Each identity gets `$XDG_DATA_HOME/orchestra/identities/<name>/memory/`, mounted read-write into
 the sandbox and named in the agent's system prompt as its own.
 
-It sits outside `<data>/memory/` on purpose. That directory *is* the global memory — a task whose
-`memory` is `global` or `both` is handed the root itself — so an identity's memory kept under it
-would be one every ordinary task could read and rewrite. For the same reason `"memory": "none"`
-does not switch it off: that field chooses among the shared memories, and an identity's own is
+It sits outside `<data>/memory/` on purpose: that tree holds the shared memories, named after
+repositories, and an identity's memory is reachable only by naming the identity. For the same
+reason `"memory": "none"` does not switch it off: that field chooses among the shared memories, and an identity's own is
 part of the identity.
 
 The one-file-per-subject convention of [memory](#task-files) applies here too. Two tasks can run
@@ -1232,6 +1231,33 @@ under one identity at the same time, and neither can see the other's edits.
 Worth knowing: memory directories are also passed to the agent as plugin directories, so a run can
 leave behind a skill that every later run under that identity loads as instructions. That is how
 shared memory has always worked; per-identity memory makes it durable and scoped to one name.
+
+## memory directories
+
+The shared memories live under `$XDG_DATA_HOME/orchestra/memory/`:
+
+```
+memory/_global/          global memory: tasks whose `memory` is "global" or "both"
+memory/<owner>/<name>/   one upstream repository's memory: "project" or "both"
+memory/_unclaimed/       what an upgrade could not attribute (given to no task)
+```
+
+A task is given only the directories its `memory` asks for: its own upstream repository's, and
+global memory. No directory is inside another, so a task cannot reach another repository's memory
+through either. Owner and name are lowercased (GitHub treats `Owner/Repo` and `owner/repo` as one
+repository) and held to GitHub's characters, so two repositories never share a directory.
+
+Global memory is shared on purpose: it is for what spans repositories, and every task given it can
+read and write what the others left there. Give tasks `"project"` (or `"none"`) where that sharing
+is not wanted.
+
+**Upgrading.** Before this layout, global memory was `memory/` itself and each repository's was
+`memory/<owner>-<name>` inside it. The daemon (and `orchestra run`) moves an old tree into the new
+layout at start-up, once: a directory named `<owner>-<name>` for exactly one repository this
+instance has queued or run tasks for becomes that repository's; one that fits several (`a-b/c` and
+`a/b-c`) goes to `memory/_unclaimed/` for the operator to sort out; everything else becomes global
+memory. It prints each move. Until the tree is migrated, a task given memory fails rather than
+writing into a mixed layout.
 
 ## running tasks
 
@@ -1687,7 +1713,7 @@ flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an envir
 
 ```sh
 ORCHESTRA_OIDC_CLIENT_SECRET_FILE=~/.config/orchestra/oidc.secret \
-orchestrad dashboard --site web/dist --secure-cookie \
+orchestrad dashboard --site web/dist --trusted-proxy 127.0.0.1 \
   --public-url https://orchestra.example.com \
   --oidc-issuer https://id.example.com/realms/main --oidc-client-id orchestra \
   --oidc-name Keycloak --oidc-allow 'email:alice@example.com, group:orchestra-admins'
@@ -1701,7 +1727,7 @@ clients, so add `email` only if the client is registered with it:
 ```sh
 pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
 
-orchestrad dashboard --site web/dist --secure-cookie \
+orchestrad dashboard --site web/dist --trusted-proxy 127.0.0.1 \
   --public-url https://orchestra.example.com \
   --oidc-issuer https://id.example.com --oidc-client-id orchestra --oidc-name pyle \
   --oidc-scopes 'openid profile groups' --oidc-allow 'group:orchestra-admins'
@@ -1718,16 +1744,30 @@ provider's token endpoint, over a TLS connection the server makes itself, so per
 Core §3.1.3.7 that connection authenticates it in place of a signature check; its `iss`,
 `aud`/`azp`, `exp` and `nonce` are all checked. Refused logins are logged with the reason, and
 the login page only says which kind of failure it was. Starting a login needs no credential, so
-it is rate-limited per client address (ten a minute; behind a reverse proxy on a loopback or
-private address, the address the proxy puts last in `X-Forwarded-For`), and a provider whose
+it is rate-limited per client address (ten a minute; behind a reverse proxy listed in
+`--trusted-proxy`, the address the proxy puts last in `X-Forwarded-For` — from any other peer the
+header is ignored), and a provider whose
 discovery document cannot be fetched is not asked again for 30 seconds. Every request to the
 provider is made with `curl --proto =https` (`=http` only for a loopback issuer). The full reasoning, including how the
 cookies survive the provider's cross-site redirect while the session cookie stays
 `SameSite=Strict`, is in `Orchestra/Oidc.lean` and `Orchestra/Dashboard.lean`.
 
 The server binds loopback unless `--host` says otherwise — it is plain HTTP behind that
-password, so anything wider wants TLS in front, plus `--secure-cookie` so the session cookie is
-only ever sent over HTTPS. The docker image builds the front-end in a Node stage and runs the
+password, so anything wider wants TLS in front. The session cookie is `Secure`, so it is only ever
+sent over HTTPS; browsers also store a `Secure` cookie on `http://localhost`, which keeps the
+default loopback setup working. `--insecure-cookie` drops `Secure`, for plain HTTP on another
+address during local development only (it replaces `--secure-cookie`, now the default and
+accepted for compatibility).
+
+Behind a reverse proxy, list it in `--trusted-proxy` (or `$ORCHESTRA_TRUSTED_PROXIES`): addresses
+or IPv4 networks such as `172.16.0.0/12`, comma-separated. Only a listed peer's `X-Forwarded-For`
+and `X-Forwarded-Proto` are believed; nothing is by default. When a trusted proxy reports HTTPS,
+responses carry `Strict-Transport-Security`. Every response carries a
+`Content-Security-Policy-Report-Only` (same-origin scripts, styles, images and connections, no
+framing), which reports violations in the browser console without blocking anything yet.
+
+Prefer `$ORCHESTRA_DASHBOARD_PASSWORD` to `--password`: a command line is visible to every process
+on the host, and the server warns when the flag is used. The docker image builds the front-end in a Node stage and runs the
 server as [its own container](docker/README.md#dashboard).
 
 The **Auth** page is the one to open when the queue has pending work but nothing is running: it
