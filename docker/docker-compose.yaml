@@ -25,6 +25,11 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    # Built here, from this checkout. To run the image CI publishes instead, drop `build:` and
+    # pin it by digest, not by tag — a tag can be pushed again and then names another image:
+    #   image: ghcr.io/chrisflav/orchestra:<commit>@sha256:<digest>
+    # Copy the whole reference from the summary of the `Docker image` workflow run that built it
+    # (docker/README.md#pinning-the-published-images), and use the same one for `dashboard`.
     image: orchestra:latest
     restart: unless-stopped
     # `docker compose stop` sends SIGTERM to the daemon (PID 1 in this image), which orchestra
@@ -61,10 +66,10 @@ services:
       # Edit it in place afterwards — it is then used as-is and the environment is ignored. The
       # same directory holds listeners/, prompts/ and secrets.json.
       - ./config:/config
-      # Cloned repos, task logs, the dashboard secret. The records themselves
-      # are not here any more — they are rows in the `db` service — but this still has to be the
-      # same directory the dashboard mounts, because the dashboard serves task logs out of it and
-      # reaches the daemon's control socket through it.
+      # Cloned repos, workspaces, task logs, the control socket. The records themselves are not
+      # here any more — they are rows in the `db` service. The dashboard mounts two directories
+      # of it, orchestra/logs and orchestra/queue, because it serves task logs out of the one and
+      # reaches the daemon's control socket through the other; the rest is this container's.
       - ./data:/data
       # GitHub App private key and anything else secret. Mounted read-only, and as a *directory*
       # rather than naming the .pem directly: Docker silently creates a directory in place of a
@@ -85,11 +90,10 @@ services:
   # which the daemon picks up without a restart. It can also ask the daemon to cancel one running
   # task, which travels over the daemon's control socket in /data rather than over any port.
   #
-  # Two clients of one database, which is a thing a database is for; this used to be two processes
-  # on one SQLite file, which is a thing a file is not, and the arrangement needed /data to be one
-  # ordinary local directory — no NFS, no SMB — for WAL to work across them at all. What is left
-  # of that constraint is much weaker: both still mount the same /data, because the console serves
-  # task logs out of it and finds the daemon's socket in it.
+  # Two clients of one database, which is a thing a database is for. Of the daemon's /data it
+  # sees only the two directories it reads — task logs and the one holding the control socket —
+  # and not the rest: cloned repositories, workspaces, identities' memory and the per-session
+  # token files are the daemon's alone (see the volumes below).
   dashboard:
     # Same build as above so `docker compose build` produces the one image both services use;
     # Compose builds it once and reuses it.
@@ -128,7 +132,7 @@ services:
       # in. The same URL as the daemon's, because it is the same database.
       ORCHESTRA_DATABASE_URL: ${ORCHESTRA_DATABASE_URL:-postgresql://orchestra:orchestra@db:5432/orchestra}
       # The password the dashboard asks for. Leave it unset to have one generated and persisted
-      # to data/orchestra/dashboard.secret on first start — the container prints it, so
+      # to data/dashboard/orchestra/dashboard.secret on first start — the container prints it, so
       # `docker compose logs dashboard` is the quickest way to read it.
       ORCHESTRA_DASHBOARD_PASSWORD: ${ORCHESTRA_DASHBOARD_PASSWORD:-}
       # Optional: a login through an OpenID Connect provider, offered beside the password (see
@@ -152,14 +156,24 @@ services:
         condition: service_started
       db:
         condition: service_healthy
+    # Not /secrets: the GitHub App key is the daemon's, and nothing here signs with it.
     volumes:
       # Read-write since taxis #433: the API this container serves is how listeners and skills
       # are edited, and those live under /config. It still never writes config.json itself
       # — the entrypoint skips rendering one here precisely because this container is not given
-      # the credentials that would go in it.
+      # the credentials that would go in it. It does *read* config.json and secrets.json: the
+      # values in them are what it scrubs from every log it serves, an API client's token is
+      # resolved from secrets.json, and the auth page lists the configured sources.
       - ./config:/config
-      # Task history, queue state, and the persisted dashboard secret.
-      - ./data:/data
+      # Its own state, apart from the daemon's: the generated password, which lands at
+      # data/dashboard/orchestra/dashboard.secret. Under ./data so it is gitignored with the rest.
+      - ./data/dashboard:/data
+      # Of the daemon's state, only what this container reads: the task logs it serves, and the
+      # directory holding the daemon's control socket. Read-write only because the entrypoint
+      # takes ownership of everything under /data on a first start, and that fails on a
+      # read-only mount; nothing here writes to either.
+      - ./data/orchestra/logs:/data/orchestra/logs
+      - ./data/orchestra/queue:/data/orchestra/queue
 
   # The record store.
   #

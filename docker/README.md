@@ -39,14 +39,44 @@ and in the Nix container but are not in this image; add them to the Dockerfile i
 `agy` (Google Antigravity) is in neither: it installs as one binary in `~/.local/bin` with Google's
 script, and needs a sign-in or a Gemini API key of its own (see the main README).
 
+### Pinning the published images
+
+CI publishes two images to GitHub Container Registry: this one as `ghcr.io/chrisflav/orchestra`
+(`.github/workflows/docker.yml`) and the image Kubernetes tasks run in as
+`ghcr.io/chrisflav/orchestra-agent` (`.github/workflows/docker-agent.yml`). Every tag on them —
+`latest`, a branch, a commit sha, `claude-<version>` — can be pushed again and then names a
+different image. A deployment that pulls them should pin each by **digest**, written as
+`<name>:<tag>@sha256:<digest>`: the registry pulls by the digest alone, and the tag is kept only
+so a reader can tell what it is.
+
+You cannot know a digest before the image exists, so take it from the run that built it: each
+workflow writes the pushed image's reference in that form to its run summary, under
+**Published**. For example (a placeholder, not a real digest):
+
+```yaml
+# docker-compose.yaml, running the published image instead of building one
+image: ghcr.io/chrisflav/orchestra:<commit>@sha256:<digest>   # from the "Docker image" run summary
+```
+
+```json
+"execution": { "options": {
+  "image": "ghcr.io/chrisflav/orchestra-agent:claude-<version>@sha256:<digest>"
+} }
+```
+
+Moving to a newer image is then a change to that line, made on purpose, rather than whatever the
+tag pointed at when a container or pod last started. See also
+[the image orchestra publishes](../docs/kubernetes.md#the-image-orchestra-publishes).
+
 ## Configuration
 
-Three host directories are bind-mounted, all gitignored and created on first `up`:
+Three host directories are bind-mounted into the daemon's container, all gitignored and created on
+first `up` (the dashboard's are narrower; see [Dashboard](#dashboard)):
 
 | Host | Container | Holds |
 | --- | --- | --- |
 | `docker/config/` | `/config` | `orchestra/config.json`, `listeners/`, `prompts/`, `secrets.json` |
-| `docker/data/` | `/data` | `orchestra/orchestra.db` (the record database), cloned repos, task logs |
+| `docker/data/` | `/data` | cloned repos, workspaces, task logs, the daemon's control socket (the records are rows of the `db` service) |
 | `docker/secrets/` | `/secrets` (read-only) | GitHub App private key |
 
 Plain directories rather than named volumes, so you can read and edit everything without
@@ -122,8 +152,10 @@ open http://127.0.0.1:8080
 The page asks for that password once. Logging in exchanges it for an `HttpOnly`,
 `SameSite=Strict` session cookie, so the password itself is never stored in the browser and
 never appears in a URL. Leaving `ORCHESTRA_DASHBOARD_PASSWORD` empty generates one on first
-start and persists it to `data/orchestra/dashboard.secret`, so it survives restarts — set the
-variable instead if you would rather choose it. Sessions live in memory, so restarting the
+start and persists it to `data/dashboard/orchestra/dashboard.secret`, so it survives restarts — set
+the variable instead if you would rather choose it. (An installation from before the dashboard had
+a directory of its own kept it at `data/orchestra/dashboard.secret`; move it to the new path to keep
+the same password, or a new one is generated.) Sessions live in memory, so restarting the
 container signs everyone out.
 
 Scripts can skip the login screen entirely and send the same secret as a bearer token:
@@ -211,15 +243,18 @@ A few deliberate choices:
   `stop_grace_period` on every stop, and a read-only web view should not be unavailable for half
   an hour exactly when someone is trying to see why a task is stuck. The dashboard dispatches
   nothing; it reads the records the daemon writes, out of the same database.
-- **One `/data`, on a real filesystem.** Both services mount the same directory because the
-  records are rows of one SQLite file, `/data/orchestra/orchestra.db`, and the two containers
-  are two processes on it. WAL mode is what lets them read and write it at the same time, and it
-  needs a local filesystem: an NFS or SMB mount will corrupt it or lock up. The daemon's control
-  socket lives in `/data` too, which is how cancelling a task works across the container
-  boundary.
-- **Narrower credentials than the daemon.** This is the only container reachable from outside,
-  and its environment carries no GitHub PAT and no agent tokens. It mounts `/config` read-only and never renders
-  `config.json`; the daemon's container does that (see `entrypoint.sh`).
+- **Only the part of `/data` it reads.** The records are rows of the `db` service, which both
+  containers reach. Of the daemon's `data/` the dashboard mounts two directories:
+  `orchestra/logs`, the task logs it serves, and `orchestra/queue`, which holds the daemon's
+  control socket — how cancelling a task works across the container boundary. Cloned
+  repositories, workspaces, identities' memory and the per-session token files stay the daemon's.
+  Its own state, the generated password, is in `data/dashboard/`.
+- **Narrower credentials than the daemon.** This is the only container reachable from outside.
+  Its environment carries no GitHub PAT and no agent tokens, it does not mount `/secrets`, and it
+  never renders `config.json`; the daemon's container does that (see `entrypoint.sh`). It does
+  mount `/config`, read-write because its API edits listeners and skills there, and it reads
+  `config.json` and `secrets.json` from it: their values are what it scrubs from the logs it
+  serves, and an API client's token is resolved from `secrets.json`.
 - **One port for the UI and the JSON.** The image builds the React front-end in a Node stage and
   bakes it in at `/opt/orchestra/dashboard-site`; `--site` serves it next to the API. One origin
   answers both, so there is no second web server, no CORS header anywhere, and nothing for a

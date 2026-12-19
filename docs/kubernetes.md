@@ -21,7 +21,7 @@ see [the execution model](execution.md) for how the pieces divide.
   "execution": {
     "backend": "kubernetes",
     "options": {
-      "image": "ghcr.io/chrisflav/orchestra-agent:latest",
+      "image": "ghcr.io/chrisflav/orchestra-agent:claude-2.1.251@sha256:<digest>",
       "namespace": "orchestra",
       "mcp_host": "orchestra.orchestra.svc.cluster.local",
       "service_account": "orchestra-agent",
@@ -30,6 +30,9 @@ see [the execution model](execution.md) for how the pieces divide.
   }
 }
 ```
+
+`<digest>` is a placeholder: take the whole reference from the summary of the workflow run that
+published the image (see [the image orchestra publishes](#the-image-orchestra-publishes)).
 
 ## what a task looks like
 
@@ -133,8 +136,9 @@ and **it is what `image` defaults to** — so `mcp_host` is the only option a wo
 has to set:
 
 ```
-ghcr.io/chrisflav/orchestra-agent:latest             # the default
-ghcr.io/chrisflav/orchestra-agent:claude-2.1.251     # pin the CLI version
+ghcr.io/chrisflav/orchestra-agent:latest                               # the default
+ghcr.io/chrisflav/orchestra-agent:claude-2.1.251                       # pin the CLI version
+ghcr.io/chrisflav/orchestra-agent:claude-2.1.251@sha256:<digest>       # pin the image itself
 ```
 
 It carries what the list above requires — the Claude CLI, `sh`, `bash`, `tar`, `nc`, `git` — under
@@ -145,6 +149,16 @@ floating tag — a version pinned in orchestra's source would name an image olde
 weekly build published, within a week — so `latest` is a moving target and the default is
 convenience rather than the recommendation. Pinning is how a run stays reproducible, and it is a
 decision about your deployment rather than one orchestra can make for you.
+
+**And pin it by digest, not by the tag alone.** A tag is a name the registry lets anyone with push
+access move: a rebuild for the same CLI version publishes a new image under the same
+`claude-<version>`, and a pod started afterwards gets that one. A digest names exactly one image
+and cannot be moved. Write `image` as `<name>:<tag>@sha256:<digest>` — the registry pulls by the
+digest and ignores the tag, which stays only for whoever reads the configuration. The workflow
+that publishes the image prints the reference in that form in its run summary (**Agent image**,
+under **Published**); copy it from there rather than reading the digest off the registry, and
+change it deliberately when you mean to take a new build. The same goes for every image in
+`images` and `allowed_task_images` that your deployment controls the choice of.
 
 **It also carries the package managers, but none of the toolchains** — `npm`, `elan` and `uv`, with
 no Node packages, no Lean and no Python installed. That is where the size is: a Lean toolchain is a
