@@ -314,6 +314,8 @@ structure World where
   reactions : Array (Repository × Nat × Bool) := #[]
   /-- When set, every reaction fails with this message and records nothing; reads still answer. -/
   reactionFailure : Option String := none
+  /-- The login every repository's PAT belongs to; `none`, could not tell. -/
+  patOwner : Option String := none
   /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
@@ -995,6 +997,7 @@ instance : MonadGitHubPoll M where
     gitHubRequest
     if let some msg := (← get).reactionFailure then throw (IO.userError msg)
     modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
+  patLogin _ := return (← get).patOwner
 
 
 /-! ### The queue daemon's socket -/

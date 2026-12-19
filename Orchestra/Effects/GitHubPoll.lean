@@ -4,8 +4,8 @@ import Orchestra.GitHub
 # Watching GitHub for a listener, as a capability
 
 `MonadGitHubPoll m` is what a polling listener may do on GitHub: read a repository's issues, pull
-requests, reviews and comments, and acknowledge a comment
-it picked up with a 🚀. It cannot open, merge, label or comment; those are `MonadGitHubPat`'s.
+requests, reviews and comments, acknowledge a comment
+it picked up with a 🚀, and learn which account the PAT belongs to. It cannot open, merge, label or comment; those are `MonadGitHubPat`'s.
 
 **The credentials are in the instance** (`docs/effects.md`, §7.1), one per repository: a
 listener's `repos` can span accounts, so the production instance is `PollT`, a `ReaderT` over
@@ -42,8 +42,12 @@ class MonadGitHubPoll (m : Type → Type) where
       pull request's diff, otherwise an issue or pull request comment. Throws only when the
       request cannot be made at all; a refused reaction is not an error. -/
   reactRocket : (repo : Repository) → (commentId : Nat) → (inline : Bool) → m Unit
+  /-- The login of the account `repo`'s PAT belongs to, which agents post as; `none` when it cannot
+      be told. A listener does not take what this account wrote as a trigger unless its
+      `authorized_users` names it (`Listener.isAuthorizedAuthor`). -/
+  patLogin : (repo : Repository) → m (Option String)
 
-export MonadGitHubPoll (gitHubGet reactRocket)
+export MonadGitHubPoll (gitHubGet reactRocket patLogin)
 
 namespace GitHub
 
@@ -82,12 +86,32 @@ private def reactToComment (repo : String) (commentId : Nat) (ghToken : String)
   }
   let _ ← child.wait
 
-/-- The two `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
+/-- The login each token answered `GET /user` with, so that it is asked once per process. -/
+initialize tokenLogins : IO.Ref (List (String × String)) ← IO.mkRef []
+
+/-- The login `ghToken` (`gh`'s own credentials when empty) belongs to, or `none` when `gh` cannot
+    tell. A login once learnt is remembered; a failure is asked again next time. -/
+private def tokenLogin (ghToken : String) : IO (Option String) := do
+  if let some l := (← tokenLogins.get).lookup ghToken then return some l
+  let env : Array (String × Option String) :=
+    if ghToken.isEmpty then #[] else #[("GH_TOKEN", some ghToken)]
+  let out ← try
+      IO.Process.output { cmd := "gh", args := #["api", "user", "-q", ".login"], env,
+                          stdin := .null }
+    catch _ => return none
+  let login := out.stdout.trimAscii.toString
+  if out.exitCode != 0 || login.isEmpty then return none
+  tokenLogins.modify ((ghToken, login) :: ·)
+  return some login
+
+/-- The `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
 structure PollCommands (m : Type → Type) where
   /-- `apiGet`. -/
   get : (endpoint token : String) → m (Option Json)
   /-- `reactToComment`. -/
   react : (repo : String) → (commentId : Nat) → (token : String) → (inline : Bool) → m Unit
+  /-- `tokenLogin`. -/
+  login : (token : String) → m (Option String)
 
 /-- `MonadGitHubPoll` on `PollT m` over `cmds`: each operation runs with the PAT `PollT`'s reader
     has for its repository. The `IO` instance is this over the `gh` commands; a test passes
@@ -96,16 +120,19 @@ structure PollCommands (m : Type → Type) where
   gitHubGet repo endpoint := do cmds.get endpoint ((← read).patFor repo)
   reactRocket repo commentId inline := do
     cmds.react repo.toString commentId ((← read).patFor repo) inline
+  patLogin repo := do cmds.login ((← read).patFor repo)
 
 instance [Monad m] [MonadLiftT IO m] : MonadGitHubPoll (PollT m) :=
   PollCommands.instPoll
     { get := fun e t => apiGet e t
-      react := fun r c t i => reactToComment r c t i }
+      react := fun r c t i => reactToComment r c t i
+      login := fun t => tokenLogin t }
 
 end GitHub
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubPoll m] : MonadGitHubPoll n where
   gitHubGet r e := liftM (gitHubGet r e : m (Option Json))
   reactRocket r c i := liftM (reactRocket r c i : m Unit)
+  patLogin r := liftM (patLogin r : m (Option String))
 
 end Orchestra

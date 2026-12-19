@@ -42,16 +42,16 @@ instance : FromJson RepoEntry where
 inductive SourceConfig where
   /-- Poll open issues. Optionally filtered by `labels`.
       If `trigger` is non-empty, only issues whose body contains `trigger` will fire.
-      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorizedAuthor`: not the PAT's own account unless listed). -/
   | githubIssues    (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   /-- Poll PR reviews. Optionally filtered by `labels`.
       If `trigger` is non-empty, only reviews whose body contains `trigger` will fire.
-      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorizedAuthor`: not the PAT's own account unless listed). -/
   | githubPrReviews (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   /-- Reacts to new issue/PR comments containing `trigger` with a rocket emoji and enqueues a task.
-      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorizedAuthor`: not the PAT's own account unless listed). -/
   | githubComments  (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   | shell             (command : String) (args : List String)
@@ -1184,6 +1184,16 @@ private def effectiveAllowed (sourceUsers globalUsers : List String) : List Stri
 def isAuthorized (allowed : List String) (author : String) : Bool :=
   allowed.contains "*" || (!author.isEmpty && allowed.contains author)
 
+/-- `isAuthorized`, and not the account the repository's PAT belongs to (`patLogin`) unless
+    `allowed` names it: agents post as that account, through the `comment` tool or any other way
+    their token reaches GitHub, and `"*"` should not let what they wrote start another task. An
+    operator whose own account is the PAT's, and who triggers listeners themself, lists it. -/
+def isAuthorizedAuthor (allowed : List String) (patLogin : Option String) (author : String) : Bool :=
+  isAuthorized allowed author &&
+    match patLogin with
+    | some l => author.toLower != l.toLower || allowed.contains author
+    | none => true
+
 /-- The `authorized_users` of a source that filters on who triggered it, `none` for one that does
     not (`shell`, `githubLabelCount`, Zulip). -/
 def SourceConfig.authorizedUsers? : SourceConfig → Option (List String)
@@ -1243,6 +1253,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     let labelParam := if labels.isEmpty then "" else "&labels=" ++ ",".intercalate labels
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
+      let pat ← patLogin entry.upstream
       let endpoint := s!"/repos/{entry.upstream}/issues?state=open&per_page=100{labelParam}"
       let jsonOpt ← gitHubGet entry.upstream endpoint
       match jsonOpt with
@@ -1260,7 +1271,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             match item.getObjVal? "user" |>.toOption with
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
-          if !isAuthorized allowed author then continue
+          if !isAuthorizedAuthor allowed pat author then continue
           let title  := item.getObjValAs? String "title"    |>.toOption |>.getD ""
           let body   := item.getObjValAs? String "body"     |>.toOption |>.getD ""
           if GitHub.isAgentComment body then continue
@@ -1279,6 +1290,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
+      let pat ← patLogin entry.upstream
       -- Fetch open PRs
       let prJsonOpt ← gitHubGet entry.upstream s!"/repos/{entry.upstream}/pulls?state=open&per_page=100"
       let prArr ← match prJsonOpt with
@@ -1315,7 +1327,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           let reviewer := match review.getObjVal? "user" |>.toOption with
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
-          if !isAuthorized allowed reviewer then continue
+          if !isAuthorizedAuthor allowed pat reviewer then continue
           let body := review.getObjValAs? String "body" |>.toOption |>.getD ""
           -- An agent's own review (`GitHub.markAgentComment`) never triggers a task.
           if GitHub.isAgentComment body then continue
@@ -1343,6 +1355,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let mut allEvents : Array (String × List (String × String)) := #[]
     for entry in repos do
+      let pat ← patLogin entry.upstream
       -- Helper: extract an event from a comment JSON object, react with 🚀, return vars.
       -- `inline = true` handles inline PR review comments (different ID prefix, URL field, and
       -- reaction endpoint) vs regular issue/PR comments.
@@ -1361,8 +1374,9 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           let author := match comment.getObjVal? "user" |>.toOption with
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
-          -- Authorization check: skip unauthorized users (no reaction either)
-          if !isAuthorized allowed author then return none
+          -- Authorization check: skip unauthorized users (no reaction either), and the PAT's own
+          -- account unless it is listed (`isAuthorizedAuthor`)
+          if !isAuthorizedAuthor allowed pat author then return none
           -- React with a rocket emoji (best-effort; ignore failures)
           try reactRocket entry.upstream idNum inline catch _ : IO.Error => pure ()
           let url           := comment.getObjValAs? String "html_url" |>.toOption |>.getD ""

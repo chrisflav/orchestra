@@ -10,6 +10,10 @@
   the top-level list. The daemon refuses to start while a GitHub listener (issues, comments, PR
   reviews, labels) would admit nobody, and names each such listener. Fix them by listing the
   GitHub logins that may trigger them, or with `["*"]`.
+- **The PAT's own account no longer triggers issue, comment or PR-review listeners** unless
+  `authorized_users` names it explicitly; `["*"]` does not admit it. Agents post as that account,
+  so before, anything an agent wrote could start another task. If you use your own account's PAT
+  and trigger listeners yourself, add your login to `authorized_users`.
 - **Memory directory layout.** Global memory moves from `<data>/memory` to
   `<data>/memory/_global`, and a repository's memory from `<data>/memory/<owner>-<name>` to
   `<data>/memory/<owner>/<name>` (lowercased). No memory directory is inside another any more, so
@@ -32,7 +36,9 @@
 ### Other changes
 
 - Comments, reviews and replies an agent posts through the `comment` tool carry an invisible
-  marker, and listeners skip anything carrying it.
+  marker, and listeners skip anything carrying it. Text an agent posts some other way (`gh api`
+  with the PAT, say) carries no marker; it is kept out by the rule on the PAT's account above,
+  which does not hold where that account is listed in `authorized_users` by name.
 - `queue_task`'s `max_tasks` holds when one task makes several calls at once.
 - The dashboard sends `Strict-Transport-Security` when a trusted proxy reports HTTPS, and a
   report-only Content Security Policy with every response.

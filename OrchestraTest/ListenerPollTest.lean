@@ -128,6 +128,22 @@ def poll_skipsCommentsAnAgentPosted : Test := do
   TestM.assertEqual (ids r) ["o/a:11"] (msg := "the agent's comment is skipped, the person's is not")
   TestM.assertEqual w.reactions.size 1 (msg := "and the skipped one gets no 🚀")
 
+/-- An unmarked comment by the PAT's own account (an agent posting with `gh api`, say) is not taken
+    under `"*"`; it is when `authorized_users` names that account. -/
+@[test]
+def poll_skipsThePatOwnerUnlessListed : Test := do
+  let since := "2026-07-23T00:00:00Z"
+  let w : Fake.World := { epoch := t0, patOwner := some "Orchestra-Bot", gitHubPages := [
+    (s!"/repos/o/a/issues/comments?since={since}&per_page=100&direction=asc", json r#"[
+      {"id": 10, "user": {"login": "orchestra-bot"}, "body": "/go"},
+      {"id": 11, "user": {"login": "alice"}, "body": "/go"}]"#),
+    (s!"/repos/o/a/pulls/comments?since={since}&per_page=100&direction=asc", json "[]")] }
+  let state := { blank with lastChecked := since }
+  let (r, _) ← runFake (poll (.githubComments [entryA] [] "/go" ["*"]) state) w
+  TestM.assertEqual (ids r) ["o/a:11"] (msg := "`*` does not admit the PAT's account")
+  let (r, _) ← runFake (poll (.githubComments [entryA] [] "/go" ["orchestra-bot", "alice"]) state) w
+  TestM.assertEqual (ids r) ["o/a:10", "o/a:11"] (msg := "naming it does")
+
 @[test]
 def markAgentComment_isIdempotentAndRecognised : Test := do
   let once := GitHub.markAgentComment "hello"
@@ -333,6 +349,7 @@ private def echoing : GitHub.PollCommands Fake.M where
     logLine s!"get {endpoint} as {token}"
     return some (Json.str token)
   react repo commentId token _ := logLine s!"react {repo} {commentId} as {token}"
+  login _ := pure none
 
 @[test]
 def pollT_eachRepositoryIsReadWithItsOwnPat : Test := do

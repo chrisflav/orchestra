@@ -236,6 +236,13 @@ does not set its own. `["*"]` admits every GitHub user. An empty or missing list
 this used to mean everyone, and the daemon refuses to start while a GitHub listener would be left
 admitting nobody, naming it.
 
+Agents post on GitHub as the account their PAT belongs to. The issue, comment and PR-review
+listeners do not take anything that account wrote as a trigger unless `authorized_users` names it
+explicitly — `["*"]` does not admit it — so text an agent posts, by the `comment` tool or any other
+way its token allows, does not start another task. If the PAT is your own account and you trigger
+listeners yourself, list your login. Comments posted through the `comment` tool also carry an
+invisible marker, and listeners skip anything carrying it whoever wrote it.
+
 `default_organization` is the organisation under which orchestra may create repositories. It is
 used whenever orchestra resolves the fork for a task that pushes (a task queued over the API, for
 instance, names only its target): a task targets a repository its pull requests must land in, and the agent works on a *fork* it can
@@ -1514,8 +1521,9 @@ Fields:
 - `source.trigger` — only events whose body contains this string are processed
 - `source.authorized_users` — list of GitHub logins that may trigger the listener. Left out or
   empty, the top-level `authorized_users` of `config.json` applies. `["*"]` admits every GitHub
-  user; an empty list admits nobody, and the daemon refuses to start while a GitHub listener would
-  admit nobody (see [Breaking changes](CHANGELOG.md))
+  user, except the account the PAT belongs to, which must be listed by name to trigger an
+  issue, comment or PR-review listener; an empty list admits nobody, and the daemon refuses to
+  start while a GitHub listener would admit nobody (see [Breaking changes](CHANGELOG.md))
 - `action.prompt_template` — template rendered with event variables (e.g. `{{upstream}}`, `{{fork}}`, `{{issue_number}}`, `{{body}}`, `{{author}}`)
 - `action.upstream` / `action.fork` — the repositories the queued task works on, as templates.
   Left out, they fall back to the `{{upstream}}`/`{{fork}}` variables the event source supplies —

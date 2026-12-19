@@ -362,6 +362,13 @@ def isAuthorized_emptyIsNobodyAndStarIsEveryone : Test := do
   TestM.assert (!isAuthorized ["alice"] "mallory")
   TestM.assert (!isAuthorized ["alice"] "") (msg := "an item without an author is nobody's")
 
+@[test]
+def isAuthorizedAuthor_admitsThePatOwnerOnlyByName : Test := do
+  TestM.assert (!isAuthorizedAuthor ["*"] (some "Bot") "bot") (msg := "`*` does not admit it")
+  TestM.assert (isAuthorizedAuthor ["*"] (some "bot") "alice")
+  TestM.assert (isAuthorizedAuthor ["bot"] (some "bot") "bot") (msg := "listed by name it is")
+  TestM.assert (isAuthorizedAuthor ["*"] none "bot") (msg := "an unknown PAT owner changes nothing")
+
 private def listenerWith (users : String) : Option ListenerConfig :=
   let j := s!"\{\"source\": \{\"type\": \"github-comments\",
       \"repos\": [\{\"upstream\": \"org/repo\", \"fork\": \"my-org/fork\"}],

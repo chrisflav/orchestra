@@ -878,10 +878,12 @@ existing caller (and `setIssueLabels` in `Orchestra.Effects.GitHubPat`) still fi
 
 export Orchestra.Utils.Labels (LabelChange planLabelChange)
 
-/-- The marker the `comment` tool appends to everything an agent posts: an HTML comment, so it does
-    not show on GitHub. Agents post as the PAT's owner, who may well be in a listener's
-    `authorized_users`; a listener skips what carries this (`isAgentComment`), so that an agent's
-    comment never triggers another task. -/
+/-- The marker the `comment` tool appends to everything an agent posts through it: an HTML comment,
+    so it does not show on GitHub. Agents post as the PAT's owner, who may be in a listener's
+    `authorized_users`; a listener skips what carries this (`isAgentComment`), so that a comment
+    posted through the tool never triggers another task. Text an agent posts some other way carries
+    no marker; `Listener.isAuthorizedAuthor` keeps that out unless the PAT's account is listed by
+    name. -/
 def agentCommentMarker : String := "<!-- orchestra:agent-comment -->"
 
 /-- `body` with `agentCommentMarker` appended, unless it already carries it. -/
