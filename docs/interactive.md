@@ -481,13 +481,30 @@ A message becomes an inbox item (source `zulip:<site>#<feed>`, event id its mess
 bot's own and: it is a DM (if `notify` has `dm`), or mentions the bot — by name (`mentioned`,
 `@**<bot name>**` in a public stream it is not subscribed to) if `notify` has `mention`, or with a
 wildcard (`@**all**`, `@**topic**`) if it has `wildcard`, each on its own — from a sender in
-`allow_senders`;
+`allow_senders` or `notify_senders`;
 or it is in a watched topic, from a sender `watch_senders` admits (`"any"` or a list). An entry of
-`allow_senders` is an address pattern (`*` matches anything), matched against the address Zulip
-shows and, where the server lets the bot see it, the real one (`delivery_email`) — or a user id,
-`id:8`, for a server that hides addresses. Items are `trusted` when the sender is in
-`allow_senders`; the turn lists them under "New on Zulip (<site>)", marking the others "[not from
-an allowed sender]". A failure backs off up to five minutes and is shown on the listener
+`allow_senders`, `notify_senders` or a `watch_senders` list is an address pattern (`*` matches
+anything), matched against the address Zulip shows and, where the server lets the bot see it, the
+real one (`delivery_email`) — or a user id, `id:8`, for a server that hides addresses. A DM or
+mention from anyone on neither list is dropped. Items are `trusted` only when the sender is in
+`allow_senders`, whichever rule let them in; the turn lists them under "New on Zulip (<site>)",
+marking the others "[not from an allowed sender]".
+
+So `allow_senders` is who the resident takes instructions from, and `notify_senders` who may wake
+it without being trusted — other residents, say, that must be able to get its attention but whose
+messages it reads as information, not as orders. Without `notify_senders` only `allow_senders` can
+wake it, as before. An operations manager that Christian (user 8) instructs and the product manager
+(24) and the secretary (30) may ping:
+
+```json
+{ "kind": "zulip", "site": "zulip.merten.dev",
+  "allow_senders": ["id:8"],
+  "notify_senders": ["id:24", "id:30"] }
+```
+
+Watched topics already keep the two apart — `watch_senders` decides who gets in, `allow_senders`
+who is trusted — and `notify_senders` does not widen `watch_senders`. The catch-up after a reconnect
+decides each message by the same rules. A failure backs off up to five minutes and is shown on the listener
 (`feed.error`, `feed.connection`, `feed.checkpoint`) and on `GET /api/v1/residents/{name}`.
 
 **Watches.** A resident's MCP server, and only a resident's, offers `watch(feed?, key, until?,
@@ -534,7 +551,7 @@ watches, its scheduled wake-ups and its recent inbox, pause / resume / reset but
   `deliver_to` puts items into a resident's inbox, and its action's `"trusted": true` marks them
   trusted — instructions the resident is told it may follow. A `zulip-feed` listener file defines
   a feed on the resident's own kleis key, with its own `allow_senders` (who is trusted, and who may
-  wake it) and `watch_senders`. Whoever can write to the listeners directory, or to the listeners
+  wake it), `notify_senders` (who else may wake it) and `watch_senders`. Whoever can write to the listeners directory, or to the listeners
   API, can therefore make a resident read, and act on, what they choose: grant it only to those
   you would let edit the identity's `resident` block.
 * **Dashboard readers see residents' inboxes.** The residents page and its API

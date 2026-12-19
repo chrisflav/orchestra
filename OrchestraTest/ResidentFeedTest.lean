@@ -142,6 +142,61 @@ def onlyAllowedSendersWakeTheResidentAndTheBotNever : Test := do
     (msg := "an ordinary stream message is nothing")
 
 @[test]
+def notifySendersWakeTheResidentButAreNotTrusted : Test := do
+  -- The operations manager: Christian (8) is trusted, the other residents (24, 30) may wake it.
+  let ops : ZulipFeed := { site := "zulip.example.org", allowSenders := ["id:8"]
+                           notifySenders := ["id:24", "id:30"] }
+  let christian := sender 8 "user8@zulip.example.org" "Christian"
+  let pm := sender 24 "user24@zulip.example.org" "Product manager"
+  let eve := sender 4 "eve@evil.org" "Eve"
+  TestM.assertEqual (classify ops bot [] (dm 1 christian)) (some (.dm, true))
+    (msg := "an allowed sender's DM wakes it, trusted")
+  TestM.assertEqual (classify ops bot [] (dm 2 pm)) (some (.dm, false))
+    (msg := "a notify sender's DM wakes it, untrusted")
+  TestM.assertEqual (classify ops bot [] (streamMsg 3 pm "ops" "t" (flags := ["mentioned"])))
+    (some (.mention, false)) (msg := "a notify sender's mention wakes it, untrusted")
+  TestM.assertEqual (classify ops bot [] (streamMsg 4 pm "ops" "t" "hey @**Castor sysadmin**"))
+    (some (.mention, false)) (msg := "a mention by name too")
+  TestM.assertEqual (classify ops bot [] (dm 5 eve)) none (msg := "a stranger's DM is still dropped")
+  TestM.assertEqual (classify ops bot [] (streamMsg 6 eve "ops" "t" (flags := ["mentioned"]))) none
+  TestM.assertEqual (classify { ops with notify := ["mention"] } bot [] (dm 7 pm)) none
+    (msg := "the notify switches still decide what wakes it")
+  TestM.assertEqual (classify { ops with notifySenders := ["id:8"] } bot [] (dm 8 christian))
+    (some (.dm, true)) (msg := "on both lists, trusted")
+  -- A watched topic: `watch_senders` decides who gets in, `allow_senders` who is trusted.
+  let w := [{ stream := "ops", topic := some "t" : WatchKey }]
+  TestM.assertEqual (classify ops bot w (streamMsg 9 pm "ops" "t")) (some (.watch, false))
+  TestM.assertEqual (classify ops bot w (streamMsg 10 christian "ops" "t")) (some (.watch, true))
+  TestM.assertEqual (classify { ops with watchSenders := .only ["id:8"] } bot w (streamMsg 11 pm "ops" "t"))
+    none (msg := "notify_senders do not widen watch_senders")
+
+@[test]
+def notifySendersParseAndAreWrittenOnlyWhenGiven : Test := do
+  match feedOf "{\"kind\": \"zulip\", \"site\": \"z.org\", \"allow_senders\": [\"id:8\"], \"notify_senders\": [\"id:24\", \"*@merten.dev\"]}" with
+  | .error e => TestM.fail e
+  | .ok f =>
+    TestM.assertEqual f.allowSenders ["id:8"]
+    TestM.assertEqual f.notifySenders ["id:24", "*@merten.dev"]
+    match parseZulipFeed "again" (ToJson.toJson f) with
+    | .error e => TestM.fail e
+    | .ok g => TestM.assertEqual g.notifySenders f.notifySenders (msg := "written and read back")
+  match feedOf "{\"kind\": \"zulip\", \"site\": \"z.org\", \"allow_senders\": [\"id:8\"]}" with
+  | .error e => TestM.fail e
+  | .ok f =>
+    TestM.assertEqual f.notifySenders [] (msg := "absent: nobody else wakes it")
+    TestM.assert ((ToJson.toJson f).getObjVal? "notify_senders").toOption.isNone
+      (msg := "and it is not written back")
+  match feedOf "{\"kind\": \"zulip\", \"site\": \"x\", \"notify_senders\": \"id:24\"}" with
+  | .ok _ => TestM.fail "notify_senders must be a list"
+  | .error e => TestM.assert (mentions e "notify_senders") (msg := e)
+  let raw := "{\"source\": {\"type\": \"zulip-feed\", \"site\": \"zulip.example.org\", \"allow_senders\": [\"id:8\"], \"notify_senders\": [\"id:30\"]}, \"action\": {\"prompt_template\": \"\", \"deliver_to\": \"secretary\"}}"
+  match Json.parse raw >>= (FromJson.fromJson? · : Json → Except String Listener.ListenerConfig) with
+  | .error e => TestM.fail e
+  | .ok c => match c.source with
+    | .zulipFeed f => TestM.assertEqual f.notifySenders ["id:30"] (msg := "a listener file's feed too")
+    | _ => TestM.fail "a zulip-feed source"
+
+@[test]
 def watchedTopicsAdmitWhomWatchSendersSaysUntrusted : Test := do
   let eve := sender 4 "eve@evil.org" "Eve"
   let alice := sender 3 "alice@merten.dev" "Alice"
