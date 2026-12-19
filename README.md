@@ -248,8 +248,12 @@ fork endpoint, and that endpoint hangs off the *source* repository: an installat
 it only where the App is installed on the source account as well, answering `403 Resource not
 accessible by integration` otherwise. A public source does not lift that — an installation token is
 scoped to its installation's repositories rather than being a user who may fork anything it can
-read. Since installing the App on the source is the access forking exists to avoid, the way to keep
-it off is to create the fork once by hand; orchestra picks it up from then on. It has to keep the
+read. Since installing the App on the source is the access forking exists to avoid, orchestra then
+sends the same request with `github.pat` (or the `github.pats` entry covering the target): a user
+who can read the target and create repositories in `default_organization` forks it there, and the
+App, installed on that organisation, takes over. Without such a PAT, create the fork once by hand;
+orchestra picks it up from then on.
+It has to keep the
 target's own repository name — `{default_organization}/{name}` is the single path the lookup reads,
 so a fork renamed by hand, or renamed by GitHub on a name collision, is invisible to it and
 orchestra goes back to needing the source-side installation.

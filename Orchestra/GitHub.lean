@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Utils.Labels
+import Orchestra.Utils.Http
 
 open Lean (Json FromJson ToJson)
 
@@ -100,9 +101,10 @@ def splitHttpStatus (out : String) : Option (Nat × String) :=
     the listener's dispatch path — would hang rather than reach the "inconclusive" branch they were
     written around. A timeout makes curl exit non-zero, which surfaces as a thrown error, which is
     exactly the inconclusive signal. -/
-private def curlWithStatus (args : Array String) : IO (Nat × String) := do
+private def curlWithStatus (args : Array String) (input : Option String := none) :
+    IO (Nat × String) := do
   let out ← runCmd "curl" (#["-sS", "--connect-timeout", "10", "--max-time", "60",
-    "-w", httpStatusMarker ++ "%{http_code}"] ++ args)
+    "-w", httpStatusMarker ++ "%{http_code}"] ++ args) input
   match splitHttpStatus out with
   | some r => return r
   | none   => throw (.userError s!"curl wrote no status line; its output was:\n{out}")
@@ -443,7 +445,10 @@ def existingForkDecision (status : Nat) (body : String) (org : String) (target :
     read. Requiring that installation defeats the point of forking: the reason to fork is to keep
     the App off the repository the pull requests land in. So the steady state — a fork that exists
     in `org` — is settled with a `GET` on `org`'s own side, and only creating one that does not
-    exist yet still needs the source-side installation. Creating one stays idempotent either way:
+    exist yet still needs the source-side installation — or `pat`, a user who may read
+    `target` and create repositories in `org`: after the App's 403 (or 404, for a private
+    `target` it cannot see) the same request is sent with it, the token on curl's stdin rather
+    than its command line. Creating one stays idempotent either way:
     the fork endpoint answers 200 with the existing fork rather than failing, which is what makes
     two dispatches racing each other harmless.
 
@@ -459,8 +464,8 @@ def existingForkDecision (status : Nat) (body : String) (org : String) (target :
     point the poll — and then the agent — at whatever unrelated repository happens to sit at the
     guessed path. A response that does not identify the fork is an error, which `resolveFork` turns
     into a skip; that is the safe direction to fail in. -/
-def forkRepo (appId : Nat) (privateKeyPath : String) (target : Repository) (org : String) :
-    IO Repository := do
+def forkRepo (appId : Nat) (privateKeyPath : String) (target : Repository) (org : String)
+    (pat : String := "") : IO Repository := do
   let token ← orgInstallationToken appId privateKeyPath org
     s!"cannot fork {target} into '{org}'"
   -- The fork's own side first: this is the request that works with the App installed on `org`
@@ -477,12 +482,24 @@ def forkRepo (appId : Nat) (privateKeyPath : String) (target : Repository) (org 
     return fork
   let reqBody := Json.mkObj
     [("organization", Json.str org), ("name", Json.str target.name)] |>.compress
-  let (status, respBody) ← curlWithStatus #[
+  let forkArgs := #[
     "-X", "POST",
-    "-H", s!"Authorization: Bearer {token}",
     "-H", "Accept: application/vnd.github+json",
     "-d", reqBody,
     s!"https://api.github.com/repos/{target.owner}/{target.name}/forks" ]
+  let (status, respBody) ← curlWithStatus (#["-H", s!"Authorization: Bearer {token}"] ++ forkArgs)
+  -- Without the App on `target`'s owner GitHub answers 403 "Resource not accessible by
+  -- integration" (404 for a private `target` the installation cannot see). A PAT is a user, who
+  -- may fork whatever it can read into an organisation it may create repositories in: the fork
+  -- then exists in `org`, where the App is installed, and every later dispatch reuses it through
+  -- the lookup above. The PAT goes in a curl config on stdin, not on the command line, where any
+  -- process could read it; it outlives an installation token by far.
+  let (status, respBody) ←
+    if (status == 403 || status == 404) && !pat.isEmpty then do
+      IO.eprintln s!"[fork] the GitHub App may not fork {target} (HTTP {status}); forking with \
+        the personal access token configured for it"
+      curlWithStatus (#["-K", "-"] ++ forkArgs) (input := some (Utils.Http.bearerConfig pat))
+    else pure (status, respBody)
   -- 202 Accepted is the normal answer (the fork is created asynchronously); 200 comes back when
   -- the fork already exists. Both are fine; anything else is a failure worth quoting.
   if status < 200 || status >= 300 then

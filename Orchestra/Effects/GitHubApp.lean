@@ -33,13 +33,20 @@ namespace Orchestra
 structure GitHubApp where
   appId : Nat
   privateKeyPath : String
+  /-- The personal access token to create a fork of a repository with when the App cannot
+      (`GitHub.forkRepo`): an installation token reaches only its own installation's
+      repositories, so forking one the App is not installed on into `default_organization` needs
+      a user who can read it and create repositories there. Empty when there is none. -/
+  forkPat : Repository → String := fun _ => ""
 
 /-- Code that holds the App credential: a reader over it. -/
 abbrev AppT := ReaderT GitHubApp
 
-/-- Run `x` as the GitHub App `appId` with the private key at `privateKeyPath`. -/
-def withApp (appId : Nat) (privateKeyPath : String) (x : AppT m α) : m α :=
-  x.run { appId, privateKeyPath }
+/-- Run `x` as the GitHub App `appId` with the private key at `privateKeyPath`, creating forks
+    the App cannot with `forkPat` (`GitHubApp.forkPat`). -/
+def withApp (appId : Nat) (privateKeyPath : String) (x : AppT m α)
+    (forkPat : Repository → String := fun _ => "") : m α :=
+  x.run { appId, privateKeyPath, forkPat }
 
 /-- Which of the App's installations a task's token is minted from. Chosen by
     `TaskRunner.TaskGitHubAuth.lookup`. -/
@@ -122,7 +129,7 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
     GitHub.probeWriteAccessRetrying app.appId app.privateKeyPath target
   forkInto target org := do
     let app ← read
-    GitHub.forkRepo app.appId app.privateKeyPath target org
+    GitHub.forkRepo app.appId app.privateKeyPath target org (pat := app.forkPat target)
   rememberedFork target := do
     return (← (GitHub.forkResolutions.get : IO _)).find? (·.1 == target) |>.map (·.2)
   rememberFork target fork := (GitHub.forkResolutions.modify (·.push (target, fork)) : IO Unit)
