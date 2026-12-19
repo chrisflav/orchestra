@@ -989,9 +989,8 @@ private def overviewApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [Mon
   let byStatus ← Queue.countByStatus
   let entries  ← Queue.activeEntries
   let listeners ← h.listenerCount
-  let concerts ← Queue.loadAllConcertRuns
+  let runningConcerts ← Queue.runningConcertCount
   let (authFree, authTotal) ← authCounts configPath
-  let rConcerts := concerts.filter (·.status == .running)
   -- Running first, then pending, each newest first — the order the panel is read in.
   let active := entries.filter (·.status == .running) ++ entries.filter (·.status == .pending)
   let recent ← TaskStore.recent 10
@@ -1000,7 +999,7 @@ private def overviewApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [Mon
       ("running",    ToJson.toJson (byStatus .running)),
       ("pending",    ToJson.toJson (byStatus .pending)),
       ("failed",     ToJson.toJson (byStatus .failed)),
-      ("concerts",   ToJson.toJson rConcerts.size),
+      ("concerts",   ToJson.toJson runningConcerts),
       ("listeners",  ToJson.toJson listeners),
       ("totalTasks", ToJson.toJson (← TaskStore.count)),
       ("authFree",   ToJson.toJson authFree),

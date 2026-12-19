@@ -537,4 +537,15 @@ def theIdleConnectionsAreBounded : Test := do
   TestM.assert (open_ + 1 ≤ Orchestra.Store.maxIdle)
     s!"at most {Orchestra.Store.maxIdle} connections are kept, the one in use among them: {open_}"
 
+/-- The overview's count of running concerts is the database's count of them, whatever else the
+    history holds. -/
+@[test]
+def runningConcertsAreCountedByTheDatabase : Test := do
+  let n ← withTempData do
+    for (id, status) in [("c1", Queue.ConcertStatus.running), ("c2", .done), ("c3", .running),
+                         ("c4", .failed), ("c5", .cancelled)] do
+      Queue.saveConcertRun { id, startedAt := s!"2026-09-13T10:0{id.drop 1}:00Z", status }
+    Queue.runningConcertCount
+  TestM.assertEqual n 2
+
 end OrchestraTest.StoreTest
