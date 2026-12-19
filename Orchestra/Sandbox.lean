@@ -361,6 +361,103 @@ private structure ReadState where
   /-- Everything the run wrote on stderr. -/
   stderr : String := ""
 
+/-- `runAgent` once a run that orchestra reads has started: its output read to the end, its exit
+    waited for, and what it said made into a `LaunchResult`. -/
+private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSandbox m]
+    (host : AgentHost m) (l : AgentLaunch) (run : MonadSandbox.Run m) (spec : RunSpec)
+    (mcpContext : String) (cancelRequested : m Bool) (onSessionId : String → m Unit)
+    (onSecrets : List String → m Unit) : m LaunchResult := do
+  let agentDef := l.agentDef
+  let replayBytes := runReplayBytes run
+  let logs ← host.openLogs replayBytes
+  -- The credentials this run is handed, taken out of every line before it is written: the log
+  -- outlives the run, and an API client may read it (`Orchestra.Redact`).
+  -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
+  -- kleis's.
+  let logSecrets := Redact.runSecrets l.ghToken l.mcpToken spec.env
+  try onSecrets logSecrets
+  catch e : IO.Error => logLine s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
+  -- A run this daemon picked up from the one before it is read from its beginning, which is how
+  -- the session id, the result and a usage limit are known again (`Exec.Runner`); the part the
+  -- other daemon already printed is kept off the console. The log files are written whole, so
+  -- they hold the entire run across the restart.
+  if replayBytes > 0 then
+    host.say s!"  [sandbox] re-reading {replayBytes} bytes of output from before the \
+  restart; showing what follows"
+  let mut st : ReadState := { skipLines := logs.skipLines }
+  -- Both streams, one line at a time, in the order they were written, until the run closes
+  -- them (`MonadSandbox.runOutput`).
+  repeat
+    let some (stream, line) ← runOutput run | break
+    match stream with
+    | .stderr =>
+      -- Shown, and kept for usage-limit detection.
+      st := { st with stderr := st.stderr ++ line ++ "\n" }
+      logLine line
+    | .stdout =>
+      let replayed := st.consumed < replayBytes
+      st := { st with consumed := st.consumed + line.utf8ByteSize + 1 }
+      -- Every raw line goes to the debug log, and when debug is on, to stderr.
+      logs.raw line
+      if l.debug then
+        logLine s!"[raw] {line.trimAscii}"
+      let events := agentDef.parseOutputLine line
+      if events.isEmpty && l.debug then
+        logLine s!"[suppressed] {line.trimAscii}"
+      -- One line can carry several events — an assistant message that thinks, narrates and
+      -- then calls a tool is three — so each is handled in the order the agent emitted it.
+      for event in events do
+        if let .init sid _ := event then
+          let first := st.sessionId.isNone
+          st := { st with sessionId := some sid }
+          if first then
+            try onSessionId sid
+            catch e : IO.Error =>
+              logLine s!"  [sandbox] warning: could not record session id {sid}: {e}"
+        if let .result sub _ _ _ res := event then
+          st := { st with
+            resultSubtype := some sub
+            resultText := if res.isEmpty then st.resultText else some res }
+        -- Rate-limit events are bookkeeping, not progress: they are recorded for the usage
+        -- monitor but kept off the console.
+        if let .rateLimit reset := event then
+          if reset.isSome then st := { st with rateLimitReset := reset }
+        -- The console is the trace as it happens: the agent's bookkeeping stays in the
+        -- structured log below, and a result that only repeats the last message prints
+        -- without the repeat.
+        else unless replayed || StreamFormat.isSystemNoise event do
+          host.say (StreamFormat.format (StreamFormat.withoutEchoedResult st.said event))
+        st := { st with said := StreamFormat.spokenAfter st.said event }
+        -- Write the parsed event as a JSON line to the structured log
+        if st.skipLines > 0 then st := { st with skipLines := st.skipLines - 1 }
+        else logs.event (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
+  -- Both streams are closed: the run is over, or as good as. Its exit code.
+  let exitCode ← waitRun run
+  -- If the stream didn't yield a session ID, ask the backend (e.g. read from log files)
+  let sessionId ← match st.sessionId with
+    | some sid => pure (some sid)
+    | none     => host.extractSessionId mcpContext
+  -- Determine whether this run ended due to user cancellation
+  let wasCancelled ← cancelRequested
+  -- Detect a usage limit from everything the run said about itself, not just stderr.
+  --
+  -- Both halves matter. A subscription run reports the limit through the output stream — an
+  -- error result reading "You've reached your <model> limit" — and writes nothing to stderr, so
+  -- stderr alone never sees it. And an error result is itself evidence the run failed, so it
+  -- stands in for a non-zero exit: a backend that reports the limit in the stream and still
+  -- exits 0 would otherwise read as a clean success.
+  let combinedOutput := st.stderr ++ "\n" ++ st.resultText.getD ""
+  let effectiveExit :=
+    if exitCode != 0 then exitCode
+    else match st.resultSubtype with
+      | some (.error _) => 1
+      | _               => 0
+  let usageLimitHit := agentDef.isUsageLimitError effectiveExit combinedOutput
+  let result : LaunchResult := { exitCode, sessionId, usageLimitHit, wasCancelled }
+  return { result with
+    resultSubtype := st.resultSubtype, resultText := st.resultText
+    rateLimitReset := st.rateLimitReset, secrets := logSecrets }
+
 /--
 Launch the coding agent in `session` — the environment the configured execution backend opened for
 this task — and supervise the run: its output read line by line, the console and the logs written,
@@ -439,7 +536,7 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
           l.readOnly l.extraPorts l.additionalPaths l.kleis l.tmpDir with
         args  := mergeSettingsArgs (goalArgs ++ thinkingArgs ++ attributionArgs) ++ agentArgs
         stdio := if l.interactiveAgent then .inherit else .piped
-        runId
+        runId := l.runId
         -- The sandbox kills the run if the task is cancelled. Never signal `cancelToken` itself to
         -- say the run is over: the task's later attempts and its validation are cancelled through
         -- the same token (`Exec.killOnCancel`, #68).
@@ -456,95 +553,9 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
         let exitCode ← waitRun run
         let wasCancelled ← cancelRequested
         let sessionId ← host.extractSessionId mcpContext
-        return { exitCode, sessionId, usageLimitHit := false, wasCancelled }
-      let replayBytes := runReplayBytes run
-      let logs ← host.openLogs replayBytes
-      -- The credentials this run is handed, taken out of every line before it is written: the log
-      -- outlives the run, and an API client may read it (`Orchestra.Redact`).
-      -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
-      -- kleis's.
-      let logSecrets := Redact.runSecrets l.ghToken l.mcpToken spec.env
-      try onSecrets logSecrets
-      catch e : IO.Error => logLine s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
-      -- A run this daemon picked up from the one before it is read from its beginning, which is how
-      -- the session id, the result and a usage limit are known again (`Exec.Runner`); the part the
-      -- other daemon already printed is kept off the console. The log files are written whole, so
-      -- they hold the entire run across the restart.
-      if replayBytes > 0 then
-        host.say s!"  [sandbox] re-reading {replayBytes} bytes of output from before the \
-  restart; showing what follows"
-      let mut st : ReadState := { skipLines := logs.skipLines }
-      -- Both streams, one line at a time, in the order they were written, until the run closes
-      -- them (`MonadSandbox.runOutput`).
-      repeat
-        let some (stream, line) ← runOutput run | break
-        match stream with
-        | .stderr =>
-          -- Shown, and kept for usage-limit detection.
-          st := { st with stderr := st.stderr ++ line ++ "\n" }
-          logLine line
-        | .stdout =>
-          let replayed := st.consumed < replayBytes
-          st := { st with consumed := st.consumed + line.utf8ByteSize + 1 }
-          -- Every raw line goes to the debug log, and when debug is on, to stderr.
-          logs.raw line
-          if l.debug then
-            logLine s!"[raw] {line.trimAscii}"
-          let events := agentDef.parseOutputLine line
-          if events.isEmpty && l.debug then
-            logLine s!"[suppressed] {line.trimAscii}"
-          -- One line can carry several events — an assistant message that thinks, narrates and
-          -- then calls a tool is three — so each is handled in the order the agent emitted it.
-          for event in events do
-            if let .init sid _ := event then
-              let first := st.sessionId.isNone
-              st := { st with sessionId := some sid }
-              if first then
-                try onSessionId sid
-                catch e : IO.Error =>
-                  logLine s!"  [sandbox] warning: could not record session id {sid}: {e}"
-            if let .result sub _ _ _ res := event then
-              st := { st with
-                resultSubtype := some sub
-                resultText := if res.isEmpty then st.resultText else some res }
-            -- Rate-limit events are bookkeeping, not progress: they are recorded for the usage
-            -- monitor but kept off the console.
-            if let .rateLimit reset := event then
-              if reset.isSome then st := { st with rateLimitReset := reset }
-            -- The console is the trace as it happens: the agent's bookkeeping stays in the
-            -- structured log below, and a result that only repeats the last message prints
-            -- without the repeat.
-            else unless replayed || StreamFormat.isSystemNoise event do
-              host.say (StreamFormat.format (StreamFormat.withoutEchoedResult st.said event))
-            st := { st with said := StreamFormat.spokenAfter st.said event }
-            -- Write the parsed event as a JSON line to the structured log
-            if st.skipLines > 0 then st := { st with skipLines := st.skipLines - 1 }
-            else logs.event (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
-      -- Both streams are closed: the run is over, or as good as. Its exit code.
-      let exitCode ← waitRun run
-      -- If the stream didn't yield a session ID, ask the backend (e.g. read from log files)
-      let sessionId ← match st.sessionId with
-        | some sid => pure (some sid)
-        | none     => host.extractSessionId mcpContext
-      -- Determine whether this run ended due to user cancellation
-      let wasCancelled ← cancelRequested
-      -- Detect a usage limit from everything the run said about itself, not just stderr.
-      --
-      -- Both halves matter. A subscription run reports the limit through the output stream — an
-      -- error result reading "You've reached your <model> limit" — and writes nothing to stderr, so
-      -- stderr alone never sees it. And an error result is itself evidence the run failed, so it
-      -- stands in for a non-zero exit: a backend that reports the limit in the stream and still
-      -- exits 0 would otherwise read as a clean success.
-      let combinedOutput := st.stderr ++ "\n" ++ st.resultText.getD ""
-      let effectiveExit :=
-        if exitCode != 0 then exitCode
-        else match st.resultSubtype with
-          | some (.error _) => 1
-          | _               => 0
-      let usageLimitHit := agentDef.isUsageLimitError effectiveExit combinedOutput
-      return { exitCode, sessionId, usageLimitHit, wasCancelled
-               resultSubtype := st.resultSubtype, resultText := st.resultText
-               rateLimitReset := st.rateLimitReset, secrets := logSecrets }
+        return ({ exitCode, sessionId, usageLimitHit := false, wasCancelled } : LaunchResult)
+      superviseRun host l run spec mcpContext cancelRequested onSessionId
+        onSecrets
     finally
       releaseRun run
   finally
@@ -618,9 +629,9 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     (onSecrets : List String → IO Unit := fun _ => pure ()) : IO LaunchResult :=
   withSession session <|
     runAgent (AgentHost.io agentDef debugLogFile logFile) session
-      { agentDef, repoPath, prompt, serverPort, ghToken, debug, extraEnv, pluginDirs, memoryDirs
-        subAgent, model, systemPrompt, resume, budget, tmpDir, cancelToken, readOnly, extraPorts
-        additionalPaths, interactiveAgent, goal, thinkingDisplay, attribution, mcpToken, kleis
+      { agentDef, repoPath, prompt, serverPort, ghToken, debug, extraEnv, pluginDirs, memoryDirs,
+        subAgent, model, systemPrompt, resume, budget, tmpDir, cancelToken, readOnly, extraPorts,
+        additionalPaths, interactiveAgent, goal, thinkingDisplay, attribution, mcpToken, kleis,
         runId }
       (cancelRequested := endedCancelled cancelToken)
       (onSessionId := fun sid => liftM (onSessionId sid))

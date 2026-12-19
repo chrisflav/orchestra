@@ -78,9 +78,9 @@ structure SlotHooks (m : Type → Type) where
   stopping : m Bool
   /-- For a task the previous daemon handed over: whether it had become a running task again
       (`TaskRunner.Reattach.started`); `none` for any other. -/
-  reattachStarted : m (Option Bool) := pure none
+  reattachStarted : m (Option Bool)
   /-- Give up a picked-up task (`Daemon.abandonAdoption`): whether its pod is confirmed gone. -/
-  abandonAdoption : m Bool := pure true
+  abandonAdoption : m Bool
   /-- Run under the lock the restart resume takes, so two resumes cannot decide from the same
       snapshot of the queue. -/
   withResumeLock : {α : Type} → m α → m α

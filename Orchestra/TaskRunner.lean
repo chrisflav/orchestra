@@ -1464,14 +1464,14 @@ def TaskHooks.io {i o : ResultType} [MonadLiftT IO m] (appConfig : AppConfig) (i
       match ← pending.modifyGet fun s => (s, none) with
       | some s => s
       | none   => pure ()
-    return (port, liftM stop, liftM outputRef.get))
+    return (port, liftM stop, liftM (outputRef.get : IO (Option Lean.Json))))
   enterReattachable id := liftM (Exec.enterReattachable id)
   leaveReattachable id := liftM (Exec.leaveReattachable id)
   markStarted := liftM (show IO Unit from do if let some r := started then r.set true)
-  selectAuthSource := liftM (selectAuthSource appConfig ioTask)
-  resolveAuthEnv agentDef backendName label := liftM (resolveAuthEnv appConfig agentDef backendName label)
-  loadSystemPrompt name := liftM (loadSystemPrompt name)
-  loadPrependPrompt name := liftM (loadPrependPrompt name)
+  selectAuthSource := liftM (TaskRunner.selectAuthSource appConfig ioTask)
+  resolveAuthEnv agentDef backendName label := liftM (TaskRunner.resolveAuthEnv appConfig agentDef backendName label)
+  loadSystemPrompt name := liftM (Orchestra.loadSystemPrompt name)
+  loadPrependPrompt name := liftM (Orchestra.loadPrependPrompt name)
   logFiles debug attempt := liftM (show IO _ from do
     let suffix := if attempt == 0 then "" else s!".retry{attempt}"
     let debugLogFile : Option System.FilePath ←

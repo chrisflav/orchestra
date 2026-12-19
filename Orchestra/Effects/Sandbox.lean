@@ -92,6 +92,9 @@ class MonadSandbox (m : Type → Type) where
   terminateRun : Run → m Unit
   /-- Stop the run now; safe on one that has ended. -/
   killRun : Run → m Unit
+  /-- Orchestra is done with the run, however it ended: nothing watches it for a cancel any more.
+      `waitRun` does this too; safe to call more than once. -/
+  releaseRun : Run → m Unit
 
 export MonadSandbox (sandboxBackend openSandbox reopenSandbox sandboxInfo sandboxEndpoint
   describeRun startRun runScript provideFiles putHomeFile syncBack closeSandbox runLabel

@@ -509,7 +509,8 @@ def validationUsesTheDefaultBranchesScript : Test := do
     discard <| git dir #["checkout", "-q", "-b", "pr"]
     IO.FS.writeFile (dir / ".orchestra" / "validation.sh") "echo PR; exit 0\n"
     discard <| git dir #["commit", "-q", "-am", "pr"]
-    RepoConfig.runValidation Exec.Landrun.session dir (some config)
+    withSession Exec.Landrun.session
+      (RepoConfig.runValidation (m := SandboxT IO) Exec.Landrun.session dir (some config))
   TestM.assert (!valid) "the pull request did not get to pass its own validation"
   TestM.assertEqual out "BASE" (msg := "the default branch's script ran")
 

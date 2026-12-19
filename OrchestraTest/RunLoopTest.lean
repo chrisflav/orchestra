@@ -109,7 +109,7 @@ def runAgent_aCancelKillsTheRunItWatches : Test := do
 private def streamRun : Fake.M (MonadSandbox.Run Fake.M) := do
   let tree ← ensureTaskCheckout fork upstream "t1" none
   let s ← openSandbox { workdir := tree, label := "t1" }
-  let some (r, _) ← Sandbox.startStreaming host s AgentDef.claude tree 4000 "" {}
+  let some (r, _) ← Sandbox.startStreaming host s AgentDef.claude tree 4000 "" { mcpContext := "" }
     | throwThe IO.Error (IO.userError "no streaming mode")
   return r
 
@@ -230,6 +230,8 @@ private def slotHooks (run : Fake.M (String × TaskStore.TaskStatus × Option Le
   takeCancelNote := pure none
   cancelRequested := Fake.cancelRequested
   stopping := pure false
+  reattachStarted := pure none
+  abandonAdoption := pure true
   withResumeLock act := act
   say line := logLine s!"say:{line}"
 
