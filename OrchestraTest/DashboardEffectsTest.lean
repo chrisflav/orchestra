@@ -45,6 +45,7 @@ private def completionHost : QueueNotify.CompletionHost Fake.M where
     and feed `feed-a` connected. -/
 private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads Fake.M where
   taskLogLines _ id := return [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
+  taskLogSummary _ id := return TaskLog.summarizeLog [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
   listenerCount := return 3
   residentDay _ := return "2026-07-24"
   residentFeeds _ := return feeds

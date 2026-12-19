@@ -683,6 +683,9 @@ private def readSecrets (configPath : Option System.FilePath) : IO (List String)
 structure HostReads (m : Type → Type) where
   /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
   taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- What run `id`'s log says it spent and how it ended (`TaskLog.logSummary`): `summarizeLog` of
+      `taskLogLines`, which the host keeps rather than working out again on every read. -/
+  taskLogSummary : (repo : Option RepoPair) → (id : String) → m TaskLog.LogSummary
   /-- How many listener files there are (`Listener.loadAllListenerConfigs`). -/
   listenerCount : m Nat
   /-- Today's budget day in zone `tz` (`Resident.today`). -/
@@ -702,6 +705,7 @@ def hostReads (configPath : Option System.FilePath) : HostReads IO where
   secrets := readSecrets configPath
   completions := QueueNotify.host
   taskLogLines := TaskLog.taskLogLines
+  taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
   residentFeeds := Resident.Zulip.feedsOf
@@ -1284,7 +1288,7 @@ private def taskSummaryJson [Monad m] [MonadLogger m] [MonadTaskRead m] (h : Hos
     (e : Queue.QueueEntry) : m Json := do
   let some tid := e.taskId | return .null
   let record ← TaskStore.loadTask tid
-  let sum := TaskLog.summarizeLog (← h.taskLogLines e.repo tid)
+  let sum ← h.taskLogSummary e.repo tid
   return Json.mkObj [
     ("id",           tid),
     ("number",       optNum (record.bind (·.number))),
