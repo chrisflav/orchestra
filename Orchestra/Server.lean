@@ -266,12 +266,12 @@ def repoScopedTools : List String := ["create_pr", "merge_pr", "label_issue", "c
     `warn := false` for a caller whose list was never a request for these in particular:
     `--tools all` asks for whatever is going and has no opinion about what that includes, so
     naming what it does not get is noise on every repository-independent session. -/
-def withoutRepoScopedTools (repo : Option RepoPair) (tools : List String)
-    (warn : Bool := true) : IO (List String) := do
+def withoutRepoScopedTools [Monad m] [MonadLogger m] (repo : Option RepoPair) (tools : List String)
+    (warn : Bool := true) : m (List String) := do
   if repo.isSome then return tools
   let (dropped, kept) := tools.partition repoScopedTools.contains
   if warn && !dropped.isEmpty then
-    IO.eprintln s!"  Warning: this run has no repository, so {", ".intercalate dropped} \
+    logLine s!"  Warning: this run has no repository, so {", ".intercalate dropped} \
 {if dropped.length == 1 then "is" else "are"} not granted — there is no repository to act on."
   return kept
 

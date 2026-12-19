@@ -60,7 +60,8 @@ class MonadSandbox (m : Type → Type) where
   sandboxEndpoint : Sandbox → Exec.McpEndpoint → m Exec.McpEndpoint
   /-- A run as a command a person could paste (`Exec.Session.describe`). -/
   describeRun : Sandbox → Exec.RunSpec → m String
-  /-- Start a run: the agent (`Exec.Session.start`). -/
+  /-- Start a run: the agent (`Exec.Session.start`). With `spec.cancel`, the run is killed when the
+      task is cancelled, until it is waited for or released (`Exec.killOnCancel`). -/
   startRun : Sandbox → Exec.RunSpec → m Run
   /-- Run one of the repository's scripts to its end (`Exec.Session.runScript`). -/
   runScript : Sandbox → Exec.ScriptSpec → m Exec.ScriptResult
@@ -94,7 +95,8 @@ class MonadSandbox (m : Type → Type) where
 
 export MonadSandbox (sandboxBackend openSandbox reopenSandbox sandboxInfo sandboxEndpoint
   describeRun startRun runScript provideFiles putHomeFile syncBack closeSandbox runLabel
-  runReplayBytes runOutput writeRunStdin closeRunStdin waitRun tryWaitRun terminateRun killRun)
+  runReplayBytes runOutput writeRunStdin closeRunStdin waitRun tryWaitRun terminateRun killRun
+  releaseRun)
 
 /-- Code that runs things in a backend's environments: a reader over the backend. -/
 abbrev SandboxT := ReaderT Exec.Backend
@@ -102,6 +104,11 @@ abbrev SandboxT := ReaderT Exec.Backend
 /-- Run `x` with `backend` as where tasks run. -/
 def withSandbox (backend : Exec.Backend) (x : SandboxT m α) : m α :=
   x.run backend
+
+/-- Run `x` on a session that is already open, `s`, for code that holds a session without the
+    backend that opened it: what `x` opens is `s` again. -/
+def withSession (s : Exec.Session) (x : SandboxT m α) : m α :=
+  x.run { name := s.id, openSession := fun _ => pure s }
 
 namespace Sandbox
 
@@ -117,6 +124,14 @@ def reopenIO (backend : Exec.Backend) (snapshot : Lean.Json) (spec : Exec.Sessio
     | throw (IO.userError s!"the '{backend.name}' backend cannot reopen an environment")
   reattach snapshot spec
 
+/-- `startRun` in `IO`: the backend's run, its streams drained, killed on the task's cancel until
+    it is waited for or released. -/
+def startIO (s : Exec.Session) (spec : Exec.RunSpec) : IO Process.ProcessIO := do
+  let h ← s.start spec
+  let retire ← Exec.killOnCancel spec.cancel h.kill
+  let p ← Process.ofHandle h (release := retire)
+  return { p with wait := do let c ← p.wait; retire; return c }
+
 end Sandbox
 
 instance [Monad m] [MonadLiftT IO m] : MonadSandbox (SandboxT m) where
@@ -129,7 +144,7 @@ instance [Monad m] [MonadLiftT IO m] : MonadSandbox (SandboxT m) where
   sandboxInfo := Sandbox.infoOf
   sandboxEndpoint s e := liftM (s.mcpEndpoint e : IO _)
   describeRun s spec := liftM (s.describe spec : IO _)
-  startRun s spec := liftM (do Process.ofHandle (← s.start spec) : IO _)
+  startRun s spec := liftM (Sandbox.startIO s spec : IO _)
   runScript s spec := liftM (s.runScript spec : IO _)
   provideFiles s grants := liftM (s.provide grants : IO _)
   putHomeFile s rel mode content := liftM (s.putHomeFile rel mode content : IO _)
@@ -144,6 +159,7 @@ instance [Monad m] [MonadLiftT IO m] : MonadSandbox (SandboxT m) where
   tryWaitRun r := liftM (tryWaitProcess r : IO _)
   terminateRun r := liftM (terminateProcess r : IO _)
   killRun r := liftM (killProcess r : IO _)
+  releaseRun r := liftM (r.release : IO _)
 
 instance (priority := low) (m n) [MonadLift m n] [MonadSandbox m] : MonadSandbox n where
   Sandbox := MonadSandbox.Sandbox m
@@ -169,5 +185,6 @@ instance (priority := low) (m n) [MonadLift m n] [MonadSandbox m] : MonadSandbox
   tryWaitRun r := liftM (tryWaitRun (m := m) r)
   terminateRun r := liftM (terminateRun (m := m) r)
   killRun r := liftM (killRun (m := m) r)
+  releaseRun r := liftM (releaseRun (m := m) r)
 
 end Orchestra

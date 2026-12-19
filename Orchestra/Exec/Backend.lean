@@ -660,7 +660,7 @@ def groupAlive (pgid : UInt32) : IO Bool := do
   catch _ => return false
 
 /-- `killPid`, and with `group` (a child started with `setsid`) its whole process group too. -/
-private def killChild (pid : UInt32) (group : Bool) : IO Unit := do
+def killChild (pid : UInt32) (group : Bool) : IO Unit := do
   if group then killGroup pid
   killPid pid
 

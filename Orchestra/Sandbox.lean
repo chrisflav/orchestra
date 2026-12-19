@@ -4,6 +4,9 @@ import Orchestra.StreamFormat
 import Orchestra.Exec
 import Orchestra.Kleis
 import Orchestra.Redact
+import Orchestra.Effects.Sandbox
+import Orchestra.Effects.Logger
+import Orchestra.Effects.Clock
 
 import Std.Sync
 
@@ -45,6 +48,8 @@ structure LaunchResult where
   /-- Reset timestamp reported by a `rate_limit_event`, if the agent emitted one. Lets the usage
       monitor record when a limit actually lifts instead of falling back to a default backoff. -/
   rateLimitReset : Option String := none
+  /-- The credentials the run was handed (`Redact.runSecrets`), as `onSecrets` was told them. -/
+  secrets        : List String := []
 
 /-- `s` capped to `maxPromptBytes`, saying so on stderr when it had to cut. `label` names which
     prompt overflowed, since the two are built from entirely different inputs and the fix
@@ -53,9 +58,9 @@ structure LaunchResult where
     Loud, because an over-long prompt means something expanded without a bound —
     `{{issue_comments}}` on a long thread is the usual one — and cutting it only keeps the task
     running, it does not make the prompt right. -/
-private def capPromptArg (label : String) (s : String) : IO String := do
+private def capPromptArg [Monad m] [MonadLogger m] (label : String) (s : String) : m String := do
   if s.utf8ByteSize ≤ maxPromptBytes then return s
-  IO.eprintln s!"  [sandbox] warning: the {label} is {s.utf8ByteSize} bytes, over the \
+  logLine s!"  [sandbox] warning: the {label} is {s.utf8ByteSize} bytes, over the \
 {maxPromptBytes}-byte ceiling for a single command-line argument; cutting it off at the end. \
 The agent will not see what was cut — check whether a prompt template is expanding something \
 unbounded."
@@ -205,22 +210,16 @@ def completeLines (raw : String) : String × Nat :=
   if complete.isEmpty then ("", 0)
   else ("\n".intercalate complete ++ "\n", complete.length)
 
-/-- Whether the run ended because someone cancelled it, as opposed to any other reason the token
-    may have been signalled for. -/
-private def endedCancelled (cancelToken : Option Std.CancellationToken) : IO Bool := do
-  match cancelToken with
-  | none    => pure false
-  | some ct => pure ((← ct.getCancellationReason) == some .cancel)
-
 /-- The args that ask `agentDef` for `display`, or none: when nothing is configured, and — said
     once per launch — when the backend has no such option, rather than passing it a flag it would
     reject. -/
-def thinkingArgsFor (agentDef : AgentDef) (display : Option String) : IO (Array String) := do
+def thinkingArgsFor [Monad m] [MonadLogger m] (agentDef : AgentDef) (display : Option String) :
+    m (Array String) := do
   let some d := display | return #[]
   match agentDef.thinkingDisplayArgs d with
   | some args => return args
   | none =>
-    IO.eprintln s!"  [sandbox] warning: backend '{agentDef.command}' cannot be asked for a \
+    logLine s!"  [sandbox] warning: backend '{agentDef.command}' cannot be asked for a \
 thinking display; running with its default."
     return #[]
 
@@ -255,13 +254,312 @@ def mergeSettingsArgs (args : Array String) : Array String := Id.run do
     let merged := (Lean.Json.mkObj fields.toList).compress
     return (out.extract 0 n).push "--settings" |>.push merged |>.append (out.extract n out.size)
 
+/-- Everything one launch of the agent is given (`runAgent`), as a value: `launchAgent`'s
+    parameters, which say what each is for. -/
+structure AgentLaunch where
+  agentDef : AgentDef
+  repoPath : System.FilePath
+  prompt : String
+  serverPort : UInt16
+  ghToken : String
+  debug : Bool := false
+  extraEnv : Array (String × Option String) := #[]
+  pluginDirs : Array String := #[]
+  memoryDirs : Array String := #[]
+  subAgent : Option String := none
+  model : Option String := none
+  systemPrompt : Option String := none
+  resume : Option String := none
+  budget : Float := 4.0
+  tmpDir : String := "/tmp"
+  /-- Watched by the sandbox while the run runs (`RunSpec.cancel`). -/
+  cancelToken : Option Std.CancellationToken := none
+  readOnly : Bool := false
+  extraPorts : Array Nat := #[]
+  additionalPaths : SandboxPaths := {}
+  interactiveAgent : Bool := false
+  goal : Option String := none
+  thinkingDisplay : Option String := none
+  attribution : Option Attribution := none
+  mcpToken : Option String := none
+  kleis : Option Kleis.Launch := none
+  runId : Option String := none
+
+/-- Where a run's output is written on orchestra's side (`AgentHost.openLogs`). -/
+structure RunLogs (m : Type → Type) where
+  /-- One line of the agent's stdout, as it wrote it: the debug log. -/
+  raw : String → m Unit
+  /-- One event, as a line of JSON: the structured log. -/
+  event : String → m Unit
+  /-- How many events at the start of the structured log an earlier daemon already wrote. -/
+  skipLines : Nat := 0
+
+/-- What a launch of the agent needs on orchestra's side of the sandbox (`runAgent`): the agent
+    backend's MCP configuration (`AgentDef.setupMcp`, `cleanup`, `extractSessionId`), the console the
+    trace is followed on, and the run's logs. Files on this machine, which stay `IO`
+    (`AgentHost.io`); a test hands in functions of its own. -/
+structure AgentHost (m : Type → Type) where
+  setupMcp : Exec.McpEndpoint → (model systemPrompt : Option String) →
+    m (String × Array (String × Option String) × Array Exec.PathGrant)
+  cleanup : String → m Unit
+  extractSessionId : String → m (Option String)
+  /-- A line on orchestra's standard output. -/
+  say : String → m Unit
+  /-- Open the run's logs, for a run of which an earlier daemon already read `replayBytes` bytes. -/
+  openLogs : (replayBytes : Nat) → m (RunLogs m)
+
+/-- `AgentHost` in `IO`: `agentDef`'s own functions, standard output, and the logs at
+    `debugLogFile` (each raw line, created fresh) and `logFile` (each event, redacted; kept and
+    appended to for a run picked up after a restart). -/
+def AgentHost.io [MonadLiftT IO m] (agentDef : AgentDef)
+    (debugLogFile logFile : Option System.FilePath) : AgentHost m where
+  setupMcp mcp model systemPrompt := liftM (agentDef.setupMcp mcp model systemPrompt : IO _)
+  cleanup ctx := liftM (agentDef.cleanup ctx : IO _)
+  extractSessionId ctx := liftM (agentDef.extractSessionId ctx : IO _)
+  say line := liftM (do let out ← IO.getStdout; out.putStrLn line; out.flush : IO Unit)
+  openLogs replayBytes := liftM (show IO (RunLogs m) from do
+    -- One debug log per launch, created fresh.
+    let debugHandle : Option IO.FS.Handle ← match debugLogFile with
+      | none      => pure none
+      | some path => some <$> IO.FS.Handle.mk path .write
+    -- The structured JSON log (always created when a path is given). A run picked up after a
+    -- restart is replayed from its beginning (`runAgent`); the lines the daemon before wrote are
+    -- kept rather than written again, so the file only ever grows and every item a client
+    -- following it (`TaskLog`) has seen keeps its number. A last line cut off mid-write is dropped
+    -- first: no reader has counted it (`TaskLog.readLines`).
+    let (logHandle, skipLines) : Option IO.FS.Handle × Nat ← match logFile with
+      | none      => pure (none, 0)
+      | some path => do
+        if let some dir := path.parent then
+          IO.FS.createDirAll dir
+        if replayBytes > 0 && (← path.pathExists) then
+          let raw ← IO.FS.readFile path
+          let (kept, lines) := completeLines raw
+          if kept.length != raw.length then IO.FS.writeFile path kept
+          pure (some (← IO.FS.Handle.mk path .append), lines)
+        else
+          pure (some (← IO.FS.Handle.mk path .write), 0)
+    let write (h? : Option IO.FS.Handle) (line : String) : m Unit :=
+      liftM (show IO Unit from do
+        if let some h := h? then
+          h.putStrLn line
+          h.flush)
+    return { raw := write debugHandle, event := write logHandle, skipLines })
+
+/-- What `runAgent` keeps while it reads a run's output. -/
+private structure ReadState where
+  sessionId : Option String := none
+  resultSubtype : Option StreamFormat.ResultSubtype := none
+  resultText : Option String := none
+  rateLimitReset : Option String := none
+  /-- Bytes of stdout read so far, to tell a replayed line from a new one. -/
+  consumed : Nat := 0
+  /-- Events still to be kept out of the structured log: an earlier daemon wrote them. -/
+  skipLines : Nat := 0
+  /-- What the agent last said, so a result that merely repeats it is printed without it. -/
+  said : Option String := none
+  /-- Everything the run wrote on stderr. -/
+  stderr : String := ""
+
 /--
 Launch the coding agent in `session` — the environment the configured execution backend opened for
-this task — and supervise the run.
+this task — and supervise the run: its output read line by line, the console and the logs written,
+the session id announced, and the end read for a usage limit.
 
 The agent backend's `setupMcp` hook runs before launch to configure MCP connectivity, at the
 address the session says the MCP server is reachable at. Returns a `LaunchResult` with the exit
 code, session ID, and usage-limit flag.
+
+`cancelRequested` says whether the task was cancelled, which is how a run that ended is told from
+one that was killed for it; the kill itself is the sandbox's (`RunSpec.cancel`). `onSessionId` is
+called with the session id the moment the agent's stream announces it, at most once; a throw is
+logged and swallowed, since failing to record the id is no reason to stop the agent that owns it.
+`onSecrets` is called with the credentials this run was handed (`Redact.runSecrets`) before its
+log is written.
+-/
+def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
+    [MonadSandbox m] (host : AgentHost m) (session : MonadSandbox.Sandbox m) (l : AgentLaunch)
+    (cancelRequested : m Bool := pure false)
+    (onSessionId : String → m Unit := fun _ => pure ())
+    (onSecrets : List String → m Unit := fun _ => pure ()) : m LaunchResult := do
+  let agentDef := l.agentDef
+  -- Where the agent reaches the MCP server: loopback for a backend that runs it on this machine,
+  -- and whatever a remote one says instead. Resolved before `setupMcp`, which writes it into the
+  -- agent's config file.
+  let mcp ← sandboxEndpoint session { host := "127.0.0.1", port := l.serverPort, token := l.mcpToken }
+  let (mcpContext, agentEnv, mcpFiles) ← host.setupMcp mcp l.model l.systemPrompt
+  -- Everything after `setupMcp` runs under `finally`, so that its config is put back however the
+  -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
+  try
+    -- The config `setupMcp` just wrote is on this machine; the agent may not be. It could not be
+    -- staged when the session opened — it did not exist then, since it holds an address that needs
+    -- a server that is started after the session — so it is carried across now, before launch.
+    provideFiles session mcpFiles
+    -- The CA bundle the proxy's certificates are verified against, carried like the MCP config.
+    if let some k := l.kleis then provideFiles session k.files
+    -- Memory dirs are exposed as plugin dirs to the agent (so they appear as --plugin-dir args)
+    let allPluginDirs := l.pluginDirs ++ l.memoryDirs
+    -- Enforced here rather than where the prompts are built: every backend and every caller
+    -- reaches the CLI through this one spawn, and the limit is a property of `execve`, not of any
+    -- one template. The system prompt is capped even in interactive mode, where there is no task
+    -- prompt but `--append-system-prompt` is still passed.
+    let prompt ← capPromptArg "prompt" l.prompt
+    let systemPrompt ← l.systemPrompt.mapM (capPromptArg "system prompt")
+    -- The goal rides alongside the built args rather than through them: every backend would
+    -- otherwise need one more parameter it ignores. A backend with no goal mechanism says so by
+    -- returning `none`, and the run proceeds without one — loudly, since a task that asked to be
+    -- held to a condition and silently was not looks exactly like one that met it.
+    --
+    -- Placed ahead of the built args because those end in the prompt, which several backends pass
+    -- as a positional argument; a flag after it is not reliably read as a flag.
+    let goalArgs : Array String ← match l.goal with
+      | none => pure #[]
+      | some g =>
+        match agentDef.goalArgs g with
+        | some extra => pure extra
+        | none =>
+          logLine s!"  [sandbox] warning: backend '{agentDef.command}' cannot be held to a \
+  goal; running without the goal condition."
+          pure #[]
+    -- Ahead of the built args for the same reason as the goal. Not for an interactive session,
+    -- which is a person at the TUI with their own settings for it.
+    let thinkingArgs ← if l.interactiveAgent then pure #[] else thinkingArgsFor agentDef l.thinkingDisplay
+    -- Ahead of the built args too. A backend with no attribution setting runs without a banner;
+    -- that is said in the README rather than on every run, since nothing about the run is wrong.
+    let attributionArgs := (l.attribution.bind agentDef.attributionArgs).getD #[]
+    let agentArgs :=
+      if l.interactiveAgent then
+        agentDef.buildInteractiveArgs mcpContext allPluginDirs l.subAgent l.model systemPrompt
+          l.resume l.budget
+      else
+        agentDef.buildArgs mcpContext allPluginDirs l.subAgent l.model systemPrompt l.resume
+          l.budget prompt
+    let spec : RunSpec :=
+      { specFor agentDef l.repoPath mcp l.ghToken agentEnv l.extraEnv l.pluginDirs l.memoryDirs
+          l.readOnly l.extraPorts l.additionalPaths l.kleis l.tmpDir with
+        args  := mergeSettingsArgs (goalArgs ++ thinkingArgs ++ attributionArgs) ++ agentArgs
+        stdio := if l.interactiveAgent then .inherit else .piped
+        runId
+        -- The sandbox kills the run if the task is cancelled. Never signal `cancelToken` itself to
+        -- say the run is over: the task's later attempts and its validation are cancelled through
+        -- the same token (`Exec.killOnCancel`, #68).
+        cancel := l.cancelToken }
+    if l.debug then
+      logLine (← describeRun session spec)
+    let run ← startRun session spec
+    -- Released however the run ends: a launch that throws while streaming would otherwise leave
+    -- the sandbox watching the task's token, to kill a run — or a reused PID — long after it is gone.
+    try
+      if l.interactiveAgent then
+        -- Interactive mode: the run has orchestra's own terminal, and the user is looking at the
+        -- agent's TUI. Nothing to parse; just wait for it to exit.
+        let exitCode ← waitRun run
+        let wasCancelled ← cancelRequested
+        let sessionId ← host.extractSessionId mcpContext
+        return { exitCode, sessionId, usageLimitHit := false, wasCancelled }
+      let replayBytes := runReplayBytes run
+      let logs ← host.openLogs replayBytes
+      -- The credentials this run is handed, taken out of every line before it is written: the log
+      -- outlives the run, and an API client may read it (`Orchestra.Redact`).
+      -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
+      -- kleis's.
+      let logSecrets := Redact.runSecrets l.ghToken l.mcpToken spec.env
+      try onSecrets logSecrets
+      catch e : IO.Error => logLine s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
+      -- A run this daemon picked up from the one before it is read from its beginning, which is how
+      -- the session id, the result and a usage limit are known again (`Exec.Runner`); the part the
+      -- other daemon already printed is kept off the console. The log files are written whole, so
+      -- they hold the entire run across the restart.
+      if replayBytes > 0 then
+        host.say s!"  [sandbox] re-reading {replayBytes} bytes of output from before the \
+  restart; showing what follows"
+      let mut st : ReadState := { skipLines := logs.skipLines }
+      -- Both streams, one line at a time, in the order they were written, until the run closes
+      -- them (`MonadSandbox.runOutput`).
+      repeat
+        let some (stream, line) ← runOutput run | break
+        match stream with
+        | .stderr =>
+          -- Shown, and kept for usage-limit detection.
+          st := { st with stderr := st.stderr ++ line ++ "\n" }
+          logLine line
+        | .stdout =>
+          let replayed := st.consumed < replayBytes
+          st := { st with consumed := st.consumed + line.utf8ByteSize + 1 }
+          -- Every raw line goes to the debug log, and when debug is on, to stderr.
+          logs.raw line
+          if l.debug then
+            logLine s!"[raw] {line.trimAscii}"
+          let events := agentDef.parseOutputLine line
+          if events.isEmpty && l.debug then
+            logLine s!"[suppressed] {line.trimAscii}"
+          -- One line can carry several events — an assistant message that thinks, narrates and
+          -- then calls a tool is three — so each is handled in the order the agent emitted it.
+          for event in events do
+            if let .init sid _ := event then
+              let first := st.sessionId.isNone
+              st := { st with sessionId := some sid }
+              if first then
+                try onSessionId sid
+                catch e : IO.Error =>
+                  logLine s!"  [sandbox] warning: could not record session id {sid}: {e}"
+            if let .result sub _ _ _ res := event then
+              st := { st with
+                resultSubtype := some sub
+                resultText := if res.isEmpty then st.resultText else some res }
+            -- Rate-limit events are bookkeeping, not progress: they are recorded for the usage
+            -- monitor but kept off the console.
+            if let .rateLimit reset := event then
+              if reset.isSome then st := { st with rateLimitReset := reset }
+            -- The console is the trace as it happens: the agent's bookkeeping stays in the
+            -- structured log below, and a result that only repeats the last message prints
+            -- without the repeat.
+            else unless replayed || StreamFormat.isSystemNoise event do
+              host.say (StreamFormat.format (StreamFormat.withoutEchoedResult st.said event))
+            st := { st with said := StreamFormat.spokenAfter st.said event }
+            -- Write the parsed event as a JSON line to the structured log
+            if st.skipLines > 0 then st := { st with skipLines := st.skipLines - 1 }
+            else logs.event (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
+      -- Both streams are closed: the run is over, or as good as. Its exit code.
+      let exitCode ← waitRun run
+      -- If the stream didn't yield a session ID, ask the backend (e.g. read from log files)
+      let sessionId ← match st.sessionId with
+        | some sid => pure (some sid)
+        | none     => host.extractSessionId mcpContext
+      -- Determine whether this run ended due to user cancellation
+      let wasCancelled ← cancelRequested
+      -- Detect a usage limit from everything the run said about itself, not just stderr.
+      --
+      -- Both halves matter. A subscription run reports the limit through the output stream — an
+      -- error result reading "You've reached your <model> limit" — and writes nothing to stderr, so
+      -- stderr alone never sees it. And an error result is itself evidence the run failed, so it
+      -- stands in for a non-zero exit: a backend that reports the limit in the stream and still
+      -- exits 0 would otherwise read as a clean success.
+      let combinedOutput := st.stderr ++ "\n" ++ st.resultText.getD ""
+      let effectiveExit :=
+        if exitCode != 0 then exitCode
+        else match st.resultSubtype with
+          | some (.error _) => 1
+          | _               => 0
+      let usageLimitHit := agentDef.isUsageLimitError effectiveExit combinedOutput
+      return { exitCode, sessionId, usageLimitHit, wasCancelled
+               resultSubtype := st.resultSubtype, resultText := st.resultText
+               rateLimitReset := st.rateLimitReset, secrets := logSecrets }
+    finally
+      releaseRun run
+  finally
+    host.cleanup mcpContext
+
+/-- Whether the run ended because someone cancelled it, as opposed to any other reason the token
+    may have been signalled for. -/
+def endedCancelled (cancelToken : Option Std.CancellationToken) : IO Bool := do
+  match cancelToken with
+  | none    => pure false
+  | some ct => pure ((← ct.getCancellationReason) == some .cancel)
+
+/--
+`runAgent` in `IO`, in `session`: the logs at `debugLogFile` and `logFile`, and the cancel read
+from `cancelToken`.
 -/
 def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : String)
     (serverPort : UInt16)
@@ -309,9 +607,7 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     -- Called with the session id the moment the agent's stream announces it (its `init` event),
     -- rather than only through the `LaunchResult` once the run is over. A run that never gets
     -- to the end — the daemon SIGKILLed at the close of a drain — would otherwise take the one
-    -- thing that makes it resumable down with it. Called at most once per launch, from the
-    -- stream pump; a throw is logged and swallowed, since failing to *record* the id is no
-    -- reason to stop the agent that owns it.
+    -- thing that makes it resumable down with it.
     (onSessionId : String → IO Unit := fun _ => pure ())
     -- What the execution backend should call this run if its runs outlive the daemon
     -- (`RunSpec.runId`): the task runner's `agent-<attempt>`, so that a daemon picking the task up
@@ -319,229 +615,16 @@ def launchAgent (agentDef : AgentDef) (repoPath : System.FilePath) (prompt : Str
     (runId : Option String := none)
     -- Called with the credentials this run was handed (`Redact.runSecrets`), before it starts
     -- writing its log: the task runner scrubs its validation's output with them as well.
-    (onSecrets : List String → IO Unit := fun _ => pure ()) : IO LaunchResult := do
-  -- Where the agent reaches the MCP server: loopback for a backend that runs it on this machine,
-  -- and whatever a remote one says instead. Resolved before `setupMcp`, which writes it into the
-  -- agent's config file.
-  let mcp ← session.mcpEndpoint { host := "127.0.0.1", port := serverPort, token := mcpToken }
-  let (mcpContext, agentEnv, mcpFiles) ← agentDef.setupMcp mcp model systemPrompt
-  -- Retires the run's cancel watcher (`Exec.killOnCancel`) once there is one. Called as soon as the
-  -- run has exited, and again in the `finally`: a launch that throws while streaming would otherwise
-  -- leave the watcher waiting on the task's token, to kill a handle — or a reused PID — long after
-  -- the run is gone. Retiring twice is harmless.
-  let retireKiller ← IO.mkRef (pure () : IO Unit)
-  -- Everything after `setupMcp` runs under `finally`, so that its config is put back however the
-  -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
-  try
-    -- The config `setupMcp` just wrote is on this machine; the agent may not be. It could not be
-    -- staged when the session opened — it did not exist then, since it holds an address that needs
-    -- a server that is started after the session — so it is carried across now, before launch.
-    session.provide mcpFiles
-    -- The CA bundle the proxy's certificates are verified against, carried like the MCP config.
-    if let some k := kleis then session.provide k.files
-    -- Memory dirs are exposed as plugin dirs to the agent (so they appear as --plugin-dir args)
-    let allPluginDirs := pluginDirs ++ memoryDirs
-    -- Enforced here rather than where the prompts are built: every backend and every caller
-    -- reaches the CLI through this one spawn, and the limit is a property of `execve`, not of any
-    -- one template. The system prompt is capped even in interactive mode, where there is no task
-    -- prompt but `--append-system-prompt` is still passed.
-    let prompt ← capPromptArg "prompt" prompt
-    let systemPrompt ← systemPrompt.mapM (capPromptArg "system prompt")
-    -- The goal rides alongside the built args rather than through them: every backend would
-    -- otherwise need one more parameter it ignores. A backend with no goal mechanism says so by
-    -- returning `none`, and the run proceeds without one — loudly, since a task that asked to be
-    -- held to a condition and silently was not looks exactly like one that met it.
-    --
-    -- Placed ahead of the built args because those end in the prompt, which several backends pass
-    -- as a positional argument; a flag after it is not reliably read as a flag.
-    let goalArgs : Array String ← match goal with
-      | none => pure #[]
-      | some g =>
-        match agentDef.goalArgs g with
-        | some extra => pure extra
-        | none =>
-          IO.eprintln s!"  [sandbox] warning: backend '{agentDef.command}' cannot be held to a \
-  goal; running without the goal condition."
-          pure #[]
-    -- Ahead of the built args for the same reason as the goal. Not for an interactive session,
-    -- which is a person at the TUI with their own settings for it.
-    let thinkingArgs ← if interactiveAgent then pure #[] else thinkingArgsFor agentDef thinkingDisplay
-    -- Ahead of the built args too. A backend with no attribution setting runs without a banner;
-    -- that is said in the README rather than on every run, since nothing about the run is wrong.
-    let attributionArgs := (attribution.bind agentDef.attributionArgs).getD #[]
-    let agentArgs :=
-      if interactiveAgent then
-        agentDef.buildInteractiveArgs mcpContext allPluginDirs subAgent model systemPrompt resume budget
-      else
-        agentDef.buildArgs mcpContext allPluginDirs subAgent model systemPrompt resume budget prompt
-    let spec : RunSpec :=
-      { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
-          extraPorts additionalPaths kleis tmpDir with
-        args  := mergeSettingsArgs (goalArgs ++ thinkingArgs ++ attributionArgs) ++ agentArgs
-        stdio := if interactiveAgent then .inherit else .piped
+    (onSecrets : List String → IO Unit := fun _ => pure ()) : IO LaunchResult :=
+  withSession session <|
+    runAgent (AgentHost.io agentDef debugLogFile logFile) session
+      { agentDef, repoPath, prompt, serverPort, ghToken, debug, extraEnv, pluginDirs, memoryDirs
+        subAgent, model, systemPrompt, resume, budget, tmpDir, cancelToken, readOnly, extraPorts
+        additionalPaths, interactiveAgent, goal, thinkingDisplay, attribution, mcpToken, kleis
         runId }
-    if debug then
-      IO.eprintln (← session.describe spec)
-    let handle ← session.start spec
-    -- Never signal `cancelToken` itself to say the run is over: the task's later attempts and
-    -- its validation are cancelled through the same token (`Exec.killOnCancel`, #68).
-    retireKiller.set (← Exec.killOnCancel cancelToken handle.kill)
-    if interactiveAgent then
-      -- Interactive mode: the run has orchestra's own terminal, and the user is looking at the
-      -- agent's TUI. Nothing to parse; just wait for it to exit.
-      let exitCode ← handle.wait
-      (← retireKiller.get)
-      let wasCancelled ← endedCancelled cancelToken
-      let sessionId ← agentDef.extractSessionId mcpContext
-      return { exitCode, sessionId, usageLimitHit := false, wasCancelled }
-    -- Open debug log file if requested (one per task, created fresh)
-    let debugHandle : Option IO.FS.Handle ← match debugLogFile with
-      | none      => pure none
-      | some path => some <$> IO.FS.Handle.mk path .write
-    -- The credentials this run is handed, taken out of every line before it is written: the log
-    -- outlives the run, and an API client may read it (`Orchestra.Redact`).
-    -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
-    -- kleis's.
-    let logSecrets := Redact.runSecrets ghToken mcpToken spec.env
-    try onSecrets logSecrets
-    catch e => IO.eprintln s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
-    -- Open the structured JSON log file (one per task, always created when path is given).
-    -- A run picked up after a restart is replayed from its beginning (below); the lines the daemon
-    -- before wrote are kept rather than written again, so the file only ever grows and every item
-    -- a client following it (`TaskLog`) has seen keeps its number. A last line cut off mid-write
-    -- is dropped first: no reader has counted it (`TaskLog.readLines`).
-    let skipLines ← IO.mkRef (0 : Nat)
-    let logHandle : Option IO.FS.Handle ← match logFile with
-      | none      => pure none
-      | some path =>
-        if let some dir := path.parent then
-          IO.FS.createDirAll dir
-        if handle.replayBytes > 0 && (← path.pathExists) then
-          let raw ← IO.FS.readFile path
-          let (kept, lines) := completeLines raw
-          if kept.length != raw.length then IO.FS.writeFile path kept
-          skipLines.set lines
-          some <$> IO.FS.Handle.mk path .append
-        else
-          some <$> IO.FS.Handle.mk path .write
-    -- Stream stdout, parse events and format for display; capture session ID if emitted
-    let sessionIdRef    ← IO.mkRef (none : Option String)
-    let resultSubtypeRef ← IO.mkRef (none : Option StreamFormat.ResultSubtype)
-    let resultTextRef   ← IO.mkRef (none : Option String)
-    let rateLimitResetRef ← IO.mkRef (none : Option String)
-    -- A run this daemon picked up from the one before it is read from its beginning, which is how
-    -- the session id, the result and a usage limit are known again (`Exec.Runner`); the part the
-    -- other daemon already printed is kept off the console. The log files are written whole, so
-    -- they hold the entire run across the restart.
-    let consumedRef ← IO.mkRef (0 : Nat)
-    if handle.replayBytes > 0 then
-      IO.println s!"  [sandbox] re-reading {handle.replayBytes} bytes of output from before the \
-  restart; showing what follows"
-    -- What the agent last said, so a result that merely repeats it is printed without it.
-    let saidRef : IO.Ref (Option String) ← IO.mkRef none
-    let outTask ← match handle.stdout with
-      | none => pure none
-      | some stdout => some <$> IO.asTask (prio := .dedicated) do
-        let out ← IO.getStdout
-        let err ← IO.getStderr
-        repeat do
-          let line ← stdout.getLine
-          if line.isEmpty then return
-          let replayed := (← consumedRef.get) < handle.replayBytes
-          consumedRef.modify (· + line.utf8ByteSize)
-          -- Write every raw line to the debug log
-          if let some h := debugHandle then
-            h.putStrLn line
-            h.flush
-          -- When debug is on, echo every raw stdout line to stderr
-          if debug then
-            err.putStrLn s!"[raw] {line.trimAscii}"
-            err.flush
-          let events := agentDef.parseOutputLine line
-          if events.isEmpty && debug then
-            err.putStrLn s!"[suppressed] {line.trimAscii}"
-            err.flush
-          -- One line can carry several events — an assistant message that thinks, narrates and
-          -- then calls a tool is three — so each is handled in the order the agent emitted it.
-          for event in events do
-            if let .init sid _ := event then
-              let first := (← sessionIdRef.get).isNone
-              sessionIdRef.set (some sid)
-              if first then
-                try onSessionId sid
-                catch e =>
-                  err.putStrLn s!"  [sandbox] warning: could not record session id {sid}: {e}"
-                  err.flush
-            if let .result sub _ _ _ res := event then
-              resultSubtypeRef.set (some sub)
-              unless res.isEmpty do resultTextRef.set (some res)
-            -- Rate-limit events are bookkeeping, not progress: they are recorded for the usage
-            -- monitor but kept off the console, which is what the old `parseOutputLine` returning
-            -- `none` for them achieved before there was anywhere to record them.
-            if let .rateLimit reset := event then
-              if reset.isSome then rateLimitResetRef.set reset
-            -- The console is the trace as it happens: the agent's bookkeeping stays in the
-            -- structured log below, and a result that only repeats the last message prints
-            -- without the repeat.
-            else unless replayed || StreamFormat.isSystemNoise event do
-              out.putStrLn (StreamFormat.format
-                (StreamFormat.withoutEchoedResult (← saidRef.get) event))
-              out.flush
-            saidRef.modify (StreamFormat.spokenAfter · event)
-            -- Write the parsed event as a JSON line to the structured log
-            if let some h := logHandle then
-              if (← skipLines.get) > 0 then skipLines.modify (· - 1)
-              else
-                h.putStrLn (Redact.redact logSecrets (Lean.Json.compress (Lean.ToJson.toJson event)))
-                h.flush
-
-    -- Stream stderr to console and capture it for usage-limit detection
-    let stderrRef ← IO.mkRef ""
-    let errTask ← match handle.stderr with
-      | none => pure none
-      | some stderr => some <$> IO.asTask (prio := .dedicated) do
-        let err ← IO.getStderr
-        repeat do
-          let line ← stderr.getLine
-          if line.isEmpty then return
-          stderrRef.modify (· ++ line)
-          err.putStr line
-          err.flush
-    -- Wait for streams to drain (EOF when the run ends), then collect the exit code
-    if let some t := outTask then let _ ← IO.wait t
-    if let some t := errTask then let _ ← IO.wait t
-    let exitCode ← handle.wait
-    -- The run is over: its kill task can go, and with it its hold on the handle
-    (← retireKiller.get)
-    -- If the stream didn't yield a session ID, ask the backend (e.g. read from log files)
-    let sessionId ← match ← sessionIdRef.get with
-      | some sid => pure (some sid)
-      | none     => agentDef.extractSessionId mcpContext
-    -- Determine whether this run ended due to user cancellation
-    let wasCancelled ← endedCancelled cancelToken
-    let resultSubtype ← resultSubtypeRef.get
-    let resultText    ← resultTextRef.get
-    let rateLimitReset ← rateLimitResetRef.get
-    -- Detect a usage limit from everything the run said about itself, not just stderr.
-    --
-    -- Both halves matter. A subscription run reports the limit through the output stream — an
-    -- error result reading "You've reached your <model> limit" — and writes nothing to stderr, so
-    -- stderr alone never sees it. And an error result is itself evidence the run failed, so it
-    -- stands in for a non-zero exit: a backend that reports the limit in the stream and still
-    -- exits 0 would otherwise read as a clean success.
-    let stderrContent ← stderrRef.get
-    let combinedOutput := stderrContent ++ "\n" ++ resultText.getD ""
-    let effectiveExit :=
-      if exitCode != 0 then exitCode
-      else match resultSubtype with
-        | some (.error _) => 1
-        | _               => 0
-    let usageLimitHit := agentDef.isUsageLimitError effectiveExit combinedOutput
-    return { exitCode, sessionId, usageLimitHit, wasCancelled, resultSubtype, resultText,
-             rateLimitReset }
-  finally
-    (← retireKiller.get)
-    agentDef.cleanup mcpContext
+      (cancelRequested := endedCancelled cancelToken)
+      (onSessionId := fun sid => liftM (onSessionId sid))
+      (onSecrets := fun ss => liftM (onSecrets ss))
 
 /-! ## Streaming mode
 
@@ -551,7 +634,9 @@ what an interactive session holds — the sandbox, the clone, the MCP server and
 are acquired once and kept, and a turn costs a line on a pipe rather than a process start.
 
 Unlike the other two, this one does not block until the agent exits. It hands back a handle, and
-the caller decides when the conversation is over. -/
+the caller decides when the conversation is over. What it does is generic (`startStreaming`,
+`pumpEvents`, `shutdownRun`); the `StreamingSession` that holds it in `IO` is the threads and the
+lock around them. -/
 
 /-- Ceiling on the stderr a streaming session keeps.
 
@@ -560,22 +645,127 @@ the caller decides when the conversation is over. -/
     once. The end is the part worth keeping — a usage limit or a crash reason is written last. -/
 private def maxStderrChars : Nat := 32768
 
-/-- How long `shutdown` gives the agent to go on its own before insisting, in 100ms polls. -/
-private def shutdownGracePolls : Nat := 50
+/-- How long `shutdownRun` gives the agent to go on its own before insisting, in 100ms polls. -/
+def shutdownGracePolls : Nat := 50
+
+/-- Start the agent in bidirectional streaming mode in `session`: the run and the context
+    `AgentDef.cleanup` wants back. `none` when the backend has no streaming mode.
+
+    `opts.mcpContext` is filled in here from the backend's own `setupMcp`; whatever the caller
+    put there is replaced. Everything else in `opts` is the caller's. -/
+def startStreaming [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSandbox m]
+    (host : AgentHost m) (session : MonadSandbox.Sandbox m) (agentDef : AgentDef)
+    (repoPath : System.FilePath) (serverPort : UInt16) (ghToken : String) (opts : StreamOptions)
+    (debug : Bool := false)
+    (extraEnv : Array (String × Option String) := #[])
+    (pluginDirs : Array String := #[])
+    (memoryDirs : Array String := #[])
+    (readOnly : Bool := false)
+    (extraPorts : Array Nat := #[])
+    (additionalPaths : SandboxPaths := {})
+    (mcpToken : Option String := none)
+    (kleis : Option Kleis.Launch := none)
+    (thinkingDisplay : Option String := none) :
+    m (Option (MonadSandbox.Run m × String)) := do
+  let mcp ← sandboxEndpoint session { host := "127.0.0.1", port := serverPort, token := mcpToken }
+  let (mcpContext, agentEnv, mcpFiles) ← host.setupMcp mcp opts.model opts.systemPrompt
+  -- Carried to wherever the agent runs, for the same reason as on the queued path: this file
+  -- holds the address of the tools, and it was written here.
+  provideFiles session mcpFiles
+  if let some k := kleis then provideFiles session k.files
+  -- Capped for the same reason as everywhere else: it is one `execve` argument, and the limit
+  -- belongs to `execve` rather than to any one caller.
+  let systemPrompt ← opts.systemPrompt.mapM (capPromptArg "system prompt")
+  let opts := { opts with
+    mcpContext, systemPrompt
+    -- One list, not two. The sandbox grant and the `--plugin-dir` flag have to name the same
+    -- directories: granted but not passed and the agent silently runs with no plugins and no
+    -- skills; passed but not granted and landrun denies the read. Whatever the caller put in
+    -- `opts.pluginDirs` is replaced for that reason — the parameter is the one that also
+    -- reaches the sandbox. Memory dirs reach the agent as plugin dirs, as on every other path.
+    pluginDirs := pluginDirs ++ memoryDirs }
+  let some agentArgs := agentDef.buildStreamArgs opts | do
+    host.cleanup mcpContext
+    return none
+  let thinkingArgs ← thinkingArgsFor agentDef thinkingDisplay
+  let spec : RunSpec :=
+    { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
+        extraPorts additionalPaths kleis with
+      args  := thinkingArgs ++ agentArgs
+      -- The mode that keeps stdin open: a turn is a line written to it, and closing it is how the
+      -- conversation ends.
+      stdio := .stream }
+  if debug then
+    logLine (← describeRun session spec)
+  -- Cleaned up on the way out of a failed start — a missing `landrun`, an unreachable cluster, a
+  -- clone that vanished — which would otherwise leave the backend's temp MCP config behind, one
+  -- per attempt.
+  let run ← try startRun session spec
+    catch e : IO.Error =>
+      host.cleanup mcpContext
+      throwThe IO.Error e
+  return some (run, mcpContext)
+
+/-- Read a streaming run's output until the run closes it: each event on stdout handed to
+    `onEvent`, in the order the agent emitted them (one line can carry several), and each line on
+    stderr to `onStderr`.
+
+    A throw from `onEvent` loses that event and nothing else. Nothing else drains the run's output,
+    so an agent whose output is no longer read stops working — and since whether it has exited is
+    asked of the run, not of this loop, it would do so with nothing reporting it. One event is
+    worth losing; the session is not. -/
+def pumpEvents [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSandbox m]
+    (agentDef : AgentDef) (run : MonadSandbox.Run m) (debug : Bool)
+    (onEvent : StreamFormat.Event → m Unit) (onStderr : String → m Unit) : m Unit := do
+  repeat
+    let some (stream, line) ← runOutput run | break
+    match stream with
+    | .stderr => onStderr line
+    | .stdout =>
+      if debug then
+        logLine s!"[raw] {line.trimAscii}"
+      for event in agentDef.parseOutputLine line do
+        try onEvent event
+        catch e : IO.Error => logLine s!"  [sandbox] dropped an event: {e}"
+
+/-- Stop a run that has had its input closed, and wait for it.
+
+    **`SIGTERM`, then poll.** Polling `tryWaitRun` rather than waiting for the output to end,
+    because the output only ends when the agent closes it — precisely what a wedged agent will not
+    do. An earlier version waited for the output first and then asked whether the process had
+    gone, which made the escalation below unreachable by construction *and* let one stuck agent
+    block the reaper for every session.
+
+    **`SIGKILL`.** Reached after `shutdownGracePolls` polls 100 ms apart, for an agent that ignored
+    the first two (closing its input is the first). On a backend that runs the agent elsewhere the
+    second is also what releases what was holding it. -/
+def shutdownRun [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadSandbox m]
+    (run : MonadSandbox.Run m) : m Unit := do
+  try terminateRun run catch _ : IO.Error => pure ()
+  let mut gone := false
+  for _ in List.range shutdownGracePolls do
+    if (← tryWaitRun run).isSome then
+      gone := true
+      break
+    sleepMs 100
+  unless gone do
+    try killRun run catch _ : IO.Error => pure ()
+  let _ ← try waitRun run catch _ : IO.Error => pure (0 : UInt32)
 
 /-- A live agent process: turns go in, events come out, and it stays up in between. -/
 structure StreamingSession where
+  /-- The environment it runs in. -/
+  private session : Exec.Session
   /-- The run, whatever is running it: a process here, an exec into a pod elsewhere. What this
       needs of it — a stream in, two streams out, and a way to ask it to stop and then insist — is
-      exactly what an `Exec.Handle` promises. -/
-  private handle : Exec.Handle
-  /-- The agent's stdin, held here rather than on the run, and `none` once closed.
+      exactly what a run in `MonadSandbox` is.
 
-      A handle closes when its last reference drops, and a `Child` holds one of its own — so
-      while the child owned this handle nothing could deliver EOF, however hard it tried.
-      `Handle.ofStreamChild` takes it off the child at launch, which is what makes dropping this
-      the last reference; EOF is how a CLI reading turns from a pipe is told there are no more. -/
-  private stdinRef : IO.Ref (Option IO.FS.Handle)
+      Its stdin is `none` once closed. A handle closes when its last reference drops, and a `Child`
+      holds one of its own — so while the child owned this handle nothing could deliver EOF,
+      however hard it tried. `Handle.ofStreamChild` takes it off the child at launch, which is what
+      makes dropping it the last reference; EOF is how a CLI reading turns from a pipe is told
+      there are no more. -/
+  private run : Process.ProcessIO
   /-- Serialises writes to stdin, and the close in `shutdown` against them. Two turns posted at
       once — one from the CLI, one from a dashboard — would otherwise interleave halfway
       through a JSON line and give the agent neither of them. -/
@@ -584,10 +774,10 @@ structure StreamingSession where
   private stderrRef : IO.Ref String
   /-- Set once `shutdown` has run, so a second call is a no-op rather than a second `cleanup`. -/
   private closed : IO.Ref Bool
-  /-- The task draining stdout. It finishes when the agent closes it.
+  /-- The task reading the run's output (`pumpEvents`). It finishes when the agent closes it.
 
-      Deliberately *not* what `hasExited` reads: this task can also end because the caller's
-      `onEvent` threw, which says nothing about the process. -/
+      Deliberately *not* what `hasExited` reads: this task can also end because reading failed,
+      which says nothing about the process. -/
   pump : _root_.Task (Except IO.Error Unit)
   /-- Handed back to `AgentDef.cleanup` at teardown. -/
   mcpContext : String
@@ -599,7 +789,7 @@ namespace StreamingSession
 def sendLine (s : StreamingSession) (line : String) : IO Unit := do
   s.stdinLock.lock
   try
-    match ← s.stdinRef.get with
+    match ← s.run.stdin.get with
     | none   => throw (.userError "the agent's input is closed")
     | some h => h.putStrLn line; h.flush
   finally s.stdinLock.unlock
@@ -612,50 +802,27 @@ def stderrSoFar (s : StreamingSession) : IO String := s.stderrRef.get
 
 /-- Whether the agent process has exited.
 
-    Asks the process, not the pump. The pump also ends when `onEvent` throws — a full disk while
-    appending to a transcript — and reading that as "the agent is gone" would have the daemon
-    kill a healthy session mid-conversation. -/
+    Asks the process, not the pump. The pump also ends when reading fails, and reading that as
+    "the agent is gone" would have the daemon kill a healthy session mid-conversation. -/
 def hasExited (s : StreamingSession) : IO Bool :=
-  return (← s.handle.tryWait).isSome
+  return (← s.run.tryWait).isSome
 
 /-- Stop the process and release what the backend set up for it.
 
-    Three steps, in this order and for these reasons.
-
-    **Close stdin.** That is the graceful ending: a CLI reading turns from a pipe stops when the
-    pipe does. It is also the only step that works on an agent which is ignoring signals.
-
-    **`SIGTERM`, then poll.** Polling `tryWait` rather than waiting on the pump, because the pump
-    only finishes when the agent closes stdout — precisely what a wedged agent will not do. An
-    earlier version waited on the pump first and then asked whether the process had gone, which
-    made the escalation below unreachable by construction *and* let one stuck agent block the
-    reaper for every session.
-
-    **`SIGKILL`.** Reached now, for an agent that ignored the first two. -/
+    **Close stdin** first, under the lock: that is the graceful ending, since a CLI reading turns
+    from a pipe stops when the pipe does. It is also the only step that works on an agent which is
+    ignoring signals. Then `shutdownRun`: `SIGTERM`, a grace, `SIGKILL`. -/
 def shutdown (s : StreamingSession) : IO Unit := do
   if ← s.closed.modifyGet (fun c => (c, true)) then return
   s.stdinLock.lock
-  try s.stdinRef.set none finally s.stdinLock.unlock
-  try s.handle.terminate catch _ => pure ()
-  let mut gone := false
-  for _ in List.range shutdownGracePolls do
-    if (← s.handle.tryWait).isSome then
-      gone := true
-      break
-    IO.sleep 100
-  unless gone do
-    -- `terminate` is the polite signal; `kill` is the one that does not ask. On a backend that
-    -- runs the agent elsewhere the second is also what releases what was holding it.
-    try s.handle.kill catch _ => pure ()
-  let _ ← try s.handle.wait catch _ => pure (0 : UInt32)
+  try s.run.stdin.set none finally s.stdinLock.unlock
+  withSession s.session (shutdownRun (m := SandboxT IO) s.run)
   s.agentDef.cleanup s.mcpContext
 
 end StreamingSession
 
-/-- Launch the agent in bidirectional streaming mode and hand back the live process.
-
-    `opts.mcpContext` is filled in here from the backend's own `setupMcp`; whatever the caller
-    put there is replaced. Everything else in `opts` is the caller's.
+/-- Launch the agent in bidirectional streaming mode and hand back the live process
+    (`startStreaming`), with its output read on a thread of its own (`pumpEvents`).
 
     Answers `none` when the backend has no streaming mode — the caller is expected to say so
     rather than quietly launch something else. -/
@@ -678,86 +845,31 @@ def launchStreaming (agentDef : AgentDef) (repoPath : System.FilePath)
     (kleis : Option Kleis.Launch := none)
     -- How the model's thinking is shown in the trace; see `launchAgent`.
     (thinkingDisplay : Option String := none) : IO (Option StreamingSession) := do
-  let mcp ← session.mcpEndpoint { host := "127.0.0.1", port := serverPort, token := mcpToken }
-  let (mcpContext, agentEnv, mcpFiles) ← agentDef.setupMcp mcp opts.model opts.systemPrompt
-  -- Carried to wherever the agent runs, for the same reason as on the queued path: this file
-  -- holds the address of the tools, and it was written here.
-  session.provide mcpFiles
-  if let some k := kleis then session.provide k.files
-  -- Capped for the same reason as everywhere else: it is one `execve` argument, and the limit
-  -- belongs to `execve` rather than to any one caller.
-  let systemPrompt ← opts.systemPrompt.mapM (capPromptArg "system prompt")
-  let opts := { opts with
-    mcpContext, systemPrompt
-    -- One list, not two. The sandbox grant and the `--plugin-dir` flag have to name the same
-    -- directories: granted but not passed and the agent silently runs with no plugins and no
-    -- skills; passed but not granted and landrun denies the read. Whatever the caller put in
-    -- `opts.pluginDirs` is replaced for that reason — the parameter is the one that also
-    -- reaches the sandbox. Memory dirs reach the agent as plugin dirs, as on every other path.
-    pluginDirs := pluginDirs ++ memoryDirs }
-  let some agentArgs := agentDef.buildStreamArgs opts | do
-    agentDef.cleanup mcpContext
-    return none
-  let thinkingArgs ← thinkingArgsFor agentDef thinkingDisplay
-  let spec : RunSpec :=
-    { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
-        extraPorts additionalPaths kleis with
-      args  := thinkingArgs ++ agentArgs
-      -- The mode that keeps stdin open: a turn is a line written to it, and closing it is how the
-      -- conversation ends.
-      stdio := .stream }
-  if debug then
-    IO.eprintln (← session.describe spec)
-  -- Cleaned up on the way out of a failed start — a missing `landrun`, an unreachable cluster, a
-  -- clone that vanished — which would otherwise leave the backend's temp MCP config behind, one
-  -- per attempt.
-  let handle ← try session.start spec
-    catch e =>
-      agentDef.cleanup mcpContext
-      throw e
+  let some (run, mcpContext) ← withSession session <|
+      startStreaming (m := SandboxT IO) (AgentHost.io agentDef none none) session agentDef repoPath
+        serverPort ghToken opts debug extraEnv pluginDirs memoryDirs readOnly extraPorts
+        additionalPaths mcpToken kleis thinkingDisplay
+    | return none
   -- A streaming session needs all three: turns go in, events come out, and a death rattle comes
   -- out beside them. A backend that cannot supply one says so here rather than handing back a
   -- session that silently never speaks.
-  let some stdinHandle := handle.stdin | do
-    handle.kill; agentDef.cleanup mcpContext
-    throw (IO.userError "the execution backend gave this session no way to send it turns")
-  let some stdout := handle.stdout | do
-    handle.kill; agentDef.cleanup mcpContext
-    throw (IO.userError "the execution backend gave this session no output to read")
-  let some stderrStream := handle.stderr | do
-    handle.kill; agentDef.cleanup mcpContext
-    throw (IO.userError "the execution backend gave this session no stderr to read")
+  let refuse (why : String) : IO Unit := do
+    run.kill; agentDef.cleanup mcpContext
+    throw (IO.userError why)
+  if (← run.stdin.get).isNone then
+    refuse "the execution backend gave this session no way to send it turns"
+  unless run.hasStdout do
+    refuse "the execution backend gave this session no output to read"
+  unless run.hasStderr do
+    refuse "the execution backend gave this session no stderr to read"
   let stderrRef ← IO.mkRef ""
-  -- One line can carry several events, and each is delivered in the order the agent emitted it.
-  -- A throw from `onEvent` ends the pump, which is what closing the transcript file underneath
-  -- it would look like; the process is then still alive but unheard, and `hasExited` says so.
-  let pump ← IO.asTask (prio := .dedicated) do
-    let err ← IO.getStderr
-    repeat do
-      let line ← stdout.getLine
-      if line.isEmpty then return
-      if debug then
-        err.putStrLn s!"[raw] {line.trimAscii}"
-        err.flush
-      for event in agentDef.parseOutputLine line do
-        -- A throw here must not end the pump. Nothing else drains stdout, so an agent whose
-        -- output pipe fills stops working — and since `hasExited` asks the process rather than
-        -- this task, it would do so with nothing reporting it. One event is worth losing; the
-        -- session is not.
-        try onEvent event
-        catch e =>
-          err.putStrLn s!"  [sandbox] dropped an event: {e}"
-          err.flush
-  let _errTask ← IO.asTask (prio := .dedicated) do
-    repeat do
-      let line ← stderrStream.getLine
-      if line.isEmpty then return
-      stderrRef.modify fun acc =>
-        let acc := acc ++ line
-        if acc.length ≤ maxStderrChars then acc else (acc.takeEnd maxStderrChars).toString
+  let pump ← IO.asTask (prio := .dedicated) <| withSession session <|
+    pumpEvents (m := SandboxT IO) agentDef run debug (fun e => liftM (onEvent e)) fun line =>
+      liftM (stderrRef.modify fun acc =>
+        let acc := acc ++ line ++ "\n"
+        if acc.length ≤ maxStderrChars then acc else (acc.takeEnd maxStderrChars).toString : IO Unit)
   return some {
-    handle, stderrRef, pump, mcpContext, agentDef
-    stdinRef  := ← IO.mkRef (some stdinHandle)
+    session, run, stderrRef, pump, mcpContext, agentDef
     stdinLock := ← Std.BaseMutex.new
     closed    := ← IO.mkRef false
   }
