@@ -9,6 +9,9 @@ import OrchestraTest.CreateRepositoryTest
 import OrchestraTest.KleisEffectsTest
 import OrchestraTest.IdentityEffectsTest
 import OrchestraTest.TaskPrepTest
+import OrchestraTest.ProcessEffectsTest
+import OrchestraTest.WorkspaceEffectsTest
+import OrchestraTest.SandboxEffectsTest
 import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.ResidentEffectsTest
 import OrchestraTest.DashboardEffectsTest

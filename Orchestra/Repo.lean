@@ -1,4 +1,5 @@
 import Orchestra.Config
+import Orchestra.Effects.Process
 import Orchestra.Utils.Tree
 import Std.Data.HashMap
 import Std.Sync
@@ -159,50 +160,28 @@ def hardeningEnv (cwd : Option System.FilePath := none) : IO (Array (String × O
   return env
 
 /-- Run `git args` in `cwd` as the daemon, with `hardeningArgs` and `hardeningEnv` and, given a
-    token, the credential helper (`credentialArgs`); its trimmed standard output, or a throw
+    token, the credential helper (`credentialArgs`); its standard output as it is, or a throw
     carrying its standard error. Every git the daemon runs goes through here.
 
     Given `timeoutMs`, a git still running after that long is killed, and the call throws. -/
-def runGit (args : Array String) (cwd : Option System.FilePath := none)
+def runGitOutput (args : Array String) (cwd : Option System.FilePath := none)
     (token : Option String := none) (timeoutMs : Option Nat := none) : IO String := do
-  let child ← IO.Process.spawn {
+  let out ← Process.runProcessIO {
     cmd := "git"
     args := hardeningArgs ++ credentialArgs token ++ args
     cwd
     env := (← hardeningEnv cwd) ++ tokenEnv token
-    stdout := .piped
-    stderr := .piped
-  }
-  -- `exited` is set, under its lock, before the child is reaped, and the kill happens under the
-  -- same lock only while it is unset: so the pid killed is still this git's, never a recycled one.
-  let exited ← Std.Mutex.new false
-  let timedOut ← IO.mkRef false
-  if let some ms := timeoutMs then
-    discard <| IO.asTask (prio := .dedicated) do
-      let mut waited := 0
-      while waited < ms do
-        if ← exited.atomically get then return
-        IO.sleep 50
-        waited := waited + 50
-      exited.atomically do
-        unless ← get do
-          timedOut.set true
-          try child.kill catch _ => pure ()
-  -- stderr is drained on its own task while stdout is read here. Reading one to the end before
-  -- the other deadlocks as soon as git writes more than a pipe buffer to the second: a fetch that
-  -- reports every branch of a busy repository blocks on stderr while this waits on stdout.
-  let stderrTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
-  let stdout ← child.stdout.readToEnd
-  let stderr ← match ← IO.wait stderrTask with
-    | .ok s => pure s
-    | .error e => throw e
-  exited.atomically (set true)
-  let code ← child.wait
-  if ← timedOut.get then
+  } "" timeoutMs
+  if out.timedOut then
     throw (.userError s!"git {args[0]!} did not finish within {timeoutMs.getD 0} ms; killed")
-  if code != 0 then
-    throw (.userError s!"git {args[0]!} failed (exit {code}):\n{stderr}")
-  return stdout.trimAscii.toString
+  if out.exitCode != 0 then
+    throw (.userError s!"git {args[0]!} failed (exit {out.exitCode}):\n{out.stderr}")
+  return out.stdout
+
+/-- `runGitOutput`, its standard output trimmed. -/
+def runGit (args : Array String) (cwd : Option System.FilePath := none)
+    (token : Option String := none) (timeoutMs : Option Nat := none) : IO String :=
+  return (← runGitOutput args cwd token timeoutMs).trimAscii.toString
 
 /-- `runGit` for binary input and output: `input` on standard input, standard output returned as
     bytes, untrimmed. For reading and hashing objects (`readVerified`). -/
@@ -235,25 +214,16 @@ private def gitOk (args : Array String) (cwd : System.FilePath) : IO Bool := do
 
 private def runGh (args : Array String) (cwd : Option System.FilePath := none)
     (token : Option String := none) : IO String := do
-  let child ← IO.Process.spawn {
+  let out ← Process.runProcessIO {
     cmd := "gh"
     args
     cwd
     -- The git `gh` runs is pinned like the daemon's own.
     env := (← hardeningEnv cwd) ++ tokenEnv token
-    stdout := .piped
-    stderr := .piped
-  }
-  -- As in `runGit`: both pipes drained at once, or a chatty command deadlocks.
-  let stderrTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
-  let stdout ← child.stdout.readToEnd
-  let stderr ← match ← IO.wait stderrTask with
-    | .ok s => pure s
-    | .error e => throw e
-  let code ← child.wait
-  if code != 0 then
-    throw (.userError s!"gh {args[0]!} failed (exit {code}):\n{stderr}")
-  return stdout.trimAscii.toString
+  } "" none
+  if out.exitCode != 0 then
+    throw (.userError s!"gh {args[0]!} failed (exit {out.exitCode}):\n{out.stderr}")
+  return out.stdout.trimAscii.toString
 
 private def runGh' (args : Array String) (cwd : Option System.FilePath := none)
     (token : Option String := none) : IO Unit := do
