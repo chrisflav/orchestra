@@ -114,3 +114,22 @@ def errorDetail_saysSoWhenThereIsNoBody : Test := do
     (msg := "whitespace counts as empty")
 
 end OrchestraTest.GitHubError
+
+-- authHeaderToConfig: credentials stay off curl's command line
+
+/-- The App JWT and installation tokens used to be passed as `-H` arguments, readable by any
+    process on the host (a sandboxed agent included) through `/proc/<pid>/cmdline`. -/
+@[test]
+def authHeaderToConfig_movesTheTokenToStdin : Test := do
+  let (args, input) := Orchestra.GitHub.authHeaderToConfig
+    #["-X", "GET", "-H", "Authorization: Bearer sekrit", "-H", "Accept: x", "https://api"] none
+  TestM.assert (!args.any (·.contains "sekrit")) "the token is not an argument"
+  TestM.assertEqual args #["-K", "-", "-X", "GET", "-H", "Accept: x", "https://api"]
+  TestM.assertEqual input (some "header = \"Authorization: Bearer sekrit\"\n")
+
+@[test]
+def authHeaderToConfig_leavesAnExistingConfigAlone : Test := do
+  let args := #["-K", "-", "https://api"]
+  let (args', input) := Orchestra.GitHub.authHeaderToConfig args (some "header = \"x\"\n")
+  TestM.assertEqual args' args
+  TestM.assertEqual input (some "header = \"x\"\n")
