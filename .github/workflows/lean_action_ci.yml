@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# The build runs the dependencies' lakefiles; none of it needs more than to read the repository.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,6 +43,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       # libpq-dev carries the header the PostgreSQL FFI shim compiles against and the `libpq.so`
       # the executables link by absolute path; pkg-config is how `libpqLinkArgs` in lakefile.lean
       # finds where that is. The runner has neither by default.

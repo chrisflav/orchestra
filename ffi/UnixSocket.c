@@ -71,15 +71,22 @@ LEAN_EXPORT lean_obj_res lean_uds_connect(lean_obj_arg path_obj, lean_obj_arg wo
 LEAN_EXPORT lean_obj_res lean_uds_send_line(uint32_t fd, lean_obj_arg str_obj, lean_obj_arg world) {
     const char *str = lean_string_cstr(str_obj);
     size_t len = strlen(str);
-    lean_dec(str_obj);
 
+    /* `str` points into `str_obj`, so it is released only once the last byte has been written:
+       released first, the loop read freed memory, and a large enough line was unmapped outright
+       and failed with EFAULT. */
     const char *p = str;
     size_t rem = len;
     while (rem > 0) {
         ssize_t n = write((int)fd, p, rem);
-        if (n < 0) return io_error_from_errno("write");
+        if (n < 0) {
+            lean_obj_res err = io_error_from_errno("write");
+            lean_dec(str_obj);
+            return err;
+        }
         p += n; rem -= (size_t)n;
     }
+    lean_dec(str_obj);
     char nl = '\n';
     if (write((int)fd, &nl, 1) < 0) return io_error_from_errno("write (newline)");
     return lean_io_result_mk_ok(lean_box(0));
