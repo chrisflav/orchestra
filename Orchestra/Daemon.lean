@@ -443,14 +443,17 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
     unless appConfig.execution.backend == "kubernetes" do return
     let .ok kcfg := Exec.Kubernetes.Config.fromJson appConfig.execution.options | return
     if kcfg.repoImages.isEmpty then return
+    -- An exclusion names a repository work may *not* run against, so it vouches for no pin.
+    let admitted (ps : List RepoPattern) : Array String :=
+      (ps.filter (!·.exclude)).toArray.map (·.repo.toString)
     let mut known : Array String := #[]
     for (_, l) in ← Listener.loadAllListenerConfigs do
       known := known ++ ((sourceRepos l.source).map (·.upstream.toString)).toArray
       if !l.action.upstream.isEmpty && (l.action.upstream.splitOn "{{").length == 1 then
         known := known.push l.action.upstream
-      known := known ++ ((l.action.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
+      known := known ++ admitted ((l.action.spawnPolicy.map (·.repos)).getD [])
     for c in ← ApiClient.loadAllClients do
-      known := known ++ c.policy.repos.toArray.map (·.toString)
+      known := known ++ admitted c.policy.repos
     let unmatched := unmatchedPinsCovering kcfg known.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \

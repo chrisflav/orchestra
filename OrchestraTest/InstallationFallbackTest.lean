@@ -249,7 +249,7 @@ private def cfgWith (entries : Array GitHubAuth := #[]) : AppConfig :=
 private def client (repos : List Repository) (default : Option Repository := none) :
     ApiClient.ApiClient :=
   { name := "diff-reviewer", token := "t", defaults := { repo := default, readOnly := true }
-    policy := { repos } }
+    policy := { repos := repos.map fun r => { repo := r } } }
 
 @[test]
 def thePatIsSpentOnlyOnARepositoryTheOperatorNamed : Test := do
