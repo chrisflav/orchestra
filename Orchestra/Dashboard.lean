@@ -358,6 +358,42 @@ private def defaultLimit : Nat := 50
     cannot turn a single request into an unbounded read of the task store. -/
 private def maxLimit : Nat := 500
 
+/-- Ceiling on `offset`. Not a bound on a page, which `maxLimit` is: an offset is where a page
+    starts, and a history longer than a page has to be reachable past its first `maxLimit` items.
+    Capping it at `maxLimit`, as it was, made everything older than the newest 550 unreachable
+    while answering as though the offset had been honoured. -/
+private def maxOffset : Nat := 1000000000
+
+/-- How much of a list item's `prompt` a `brief=true` read carries (`briefPrompts`). -/
+def briefPromptChars : Nat := 200
+
+/-- `brief=true` or `brief=false` (the default). -/
+private def briefParam (q : Std.Http.URI.Query) : Except String Bool :=
+  match q.get "brief" with
+  | none | some "false" => .ok false
+  | some "true" => .ok true
+  | some raw => .error s!"'brief' must be 'true' or 'false', got '{raw}'"
+
+/-- A list as a list shows it: every item's `prompt` cut to its first `briefPromptChars`
+    characters. The lists of entries and runs carry each one's prompt, which for a task written
+    as an issue is kilobytes, and a row shows one line of it; fifty rows of whole prompts were most
+    of the bytes of the queue, the task list and the overview. The item's detail still has all of
+    it, and so does a read without `brief`, which is what an API client gets unless it asks.
+
+    Applied to the arrays a list or the overview carries: `items`, `activeQueue`, `recentTasks`.
+    Public, so that `OrchestraTest.Dashboard` can pin it. -/
+def briefPrompts (j : Json) : Json :=
+  let cut (item : Json) : Json :=
+    match item.getObjValAs? String "prompt" with
+    | .ok p =>
+      if p.length ≤ briefPromptChars then item
+      else item.setObjVal! "prompt" (Json.str ((p.take briefPromptChars).toString ++ "…"))
+    | .error _ => item
+  ["items", "activeQueue", "recentTasks"].foldl (init := j) fun j key =>
+    match j.getObjVal? key with
+    | .ok (.arr xs) => j.setObjVal! key (Json.arr (xs.map cut))
+    | _ => j
+
 /-- How much of a task's log a response carries when `logLimit` is absent.
 
     Bounded by default because this payload is re-sent on every SSE tick: an agent that has
@@ -425,7 +461,7 @@ private def refuse (q : Query) (name : String) (why : String) : Except String Un
 /-- Parse the page for a collection ordered by time. -/
 private def parsePage (q : Query) : Except String Page := do
   let size   ← natParam q "limit" defaultLimit maxLimit
-  let skip   ← natParam q "offset" 0 maxLimit
+  let skip   ← natParam q "offset" 0 maxOffset
   let since ← match q.get "since" with
     | none     => pure none
     | some raw =>
@@ -439,7 +475,7 @@ private def parsePage (q : Query) : Except String Page := do
 private def parseUnorderedPage (q : Query) : Except String Page := do
   refuse q "since" "is not supported by this collection, which is not ordered by time"
   let size   ← natParam q "limit" defaultLimit maxLimit
-  let skip   ← natParam q "offset" 0 maxLimit
+  let skip   ← natParam q "offset" 0 maxOffset
   return { size, skip, since := none }
 
 /-- The one collection envelope.
@@ -638,6 +674,8 @@ private def taskRecJson (r : TaskStore.TaskRecord) : Json :=
     ("upstream",      optStr (r.repo.map (·.upstream.toString))),
     ("fork",          optStr (r.repo.map (·.fork.toString))),
     ("prompt",        r.prompt),
+    -- Its first line, for a list that shows one line per run (as `queueEntryJson` has it).
+    ("promptPreview", promptPreview r.prompt),
     ("series",        optStr r.series),
     ("backend",       optStr r.backend),
     ("model",         optStr r.model),
@@ -1680,14 +1718,11 @@ private def residentInboxApi [Monad m] [MonadLogger m] [MonadInteractiveStore m]
     ("total", ToJson.toJson total),
     ("limit", ToJson.toJson atMost)]
 
-/-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
-    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
-    asks this. `none` for a kind that is none of these.
-    Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
+/-- `renderStoreApi` without `brief`.
 
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
-def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+private def renderStoreApiCore [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
     [MonadConfig m] [MonadUsageStore m] [MonadQueueRead m] [MonadTaskRead m]
     [MonadInteractiveStore m] [MonadResidentStore m] [MonadIdentityStore m] [MonadListenerStore m]
     (h : HostReads m) (configPath : Option System.FilePath) (kind : String)
@@ -1813,6 +1848,29 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
       | some j => return some (.ok j)
       | none   => return some .notFound
   return none
+
+/-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
+    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
+    asks this. `none` for a kind that is none of these.
+    Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
+
+    `brief=true` on the lists a page shows one line of each item of — the queue, the tasks and the
+    overview — cuts their prompts (`briefPrompts`). -/
+def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadConfig m] [MonadUsageStore m] [MonadQueueRead m] [MonadTaskRead m]
+    [MonadInteractiveStore m] [MonadResidentStore m] [MonadIdentityStore m] [MonadListenerStore m]
+    (h : HostReads m) (configPath : Option System.FilePath) (kind : String)
+    (q : Std.Http.URI.Query) (client : Option ApiClient.ApiClient) : m (Option ApiResult) := do
+  let brief ← if kind == "overview" || kind == "queue" || kind == "tasks" then
+      match briefParam q with
+      | .error e => return some (.badRequest e)
+      | .ok b => pure b
+    else pure false
+  let r ← renderStoreApiCore h configPath kind q client
+  if !brief then return r
+  return r.map fun
+    | .ok j => .ok (briefPrompts j)
+    | other => other
 
 /-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration here, in
     `IO`, and every other kind through `renderStoreApi`. -/

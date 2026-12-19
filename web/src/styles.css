@@ -294,6 +294,24 @@ a {
   background: var(--sunken);
   color: var(--text);
 }
+.text-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: none;
+}
+
+/* Under a list the server pages: newer on the left, older on the right, where it is in time. */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+.pager-range {
+  font-family: var(--data);
+  font-size: 12px;
+  color: var(--faint);
+}
 
 /* ============================================================
    Page

@@ -885,8 +885,11 @@
       "get": {
         "tags": ["queue"],
         "summary": "One-request summary of the whole daemon",
-        "description": "An aggregate, not a resource: counts plus two short projections, so a dashboard can render a first screen — and keep it current over one SSE stream — without fanning out. Everything in it is available in full from the collections below. It takes no parameters; the projections are deliberately fixed in size.",
+        "description": "An aggregate, not a resource: counts plus two short projections, so a dashboard can render a first screen — and keep it current over one SSE stream — without fanning out. Everything in it is available in full from the collections below. Its only parameter is `brief`; the projections are deliberately fixed in size.",
         "operationId": "getOverview",
+        "parameters": [
+          { "$ref": "#/components/parameters/brief" }
+        ],
         "responses": {
           "200": {
             "description": "The summary.",
@@ -907,6 +910,7 @@
           { "$ref": "#/components/parameters/limit" },
           { "$ref": "#/components/parameters/offset" },
           { "$ref": "#/components/parameters/since" },
+          { "$ref": "#/components/parameters/brief" },
           { "name": "status", "in": "query", "required": false, "description": "Keep only the entries in this status. Anything that is not a queue status is a `400`.", "schema": { "$ref": "#/components/schemas/QueueStatus" } }
         ],
         "responses": {
@@ -1435,7 +1439,8 @@
         "parameters": [
           { "$ref": "#/components/parameters/limit" },
           { "$ref": "#/components/parameters/offset" },
-          { "$ref": "#/components/parameters/since" }
+          { "$ref": "#/components/parameters/since" },
+          { "$ref": "#/components/parameters/brief" }
         ],
         "responses": {
           "200": {
@@ -1833,6 +1838,13 @@
         "required": false,
         "description": "Items to skip. Compare against `total`, which counts matches before the window.",
         "schema": { "type": "integer", "minimum": 0, "default": 0 }
+      },
+      "brief": {
+        "name": "brief",
+        "in": "query",
+        "required": false,
+        "description": "`true` cuts every listed item's `prompt` to its first 200 characters, followed by `…` when it was longer: for a list that shows a line of each. The item's own read still carries all of it. Anything but `true` or `false` is a `400`.",
+        "schema": { "type": "boolean", "default": false }
       },
       "since": {
         "name": "since",
@@ -2466,7 +2478,7 @@
       "Task": {
         "type": "object",
         "description": "A run that happened.",
-        "required": ["id", "number", "label", "status", "createdAt", "upstream", "fork", "prompt", "series", "backend", "model", "sessionId", "continuesFrom", "budgetUsd"],
+        "required": ["id", "number", "label", "status", "createdAt", "upstream", "fork", "prompt", "promptPreview", "series", "backend", "model", "sessionId", "continuesFrom", "budgetUsd"],
         "properties": {
           "id": { "type": "string" },
           "number": { "type": ["integer", "null"], "description": "The short number people call it by, `orchestra#1234` in text; one sequence for queue entries and tasks. Null only before its first write." },
@@ -2476,6 +2488,7 @@
           "upstream": { "type": ["string", "null"], "description": "Null for a repository-independent run, which ran in a scratch workspace with nothing checked out." },
           "fork": { "type": ["string", "null"], "description": "Null for a repository-independent run." },
           "prompt": { "type": "string" },
+          "promptPreview": { "type": "string", "description": "The prompt's first line that says anything, without Markdown heading marks, cut to 100 characters." },
           "series": { "type": ["string", "null"] },
           "backend": { "type": ["string", "null"] },
           "model": { "type": ["string", "null"] },
