@@ -87,6 +87,27 @@ def splitHttpStatus (out : String) : Option (Nat × String) :=
     | none   => none
     | some s => some (s, httpStatusMarker.intercalate parts.dropLast)
 
+/-- Move an `-H "Authorization: …"` pair out of curl's arguments into a config read from stdin
+    (`-K -`). Arguments are readable by every process on the host through `/proc/<pid>/cmdline`,
+    sandboxed agents included, and the header carries an App JWT or an installation token. A call
+    that already feeds curl something on stdin is left alone: it has put its secret there. -/
+def authHeaderToConfig (args : Array String) (input : Option String) :
+    Array String × Option String := Id.run do
+  if input.isSome then return (args, input)
+  let mut rest := #[]
+  let mut config := none
+  let mut i := 0
+  while i < args.size do
+    if args[i]! == "-H" && i + 1 < args.size && args[i+1]!.startsWith "Authorization:" then
+      config := some s!"header = \"{Utils.Http.configEscape args[i+1]!}\"\n"
+      i := i + 2
+    else
+      rest := rest.push args[i]!
+      i := i + 1
+  match config with
+  | some c => return (#["-K", "-"] ++ rest, some c)
+  | none => return (args, input)
+
 /-- Run curl and return `(status, body)`.
 
     Deliberately **not** `curl -f`. With `-f` curl exits 22 on any 4xx/5xx *and discards the
@@ -103,6 +124,7 @@ def splitHttpStatus (out : String) : Option (Nat × String) :=
     exactly the inconclusive signal. -/
 private def curlWithStatus (args : Array String) (input : Option String := none) :
     IO (Nat × String) := do
+  let (args, input) := authHeaderToConfig args input
   let out ← runCmd "curl" (#["-sS", "--connect-timeout", "10", "--max-time", "60",
     "-w", httpStatusMarker ++ "%{http_code}"] ++ args) input
   match splitHttpStatus out with

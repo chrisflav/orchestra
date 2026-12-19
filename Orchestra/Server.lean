@@ -7,6 +7,7 @@ import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.QueueTaskTool
+import Orchestra.Secret
 
 open Lean (Json)
 open Std.Net
@@ -1227,6 +1228,27 @@ private def awaitTcp (p : IO.Promise (Except IO.Error α)) : IO α := do
   | .error e => throw e
   | .ok a => return a
 
+/-- The longest line a connection may hold before sending its token. The token is 48 characters;
+    anything this long that has not ended in a newline is not a client of ours. -/
+def maxUnauthedLine : Nat := 4096
+
+/-- The longest line an authenticated client may send. A tool call's arguments are text an agent
+    wrote, so this is generous; it exists so that one connection cannot hold the daemon's memory. -/
+def maxAuthedLine : Nat := 16 * 1024 * 1024
+
+/-- Split off the complete lines at the front of `buf`, returning them (without their `\n`) and
+    the partial line that remains. Lines are split as bytes and decoded one by one, so a multi-byte
+    character arriving across two receives is decoded whole, and a line that is not UTF-8 comes
+    back as `none` rather than taking the rest of the buffer with it. -/
+def takeLines (buf : ByteArray) : Array (Option String) × ByteArray := Id.run do
+  let mut lines := #[]
+  let mut start := 0
+  for i in [0:buf.size] do
+    if buf[i]! == 10 then
+      lines := lines.push (String.fromUTF8? (buf.extract start i))
+      start := i + 1
+  return (lines, buf.extract start buf.size)
+
 /--
 Handle one TCP client connection as a JSON-RPC session.
 Reads newline-delimited JSON messages, dispatches them, and writes responses.
@@ -1234,7 +1256,7 @@ A line buffer handles the case where a single TCP receive spans multiple message
 or a message is split across multiple receives.
 -/
 private def handleClient (state : State) (client : Socket) : IO Unit := do
-  let buf ← IO.mkRef ""
+  let buf ← IO.mkRef ByteArray.empty
   -- Authenticated from the start when no token is configured, which is the loopback case and
   -- every case orchestra had before there were any others.
   let authed ← IO.mkRef state.authToken.isNone
@@ -1243,18 +1265,25 @@ private def handleClient (state : State) (client : Socket) : IO Unit := do
     match data? with
     | none => return
     | some bytes =>
-      buf.modify (· ++ String.fromUTF8! bytes)
-      let lines := (← buf.get).splitOn "\n"
-      -- All elements except the last are complete lines; the last may be partial.
-      buf.set (lines.getLast?.getD "")
-      for line in lines.dropLast do
+      let (lines, rest) := takeLines ((← buf.get) ++ bytes)
+      buf.set rest
+      -- A partial line past the limit is a client that is not going to send a newline, or one
+      -- sending more than any tool call needs; either way it is not read any further.
+      let limit := if ← authed.get then maxAuthedLine else maxUnauthedLine
+      if rest.size > limit then
+        log "client line exceeds the size limit; closing the connection"
+        try let _ ← awaitTcp (← client.shutdown) catch _ => pure ()
+        return
+      for line? in lines do
+        -- Not UTF-8, so not JSON either; dropped like any other unparseable line.
+        let some line := line? | continue
         let trimmed := line.trimAscii.toString
         if trimmed.isEmpty then continue
         -- The first line a client sends is its token. Nothing else is read from a connection that
         -- has not sent it, and a wrong one ends the connection rather than being retried: this is
         -- a secret handed to exactly one agent, so a second guess is not a typo.
         unless ← authed.get do
-          if some trimmed == state.authToken then
+          if state.authToken.any (Secret.constantTimeEq trimmed) then
             authed.set true
             continue
           else

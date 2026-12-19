@@ -92,7 +92,10 @@ else
   # Written to a per-process temporary file and renamed into place, so a reader never sees a
   # half-written config — the dashboard container reads this file while the daemon may be
   # writing it. `mv` within one directory is atomic.
+  # Owner-only: it holds the PAT and the Claude token, and lands in a host bind mount. The
+  # dashboard reads it as the same user.
   tmp="$CONFIG_FILE.$$.tmp"
+  ( umask 077 && : > "$tmp" )
   jq -n \
     --arg pat          "${ORCHESTRA_GITHUB_PAT:-}" \
     --arg app_id       "${ORCHESTRA_GITHUB_APP_ID:-0}" \

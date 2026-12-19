@@ -457,3 +457,54 @@ def parseRequest_missingParams_defaultsToEmpty : Test := do
   | some (.toolsCall _ (.unknown name)) =>
     TestM.assertEqual name "" (msg := "empty tool name when params absent")
   | _ => TestM.fail "expected .toolsCall with .unknown (empty name)"
+
+-- takeLines: the connection's line splitting
+
+@[test]
+def takeLines_splitsCompleteLinesAndKeepsTheRest : Test := do
+  let (lines, rest) := takeLines "tok\n{\"a\":1}\npart".toUTF8
+  TestM.assertEqual lines #[some "tok", some "{\"a\":1}"]
+  TestM.assertEqual rest.toList "part".toUTF8.toList
+
+/-- A multi-byte character split across two receives is decoded whole once its line is complete,
+    rather than turning the line into nothing. -/
+@[test]
+def takeLines_decodesACharacterSplitAcrossReceives : Test := do
+  let bytes := "é\n".toUTF8
+  let (first, rest) := takeLines (bytes.extract 0 1)
+  TestM.assertEqual first.size 0
+  let (lines, rest') := takeLines (rest ++ bytes.extract 1 bytes.size)
+  TestM.assertEqual lines #[some "é"]
+  TestM.assertEqual rest'.size 0
+
+@[test]
+def takeLines_invalidUtf8LineIsNone : Test := do
+  let (lines, _) := takeLines (ByteArray.mk #[0xff, 10] ++ "ok\n".toUTF8)
+  TestM.assertEqual lines #[none, some "ok"]
+
+@[test]
+def lineLimits_tokenLimitIsSmall : Test := do
+  TestM.assert (maxUnauthedLine < maxAuthedLine) "the limit before authentication is the smaller one"
+  TestM.assert (maxUnauthedLine ≥ 128) "a token line fits"
+
+/-- A connection that sends more than a token's worth without a newline is closed, before it has
+    authenticated. It used to be buffered without limit, so anyone who could reach the port could
+    grow the daemon's memory for as long as they kept sending. -/
+@[test]
+def handleClient_closesAnOverlongUnauthenticatedLine : Test := do
+  let (port, stop) ← start { socketTestState with authToken := some "the-token" }
+    (bindHost := "127.0.0.1")
+  try
+    -- Sends twice the limit with no newline and reports whether the server ended the connection.
+    let script := "import socket,sys\n" ++
+      "s=socket.create_connection(('127.0.0.1',int(sys.argv[1])))\n" ++
+      "s.settimeout(10)\n" ++
+      "try:\n  s.sendall(b'x'*int(sys.argv[2]))\n  print('closed' if s.recv(1)==b'' else 'data')\n" ++
+      "except socket.timeout:\n  print('open')\n" ++
+      "except OSError:\n  print('closed')\n"
+    let args := #["-I", "-c", script, toString port, toString (2 * maxUnauthedLine)]
+    let out ← IO.Process.output { cmd := "python3", args }
+    TestM.assertEqual out.stdout.trimAscii.toString "closed"
+      (msg := s!"the server kept the connection open: {out.stdout} {out.stderr}")
+  finally
+    stop
