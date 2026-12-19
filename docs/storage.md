@@ -64,6 +64,14 @@ interleave: a `withTransaction` on one thread would wrap whatever another thread
 doing. Opening a connection costs microseconds against a file the operating system has cached;
 reading a directory of JSON files is what was slow, not this.
 
+Against PostgreSQL a connection is a TCP handshake, an authentication and three `SET`s, which is
+several milliseconds against well under one for a typical query here; the dashboard, which reads
+a row per listener, per resident and per usage source on every render, opened dozens a render. So
+`run` keeps the connections it is done with in a small pool (`Store.maxIdle`, eight across all
+URLs) and hands one to the next call. A connection is still held by one call at a time, so nothing
+above changes; only one that is healthy and outside a transaction goes back, a pooled one is
+pinged before it is reused, and one idle for a minute is closed (`Orchestra.Store.Connection`).
+
 **Schema initialisation.** The first `run` in a process against a given path applies the declared
 migrations (`Db.Migration.migrate`) and sets `journal_mode=WAL` and `synchronous=NORMAL`, both of
 which persist in the file. It is guarded by a mutex and remembered per path rather than globally,
@@ -190,7 +198,8 @@ Primary keys in **bold**; `?` marks a nullable column; `json` is a `text` column
   names one record of either kind. Index: (kind, record_id, unique; migration 0022). See "record
   numbers" below.
 - `concert_run` — **id**, started_at, status, name?, workflow_file?, finished_at?.
-  Index: (started_at desc, id desc).
+  Indexes: (started_at desc, id desc), (status; migration 0023, for the overview's count of the
+  running ones).
 - `interactive_session` — **id**, status, created_at, last_activity_at, ended_at?, upstream,
   fork, backend, model?, budget float, slot int, agent_session_id?, agent_started bool,
   resumed_from?, tools json?, system_prompt?, identity?, turn_count int, cost_usd float,
@@ -410,7 +419,3 @@ migrations with `createIndex`, and `insertIfAbsent`.
 - `Queue.markTaskUnfinished` reads a record, decides, and writes it back; with
   `HasModel.update` on a condition it could be one statement and would not need the read to be
   a snapshot anyone trusts.
-- Every `Store.run` opens its own connection. That is right for the daemon's threads, but a CLI
-  listing that looks a record up per row — `orchestra tasks` labelling each run with its concert
-  — pays for one connection per lookup. A per-call handle passed down would let a listing hold
-  one.
