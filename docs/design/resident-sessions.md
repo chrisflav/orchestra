@@ -86,6 +86,7 @@ What a resident needs and sessions do not have:
       { "kind": "zulip", "site": "zulip.merten.dev",
         "notify": ["dm", "mention"],
         "allow_senders": ["christian@flavigny.de", "*@merten.dev"],
+        "notify_senders": ["id:24", "id:30"],
         "watch_senders": "any" }
     ]
   }
@@ -259,16 +260,23 @@ deduplicated.
 
 A message becomes an inbox item when it is **not from the bot** and:
 
-* `dm` — a direct message to the bot, from a sender in `allow_senders`;
+* `dm` — a direct message to the bot, from a sender in `allow_senders` or `notify_senders`;
 * `mention` — the bot is mentioned (`flags` has `mentioned`; `wildcard_mentioned` if `notify`
-  includes `wildcard`), from a sender in `allow_senders`. Zulip reports a mention only where the bot
+  includes `wildcard`), from a sender in `allow_senders` or `notify_senders`. Zulip reports a mention only where the bot
   is **subscribed**; in a public stream it is not subscribed to, a mention reaches it only if the
   feed also matches `@**<bot name>**` in the content, which it does;
 * it is in a **watched** topic (§6), from a sender `watch_senders` admits (`"any"`, or a list).
 
-`allow_senders` decides who can wake the resident by asking for it; `watch_senders` who can reach it
-through a topic it chose to watch. Either way the item records `trusted` = sender in
-`allow_senders`.
+`allow_senders` and `notify_senders` decide who can wake the resident by asking for it;
+`watch_senders` who can reach it through a topic it chose to watch. Whatever let it in, the item
+records `trusted` = sender in `allow_senders`. Reaching the resident and being obeyed by it are two
+lists: `notify_senders` is for senders that must be able to wake it but whose messages are not
+instructions — residents waking each other, for one. An operations manager that Christian (user 8)
+instructs and two other residents (24, 30) may ping has `"allow_senders": ["id:8"]` and
+`"notify_senders": ["id:24", "id:30"]`; a DM from 24 wakes it, and reads "[not from an allowed
+sender]". Without `notify_senders` only `allow_senders` wakes it. Watched topics need no such
+split, since `watch_senders` already admits without trusting; `notify_senders` does not widen it.
+The catch-up after a reconnect runs every message through the same `classify`.
 
 ### 5.3 kleis and the long poll
 
@@ -418,7 +426,8 @@ agent's own compaction; the memory directory is the durable part.
 A resident reads text from people it does not know and can send messages: the pair prompt injection
 needs. The design bounds it in layers:
 
-* **Who can wake it**: `allow_senders` for DMs and mentions; `watch_senders` for watched topics.
+* **Who can wake it**: `allow_senders` and `notify_senders` for DMs and mentions; `watch_senders`
+  for watched topics. Only `allow_senders` is trusted.
 * **What it is told about trust**: every item is marked trusted or not in the turn, and `AGENTS.md`
   says to take instructions only from trusted items.
 * **What it can do**: its kleis spec, not what a message asks. The secretary's spec allows read,

@@ -11,8 +11,9 @@ queue. This module is the pure half — the configuration a `resident` block (or
 writes, the shape of a Zulip message, and the decisions made about one:
 
 * which messages become inbox items (`classify`): not the bot's own; a direct message or a mention
-  from a sender in `allow_senders`; a message in a watched topic from a sender `watch_senders`
-  admits — and whether the item is **trusted** (its sender is in `allow_senders`);
+  from a sender in `allow_senders` or `notify_senders`; a message in a watched topic from a sender
+  `watch_senders` admits — and whether the item is **trusted** (its sender is in `allow_senders`,
+  whatever let it in);
 * which narrows catch a reconnecting feed up (`catchUpNarrows`), one per term, because Zulip
   combines a narrow's terms with AND;
 * what an item carries (`payloadOf`) and how a turn reads it (`renderZulipItem`).
@@ -43,16 +44,22 @@ structure ZulipFeed where
       an email pattern (`*` matches anything: `*@merten.dev`), or a Zulip user id (`id:8`, or
       just `8`) for a server that hides its users' real addresses. -/
   allowSenders : List String := []
+  /-- Who else may wake it with a direct message or a mention, without being trusted: their items
+      are delivered marked as not from an allowed sender. Patterns as in `allowSenders`. -/
+  notifySenders : List String := []
   /-- Who may reach it through a topic it watches. -/
   watchSenders : WatchSenders := .any
 deriving Repr, Inhabited
 
 instance : ToJson ZulipFeed where
-  toJson f := Json.mkObj [
-    ("kind", "zulip"), ("name", .str f.name), ("site", .str f.site),
-    ("notify", ToJson.toJson f.notify), ("allow_senders", ToJson.toJson f.allowSenders),
-    ("watch_senders", match f.watchSenders with
-      | .any => .str "any"
+  toJson f := Json.mkObj <| ([
+    ("kind", Json.str "zulip"), ("name", .str f.name), ("site", .str f.site),
+    ("notify", ToJson.toJson f.notify), ("allow_senders", ToJson.toJson f.allowSenders)] :
+      List (String × Json)) ++
+    -- Absent when empty, so a feed without the key writes back as it was read.
+    (if f.notifySenders.isEmpty then [] else [("notify_senders", ToJson.toJson f.notifySenders)]) ++
+    [("watch_senders", match f.watchSenders with
+      | .any => Json.str "any"
       | .only ps => ToJson.toJson ps)]
 
 /-- Whether a feed name can name a listener and a kleis task id: letters, digits, `-` and `_`. -/
@@ -66,7 +73,7 @@ def siteValid (s : String) : Bool :=
 /-- Read one feed. Strict: a feed that half-parsed would let the wrong people wake the resident. -/
 def parseZulipFeed (who : String) (j : Json) : Except String ZulipFeed := do
   let .obj kvs := j | throw s!"{who}: a feed must be an object"
-  let known := ["kind", "name", "site", "notify", "allow_senders", "watch_senders"]
+  let known := ["kind", "name", "site", "notify", "allow_senders", "notify_senders", "watch_senders"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
       throw s!"{who}: unknown field '{k}' in a feed (known: {", ".intercalate known})"
@@ -89,13 +96,14 @@ def parseZulipFeed (who : String) (j : Json) : Except String ZulipFeed := do
     unless ["dm", "mention", "wildcard"].contains n do
       throw s!"{who}: feed.notify knows 'dm', 'mention' and 'wildcard', not '{n}'"
   let allowSenders ← strs "allow_senders" []
+  let notifySenders ← strs "notify_senders" []
   let watchSenders ← match j.getObjVal? "watch_senders" with
     | .error _ => pure WatchSenders.any
     | .ok (.str "any") => pure .any
     | .ok v => match (FromJson.fromJson? v : Except String (List String)) with
       | .ok ps => pure (.only ps)
       | .error _ => throw s!"{who}: feed.watch_senders is \"any\" or a list of senders"
-  return { name, site, notify, allowSenders, watchSenders }
+  return { name, site, notify, allowSenders, notifySenders, watchSenders }
 
 /-- Read a resident's `feeds`, refusing two with one name. -/
 def parseFeeds (who : String) (fs : Array Json) : Except String (Array ZulipFeed) := do
@@ -226,20 +234,25 @@ def wildcardFlagged (flags : List String) : Bool :=
     f == "topic_wildcard_mentioned")
 
 /-- What a message becomes, if anything: why it reaches the resident, and whether it is trusted.
-    `none` for the bot's own messages and everything no rule admits. -/
+    `none` for the bot's own messages and everything no rule admits. A direct message or a mention
+    wakes the resident from a sender in `allow_senders` or `notify_senders`; only the first are
+    trusted. A watched topic admits whom `watch_senders` admits, trusted likewise only from
+    `allow_senders`: who may reach the resident and whom it takes instructions from are two lists
+    everywhere. -/
 def classify (feed : ZulipFeed) (bot : Bot) (watches : List WatchKey) (m : ZulipMessage) :
     Option (Reason × Bool) :=
   if m.sender.id == bot.id then none
   else
     let allowed := senderAllowed feed.allowSenders m.sender
+    let wakes := allowed || senderAllowed feed.notifySenders m.sender
     let isDm := m.type == "private"
     -- `mention` and `wildcard` are two switches: a feed may wake on `@**all**` and not on its
     -- name, or the other way round.
     let byName := m.flags.contains "mentioned" || (!isDm && mentionsByName bot m.content)
     let mentioned := (feed.notify.contains "mention" && byName) ||
       (feed.notify.contains "wildcard" && wildcardFlagged m.flags)
-    if isDm && feed.notify.contains "dm" && allowed then some (.dm, allowed)
-    else if !isDm && mentioned && allowed then
+    if isDm && feed.notify.contains "dm" && wakes then some (.dm, allowed)
+    else if !isDm && mentioned && wakes then
       some (.mention, allowed)
     else if !isDm && watches.any (·.matches (m.stream.getD "") m.topic) &&
         (match feed.watchSenders with
