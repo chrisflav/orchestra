@@ -528,6 +528,26 @@ def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
   TestM.assertEqual codes ["404", "404", "200"]
     (msg := "another client is told there is nothing there, over HTTP and SSE; the owner reads it")
 
+/-- A stream with nothing new to say still writes, every fraction of a second: a comment, which
+    `EventSource` ignores. It is what ends the server's side of a stream whose client has gone —
+    `Std.Http`'s connection loop spins on the closed socket until a write to it fails — so how long
+    a stream stays quiet is how long every closed page costs the server a core. -/
+@[test]
+def aQuietStreamStillWritesEveryFractionOfASecond : Test := do
+  let out ← withTempData do
+    let ((port : UInt16), (stop : IO Unit)) ←
+      Dashboard.serve { password := "operator-password-0123456789", port := 0, clientFor }
+    tryFinally (do
+        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-N", "-m", "1.5",
+          "-H", "Authorization: Bearer operator-password-0123456789",
+          s!"http://127.0.0.1:{port}/sse/v1/overview"] }
+        pure out.stdout) stop
+  let lines := out.splitOn "\n"
+  TestM.assertEqual (lines.filter (·.startsWith "data: ")).length 1
+    (msg := "the payload is sent once, and not again while it has not changed")
+  TestM.assert ((lines.filter (· == ":")).length ≥ 3)
+    s!"and comments keep coming in the meantime: {lines.filter (·.startsWith ":")}"
+
 /-! ## The operator's lines and summary, kept between reads -/
 
 /-- `taskLogLines` is read through a cache, because the dashboard's page of a run reads it on every
