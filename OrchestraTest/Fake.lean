@@ -783,17 +783,15 @@ instance : MonadSecrets M where
 /-! ### The memory directories -/
 
 /-- Where the fake keeps `dir`: the layout of the `IO` instance, relative to the data directory. -/
-def memoryPath : MemoryDir → System.FilePath
-  | .global => "memory"
-  | .project upstream => s!"memory/{MemoryDir.projectName upstream}"
-  | .identity name => s!"identities/{name}/memory"
+def memoryPath (dir : MemoryDir) : Except String System.FilePath := dir.relPath
 
 instance : MonadMemoryDirs M where
   ensureMemoryDir dir := do
-    if let .identity name := dir then
-      if let .error e := Utils.checkConfigName "identity" name then throw (IO.userError e)
+    let path ← match memoryPath dir with
+      | .ok p => pure p
+      | .error e => throw (IO.userError e)
     modify fun w => { w with memoryDirs := w.memoryDirs.push dir }
-    return memoryPath dir
+    return path
 
 /-! ### Identities and API clients -/
 

@@ -42,16 +42,16 @@ instance : FromJson RepoEntry where
 inductive SourceConfig where
   /-- Poll open issues. Optionally filtered by `labels`.
       If `trigger` is non-empty, only issues whose body contains `trigger` will fire.
-      Only users in `authorizedUsers` may trigger (empty = allow all). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
   | githubIssues    (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   /-- Poll PR reviews. Optionally filtered by `labels`.
       If `trigger` is non-empty, only reviews whose body contains `trigger` will fire.
-      Only users in `authorizedUsers` may trigger (empty = allow all). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
   | githubPrReviews (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   /-- Reacts to new issue/PR comments containing `trigger` with a rocket emoji and enqueues a task.
-      Only users in `authorizedUsers` may trigger (empty = allow all). -/
+      Only users in `authorizedUsers` may trigger (`isAuthorized`). -/
   | githubComments  (repos : List RepoEntry) (labels : List String) (trigger : String)
                     (authorizedUsers : List String)
   | shell             (command : String) (args : List String)
@@ -66,7 +66,7 @@ inductive SourceConfig where
       the configured `labels` (empty = any label).  Unlike `githubIssues`, this
       source covers **both** issues and pull requests.
       `kind` controls what is matched: `"issues"`, `"pulls"`, or `"all"` (default).
-      Only users in `authorizedUsers` may trigger (empty = allow all).
+      Only users in `authorizedUsers` may trigger (`isAuthorized`).
       Template variables: `issue_number`, `title`, `body`, `url`, `author`,
       `labels` (all labels on the item, comma-separated),
       `matched_labels` (subset that matched the configured list),
@@ -1179,9 +1179,30 @@ private def effectiveAllowed (sourceUsers globalUsers : List String) : List Stri
   if !sourceUsers.isEmpty then sourceUsers else globalUsers
 
 /-- Return `true` if `author` is allowed to trigger given the effective allowed list.
-    An empty list means "allow everyone". -/
-private def isAuthorized (allowed : List String) (author : String) : Bool :=
-  allowed.isEmpty || allowed.contains author
+    `"*"` admits everyone; an empty list admits nobody. (An empty list used to mean everyone;
+    `unauthorizedListeners` is what refuses a configuration still written that way.) -/
+def isAuthorized (allowed : List String) (author : String) : Bool :=
+  allowed.contains "*" || (!author.isEmpty && allowed.contains author)
+
+/-- The `authorized_users` of a source that filters on who triggered it, `none` for one that does
+    not (`shell`, `githubLabelCount`, Zulip). -/
+def SourceConfig.authorizedUsers? : SourceConfig → Option (List String)
+  | .githubIssues (authorizedUsers := u) .. => some u
+  | .githubPrReviews (authorizedUsers := u) .. => some u
+  | .githubComments (authorizedUsers := u) .. => some u
+  | .githubLabels (authorizedUsers := u) .. => some u
+  | _ => none
+
+/-- The names of the listeners in `configs` that would admit nobody: a source that filters on its
+    author, with no `authorized_users` of its own and none in the global config. Before `"*"` was
+    required for "everyone", that configuration admitted every GitHub user, so a daemon finding
+    one refuses to start rather than silently turn it off — or, read the old way, leave it open. -/
+def unauthorizedListeners (configs : Array (String × ListenerConfig))
+    (globalUsers : List String) : Array String :=
+  configs.filterMap fun (name, cfg) =>
+    match cfg.source.authorizedUsers? with
+    | some u => if (effectiveAllowed u globalUsers).isEmpty then some name else none
+    | none => none
 
 section Poll
 
@@ -1242,6 +1263,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           if !isAuthorized allowed author then continue
           let title  := item.getObjValAs? String "title"    |>.toOption |>.getD ""
           let body   := item.getObjValAs? String "body"     |>.toOption |>.getD ""
+          if GitHub.isAgentComment body then continue
           -- If a trigger is set, skip issues whose body does not contain it
           if !trigger.isEmpty && !(body.splitOn trigger).length > 1 then continue
           let url    := item.getObjValAs? String "html_url" |>.toOption |>.getD ""
@@ -1295,6 +1317,8 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
           if !isAuthorized allowed reviewer then continue
           let body := review.getObjValAs? String "body" |>.toOption |>.getD ""
+          -- An agent's own review (`GitHub.markAgentComment`) never triggers a task.
+          if GitHub.isAgentComment body then continue
           -- If a trigger is set, skip reviews whose body does not contain it
           if !trigger.isEmpty && !(body.splitOn trigger).length > 1 then continue
           let url  := review.getObjValAs? String "html_url" |>.toOption |>.getD ""
@@ -1329,6 +1353,9 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           let eventId := s!"{entry.upstream}:{idStr}"
           if state.processedIds.contains eventId then return none
           let body := comment.getObjValAs? String "body" |>.toOption |>.getD ""
+          -- An agent's own comment (`GitHub.markAgentComment`) never triggers a task: agents post
+          -- as the PAT's owner, who is likely to be an authorized user.
+          if GitHub.isAgentComment body then return none
           -- Only process comments that contain the trigger string
           if !(body.splitOn trigger).length > 1 then return none
           let author := match comment.getObjVal? "user" |>.toOption with

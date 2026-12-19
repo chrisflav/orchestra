@@ -67,10 +67,35 @@ structure Repository where
   name  : String
 deriving BEq, Repr, Inhabited
 
-/-- Parse `"owner/repo"` into a `Repository`. -/
+/-- Whether `s` can be a GitHub account (user or organisation) name: 1–39 ASCII letters, digits,
+    hyphens and underscores (the last for enterprise-managed users), starting with a letter or
+    digit. GitHub's own rule is narrower still; this is the part that matters here, because both
+    halves of a repository become path components (clone directories, memory directories). -/
+def Repository.validOwner (s : String) : Bool :=
+  let ok (c : Char) := c.isAlphanum || c == '-' || c == '_'
+  !s.isEmpty && s.length ≤ 39 && s.all (fun c => c.toNat < 128 && ok c)
+    && (s.front.isAlphanum)
+
+/-- Whether `s` can be a GitHub repository name: 1–100 ASCII letters, digits, `.`, `-` and `_`,
+    and neither `.` nor `..`. -/
+def Repository.validName (s : String) : Bool :=
+  let ok (c : Char) := c.isAlphanum || c == '-' || c == '_' || c == '.'
+  !s.isEmpty && s.length ≤ 100 && s.all (fun c => c.toNat < 128 && ok c)
+    && s != "." && s != ".."
+
+/-- Parse `"owner/repo"` into a `Repository`.
+
+    Both halves are held to GitHub's character rules (`validOwner`, `validName`); the one
+    exception is a name of `*`, which policies' `repos` lists use for every repository of an owner
+    (`Repository.covers`). -/
 def Repository.parse (s : String) : Except String Repository :=
   match s.splitOn "/" with
-  | [owner, repo] => .ok { owner, name := repo }
+  | [owner, repo] =>
+    if !Repository.validOwner owner then
+      .error s!"invalid repository '{s}': '{owner}' is not a valid GitHub owner name"
+    else if !(Repository.validName repo || repo == "*") then
+      .error s!"invalid repository '{s}': '{repo}' is not a valid GitHub repository name"
+    else .ok { owner, name := repo }
   | _ => .error s!"invalid repository format '{s}', expected 'owner/repo'"
 
 /-- Return the canonical `"owner/repo"` string. -/
@@ -1698,7 +1723,7 @@ structure AppConfig where
   anthropicBaseUrl : Option String := none
   /-- Anthropic auth token passed to the agent as ANTHROPIC_AUTH_TOKEN. -/
   anthropicAuthToken : Option String := none
-  /-- GitHub logins allowed to trigger any listener. Empty = allow everyone.
+  /-- GitHub logins allowed to trigger any listener; `"*"` admits everyone, empty admits nobody.
       Can be overridden per listener via `authorized_users` in the source config. -/
   authorizedUsers : List String := []
   /-- Per-backend authentication source configurations.

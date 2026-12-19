@@ -33,11 +33,11 @@ maintain.
 ## Why the memory is not under `<data>/memory`
 
 The obvious home for it would be beside the global and per-repository memories, as
-`<data>/memory/identities/<name>`. It cannot go there. Global memory is the memory *root*
-itself — `resolveMemoryDirs` hands `<data>/memory` to any task whose `memory` is `global` or
-`both` — so every directory below it is readable and writable by every such task. An identity's
-memory kept there would be one every ordinary task could read and rewrite, which is the opposite
-of dedicated. A separate root under `<data>/identities` is reachable only by naming the identity.
+`<data>/memory/identities/<name>`. It is kept out of that tree instead: `<data>/memory` is the
+shared memories' (`Orchestra.Effects.MemoryDirs` gives its layout), whose directory names are
+derived from repositories, and an identity's memory there would be one name collision or one
+layout change away from being some other task's. A separate root under `<data>/identities` is
+reachable only by naming the identity.
 
 For the same reason `memory: "none"` does not suppress it. That field chooses among the *shared*
 memories; the identity's own memory is part of the identity, and a task that asked to run as

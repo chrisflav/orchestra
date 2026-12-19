@@ -485,17 +485,35 @@ def rateLimit_tableIsBounded : Test := do
 
 @[test]
 def clientKey_seesThroughAProxyOnly : Test := do
-  TestM.assertEqual (clientKey (some "203.0.113.7") (some "1.2.3.4")) "203.0.113.7"
-    (msg := "a public peer is the client; its X-Forwarded-For is its own invention")
-  TestM.assertEqual (clientKey (some "127.0.0.1") (some "1.2.3.4, 198.51.100.9")) "198.51.100.9"
-    (msg := "behind a proxy, the address the proxy appended — the last one")
-  TestM.assertEqual (clientKey (some "172.17.0.1") (some "198.51.100.9")) "198.51.100.9"
-    (msg := "Docker's forwarding connects from the bridge network")
-  TestM.assertEqual (clientKey (some "10.0.0.2") none) "10.0.0.2"
-    (msg := "a private peer with no header is counted as itself")
-  TestM.assertEqual (clientKey (some "172.32.0.1") (some "1.2.3.4")) "172.32.0.1"
-    (msg := "172.32/16 is not private")
+  let trusted := ["127.0.0.1", "172.17.0.0/16"]
+  TestM.assertEqual (clientKey (some "203.0.113.7") (some "1.2.3.4") trusted) "203.0.113.7"
+    (msg := "an untrusted peer is the client; its X-Forwarded-For is its own invention")
+  TestM.assertEqual (clientKey (some "127.0.0.1") (some "1.2.3.4, 198.51.100.9") trusted)
+    "198.51.100.9" (msg := "behind a trusted proxy, the address the proxy appended — the last one")
+  TestM.assertEqual (clientKey (some "172.17.0.1") (some "198.51.100.9") trusted) "198.51.100.9"
+    (msg := "a trusted network matches by prefix")
+  TestM.assertEqual (clientKey (some "172.17.0.1") none trusted) "172.17.0.1"
+    (msg := "a trusted peer with no header is counted as itself")
+  TestM.assertEqual (clientKey (some "172.18.0.1") (some "1.2.3.4") trusted) "172.18.0.1"
+    (msg := "outside the trusted network")
   TestM.assertEqual (clientKey none none) "unknown"
+
+/-- Nothing is trusted by default: a loopback or private peer is no longer taken to be a proxy,
+    so a client that connects directly cannot pick its own key by sending the header. -/
+@[test]
+def clientKey_trustsNoProxyByDefault : Test := do
+  TestM.assertEqual (clientKey (some "127.0.0.1") (some "1.2.3.4")) "127.0.0.1"
+  TestM.assertEqual (clientKey (some "10.0.0.2") (some "1.2.3.4")) "10.0.0.2"
+  TestM.assertEqual (clientKey (some "192.168.1.5") (some "1.2.3.4")) "192.168.1.5"
+
+@[test]
+def parseTrustedProxies_splitsOnCommasAndSpaces : Test := do
+  TestM.assertEqual (parseTrustedProxies " 127.0.0.1, 10.0.0.0/8\n::1 ")
+    ["127.0.0.1", "10.0.0.0/8", "::1"]
+  TestM.assert (proxyEntryMatches "10.0.0.0/8" "10.255.1.2") (msg := "inside /8")
+  TestM.assert (!proxyEntryMatches "10.0.0.0/8" "11.0.0.1") (msg := "outside /8")
+  TestM.assert (proxyEntryMatches "::1" "::1") (msg := "an exact address")
+  TestM.assert (!proxyEntryMatches "10.0.0.0/33" "10.0.0.1") (msg := "a prefix past 32 matches nothing")
 
 private def failingFetch (calls : IO.Ref Nat) (_ : Config) : IO Provider := do
   calls.modify (· + 1)

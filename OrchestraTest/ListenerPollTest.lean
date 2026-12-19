@@ -80,11 +80,14 @@ def poll_githubIssuesAuthorisesTriggersAndSkipsPullRequests : Test := do
   TestM.assertEqual (var r 1 "fork") (some "f/b")
   TestM.assertEqual (w.gitHubGets.toList.map (toString ·.1)) ["o/a", "o/b"]
     (msg := "each repository is read with its own PAT")
-  -- The global list applies when the source names none; an empty one lets everyone in.
+  -- The global list applies when the source names none; `*` lets everyone in, and an empty
+  -- one nobody.
   let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" []) state ["mallory"]) w
   TestM.assertEqual (ids r) ["o/a:2"]
-  let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" []) state) w
+  let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" ["*"]) state) w
   TestM.assertEqual (ids r) ["o/a:1", "o/a:2"]
+  let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" []) state) w
+  TestM.assertEqual (ids r) [] (msg := "an empty list admits nobody")
 
 @[test]
 def poll_githubCommentsReactsOnlyToWhatItTakes : Test := do
@@ -108,6 +111,30 @@ def poll_githubCommentsReactsOnlyToWhatItTakes : Test := do
   TestM.assertEqual (w.reactions.toList.map fun (r, c, i) => s!"{r} {c} {i}") ["o/a 10 false", "o/a 12 true"]
     (msg := "only the comments taken get a 🚀, an inline one on the pull request's endpoint")
 
+/-- What an agent posts through the `comment` tool carries `GitHub.agentCommentMarker`, and no
+    listener takes it — even when it is posted as an authorized user, which the PAT's owner
+    usually is. A person's comment beside it still is. -/
+@[test]
+def poll_skipsCommentsAnAgentPosted : Test := do
+  let since := "2026-07-23T00:00:00Z"
+  let marked := (GitHub.markAgentComment "done, /go again").replace "\n" "\\n"
+  let w : Fake.World := { epoch := t0, gitHubPages := [
+    (s!"/repos/o/a/issues/comments?since={since}&per_page=100&direction=asc", json s!"[
+      \{\"id\": 10, \"user\": \{\"login\": \"alice\"}, \"body\": \"{marked}\"},
+      \{\"id\": 11, \"user\": \{\"login\": \"alice\"}, \"body\": \"/go\"}]"),
+    (s!"/repos/o/a/pulls/comments?since={since}&per_page=100&direction=asc", json "[]")] }
+  let (r, w) ← runFake (poll (.githubComments [entryA] [] "/go" ["alice"])
+    { blank with lastChecked := since }) w
+  TestM.assertEqual (ids r) ["o/a:11"] (msg := "the agent's comment is skipped, the person's is not")
+  TestM.assertEqual w.reactions.size 1 (msg := "and the skipped one gets no 🚀")
+
+@[test]
+def markAgentComment_isIdempotentAndRecognised : Test := do
+  let once := GitHub.markAgentComment "hello"
+  TestM.assert (GitHub.isAgentComment once)
+  TestM.assertEqual (GitHub.markAgentComment once) once (msg := "marked once only")
+  TestM.assert (!GitHub.isAgentComment "hello") (msg := "an unmarked comment is a person's")
+
 @[test]
 def poll_githubCommentsSurvivesARefusedReaction : Test := do
   let since := "2026-07-23T00:00:00Z"
@@ -115,13 +142,13 @@ def poll_githubCommentsSurvivesARefusedReaction : Test := do
   let page := json r#"[{"id": 10, "user": {"login": "alice"}, "body": "/go"}]"#
   let w : Fake.World :=
     { epoch := t0, reactionFailure := some "secondary rate limit", gitHubPages := [(endpoint, page)] }
-  let (r, w) ← runFake (poll (.githubComments [entryA] [] "/go" []) { blank with lastChecked := since }) w
+  let (r, w) ← runFake (poll (.githubComments [entryA] [] "/go" ["*"]) { blank with lastChecked := since }) w
   TestM.assertEqual (ids r) ["o/a:10"] (msg := "the 🚀 is best effort")
   TestM.assertEqual w.reactions.size 0
 
 @[test]
 def poll_githubLabelsReFiresWhenALabelComesBack : Test := do
-  let source : SourceConfig := .githubLabels [entryA] ["ready"] "all" []
+  let source : SourceConfig := .githubLabels [entryA] ["ready"] "all" ["*"]
   let page (items : String) : Fake.World :=
     { epoch := t0, gitHubPages := [(s!"{issuesOf repoA}&labels=ready", json items)] }
   let state := { blank with processedIds := #["o/a:1", "o/a:2"] }

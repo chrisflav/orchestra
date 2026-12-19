@@ -2560,10 +2560,15 @@ structure ServeConfig where
   configPath : Option System.FilePath := none
   /-- How long a session cookie stays valid, in seconds. -/
   sessionTtlSeconds : Nat := 43200
-  /-- Add `Secure` to the session cookie. Off by default because the default deployment is
-      plain HTTP on loopback, where `Secure` would stop the cookie being stored at all; turn
-      it on whenever a TLS-terminating proxy sits in front. -/
-  secureCookie : Bool := false
+  /-- Add `Secure` to the session cookie. On by default: browsers store a `Secure` cookie over
+      HTTPS and on `http://localhost`, which covers a TLS-terminating proxy in front and the
+      default loopback deployment. `--insecure-cookie` turns it off, for plain HTTP on any other
+      address during local development. -/
+  secureCookie : Bool := true
+  /-- The reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed
+      (`--trusted-proxy`): addresses, or IPv4 networks as `a.b.c.d/n` (`Oidc.proxyEntryMatches`).
+      Empty — the default — believes no one, and the connection's peer is the client. -/
+  trustedProxies : List String := []
   /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
       the password. `none` — the default — leaves the password the only way in. -/
   oidc : Option Oidc.Config := none
@@ -2710,7 +2715,7 @@ private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
     : Async (Response Body.Any) := do
   let some rt := st.oidc | return ← notFoundJsonResp
   let now ← Usage.nowEpoch
-  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
+  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for") st.cfg.trustedProxies
   -- Not logged: a flood would otherwise write one line per request.
   unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
   let prov ← (try
@@ -2745,7 +2750,7 @@ started the login"
     return ← fail "expired"
   -- The provider declined: the person cancelled, or it refused them itself.
   if let some err := q.get "error" then
-    IO.eprintln s!"dashboard: OIDC provider answered '{err}'"
+    IO.eprintln s!"dashboard: OIDC provider answered '{Utils.escapeForLog err}'"
     return ← fail "denied"
   let some code := q.get "code" | return ← fail "failed"
   let outcome ← (try
@@ -2754,13 +2759,14 @@ started the login"
     catch e => pure (Except.error (toString e)))
   match outcome with
   | .error e =>
-    IO.eprintln s!"dashboard: OIDC login failed: {e}"
+    IO.eprintln s!"dashboard: OIDC login failed: {Utils.escapeForLog e}"
     fail "failed"
   | .ok id =>
     unless rt.cfg.allow.admits id do
-      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: {id.describe}"
+      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: \
+{Utils.escapeForLog id.describe}"
       return ← fail "forbidden"
-    IO.println s!"dashboard: OIDC login: {id.describe}"
+    IO.println s!"dashboard: OIDC login: {Utils.escapeForLog id.describe}"
     let sid ← issueSession st
     redirectResp "/" [cookieHeader st sid st.cfg.sessionTtlSeconds, clearFlow]
 
@@ -3564,8 +3570,36 @@ a resident's client its resident's watches" .forbidden
 private structure Dashboard where
   st : ServeState
 
+/-- The Content Security Policy the dashboard's pages are checked against. Sent report-only for
+    now: violations show in the browser console and nothing is blocked, so a part of the front-end
+    the policy does not yet allow for keeps working while it is found. -/
+def contentSecurityPolicy : String :=
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; \
+base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+/-- Headers every response gets besides `secured`'s, given whether the request reached us over
+    HTTPS. `Strict-Transport-Security` only then — and only while cookies are `Secure`, since
+    `--insecure-cookie` says the dashboard is meant to be reached over plain HTTP. -/
+def transportHeaders (secureCookie overHttps : Bool) : List (String × String) :=
+  [("Content-Security-Policy-Report-Only", contentSecurityPolicy)] ++
+  (if secureCookie && overHttps then [("Strict-Transport-Security", "max-age=31536000")] else [])
+
+/-- Whether `req` reached the dashboard over HTTPS: the dashboard speaks plain HTTP itself, so
+    only a trusted proxy's `X-Forwarded-Proto: https` says so. -/
+private def overHttps (cfg : ServeConfig) (req : Request Body.Stream) : Bool :=
+  match peerAddress req with
+  | some p =>
+    cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) &&
+      ((reqHeader req "x-forwarded-proto").map (·.trimAscii.toString.toLower) == some "https")
+  | none => false
+
 private instance : Handler Dashboard where
-  onRequest d req := route d.st req
+  onRequest d req := do
+    let resp ← route d.st req
+    let extra := transportHeaders d.st.cfg.secureCookie (overHttps d.st.cfg req)
+    return { resp with line := { resp.line with
+      headers := extra.foldl (fun h (k, v) => h.insert! k v) resp.line.headers } }
   -- A dropped connection is the normal way a dashboard tab goes away, and a socket error
   -- carries nothing an operator can act on. Silence beats a log line per closed tab.
   onFailure _ _ := pure ()

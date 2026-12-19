@@ -50,6 +50,9 @@ private def daemonConfigOf (p : Parsed) : Daemon.Config where
 private def startDashboard (p : Parsed) : IO (Option UInt16) := do
   let port := p.flag? "port" |>.map (·.as! Nat) |>.getD 8080
   let host := p.flag? "host" |>.map (·.as! String) |>.getD "127.0.0.1"
+  if p.hasFlag "password" then
+    IO.eprintln s!"warning: --password puts the password on the command line, where every process \
+on this host can read it; set ${Secret.passwordEnvVar} instead"
   let (password, generated) ← Secret.resolvePassword (p.flag? "password" |>.map (·.as! String))
   let siteDir := p.flag? "site" |>.map (fun f => System.FilePath.mk (f.as! String))
   let configPath := p.flag? "config" |>.map (fun f => System.FilePath.mk (f.as! String))
@@ -74,9 +77,14 @@ private def startDashboard (p : Parsed) : IO (Option UInt16) := do
     | .error _ => none
   if let some c := oidc then
     for w in c.warnings do IO.eprintln s!"warning: {w}"
+  let trustedProxies ← match p.flag? "trusted-proxy" |>.map (·.as! String) with
+    | some s => pure (Oidc.parseTrustedProxies s)
+    | none => pure (Oidc.parseTrustedProxies ((← IO.getEnv "ORCHESTRA_TRUSTED_PROXIES").getD ""))
+  if p.hasFlag "insecure-cookie" then
+    IO.eprintln "warning: --insecure-cookie: the session cookie is sent over plain HTTP too"
   let (boundPort, _shutdown) ← Dashboard.serve
     { password, port := port.toUInt16, host, siteDir, configPath, sessionTtlSeconds := sessionTtl,
-      secureCookie := p.hasFlag "secure-cookie", oidc }
+      secureCookie := !p.hasFlag "insecure-cookie", trustedProxies, oidc }
   match siteDir with
   | some _ => IO.println s!"Orchestra API and dashboard on http://{host}:{boundPort}"
   | none   => IO.println s!"Orchestra API (no front-end) on http://{host}:{boundPort}"
@@ -145,7 +153,11 @@ generated, persisted one)"
     s, site : String; "Serve the front-end built into this directory (web/dist)"
     c, config : String; "Path to config file (read for the auth-sources page)"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
-    "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "secure-cookie"; "Mark the session cookie Secure (the default; kept for compatibility)"
+    "insecure-cookie"; "Leave Secure off the session cookie, for plain HTTP on an address other \
+than localhost (local development only)"
+    "trusted-proxy" : String; "Reverse proxies whose X-Forwarded-For/-Proto are believed: \
+addresses or IPv4 networks (a.b.c.d/n), comma-separated (or $ORCHESTRA_TRUSTED_PROXIES)"
     "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
 password (or $ORCHESTRA_OIDC_ISSUER)"
     "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"
@@ -174,7 +186,11 @@ generated, persisted one)"
     s, site : String; "Serve the front-end built into this directory (web/dist)"
     c, config : String; "Path to config file"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
-    "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "secure-cookie"; "Mark the session cookie Secure (the default; kept for compatibility)"
+    "insecure-cookie"; "Leave Secure off the session cookie, for plain HTTP on an address other \
+than localhost (local development only)"
+    "trusted-proxy" : String; "Reverse proxies whose X-Forwarded-For/-Proto are believed: \
+addresses or IPv4 networks (a.b.c.d/n), comma-separated (or $ORCHESTRA_TRUSTED_PROXIES)"
     "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
 password (or $ORCHESTRA_OIDC_ISSUER)"
     "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"

@@ -231,6 +231,11 @@ Create `~/.config/orchestra/config.json`:
 }
 ```
 
+`authorized_users` lists the GitHub logins that may trigger a listener, for every listener that
+does not set its own. `["*"]` admits every GitHub user. An empty or missing list admits nobody;
+this used to mean everyone, and the daemon refuses to start while a GitHub listener would be left
+admitting nobody, naming it.
+
 `default_organization` is the organisation under which orchestra may create repositories. It is
 used whenever orchestra resolves the fork for a task that pushes (a task queued over the API, for
 instance, names only its target): a task targets a repository its pull requests must land in, and the agent works on a *fork* it can
@@ -1481,7 +1486,10 @@ Fields:
   `"github-labels"`, `"github-label-count"` or `"shell"`
 - `source.repos` — list of `{"upstream": "...", "fork": "..."}` pairs
 - `source.trigger` — only events whose body contains this string are processed
-- `source.authorized_users` — list of GitHub logins that may trigger the listener; empty means allow everyone
+- `source.authorized_users` — list of GitHub logins that may trigger the listener. Left out or
+  empty, the top-level `authorized_users` of `config.json` applies. `["*"]` admits every GitHub
+  user; an empty list admits nobody, and the daemon refuses to start while a GitHub listener would
+  admit nobody (see [Breaking changes](CHANGELOG.md))
 - `action.prompt_template` — template rendered with event variables (e.g. `{{upstream}}`, `{{fork}}`, `{{issue_number}}`, `{{body}}`, `{{author}}`)
 - `action.upstream` / `action.fork` — the repositories the queued task works on, as templates.
   Left out, they fall back to the `{{upstream}}`/`{{fork}}` variables the event source supplies —
