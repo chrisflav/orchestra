@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useParams } from "react-router-dom";
 import { CancelTask } from "../components/CancelTask";
 import { Empty, List, Row } from "../components/List";
@@ -50,11 +51,21 @@ export function Tasks() {
   );
 }
 
+/**
+ * How much of a run's log its page asks for at first, and the most it will ask for. A long run's
+ * log is thousands of events and megabytes; the tail is what a reader opens the page for, and the
+ * whole window is sent again whenever the running task adds to it.
+ */
+const LOG_TAIL = 100;
+const LOG_MAX = 10000;
+
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const [logLimit, setLogLimit] = useState(LOG_TAIL);
   return (
     <LivePage
       endpoint={`tasks/${id}`}
+      query={{ logLimit }}
       title="Task"
       qualifier={id}
       missing={{
@@ -105,6 +116,9 @@ export function TaskDetail() {
               events={data.log}
               total={data.logTotal}
               truncated={data.logTruncated}
+              onShowEarlier={
+                logLimit < LOG_MAX ? () => setLogLimit(Math.min(logLimit * 4, LOG_MAX)) : undefined
+              }
               // Nothing to show means three different things, and only the status separates
               // them: a run whose log is missing, one that has not been picked up yet, and an
               // entry that reached a terminal status without ever starting one.

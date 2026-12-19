@@ -43,6 +43,8 @@ export function useLiveData<E extends Endpoint>(
   // changes; re-running it would tear down and rebuild the SSE connection.
   const onUnauthorizedRef = useRef(onUnauthorized);
   onUnauthorizedRef.current = onUnauthorized;
+  // The endpoint whose payload `data` holds, so a change of query alone does not clear it.
+  const shownEndpoint = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,8 +54,13 @@ export function useLiveData<E extends Endpoint>(
     let shown = false;
 
     // A fresh endpoint means the previous payload is the wrong shape; clear it so a stale
-    // page is never rendered against new data.
-    setData(null);
+    // page is never rendered against new data. A fresh query on the same endpoint — the next
+    // page of a list, more of a log — keeps the old payload on screen until the new one comes,
+    // rather than blanking the page in between.
+    if (shownEndpoint.current !== endpoint) {
+      shownEndpoint.current = endpoint;
+      setData(null);
+    }
     setError(null);
     setLive(false);
 
