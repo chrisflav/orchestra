@@ -14,11 +14,16 @@ the daemon's decisions around a run, from its claim to its outcome, with the res
 start-up passes over the sessions (phase 6b, #268), the dashboard's reads of them (phase 6c,
 #269), its writes, with an entry's log and the completions (phase 7a, #270), and the clean-up:
 the test overrides of the configuration's records, the stores' `IO` instances as named functions,
-and the closing summary (phase 7b, #271).
+and the closing summary (phase 7b, #271). Phase 8 then puts the process, git, workspace and sandbox
+layer behind classes too, so that a task can be tested end to end: the classes, their `IO`
+instances and the fake world first (phase 8a, #277).
 Verification and `Lawful` classes are out of scope here; §10 says where they would attach.
 
-**Status: done.** Every phase of the plan (§7) is merged with phase 7b, and #88 is closed by it.
-§11 sums up what stays `IO` and why, and §6.13 gives the final cost.
+**Status.** Phases 1 to 7b are merged, and #88 was closed by 7b; §11 sums up what they left in
+`IO`, and §6.13 gives their cost. Phase 8 (§5.16, §7) goes on from there: 8a adds the classes for
+processes, git, the workspace and the sandbox; 8b makes the task runner, the interactive sessions
+and the daemon's per-slot step generic over them; 8c adds end-to-end tests of a task in the fake
+world. §9 says what stays `IO` after phase 8.
 
 **Contents**
 
@@ -26,7 +31,7 @@ Verification and `Lawful` classes are out of scope here; §10 says where they wo
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes-the-clean-up)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes-the-clean-up-processes-and-the-sandbox)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -82,7 +87,7 @@ approximate.
 | **GitHub: PAT** | `createPullRequest`, `mergePullRequest`, comments, labels, reviews, `getPrReviewThreads` | Server (the MCP tools), Listener, Dashboard | the PAT was passed as a `String` argument; the MCP tools now hold it in `PatT` (phase 2) |
 | **kleis** | `Kleis.mint`, revoke, spec handling (curl) | TaskRunner, Interactive, Listener, Identity, Resident/Zulip | mints a credential per task |
 | **Model provider** | `Utils.Http.postBearerFull` | Usage (the poll), Oidc, Resident/Zulip, Client/ApiClient | each call carries a different credential |
-| **Process spawning, sandbox** | `IO.Process.spawn` / `output` | Exec/{Local,Landrun,Kubernetes,Backend,Spec}, Sandbox, Repo (git), TaskRunner, Daemon, Secret, Utils/{Files,Tree} | the boundary to the outside world, see §9 |
+| **Process spawning, sandbox** | `IO.Process.spawn` / `output` | Exec/{Local,Landrun,Kubernetes,Backend,Spec}, Sandbox, Repo (git), TaskRunner, Daemon, Secret, Utils/{Files,Tree} | the boundary to the outside world; classes since phase 8a (§5.16), see §9 |
 | **Filesystem (general)** | `IO.FS.*` | Repo (28), Exec/Kubernetes (22), Store/Import, Agents/*, Migrate | worktrees, logs, agent config files |
 | **Randomness, ids** | `/dev/urandom` (Interactive session UUIDs); `Config.uniqueToken` (monotonic clock plus counter) | Agents/Claude, TaskStore, Interactive | |
 | **Environment variables** | `IO.getEnv` | Dirs, Config, Store/Connection, Kleis, Oidc, Client, Agents/*, TimeZone | mostly read once at startup |
@@ -219,6 +224,10 @@ preserved by construction. For the slice:
 | `MonadResidentStore` | `Orchestra/Effects/ResidentStore.lean` | the statements and transactions formerly in `Resident/Inbox.lean`, `Resident/Schedule.lean` and `Resident/Watch.lean`, with `TaskStore.currentIso8601` stamping an item, a schedule and a watch |
 | `MonadTimeZones` | `Orchestra/Effects/TimeZones.lean` | `TimeZone.loadZone`, the host's zone database |
 | `MonadDaemonClient` | `Orchestra/Effects/DaemonClient.lean` | the dashboard's round trip to the queue daemon's control socket (`askDaemon`'s connect, send, read and close), with `Queue.socketFile` |
+| `MonadProcess` | `Orchestra/Effects/Process.lean` | `runProcess` is `Repo.runGit`'s former spawn, drain and timeout (`Process.runProcessIO`), which `runGit` and `runGh` call; a spawned process is `IO.Process.spawn` with both streams drained into one channel |
+| `MonadGit` | `Orchestra/Effects/Git.lean` | one `Repo.runGit` (or `runGitOutput`) per operation, hardened as every daemon-side git is |
+| `MonadWorkspace` | `Orchestra/Effects/Workspace.lean` | the `Repo` entry points `TaskRunner` calls before the sandbox (`ensureCloned`, `ensureSlot`, `ensureTaskCheckout`, `prepareCheckout`, `prepareScripts`, …), called unchanged |
+| `MonadSandbox` | `Orchestra/Effects/Sandbox.lean` | the fields of the `Exec.Backend` in `SandboxT`'s reader, of the `Exec.Session` it opens and of a run's `Exec.Handle` (wrapped by `Process.ofHandle`), called unchanged: the three backends are its implementations |
 
 ### 3.6 Test instances: a fake world
 
@@ -252,13 +261,19 @@ preserved by construction. For the slice:
   socket: `daemonAnswers` is a script of the lines it answers with, or why there is none, and
   `daemonRequests` records every request; with no answer left, nothing is listening. Phase 7b
   added the daemon's claims made while it handles a request (`daemonClaims`), the race a client's
-  withdraw can lose;
+  withdraw can lose. Phase 8a added processes scripted per command (`processRules`) and recorded
+  as started (`processes`), a disk of directories that may be git repositories (`dirs`) with one
+  store of commits (`gitCommits`), GitHub's repositories (`gitRemotes`) and the pushes they took
+  (`gitPushes`), the workspace's calls and removals, and a sandbox whose sessions are recorded
+  (`sandboxes`) and whose runs are scripted agents (`agentScripts`) that edit, commit and push on
+  the fake disk (§5.16);
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
   that logs what it was handed;
 - **fault injection**: a field per failure a test needs (`failWindowWrites`, `gitHubFailure`,
-  `failInterruptedWrites`, `reactionFailure`, `forkFailure`, `bundleFailure`), or a count of the next writes that fail
+  `failInterruptedWrites`, `reactionFailure`, `forkFailure`, `bundleFailure`, `gitFailure`,
+  `sandboxFailure`), or a count of the next writes that fail
   (`failListenerWrites`), for a store that comes back.
 
 `EStateM` rather than `StateT World (Except IO.Error)`: in `EStateM` a thrown error keeps the
@@ -345,7 +360,7 @@ reason that is not a missing class:
 - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride` redirect the listener and
   skill files, which stay `IO` (§9) and whose tests are about the files.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox
 
 ### 5.1 Why `Usage`
 
@@ -1128,6 +1143,103 @@ the instance bodies, `@[nospecialize]` on the dashboard's builders, and the clos
 As a check, dropping the new ownership check from `cancelForClient` fails
 `cancel_aClientsCancelIsHeldToItsOwnEntriesWithoutTheGate` and nothing else.
 
+### 5.16 Phase 8a: processes, git, the workspace and the sandbox
+
+Phases 1 to 7b left the process and sandbox layer, the git workspace and the run loops in `IO`
+(§9 as it stood): a fake of `kubectl` would only test the fake. That still holds for `kubectl`'s
+behaviour, and no fake here imitates it. What changes is the aim: end-to-end tests of a task, from
+its submission to its pull request's merge and the notification, need the code that drives a run
+(`TaskRunner`, `Interactive`, the daemon's per-slot step) to be generic, and that code calls the
+process, git and sandbox layer. So the layer gets classes, in three PRs: 8a the classes, their
+`IO` instances and the fake world (this phase); 8b `TaskRunner`, `Interactive` and the daemon's
+per-slot step generic over them; 8c the end-to-end tests, with a small language for scenarios.
+
+- **Classes.** Four, each with what its callers need and no more (§3.2):
+  - `MonadProcess` (`Effects/Process.lean`): start a program (command, arguments, environment
+    changes, directory, standard input inherited, closed or piped, its own process group), read
+    its two streams as one sequence of lines in the order they come (`nextOutput`), write and
+    close its input, wait for it or ask whether it has exited, terminate it (`SIGTERM`) or kill it
+    (`SIGKILL`, with its group). And `runProcess`, one program from start to end with its input,
+    both streams whole and `runGit`'s timeout. A handle is the class's own type
+    (`MonadProcess.Proc`), so the `IO` instance hands out a child process and the fake an index.
+    Generic code is single-threaded (§4.3), so it cannot read two pipes at once: the `IO`
+    instance drains both on threads of its own into one channel, which also means an unread
+    stream can never fill its pipe and stall the program. A timeout of a spawned process is its
+    caller's, polled with `tryWaitProcess` and `sleepMs`: a decision, made where a fake clock
+    can watch it (the tests' `waitOrKill`).
+  - `MonadGit` (`Effects/Git.lean`): clone, fetch, what a commit name resolves to, the current
+    branch, check out, create a branch, read and set the repository's configuration (and so its
+    remotes' URLs, `gitRemoteUrl`), status, the paths changed against a commit, commit everything,
+    push. Each is one daemon-side git through `Repo.runGit`, hardened as every git the daemon runs
+    is; the token a remote operation runs with is an argument, as it is in `Repo`
+    (`Repo.tokenEnv`).
+  - `MonadWorkspace` (`Effects/Workspace.lean`): the directories a task works in, at `Repo`'s
+    level, one operation per entry point `TaskRunner` calls before the sandbox opens: the cache
+    clone, a slot, a checkout of its own, a checkout at a commit, the configuration copy, the
+    scratch directory, a workspace without a repository, a slot's occupant, and their removal.
+  - `MonadSandbox` (`Effects/Sandbox.lean`): what `Exec.Session` and `Exec.Handle` give the task
+    runner. Open a session (or reopen one from its snapshot), what it says about itself
+    (`SandboxInfo`), the MCP endpoint, start the agent, run a script, carry files in, write a home
+    file, bring memories back, close; and on a run, its lines, its input, its exit, terminate and
+    kill. The backend is in the instance, as a credential is (§7.1): `SandboxT` is a `ReaderT`
+    over the `Exec.Backend`, entered with `withSandbox`, and there is no `MonadSandbox IO`.
+- **`MonadGit` beside `MonadWorkspace`, after §7 said no.** Phase 7b decided against a `MonadGit`
+  at command level: the git calls in `Repo` are the workspace, their decisions are pure already, and
+  their tests are about git's own behaviour. All of that is still true, and `Repo` is unchanged:
+  `MonadWorkspace` stops at its entry points, and `RepoHardeningTest` and `CheckoutTest` still run
+  the real git. `MonadGit` is for what is above `Repo`: code that asks a tree what it holds and
+  where it stands, and the fake world's agent, which edits, commits and pushes in a fake tree so
+  that a test can follow its branch to the pull request.
+- **The `IO` instances.** Moved, not rewritten (§3.5), where there was code to move:
+  `runProcess`'s is `runGit`'s former body (the spawn, both pipes drained at once, the timeout
+  that kills under a lock so no recycled pid is hit), and `Repo.runGit` and `Repo.runGh` now call
+  it (`Process.runProcessIO`) with the same arguments, so every git the daemon runs goes through
+  the class's `IO` code. `runGit` became `runGitOutput` (the output as it is) and `runGit` (trimmed,
+  as before), because `git status --porcelain` starts with a space that the trim took.
+  `MonadWorkspace`'s are the `Repo` functions, called unchanged; `MonadSandbox`'s are the backend's
+  fields, called unchanged, so the three backends are its implementations as they are, with a
+  run's handle wrapped to drain its streams (`Process.ofHandle`). `MonadGit`'s and the rest of
+  `MonadProcess`'s are new code over `runGit` and `IO.Process`: nothing did these as one operation
+  before. No other caller changed: `Sandbox.launchAgent`, `TaskRunner` and `Interactive` still use
+  `Exec.Session` and `Exec.Handle` directly; they move in 8b.
+- **The fake world.** Deliberately dumb (§3.6). Processes are scripted per command
+  (`ProcessRule`: a predicate on what is spawned, `ScriptedProcess`: its lines, its exit code,
+  whether it hangs, what it answers on its input), and every process started is recorded with its
+  spec, its input and the signal it was stopped with. A read or a wait that would block forever
+  on a hung process throws instead. The disk is a map of directories (`dirs`), each maybe a
+  repository: a working tree as a list of files, `HEAD`, the branch, the branches and the
+  configuration; commits are one store shared by every repository, and GitHub is a list of
+  remotes with their branches (`withRemote`, `urlOf`). Every push is recorded (`gitPushes`), and
+  one that would not move a branch forward is refused unless forced. The workspace makes its trees
+  by cloning the upstream with `origin` at the fork, under paths like `Repo`'s, and records each
+  call (`workspaceCalls`) and removal. The sandbox runs a scripted agent per run (`agentScripts`,
+  a list of `AgentStep`s): write or remove a file, branch, commit, push, say a line on either
+  stream, hang, exit; `AgentStep.usageLimit` is Claude Code at its limit. The steps happen when
+  the run starts, against the fake git, and the run is then a fake process with the lines they
+  said. Sessions record what was carried in, the home files and the syncs; `sandboxFailure` is a
+  cluster with no room.
+- **Tests.** `ProcessEffectsTest` (9): what was started and with what, both streams in order, a
+  rule used up, input and its replies, a closed input, a hung process killed past its caller's
+  deadline on the fake clock and one that ends in time left alone, `runProcess` timing out a hung
+  one; in `IO`, both streams and the exit code of `sh`, input through `cat`, `sleep` killed by the
+  timeout, lines read while `cat` runs, and a process group killed past the deadline with its
+  background child. `WorkspaceEffectsTest` (8): a clone, a commit, a branch and its push landing
+  on the fork; a push that would not move forward refused unless forced; a checkout keeping
+  untracked files; a remote that fails changing nothing; a task's checkout with its configuration
+  copy and their removal; a slot kept only for its own continuation; a checkout at a commit, with
+  and without its tree; and `MonadGit` in `IO` against a bare repository in a temporary
+  directory. `SandboxEffectsTest` (6): an agent that edits, commits and pushes its branch, whose
+  commit is then on the fork; one at its usage limit, which `AgentDef.stdUsageLimitError` reads as
+  one; one that hangs until killed; no room opening nothing, and a closed session running nothing;
+  scripts, carried paths, home files and syncs per session, and a session reopened from its
+  snapshot; and the `local` backend in `IO`, running the agent and `validation.sh` as children of
+  the test.
+
+As a check, dropping the `timedOut.set true` from `runProcess`'s `IO` timeout fails
+`io_runProcess_killsWhatOutlivesItsTimeout` and nothing else. `RepoHardeningTest`'s test of
+`runGit`'s time limit still passes with it: the git killed there exits non-zero, and `runGit`
+throws either way.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -1504,6 +1616,33 @@ of `orchestrad` (+0.25%). Whole builds took the same time throughout, within the
 machines they were measured on, and the runtime cost is nil: at `IO` every generic function is
 specialised, as §6 explains, so nothing goes through a dictionary.
 
+### 6.14 Phase 8a
+
+Measured on another sandbox (16 cores, Lean v4.31.0), master (after #275) and this branch side by
+side, each cold build twice, alternating. The host was shared with other work at a load average
+of 25 to 41 throughout, so the times are only good for "nothing moved by much"; the sizes are
+exact.
+
+| | master | phase 8a |
+|---|---:|---:|
+| `lake build Orchestra` from an empty `.lake/build` (dependencies built), wall clock | 104 s / 103 s | 99 s / 101 s |
+| `lean -c Orchestra/Repo.lean` alone (best of 3) | 2.3 s | 2.3 s |
+| new `Effects.Process` / `Git` / `Workspace` / `Sandbox` alone (best of 3) | — | 1.4 / 1.2 / 1.2 / 1.2 s |
+| generated C of `Repo` | 0.95 MB | 0.92 MB |
+| generated C of `TaskRunner` / `Daemon` / `Interactive` | 1.76 / 2.45 / 2.33 MB | unchanged |
+| generated C of new `Effects.Process` / `Git` / `Workspace` / `Sandbox` | — | 0.27 / 0.13 / 0.04 / 0.07 MB |
+| generated C of all of `Orchestra/` | 46.04 MB | 46.52 MB (+1.0%) |
+| `orchestrad` binary | 135,676,432 B | 135,687,168 B (+0.008%) |
+| `orchestra` binary | 130,677,312 B | 130,688,528 B (+0.009%) |
+
+The new classes have no generic caller yet, so nothing is specialised anywhere: the growth is the
+four modules themselves, each class's operations and its lift instance compiled once, and `Repo.c`
+shrinks by the spawn it now calls in `Effects.Process`. Compile times did not move. The binaries
+grow by 11 KB. Phase 8b, which makes `TaskRunner`, `Interactive` and the daemon's per-slot step
+generic, is where the pattern of §6.10 (callers holding their own `IO` specialisations) is to be
+expected and measured; the run-driving code has one caller each, so the pattern of §6.4 (each
+function held twice, in its own module) is the likelier one.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
@@ -1526,6 +1665,14 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **6c** (done, #269) | the dashboard's read-only handlers (the collections and details of tasks, queue entries, concert runs, sessions, residents, usage, the overview) and an API client's ownership check, on top of the stores 3 to 6b made generic; the configuration file they read through `MonadConfig`; 6b's review: the fake's zone names and a schedule not read back | none; `MonadConfig` grows `loadDefaultConfig` | the dashboard's answers, and who sees what, against a fake queue, task, session and resident store (§5.13) |
 | **7a** (done, #270) | the dashboard's writes (queue, sessions, residents), with an API client's gate (`clientAdmits`); an entry's log and the completions, with `QueueNotify.feed` | `MonadDaemonClient`; `MonadQueueRead` grows the event table's reads | who may write what, the refusals made before the daemon is asked and what its answers become, against a fake daemon; which ends a client is told of (§5.14) |
 | **7b** (done, #271) | the clean-up: the overrides of the configuration's records, the stores' `IO` instances as named functions, `@[nospecialize]` weighed, the closing summary; 7a's review: `cancelForClient`'s own ownership check | none; `MonadIdentityStore` and `MonadApiClientStore` gain instances on a directory given as a value (`IdentityDirT`, `ClientsDirT`) | the identities, clients and secrets of the tests that used the overrides, in the fake world or a directory of their own; a withdraw lost to a claim, a resident's message, resume and reset, a session's turn and interrupt (§5.15) |
+| **8a** (#277) | processes, git, the workspace and the sandbox: classes, `IO` instances, the fake world; `Repo.runGit` and `runGh` through `MonadProcess` | `MonadProcess`, `MonadGit`, `MonadWorkspace`, `MonadSandbox` (in `SandboxT`) | the classes' contracts against scripted processes, a fake disk and GitHub, and a scripted agent; the `IO` instances on `sh`, a temporary repository and the `local` backend (§5.16) |
+| **8b** | `TaskRunner` (the workspace, the session, the attempt loop, the agent's launch), `Interactive`'s sessions and the daemon's per-slot step generic over the 8a classes; the threads that remain stay the skeleton (§4.3) | none planned | a run's steps against fakes: the order of the workspace, session and agent, what is cleaned up when one fails, validation retries, a usage limit mid-run |
+| **8c** | end-to-end tests in `Fake.M`, and a small language for writing their scenarios | none planned | a task from its submission to its claim, preparation, the agent's run and push, the pull request, CI, the merge and the notification, without a database, a network or waiting |
+
+Phase 8 came after #88 was closed: end-to-end tests of a task in the fake world need the code that
+drives a run to be generic, and that code calls the process, git and sandbox layer §9 had kept in
+`IO`. It is three PRs, so that the classes are reviewed before the code that moves onto them: 8a
+(§5.16), 8b and 8c.
 
 Phase 7 was planned as one phase: the rest of the dashboard's handlers, then the clean-up. It is
 two PRs, to keep each reviewable. 7a did the handlers (§5.14). In `Dashboard`, what is `IO` after
@@ -1550,7 +1697,8 @@ with it #88 closes:
   there (`RepoHardeningTest`, `CheckoutTest`) are about git's own behaviour: a hook that must not
   run, a symlink that must not be followed. They run the real `git` in a temporary directory. A
   fake at command level would answer what the test scripted and check an argv. That tests the
-  fake, which is the reason §9 gives for the process layer.
+  fake, which is the reason §9 gave for the process layer. (Phase 8a added `MonadGit` after all,
+  for what is above `Repo` rather than for `Repo` itself, which is unchanged; §5.16 says why.)
 
 Ordering rationale (as of phase 1): phase 2 is next because the PR path is the main example in the issue
 and its fakes, the "PR stack", are the most reusable. It also settles the credential-carrying design
@@ -1631,16 +1779,41 @@ What it costs and what it does not settle:
    and pass them in as values.
 9. **Keep configuration a value** (§3.4).
 10. **Don't shadow Lean's names** (`MonadLog`, `MonadEnv`, `MonadOptions`, …).
+11. **Processes, git, the workspace and the sandbox through their classes** (§5.16). A new program
+    run from the daemon is `runProcess` or `spawnProcess` (`MonadProcess`), not `IO.Process`; a
+    git the daemon runs in a tree is `MonadGit` (or `Repo.runGit`, which is its `IO`
+    implementation, inside `Repo`); a task's directories are `MonadWorkspace`; anything that runs
+    where the agent runs is `MonadSandbox`, in the `SandboxT` of the backend `Exec.resolve`
+    chose, never a backend's `Exec.Session` called directly. A new backend is a new `Exec.Backend`,
+    which `MonadSandbox`'s `IO` instance serves as it is.
+12. **Generic code reads a process's or a run's output one line at a time** (`nextOutput`,
+    `runOutput`) and waits with `tryWaitProcess` and `sleepMs`, never on a thread of its own (rule
+    8). Draining both streams at once is the `IO` instance's job, and it does it.
 
 ## 9. What stays in `IO` on purpose
 
+Until phase 8 this section kept the whole process and sandbox layer in `IO`: "a fake of `kubectl`
+would test the fake". That is still why no fake here imitates `kubectl`, `landrun` or git's own
+behaviour. But the code that drives a run calls that layer, and an end-to-end test of a task needs
+that code generic, so phase 8 gives the layer classes (§5.16) whose fakes are deliberately dumb:
+a script per command, a map of files, an agent that is a list of steps. What stays `IO` after
+phase 8 is what implements those classes, and what has no decision in it to test:
+
 - **Entry points**: `Main.lean`, `Orchestrad.lean`, `MigrateSqlite.lean`, `TestDriver.lean`. These
-  choose `m := IO`.
+  choose `m := IO`, and enter `SandboxT` with the backend `Exec.resolve` chose.
 - **FFI**: `Utils/UnixSocket`, `Utils/Signals`.
-- **The sandbox and process layer**: `Exec/{Local,Landrun,Kubernetes,Backend,Spec}`, `Sandbox`,
-  the `curl`/`gh`/`git` process helpers. Their job is to be the real world, and a fake of
-  `kubectl` would test the fake. The decisions *around* them (which backend, which node, what to
-  do with an exit code) move out as pure functions or generic code. The spawning itself does not.
+- **The instances' implementations**: `Exec/{Local,Landrun,Kubernetes,Runner}` (the three backends
+  are `MonadSandbox`'s implementations, as `Exec.Backend` values), `Exec.Backend`'s handles,
+  process groups and `hostRunScript`, `Repo` (the clone, the slots, the hardening, the scripts'
+  snapshot: `MonadWorkspace`'s implementation, tested against the real git by `RepoHardeningTest`
+  and `CheckoutTest`), and `Process.runProcessIO` and `spawnIO`, the spawn itself. Their job is
+  to be the real thing. The decisions in them are pure functions already (`Landrun.argv`,
+  `Kubernetes.imageFor`, `Repo.hardeningArgs`, `Runner.parseStatus`, …) and tested as such.
+- **The process layer's own threads**: those that drain a run's two streams (inside the `IO`
+  instances now), the cancel watcher (`Exec.killOnCancel`), `runProcess`'s timeout, and the lock a
+  hand-off is decided under (`Exec.reattachableRef`). They hold state shared across threads, which
+  generic code does not (§4.3, §8 rule 8). The code they serve becomes generic in phase 8b and is
+  called at `IO`, with what they know handed in as values.
 - **Socket and event loops**: `Server`'s accept loop, `Dashboard`'s HTTP server, the daemon's
   worker pool and signal handling. Their **handlers** become generic: the dashboard's reads in
   phase 6c, its writes and its log and completion routes in phase 7a (§5.14). In the dashboard
@@ -1696,7 +1869,9 @@ What stays `IO` stays on purpose (§9, §4.3):
 
 - **The real world itself**: the entry points, the FFI, the sandbox and process layer, and the
   git workspace. Their job is to be the real thing, and a fake of `kubectl` or `git` would test the
-  fake. The decisions around them are pure functions or generic code.
+  fake. The decisions around them are pure functions or generic code. (Phase 8 gives this layer
+  classes after all, with dumb fakes, so that the code that drives a run can be tested end to end;
+  what is left in `IO` after it is the layer's implementation, §9.)
 - **The concurrent skeleton**: the daemon's worker pool and signal handling, the servers' accept
   loops, the session manager, the SSE and transcript loops, and the dashboard's login sessions, its
   queueing lock and its caches. They hold state shared across threads, which generic code does not
