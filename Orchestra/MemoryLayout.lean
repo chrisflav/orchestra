@@ -23,7 +23,9 @@ So it is decided against the repositories this instance has run tasks for (`know
 
 A crash part-way is picked up where it stopped. Every top-level entry is first moved into a
 staging directory, and only once that is complete (`.staged`) are they moved to their places —
-otherwise a rerun could not tell a new `<owner>` directory from an old global one.
+otherwise a rerun could not tell a new `<owner>` directory from an old global one. The layout
+marker is written before the staging directory is removed, so a rerun never restages a tree that
+is already in the new layout.
 -/
 
 namespace Orchestra.MemoryLayout
@@ -76,18 +78,46 @@ private def place (memBase src dst : System.FilePath) (name : String) : IO Syste
   IO.FS.rename src dst
   return dst
 
+/-- Hold an exclusive lock on `<memBase>.lock`, next to the tree, while `act` runs: the daemon and
+    `orchestra run` both migrate at start-up, and two migrations at once would interleave. The
+    lock file is outside the tree, so it is neither staged nor counted as content. -/
+private def withMigrationLock (memBase : System.FilePath) (act : IO α) : IO α := do
+  let lockPath := memBase.withFileName s!".{memBase.fileName.getD "memory"}.lock"
+  if let some parent := lockPath.parent then IO.FS.createDirAll parent
+  let h ← IO.FS.Handle.mk lockPath .append
+  h.lock
+  try act finally h.unlock
+
+/-- Whether the top-level entry `name` of a tree that already has `_global` is in the current
+    layout: `_global` itself, `_unclaimed`, or the directory of an owner in `known`. -/
+private def alreadyPlaced (known : List Repository) (name : String) : Bool :=
+  name == MemoryDir.globalName || name == unclaimedName ||
+    known.any (·.owner.toLower == name)
+
 /-- Move the tree at `memBase` into the current layout, deciding what each old top-level entry was
     against `known` (`plan`). Returns one line per entry moved, for the log. A tree already in the
-    current layout is left as it is. -/
-def migrate (memBase : System.FilePath) (known : List Repository) : IO (Array String) := do
-  if ← MemoryDir.layoutCurrent memBase then return #[]
-  IO.FS.createDirAll memBase
+    current layout is left as it is.
+
+    The steps, each of which a rerun after a crash picks up: stage every top-level entry, mark the
+    staging complete (`.staged`), place each staged entry, write the layout marker, and only then
+    remove the staging directory. A staging directory left behind next to a current marker is
+    what a crash during that last step leaves, and is removed. A tree that already has `_global`
+    but no marker is not restaged wholesale: `_global`, `_unclaimed` and the known owners'
+    directories stay where they are, so none of them can end up inside global memory. -/
+def migrate (memBase : System.FilePath) (known : List Repository) : IO (Array String) :=
+  withMigrationLock memBase do
   let staging := memBase / stagingName
+  if ← MemoryDir.layoutCurrent memBase then
+    if ← staging.pathExists then IO.FS.removeDirAll staging
+    return #[]
+  IO.FS.createDirAll memBase
   -- First: everything at the top level into the staging directory.
   unless ← (staging / stagedMarker).pathExists do
+    let hasGlobal ← (memBase / MemoryDir.globalName).pathExists
     IO.FS.createDirAll staging
     for e in ← memBase.readDir do
       if e.fileName == stagingName then continue
+      if hasGlobal && alreadyPlaced known e.fileName then continue
       IO.FS.rename e.path (staging / e.fileName)
     IO.FS.writeFile (staging / stagedMarker) ""
   -- Then: each staged entry to its place.
@@ -107,25 +137,31 @@ def migrate (memBase : System.FilePath) (known : List Repository) : IO (Array St
       | .unclaimed => "unclaimed (it fits more than one repository)"
     log := log.push s!"{e.fileName} -> {placed} ({what})"
   IO.FS.createDirAll (memBase / MemoryDir.globalName)
-  IO.FS.removeFile (staging / stagedMarker)
-  IO.FS.removeDirAll staging
+  -- The marker before the clean-up: from here on a rerun only removes the staging directory.
   Utils.writeFileAtomically (memBase / MemoryDir.layoutMarker) MemoryDir.layoutVersion
+  IO.FS.removeDirAll staging
   return log
 
-/-- The repositories this instance has queued or run tasks for: the upstreams and forks of every
-    queue entry and task record. -/
+/-- The repositories this instance has queued or run tasks for: the upstream of every queue entry
+    and task record. Memory is keyed by upstream, so forks would only add chances of an ambiguous
+    match. -/
 def knownRepositories : IO (List Repository) := do
   let mut known : Array Repository := #[]
   for e in ← Queue.loadAllEntries do
-    if let some r := e.repo then known := known.push r.upstream |>.push r.fork
+    if let some r := e.repo then known := known.push r.upstream
   for t in ← TaskStore.loadAllTasks do
-    if let some r := t.repo then known := known.push r.upstream |>.push r.fork
+    if let some r := t.repo then known := known.push r.upstream
   return known.toList.eraseDups
 
-/-- Bring `<data>/memory` into the current layout if it is not already, printing what moved. -/
+/-- Bring `<data>/memory` into the current layout if it is not already, printing what moved. A
+    tree that does not exist yet, or is empty, just gets the marker, without loading every queue
+    entry and task record. -/
 def ensure : IO Unit := do
   let memBase := (← Dirs.dataBase) / "memory"
   if ← MemoryDir.layoutCurrent memBase then return
+  if !(← memBase.pathExists) || (← memBase.readDir).isEmpty then
+    MemoryDir.ensureLayout memBase
+    return
   let log ← migrate memBase (← knownRepositories)
   unless log.isEmpty do
     IO.println s!"Moved {memBase} into the per-repository memory layout:"

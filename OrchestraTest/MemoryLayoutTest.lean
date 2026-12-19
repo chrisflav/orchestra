@@ -88,6 +88,44 @@ def migrate_resumesAfterACrash : Test := do
              ← (mem / "o" / "r").isDir, ← (mem / "_global" / "o").pathExists]
   TestM.assertEqual placed #[true, true, true, false]
 
+/-- A crash while the staging directory is removed leaves it next to a current marker. The rerun
+    removes it and moves nothing. -/
+@[test]
+def migrate_finishesAnInterruptedCleanup : Test := do
+  let (log, state) ← withTempDir "memory-migrate-cleanup" fun base => do
+    let mem := base / "memory"
+    IO.FS.createDirAll (mem / "_global")
+    IO.FS.writeFile (mem / "_global" / "g.md") "global"
+    IO.FS.createDirAll (mem / "acme" / "secret")
+    IO.FS.writeFile (mem / "acme" / "secret" / "p.md") "project"
+    IO.FS.createDirAll (mem / "_migrating")
+    IO.FS.writeFile (mem / "_migrating" / ".staged") ""
+    IO.FS.writeFile (mem / MemoryDir.layoutMarker) MemoryDir.layoutVersion
+    let log ← MemoryLayout.migrate mem [repo "acme/secret"]
+    return (log.size, #[← (mem / "_migrating").pathExists,
+      ← (mem / "acme" / "secret" / "p.md").pathExists, ← (mem / "_global" / "g.md").pathExists,
+      ← (mem / "_global" / "acme").pathExists])
+  TestM.assertEqual log 0
+  TestM.assertEqual state #[false, true, true, false]
+
+/-- A tree in the new layout whose marker is missing (an empty staging directory beside it, say) is
+    not merged into global memory: `_global`, `_unclaimed` and the owners' directories stay. -/
+@[test]
+def migrate_leavesANewLayoutTreeWithoutMarkerInPlace : Test := do
+  let state ← withTempDir "memory-migrate-nomarker" fun base => do
+    let mem := base / "memory"
+    IO.FS.createDirAll (mem / "_global" / "notes")
+    IO.FS.createDirAll (mem / "_unclaimed" / "a-b-c")
+    IO.FS.createDirAll (mem / "acme" / "secret")
+    IO.FS.writeFile (mem / "acme" / "secret" / "p.md") "project"
+    IO.FS.createDirAll (mem / "_migrating")
+    discard <| MemoryLayout.migrate mem [repo "acme/secret"]
+    return #[← (mem / "acme" / "secret" / "p.md").pathExists, ← (mem / "_global" / "notes").isDir,
+      ← (mem / "_unclaimed" / "a-b-c").isDir, ← (mem / "_global" / "acme").pathExists,
+      ← (mem / "_global" / "_global").pathExists, ← (mem / "_migrating").pathExists,
+      ← MemoryDir.layoutCurrent mem]
+  TestM.assertEqual state #[true, true, true, false, false, false, true]
+
 /-- Creating a memory directory in a tree that was never migrated is refused rather than mixing
     the two layouts; an empty or new tree just gets the marker. -/
 @[test]
