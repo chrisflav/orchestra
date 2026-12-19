@@ -7,7 +7,8 @@ open Lean (Json)
 /-!
 # Credentials and untrusted strings at the edges
 
-Database URLs in error messages, control characters in log lines, the dashboard's response headers, and the `queue_task` ceiling under concurrent calls.
+Database URLs in error messages, control characters in log lines, the dashboard's response
+headers, and the `queue_task` ceiling under concurrent calls.
 -/
 
 namespace OrchestraTest.Hardening

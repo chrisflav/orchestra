@@ -37,8 +37,8 @@
 - The dashboard sends `Strict-Transport-Security` when a trusted proxy reports HTTPS, and a
   report-only Content Security Policy with every response.
 - Database URLs in error messages are redacted in every form libpq accepts.
-- GitHub `Authorization` headers reach `curl` through its standard input instead of its command
-  line; `orchestra dashboard --password` passes the password to `orchestrad` in its environment.
+- `orchestra dashboard --password` passes the password to `orchestrad` in its environment, and
+  `orchestrad` warns when `--password` is used.
 - The generated dashboard secret and the Docker entrypoint's `config.json` are owner-only (`0600`).
 - MCP tool and OIDC log lines escape control characters.
 - GitHub Actions are pinned by commit SHA, and the image workflows publish each image's
