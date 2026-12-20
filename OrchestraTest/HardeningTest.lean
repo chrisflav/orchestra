@@ -38,6 +38,8 @@ def redactDatabaseUrl_coversEveryPasswordSpelling : Test := do
   hidden "host=db user=o password=s3cr%40t dbname=orchestra"
   hidden "host=db password = 's3cr%40t' dbname=orchestra"
   hidden "host=db PASSWORD='s3cr%40t with \\' quote' dbname=x" "with"
+  hidden "host=db\x0cpassword=s3cr%40t dbname=x"
+  hidden "host=db\x0bpassword=s3cr%40t"
   hidden "postgresql://u:p@q/r@db/x" "p@q/r"
   hidden "postgresql://u:p@q?r@db/x" "p@q?r"
   hidden "postgresql://a/b:s3cr%40t@db/x"
@@ -75,7 +77,7 @@ the redaction makes of the rest, the password itself is never in its output. -/
 /-- The pieces a generated password or user name is made of. -/
 private def pieces : Array String :=
   #["a", "b", "Z", "0", "9", "@", ":", "/", "?", "#", "&", "=", "'", "\"", "\\", " ", "\t",
-    "%", "%40", "%3A", "%2F", "%25", "ü", "密", "😀", "-", ".", ";", "://", "pass", "x=y"]
+    "%", "%40", "%3A", "%2F", "%25", "\x0b", "\x0c", "ü", "密", "😀", "-", ".", ";", "://", "pass", "x=y"]
 
 /-- A linear congruential generator: the next state, and a number below `n` taken from it. -/
 private def next (seed n : Nat) : Nat × Nat :=

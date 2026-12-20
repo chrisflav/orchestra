@@ -148,6 +148,10 @@ private def isScheme (s : String) : Bool :=
   | c :: cs => c.isAlpha && cs.all fun c => c.isAlphanum || c == '+' || c == '-' || c == '.'
   | [] => false
 
+/-- What libpq's `isspace` separates keyword/value pairs with: Lean's whitespace plus `\v` and `\f`. -/
+private def isLibpqSpace (c : Char) : Bool :=
+  c.isWhitespace || c == '\x0b' || c == '\x0c'
+
 /-- A database URL or connection string with every password in it replaced by `***`, for a
     message that may reach a log.
 
@@ -170,8 +174,8 @@ private def isScheme (s : String) : Bool :=
 
     Pure, so that each of them is tested. -/
 def redactDatabaseUrl (s : String) : String :=
-  let lead := String.ofList (s.toList.takeWhile Char.isWhitespace)
-  let body := String.ofList (s.toList.dropWhile Char.isWhitespace)
+  let lead := String.ofList (s.toList.takeWhile isLibpqSpace)
+  let body := String.ofList (s.toList.dropWhile isLibpqSpace)
   match body.splitOn "://" with
   | scheme :: restParts@(_ :: _) =>
     if isScheme scheme then s!"{lead}{scheme}://{redactRest ("://".intercalate restParts)}"
@@ -181,7 +185,7 @@ where
   /-- Where the value of the first password-named parameter in `s` begins: just after its `=`. -/
   passwordValueStart (s : String) : Option Nat := Id.run do
     let cs := s.toList.toArray
-    let sep (c : Char) := c == '?' || c == '&' || c == ';' || c == '=' || c.isWhitespace
+    let sep (c : Char) := c == '?' || c == '&' || c == ';' || c == '=' || isLibpqSpace c
     for i in [0:cs.size] do
       if cs[i]! == '=' then
         let mut j := i
@@ -207,20 +211,20 @@ where
     let mut i := 0
     while i < cs.size do
       -- A key: a run of non-space, non-`=` characters.
-      if cs[i]!.isWhitespace then
+      if (isLibpqSpace cs[i]!) then
         out := out.push cs[i]!; i := i + 1; continue
       let mut key := ""
-      while i < cs.size && !cs[i]!.isWhitespace && cs[i]! != '=' do
+      while i < cs.size && !(isLibpqSpace cs[i]!) && cs[i]! != '=' do
         key := key.push cs[i]!; i := i + 1
       out := out ++ key
       -- Spaces, then `=`, then spaces.
       let mut j := i
-      while j < cs.size && cs[j]!.isWhitespace do j := j + 1
+      while j < cs.size && (isLibpqSpace cs[j]!) do j := j + 1
       unless j < cs.size && cs[j]! == '=' do continue
       out := out ++ String.ofList (cs.extract i (j + 1)).toList
       j := j + 1
       let mut k := j
-      while k < cs.size && cs[k]!.isWhitespace do k := k + 1
+      while k < cs.size && (isLibpqSpace cs[k]!) do k := k + 1
       out := out ++ String.ofList (cs.extract j k).toList
       -- The value: quoted, with `\'` and `''` inside, or up to the next unescaped space. A
       -- backslash escapes the character after it in both, as it does for libpq.
@@ -239,7 +243,7 @@ where
               value := value.push '\''; k := k + 1; continue
             break
       else
-        while k < cs.size && !cs[k]!.isWhitespace do
+        while k < cs.size && !(isLibpqSpace cs[k]!) do
           if cs[k]! == '\\' && k + 1 < cs.size then
             value := value.push cs[k]! |>.push cs[k+1]!; k := k + 2; continue
           value := value.push cs[k]!; k := k + 1
