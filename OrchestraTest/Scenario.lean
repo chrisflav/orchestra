@@ -70,7 +70,7 @@ def say (line : String) : Fake.M Unit := logLine s!"say:{line}"
 /-- What a launch writes on orchestra's side: the run's events go to `World.runLogs` under the
     task's id, which is where the task's log (`TaskLog`) is read from below. -/
 def agentHost (taskId : String) : Sandbox.AgentHost Fake.M where
-  setupMcp _ _ _ := pure ("mcp-ctx", #[], #[])
+  setupMcp _ _ _ _ := pure ("mcp-ctx", #[], #[])
   cleanup _ := pure ()
   extractSessionId _ := pure none
   say line := say line

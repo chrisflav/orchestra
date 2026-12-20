@@ -106,16 +106,18 @@ def parseAgyOutput (line : String) : Option Event := do
   | "result" => some (agyResultEvent (← agyJVal json "result"))
   | other => some (.unknown s!"agy event={other}")
 
-/-- Where agy looks for MCP servers: one file per user, with no per-run override. -/
-private def agyMcpConfigRel : String := ".gemini/config/mcp_config.json"
+/-- Where agy looks for MCP servers, relative to its home: one file, with no flag, variable or
+    setting that names another (checked against agy 1.5.28 and 1.6.1). agy finds its home through
+    `$HOME`, so a run is given a home of its own instead (`agyRunHome`). -/
+def agyMcpConfigRel : String := ".gemini/config/mcp_config.json"
 
 /-- `existing` — the user's own `mcp_config.json` — with orchestra's server added as `agent`,
     the name the other backends give it.
 
-    The user's other servers are kept: the file is theirs, and the run sees what they configured
-    plus orchestra. A file that does not parse (agy accepts comments and trailing commas, which
-    `Json.parse` does not) is replaced for the run rather than refused; `cleanup` puts it back
-    either way. -/
+    The user's other servers are kept: the run sees what they configured plus orchestra. A file
+    that does not parse (agy accepts comments and trailing commas, which `Json.parse` does not) is
+    replaced for the run rather than refused. Either way only the run's copy is written; the
+    user's file is read and nothing else. -/
 def agyMcpConfig (mcp : Exec.McpEndpoint) (existing : String) : Json :=
   let (cmd, cmdArgs) := mcp.stdioCommand
   let server := Json.mkObj [("command", .str cmd), ("args", .arr (cmdArgs.map Json.str))]
@@ -127,59 +129,126 @@ def agyMcpConfig (mcp : Exec.McpEndpoint) (existing : String) : Json :=
     | _ => Json.mkObj []
   base.setObjVal! "mcpServers" (servers.setObjVal! "agent" server)
 
-/-- Where `agySetupMcp` keeps the user's own `mcp_config.json` while a run has orchestra's in
-    its place, and `agyAbsentMarkerRel` the mark that there was none. -/
+/-- `content` at `path`, readable by its owner only from the moment it exists: with a relay token
+    in the command, the file is a credential. -/
+private def agyWritePrivate (path : System.FilePath) (content : String) : IO Unit := do
+  IO.FS.writeFile path ""
+  IO.Prim.setAccessRights path 0o600
+  IO.FS.writeFile path content
+
+/-- What the run's `mcp_config.json` says: the user's own under `home`, if any, with orchestra's
+    server added. -/
+private def agyRunMcpConfig (home : System.FilePath) (mcp : Exec.McpEndpoint) : IO String := do
+  let path := home / agyMcpConfigRel
+  let existing ← if ← path.pathExists then IO.FS.readFile path else pure ""
+  return (agyMcpConfig mcp existing).compress
+
+/-- Link each entry of `src` into the directory `dst` under its own name, by its absolute path,
+    except the one named `skip`. Nothing when `src` is not a directory. One `ln` for all of them:
+    Lean has no call that makes a symbolic link. -/
+private def agyLinkEntries (src dst : System.FilePath) (skip : String) : IO Unit := do
+  unless ← src.isDir do return
+  let targets := (← src.readDir).filter (·.fileName != skip) |>.map (·.path.toString)
+  if targets.isEmpty then return
+  let out ← IO.Process.output { cmd := "ln", args := #["-s", "--"] ++ targets ++ #[dst.toString] }
+  if out.exitCode != 0 then
+    throw (IO.userError s!"agy: could not link {src} into {dst}: {out.stderr.trimAscii}")
+
+/-- Remove `dir` and everything in it without following a symbolic link: a run's home links to the
+    user's own files, and `IO.FS.removeDirAll` would go through a link to a directory and empty
+    it. A link is removed as a link. -/
+partial def agyRemoveTree (dir : System.FilePath) : IO Unit := do
+  for e in ← dir.readDir do
+    if (← e.path.symlinkMetadata).type == .dir then agyRemoveTree e.path
+    else IO.FS.removeFile e.path
+  IO.FS.removeDir dir
+
+/-- Make `run` the home of one agy run, standing in for `home`, the one every run shares: every
+    entry of `home` is there as a link to itself, except `.gemini/config/mcp_config.json`, which
+    is a file of the run's own with orchestra's server in it.
+
+    Three levels, because the file is three levels down: `run` links everything in `home` but
+    `.gemini`, `run/.gemini` everything in `.gemini` but `config`, and `run/.gemini/config`
+    everything in `config` but `mcp_config.json`. So agy, and every command it runs, finds what
+    it would find in `home` — its sign-in, its settings, its conversations, git's configuration,
+    the toolchains — at the same names, and the sandbox decides what of it may be read or written
+    exactly as before: Landlock checks the path a link leads to, which is the user's own. A
+    conversation is written to the user's `antigravity-cli/conversations`, where the next run, in
+    a home of its own, resumes it. Only the MCP configuration differs between two runs, and the
+    user's own file is read, never written. -/
+def agyRunHome (home run : System.FilePath) (mcp : Exec.McpEndpoint) : IO Unit := do
+  let gemini := home / ".gemini"
+  let config := gemini / "config"
+  let config' := run / ".gemini" / "config"
+  agyLinkEntries home run ".gemini"
+  IO.FS.createDirAll config'
+  agyLinkEntries gemini (run / ".gemini") "config"
+  agyLinkEntries config config' "mcp_config.json"
+  agyWritePrivate (run / agyMcpConfigRel) (← agyRunMcpConfig home mcp)
+
+/-- Where a daemon before this release kept the user's own `mcp_config.json` while a run had
+    orchestra's in its place, and the mark that there was none. -/
 private def agyMcpBackupRel : String := ".gemini/config/mcp_config.json.orchestra-backup"
 private def agyAbsentMarkerRel : String := ".gemini/config/mcp_config.json.orchestra-absent"
 
-/-- `content` at `path`, readable by its owner only from the moment it exists, written beside it
-    and renamed over it so that a crash half way leaves the old file or the new one, never a
-    torn one. -/
-private def agyWritePrivate (path : System.FilePath) (content : String) : IO Unit := do
-  let tmp := path.toString ++ s!".tmp-{← IO.monoNanosNow}"
-  IO.FS.writeFile tmp ""
-  IO.Prim.setAccessRights tmp 0o600
-  IO.FS.writeFile tmp content
-  IO.FS.rename tmp path
+/-- Put the user's `mcp_config.json` back as it was, if a daemon before this release edited it for
+    a run and was stopped before it could undo that; nothing otherwise.
 
-/-- Put the user's `mcp_config.json` back as it was before orchestra's run, if a run left one to
-    put back; nothing otherwise.
+    That daemon merged orchestra's server into the user's file for each run and restored it
+    afterwards, keeping the original beside it until then. Left behind, its file would have the
+    user's own, unsandboxed `agy` start orchestra's `agent` server for good — a relay to a port
+    that is dead or someone else's, or one carrying a task's token. This release never writes
+    there, so this only has to clean up after the old one; it can go in the next.
 
-    The backup is what makes this survive a run that never got to `cleanup` — the daemon
-    SIGKILLed, a crash, a restart that set up the next run straight away. Without it, the next
-    `setupMcp` would read orchestra's file as the user's own and save *that*, and the user's
-    unsandboxed `agy` would go on starting orchestra's `agent` server for good: a relay to a port
-    that is dead or someone else's by then, or one carrying a task's token. So the backup is
-    written before orchestra's file, and removed only after the user's is back; and
-    `agySetupMcp` calls this first, which is where a run that died is noticed. -/
+    Several runs can start at once and each calls this: one that finds the work already done by
+    another does nothing. -/
 def agyRestoreMcpConfig (home : System.FilePath) : IO Unit := do
   let path := home / agyMcpConfigRel
   let backup := home / agyMcpBackupRel
   let absent := home / agyAbsentMarkerRel
+  let quietly (x : IO Unit) : IO Unit := try x catch _ => pure ()
   if ← backup.pathExists then
     -- Written in place, not renamed over: a user's file may be a link into their dotfiles.
-    IO.FS.writeFile path (← IO.FS.readFile backup)
-    IO.FS.removeFile backup
-    if ← absent.pathExists then IO.FS.removeFile absent
+    let saved ← try some <$> IO.FS.readFile backup catch _ => pure none
+    if let some saved := saved then
+      IO.FS.writeFile path saved
+      quietly (IO.FS.removeFile backup)
+    quietly (IO.FS.removeFile absent)
   else if ← absent.pathExists then
-    if ← path.pathExists then IO.FS.removeFile path
-    IO.FS.removeFile absent
+    quietly (IO.FS.removeFile path)
+    quietly (IO.FS.removeFile absent)
 
-/-- Merge orchestra's server into `mcp_config.json` under `home`, keeping what was there to be put
-    back by `agyRestoreMcpConfig`. A file this creates is the owner's alone: with a relay token in
-    the command, it is a credential. -/
-def agySetupMcp (home : System.FilePath) (mcp : Exec.McpEndpoint) : IO Unit := do
+/-- The MCP setup of one agy run (`AgentDef.setupMcp`), with this machine's `$HOME` as `home`: the
+    run's context (a directory of its own, removed by `cleanup`), its environment, and what it
+    wrote, to grant and carry.
+
+    Where every run shares `home` (`agentHome = none`), the run gets a home of its own
+    (`agyRunHome`) and `HOME` names it. Where the run has a home of its own already — a pod's —
+    nothing of `home` is touched either: the configuration is written here, in the run's
+    directory, and carried to `.gemini/config/mcp_config.json` in that home
+    (`PathGrant.hostPath`). -/
+def agySetupMcp (home : System.FilePath) (agentHome : Option System.FilePath)
+    (mcp : Exec.McpEndpoint) : IO (String × Array (String × Option String) × Array Exec.PathGrant) := do
   agyRestoreMcpConfig home
-  let path := home / agyMcpConfigRel
-  if let some dir := path.parent then IO.FS.createDirAll dir
-  if ← path.pathExists then
-    -- Read as it is, empty or not: an empty file is put back empty, not deleted.
-    let existing ← IO.FS.readFile path
-    agyWritePrivate (home / agyMcpBackupRel) existing
-    IO.FS.writeFile path (agyMcpConfig mcp existing).compress
-  else
-    agyWritePrivate (home / agyAbsentMarkerRel) ""
-    agyWritePrivate path (agyMcpConfig mcp "").compress
+  let dir ← IO.FS.createTempDir
+  try
+    match agentHome with
+    | none =>
+      let run := dir / "home"
+      IO.FS.createDir run
+      agyRunHome home run mcp
+      -- Read, never written: what agy writes goes through the links, to where it always went.
+      return (dir.toString, #[("HOME", some run.toString)],
+        #[{ path := run.toString, access := .ro, from_ := .orchestra }])
+    | some _ =>
+      let file := dir / "mcp_config.json"
+      agyWritePrivate file (← agyRunMcpConfig home mcp)
+      return (dir.toString, #[],
+        #[{ path := agyMcpConfigRel, access := .ro, scope := .home, from_ := .orchestra
+            hostPath := some file.toString }])
+  catch e =>
+    try agyRemoveTree dir catch _ => pure ()
+    throw e
 
 /-- The one argument a headless run's prompt travels in: the system prompt, a rule, the prompt.
 
@@ -269,10 +338,9 @@ def agy : AgentDef where
     homeRwx := [".elan", ".cache"]
   }
   -- agy reads MCP servers from `~/.gemini/config/mcp_config.json` and nowhere a run could name
-  -- instead, so orchestra's server is merged into it here and the user's file put back by
-  -- `cleanup` (`agySetupMcp`). The user's file is kept beside it until it is back, so a run that
-  -- died before `cleanup` is undone by the next one; the context string is unused.
-  setupMcp mcp _model _systemPrompt := do
+  -- instead, so each run gets a home of its own with its own copy of that file (`agySetupMcp`);
+  -- the user's is read, never written, and two runs never read each other's.
+  setupMcp agentHome mcp _model _systemPrompt := do
     -- The binary replaces itself in `~/.local/bin` when it finds a newer release. The sandbox
     -- grants that directory read-only, and a CLI that changes under a running daemon is not one
     -- anybody chose.
@@ -282,10 +350,8 @@ def agy : AgentDef where
     match ← IO.getEnv "HOME" with
     | none => return ("", env, #[])
     | some home =>
-      agySetupMcp home mcp
-      -- Home-scoped: written under the daemon's `$HOME`, read from the agent's.
-      return ("", env,
-        #[{ path := agyMcpConfigRel, access := .ro, scope := .home, from_ := .orchestra }])
+      let (ctx, runEnv, files) ← agySetupMcp home agentHome mcp
+      return (ctx, env ++ runEnv, files)
   -- agy has no flag for a system prompt, so it goes ahead of the prompt, marked off from it.
   -- `--disable-slash-commands`, because a task prompt is text: one that happens to start with `/`
   -- would otherwise run a command or a skill.
@@ -301,15 +367,14 @@ def agy : AgentDef where
       ++ (match systemPrompt, resume with
         | some sp, none => #["--prompt-interactive", Sandbox.truncatePrompt sp]
         | _, _ => #[])
-  -- `setupMcp` rewrites the one `~/.gemini/config/mcp_config.json` and `cleanup` restores it: a
-  -- second concurrent run would put its own MCP port in the file both agents read, and the first
-  -- to finish would restore it underneath the other.
-  parallelSafe := false
   parseOutputLine := fun line => StreamFormat.one (parseAgyOutput line)
   -- The conversation id is the `init` line's, read from the stream.
   extractSessionId _ := pure none
-  cleanup _ := do
-    if let some home ← IO.getEnv "HOME" then agyRestoreMcpConfig home
+  -- The run's own directory, links and all (`agyRemoveTree`, which does not follow them).
+  cleanup ctx := do
+    if !ctx.isEmpty then
+      let dir := System.FilePath.mk ctx
+      if ← dir.pathExists then agyRemoveTree dir
   isUsageLimitError := agyUsageLimitError
   -- An API key is the Gemini API's. agy uses it only with `"modelProvider": "gemini"` in its
   -- `settings.json`, which is the user's to set; a sign-in has no variable to carry it.

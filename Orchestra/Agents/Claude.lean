@@ -32,7 +32,7 @@ def claude : AgentDef where
     --            container starts empty, so nothing could cache anything at all.
     homeRwx := [".elan", ".cache"]
   }
-  setupMcp mcp _ _ := do
+  setupMcp _agentHome mcp _ _ := do
     let (cmd, cmdArgs) := mcp.stdioCommand
     let mcpConfig := Json.mkObj [("mcpServers", Json.mkObj [
       ("agent", Json.mkObj [

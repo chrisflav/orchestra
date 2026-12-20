@@ -1129,8 +1129,8 @@ private def queueStartCmd : Cmd := `[Cli|
     d, debug; "Print the landrun command before executing it"
     b, background; "Run the daemon in the background, detached from the terminal"
     parallel : Nat; "Maximum number of tasks to run in parallel. Overrides queue.parallel in \
-config.json (default: 1). Backends that keep per-run state at a fixed global path (pi, \
-agy) always run exclusively, so they start only while the daemon is otherwise idle and \
+config.json (default: 1). A backend that keeps per-run state at a fixed global path (pi) \
+always runs exclusively, so its tasks start only while the daemon is otherwise idle and \
 may wait a long time under steady load"
     "parallel-per-repo" : Nat; "Maximum parallel tasks per repository; each runs in its own clone. \
 Overrides queue.parallel_per_repo in config.json (default: 1). \

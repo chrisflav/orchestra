@@ -292,11 +292,11 @@ def backendParallelSafety : Test := do
     (msg := "claude")
   TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "vibe")) true
     (msg := "vibe uses a per-run VIBE_HOME")
-  -- These keep per-run state at a fixed global path; see their AgentDef comments.
+  TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "agy")) true
+    (msg := "agy reads its MCP configuration from a home of the run's own")
+  -- This one keeps per-run state at a fixed global path; see its AgentDef comment.
   TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "pi")) false
     (msg := "pi overwrites ~/.pi/agent/mcp.json")
-  TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "agy")) false
-    (msg := "agy rewrites ~/.gemini/config/mcp_config.json")
   -- Non-agent backends never launch a sandbox, so they are safe regardless of the fallback.
   TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "triage")) true
     (msg := "triage")

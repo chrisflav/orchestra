@@ -35,7 +35,7 @@ private def world (files : List (String × String) := [("README.md", "orchestra\
 
 /-- What a launch writes on the daemon's side, as lines in the log. -/
 private def host : Sandbox.AgentHost Fake.M where
-  setupMcp _ _ _ := pure ("mcp-ctx", #[], #[])
+  setupMcp _ _ _ _ := pure ("mcp-ctx", #[], #[])
   cleanup ctx := logLine s!"cleanup {ctx}"
   extractSessionId _ := pure none
   say line := logLine s!"say:{line}"
