@@ -989,22 +989,27 @@ toolchain file say runs as the daemon's user."
   -- A task's agent gets a scratch directory of its own instead of `/tmp`, on a backend that runs
   -- it on this machine: `/tmp` is shared with every other task, every identity and what they leave
   -- in it. A pod's `/tmp` is the pod's own already.
-  let tmpDir : Option System.FilePath ← match ioTask.repo with
-    | some repo =>
-      if appConfig.execution.scriptsRunOnHost then some <$> ensureCheckoutTmp repo.fork taskId
-      else pure none
-    | none => pure none
   -- A per-task checkout is this task's alone, and goes when the task does — however it ends, and
   -- for a picked-up task too. A checkout task's tree, source and configuration copy likewise. A
   -- continuation of a checkout task gets a fresh tree at the same commit: the conversation is
   -- resumed, the tree is not (`README.md`, "checking out a commit").
-  let removeTaskCheckout : m Unit := do
+  let removeTaskCheckoutWith (tmpDir : Option System.FilePath) : m Unit := do
     match checkout, ioTask.repo with
     | some _, some repo => removeCheckoutDirs repo.fork taskId
     | _, _ =>
       if let some c := configRoot then removeTaskDir c
       if let some t := tmpDir then removeTaskDir t
       if taskCheckout then removeTaskDir repoPath
+  -- A scratch directory that cannot be made fails the task here, and takes the configuration copy
+  -- and the checkout made above with it rather than leaving them for the startup sweep.
+  let tmpDir : Option System.FilePath ← match ioTask.repo with
+    | some repo =>
+      if appConfig.execution.scriptsRunOnHost then
+        try some <$> ensureCheckoutTmp repo.fork taskId
+        catch e : IO.Error => do removeTaskCheckoutWith none; throwThe IO.Error e
+      else pure none
+    | none => pure none
+  let removeTaskCheckout : m Unit := removeTaskCheckoutWith tmpDir
   -- Every step between here and the session that can throw goes through this, so a task that fails
   -- in setup takes its checkout with it rather than leaving it for the startup sweep.
   let guardCheckout : ∀ {α : Type}, m α → m α := fun act => do
@@ -1499,6 +1504,26 @@ structure Started where
   identity : Option Identity.Identity := none
   auth : TaskGitHubAuth
 
+/-- What `runPrepared` is given for a task `startTask` started: everything `startTask` settled,
+    taken from `s`, and the rest from the caller. `runIOTask` and the scenario tests both build
+    their `Prepared` here, so what `startTask` settles reaches `runPrepared` the same way in both. -/
+def Started.prepared {i o : ResultType} (s : Started) (appConfig : AppConfig) (ioTask : IOTask i o)
+    (input : i.Type) (idx : Nat) (debug : Bool) (backendName : String) (persistent : Bool)
+    (continuesFrom : Option String := none)
+    (series : Option String := none)
+    (cancelToken : Option Std.CancellationToken := none)
+    (interactive : Bool := true)
+    (interactiveAgent : Bool := false)
+    (slotOverride : Option Repo.SlotAssignment := none)
+    (preresolvedAuth : Option String := none)
+    (reattach : Option (TaskStore.TaskRecord × RunState.RunState) := none)
+    (handOverable : Bool := false) : Prepared i o :=
+  { appConfig, ioTask, input, idx, debug, continuesFrom, series, cancelToken, interactive
+    interactiveAgent, slotOverride, preresolvedAuth, reattach, handOverable, backendName, persistent
+    taskId := s.taskId, initialRecord := s.initialRecord, identity := s.identity, auth := s.auth
+    initialResume := s.initialResume, sessionOwnerId := s.sessionOwnerId
+    predecessorOver := s.predecessorOver }
+
 /-- A task's start, before anything is prepared for it: its record made (or, for a task a previous
     daemon left running, `reattach`, its record taken up again) and announced (`onStart`), the
     conversation it continues looked up, its identity resolved and its GitHub token minted from
@@ -1686,10 +1711,10 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
 {", ".intercalate dirs}, which the daemon's own PATH holds; add it to the daemon's own \
 additional_sandbox_paths so that it is dropped from PATH when the daemon starts")
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
-  let { taskId, initialRecord, initialResume, sessionOwnerId, predecessorOver, identity, auth } ←
-    withApp appConfig.appId appConfig.privateKeyPath <|
+  let started ← withApp appConfig.appId appConfig.privateKeyPath <|
       startTask appConfig ioTask continuesFrom series (reattach.map (·.record))
         (fun id => liftM (onStart id)) (fun line => liftM (IO.println line))
+  let { taskId, initialRecord, .. } := started
   -- Triage: add/remove labels on an issue or PR. Purely a GitHub API call, so it runs before
   -- any repository work — it needs no checkout, and provisioning a clone slot for it would
   -- mean a full `git clone` plus fetch to change a label.
@@ -1714,11 +1739,10 @@ additional_sandbox_paths so that it is dropped from PATH when the daemon starts"
   withSandbox execBackend <|
     runPrepared (m := SandboxT IO) (n := KleisT (SandboxT IO)) (fun kc x => withKleis kc x)
       (TaskHooks.io appConfig ioTask taskId execBackend (reattach.map (·.started)) cancelToken)
-      { appConfig, ioTask, input, idx, debug, taskId, initialRecord, continuesFrom, series
-        cancelToken, interactive, interactiveAgent, slotOverride, preresolvedAuth
-        reattach := reattach.map fun r => (r.record, r.state), handOverable, identity, auth
-        initialResume, sessionOwnerId, predecessorOver
-        backendName := execBackend.name, persistent := execBackend.persistentWorkspaces }
+      (started.prepared appConfig ioTask input idx debug execBackend.name
+        execBackend.persistentWorkspaces continuesFrom series cancelToken interactive
+        interactiveAgent slotOverride preresolvedAuth (reattach.map fun r => (r.record, r.state))
+        handOverable)
 
 /-- Run a single task: clone repo, start MCP server, run validation loop.
 

@@ -72,8 +72,6 @@ def aTaskFromItsSubmissionToItsMergeAndTheResidentThatQueuedIt : Test := do
   TestM.assert (w.gitPushes.all (·.url == Fake.urlOf fork)) "pushed to the fork"
   TestM.assertEqual (w.prsOpened.map fun pr => (toString pr.repo, pr.head, pr.base, pr.title))
     #[(toString upstream, "chrisflav-agents:fix", "main", "Fix the README")]
-  -- Validation ran on the default branch's copy of the script, and passed.
-  TestM.assert (w.log.any (has · "validation")) "validation ran"
   -- The merge: refused while CI ran, made once it passed.
   TestM.assert (has (answer w 1) "required check") s!"refused while CI runs: {answer w 1}"
   TestM.assertEqual (w.merges.map (·.number)) #[1]
@@ -83,6 +81,9 @@ def aTaskFromItsSubmissionToItsMergeAndTheResidentThatQueuedIt : Test := do
   let some t := taskIn w tid | TestM.fail "no record for q-1's task"
   TestM.assertEqual (Store.enumColumn t.status) "completed"
   TestM.assertEqual t.sessionId (some "s1")
+  -- Validation ran on the default branch's copy of the script, and passed.
+  TestM.assert (w.log.any (has · s!"validation {tid} 0 true"))
+    s!"validation ran and passed: {w.log.filter (has · "validation ")}"
   -- The resident that queued it through its client is told, untrusted; the others asked nobody.
   TestM.assertEqual told.size 1
   TestM.assert (told.all (has · "q-1")) s!"about q-1: {told}"
@@ -117,7 +118,8 @@ def aUsageLimitOnOneSourceSendsTheRetryToTheNext : Test := do
   TestM.assertEqual ((entryIn w "q-2").bind (·.resolvedAuthSource)) (some "b")
     (msg := "a is at its limit, so the retry runs on b")
   TestM.assert (said w |>.any (has · "Task unfinished")) "the daemon says why q-1 stopped"
-  TestM.assert (w.usageWindows.size + w.usageSources.size > 0) "the limit is recorded"
+  TestM.assertEqual (w.usageWindows.map (·.label)).toList.eraseDups ["a"]
+    (msg := "the limit is recorded against a, and only a")
   -- The retry continues q-1's conversation.
   TestM.assert (w.runsStarted.size == 2 && (w.runsStarted[1]!.2.2.contains "s1"))
     s!"resumed: {w.runsStarted.map (·.2.2)}"
@@ -255,16 +257,15 @@ def aHungAgentIsKilledAfterItsGrace : Test := do
         | throwThe IO.Error (IO.userError "no streaming mode")
       writeRunStdin run "hello"
       let first ← runOutput run
-      let before ← epochSecs
       Sandbox.shutdownRun run
       closeSandbox s
-      return (first, (← epochSecs) - before))
+      return first)
     { gitHub with agentScripts := [#[.turn ["hi"], .ignoreTerm, .hang]] }
-  let some (first, waited) := r | return
+  let some first := r | return
   TestM.assertEqual first (some (.stdout, "hi"))
   TestM.assertEqual (w.processes.map (·.signal)) #[some 9] (msg := "SIGTERM ignored, so killed")
-  TestM.assertEqual w.slept.size Sandbox.shutdownGracePolls (msg := "after the whole grace")
-  TestM.assert (waited ≥ 0) "on the fake clock"
+  TestM.assertEqual w.slept (Array.replicate Sandbox.shutdownGracePolls 100)
+    (msg := "after the whole grace, polled every 100 ms")
   TestM.assert (w.sandboxes.all (·.closed)) "and its environment closed"
 
 @[test]
@@ -283,5 +284,19 @@ def aValidationThatFailsOnceIsRetried : Test := do
   TestM.assertEqual (w.runsStarted[1]!.2.2.back?)
     (some "Validation failed. Please review the issues and fix them.")
     (msg := "and the second attempt is asked to fix it")
+
+@[test]
+def aScratchDirectoryThatCannotBeMadeTakesTheTasksCheckoutWithIt : Test := do
+  -- A backend that keeps workspaces gets a checkout per task, and the configuration copy beside it.
+  let w := { gitHub with
+    agentScripts := [#[.say (initLine "s1"), .say (resultLine "never")]]
+    checkoutTmpFailure := some "disk full" }
+  let (_, w) ← runOk (do submit (entry "q-1"); discard runUntilIdle) w { slotsHoldTrees := false }
+  TestM.assertEqual (statuses w) [("q-1", "failed")]
+  TestM.assertEqual w.runsStarted.size 0 (msg := "no agent ran")
+  TestM.assert (w.workspaceCalls.any (has · "ensureTaskCheckout")) "the checkout was made"
+  let left := w.dirs.map (·.1) |>.filter (has · "-tasks/")
+  TestM.assertEqual left [] (msg := "and it went with the task, the configuration copy too")
+  TestM.assert (w.removedDirs.any (has · ".config")) s!"removed: {w.removedDirs}"
 
 end OrchestraTest.ScenarioTest

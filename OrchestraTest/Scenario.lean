@@ -116,17 +116,12 @@ def runTask (d : Daemon) (claim : Queue.Claim) (cfg : AppConfig) (task : Task) :
   let started ← TaskRunner.startTask cfg ioTask entry.continuesFrom entry.series none
     (Daemon.announceTask entry) say
   let p : TaskRunner.Prepared task.i task.o :=
-    { appConfig := cfg, ioTask, input := default, idx := 0, debug := false
-      taskId := started.taskId, initialRecord := started.initialRecord
-      continuesFrom := entry.continuesFrom, series := entry.series, interactive := false
-      cancelToken := d.cancelToken
-      slotOverride := some { slot := claim.slot, occupant := some entry.id
-                             resumeFrom := claim.resumeFrom }
-      preresolvedAuth := claim.authSource
-      identity := started.identity, auth := started.auth
-      initialResume := started.initialResume, sessionOwnerId := started.sessionOwnerId
-      predecessorOver := started.predecessorOver
-      backendName := (← get).sandboxBackendName, persistent := !d.slotsHoldTrees }
+    started.prepared cfg ioTask default 0 false (← get).sandboxBackendName (!d.slotsHoldTrees)
+      (continuesFrom := entry.continuesFrom) (series := entry.series)
+      (cancelToken := d.cancelToken) (interactive := false)
+      (slotOverride := some { slot := claim.slot, occupant := some entry.id
+                              resumeFrom := claim.resumeFrom })
+      (preresolvedAuth := claim.authSource)
   let ((taskId, status), _, out) ←
     TaskRunner.runPrepared (n := Fake.M) (fun _ x => x) (taskHooks started.taskId) p
   return (taskId, status, out)

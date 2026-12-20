@@ -445,6 +445,8 @@ structure World where
   workspaceCalls : Array String := #[]
   /-- Every directory removed, oldest first. -/
   removedDirs : Array String := #[]
+  /-- When set, making a task's scratch directory (`ensureCheckoutTmp`) fails with this message. -/
+  checkoutTmpFailure : Option String := none
   /-- The backend's name. -/
   sandboxBackendName : String := "fake"
   /-- What the sessions it opens say about themselves; `id` is the session's label. -/
@@ -1455,6 +1457,7 @@ instance : MonadWorkspace M where
     copyScriptsFake fork upstream taskId
   checkoutConfigPath fork taskId := return configPathOf fork taskId
   ensureCheckoutTmp fork taskId := do
+    if let some e := (← get).checkoutTmpFailure then throw (IO.userError e)
     let p := taskBase fork / s!"{taskId}.tmp"
     if (← dirAt? p).isNone then setDir p {}
     return p
