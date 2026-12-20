@@ -578,7 +578,7 @@ def theOperatorsLinesFollowTheFile : Test := do
     entries go, the least recently used first; an entry over the per-file bound is not kept. -/
 @[test]
 def theLinesKeptAreBoundedByBytes : Test := do
-  let c : TaskLog.ByteBoundedCache String := { budget := 100, fileMax := 40 }
+  let c : TaskLog.ByteBoundedCache String := { budget := 100, fileMax := 80 }
   let c := (c.put "a" "a" 30).put "b" "b" 30 |>.put "c" "c" 30
   TestM.assertEqual c.bytes 90
   -- `a` is read again, so `b` is now the one used least recently.
@@ -586,22 +586,24 @@ def theLinesKeptAreBoundedByBytes : Test := do
   TestM.assertEqual c.bytes 90 (msg := "one entry made room for the new one")
   TestM.assertEqual [c.find? "a", c.find? "b", c.find? "c", c.find? "d"]
     [some "a", none, some "c", some "d"] (msg := "and it was the one used least recently")
-  let c := c.put "e" "e" 50
+  let c := c.put "e" "e" 90
   TestM.assertEqual (c.find? "e") none (msg := "an entry over the per-file bound is not kept")
   TestM.assertEqual c.bytes 90 (msg := "and takes nothing out to make room")
   let c := c.put "c" "c'" 70
   TestM.assertEqual c.bytes 100 (msg := "an entry put again counts its new size, not both")
   TestM.assertEqual [c.find? "a", c.find? "c", c.find? "d"] [none, some "c'", some "d"]
-  let c := c.put "d" "d'" 50
-  TestM.assertEqual c.bytes 100 (msg := "a grown entry evicts others")
-  TestM.assertEqual [c.find? "c", c.find? "d"] [none, none]
-    (msg := "an entry over the per-file bound is dropped, not left at its old size")
-  TestM.assertEqual c.entries.size 0
+  let c := c.put "d" "d'" 90
+  TestM.assertEqual [c.find? "c", c.find? "d"] [some "c'", none]
+    (msg := "an entry grown over the per-file bound is dropped, not left at its old size")
+  TestM.assertEqual c.bytes 70
+  let c := c.put "f" "f" 80
+  TestM.assertEqual [c.find? "c", c.find? "f"] [none, some "f"]
+  TestM.assertEqual c.bytes 80
 
 /-- A log longer than `maxCachedLineFileBytes` is read, but not kept. -/
 @[test]
 def aLongLogIsReadButNotKept : Test := do
-  let (short, long, keptShort, keptLong) ← withTempData do
+  let (short, (long, written), keptShort, keptLong) ← withTempData do
     let dir ← TaskLog.logDir none
     IO.FS.createDirAll dir
     IO.FS.writeFile (TaskLog.attemptFile dir "s" 0) (run1[0]! ++ "\n")
@@ -612,10 +614,10 @@ def aLongLogIsReadButNotKept : Test := do
     h.flush
     let short ← TaskLog.taskLogLines none "s"
     let long ← TaskLog.taskLogLines none "l"
-    return (short, long.length, ← TaskLog.linesKept (TaskLog.attemptFile dir "s" 0),
+    return (short, (long.length, lines), ← TaskLog.linesKept (TaskLog.attemptFile dir "s" 0),
       ← TaskLog.linesKept (TaskLog.attemptFile dir "l" 0))
   TestM.assertEqual short [run1[0]!]
-  TestM.assert (long * 1000 > TaskLog.maxCachedLineFileBytes) s!"every line of the long log: {long}"
+  TestM.assertEqual long written (msg := "every line of the long log")
   TestM.assert keptShort "a short log is kept"
   TestM.assert (!keptLong) "a long one is not"
 
