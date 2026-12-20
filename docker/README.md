@@ -218,6 +218,17 @@ ORCHESTRA_OIDC_ALLOW=group:orchestra-admins
 pyle's mandatory PKCE (S256) is always sent, and its ES256-signed ID tokens need no setting: the
 token is authenticated by the TLS connection it arrives on, as below.
 
+To make the provider the only way a browser logs in, also set
+
+```sh
+ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false
+```
+
+The login page then shows only the **Log in with …** button and `POST /api/login` answers `403`.
+The password is still the bearer token: `Authorization: Bearer <password>`, the persisted
+`dashboard.secret` and the `orchestra` CLI keep working. The dashboard refuses to start with this
+set and no `ORCHESTRA_OIDC_ISSUER`, since no browser could log in at all.
+
 Starting a login is limited to ten a minute per client address. Behind a reverse proxy — which
 reaches the container from Docker's private network — list the proxy's address (or its network,
 e.g. `172.16.0.0/12`) in `ORCHESTRA_TRUSTED_PROXIES` or `--trusted-proxy`: then the address the

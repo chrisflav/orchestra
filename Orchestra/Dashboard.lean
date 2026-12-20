@@ -2631,9 +2631,39 @@ structure ServeConfig where
   /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
       the password. `none` — the default — leaves the password the only way in. -/
   oidc : Option Oidc.Config := none
+  /-- Whether browsers may log in with the password at `POST /api/login`. Off
+      (`--no-password-login`, `$ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false`) leaves the provider the
+      only way a browser signs in; the password stays the bearer token scripts and the `orchestra`
+      CLI send, so `Authorization: Bearer <password>` is unaffected. Off is only accepted with a
+      provider configured (`checkPasswordLogin`). -/
+  passwordLogin : Bool := true
   /-- The API client a bearer token belongs to, if any: by default `ApiClient.authenticate`, over
       the process's own client files and `secrets.json`. A test serves clients it made up. -/
   clientFor : String → IO (Option ApiClient.ApiClient) := ApiClient.authenticate
+
+/-- The environment variable that switches the password login off, beside `--no-password-login`. -/
+def passwordLoginEnvVar : String := "ORCHESTRA_DASHBOARD_PASSWORD_LOGIN"
+
+/-- Whether the password login is on, from `--no-password-login` and
+    `$ORCHESTRA_DASHBOARD_PASSWORD_LOGIN`. The flag wins; an unset or blank variable leaves the
+    default, on. Anything but a recognisable boolean is an error rather than a guess: a typo in a
+    setting that exists to lock a door should not leave it open. -/
+def resolvePasswordLogin (noPasswordLogin : Bool) (env : Option String) : Except String Bool :=
+  if noPasswordLogin then .ok false else
+  match env.map (·.trimAscii.toString.toLower) with
+  | none | some "" => .ok true
+  | some "true" | some "1" | some "yes" | some "on" => .ok true
+  | some "false" | some "0" | some "no" | some "off" => .ok false
+  | some v => .error s!"${passwordLoginEnvVar} must be true or false, got '{v}'"
+
+/-- Refuse a configuration in which no browser could log in: the password login switched off with
+    no provider to log in through instead. -/
+def checkPasswordLogin (passwordLogin : Bool) (oidc : Option Oidc.Config) : Except String Unit :=
+  if !passwordLogin && oidc.isNone then
+    .error s!"the password login is switched off (--no-password-login / ${passwordLoginEnvVar}=false), \
+but no OpenID Connect provider is configured (--oidc-issuer / ${Oidc.envIssuer}), so no browser \
+could log in. Configure a provider, or leave the password login on."
+  else .ok ()
 
 /-- Live server state: the config plus the set of issued sessions.
 
@@ -2697,6 +2727,11 @@ Max-Age={maxAge}"
 private def maxLoginBytes : UInt64 := 8192
 
 private def loginHandler (st : ServeState) (body : String) : Async (Response Body.Any) := do
+  -- Refused before the body is looked at, so that the answer is the same whatever was sent: a
+  -- correct password learns nothing here that a wrong one does not.
+  unless st.cfg.passwordLogin do
+    return ← errorResp "password login is switched off on this server; log in through the \
+OpenID Connect provider (GET /api/oidc/login)" .forbidden
   let supplied := match Json.parse body with
     | .ok j    => (j.getObjValAs? String "password").toOption
     | .error _ => none
@@ -2732,7 +2767,9 @@ private def sessionHandler (st : ServeState) (req : Request Body.Stream)
     | some rt => Json.mkObj [("name", Json.str rt.cfg.displayName),
                              ("loginUrl", Json.str "/api/oidc/login")]
     | none    => Json.null
-  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator), ("oidc", oidc)])
+  -- Whether to show the password form: the login screen hides it when the server would refuse it.
+  jsonResp (Json.mkObj [("authenticated", Json.bool isOperator), ("oidc", oidc),
+    ("passwordLogin", Json.bool st.cfg.passwordLogin)])
 
 /-! ### OpenID Connect
 

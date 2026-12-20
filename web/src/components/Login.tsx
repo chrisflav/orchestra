@@ -20,11 +20,15 @@ import { Mark } from "./Mark";
  * session cookie. A login that did not work comes back as `?oidc_error=<reason>`, one of a few
  * fixed words; it is turned into a sentence here and then taken out of the address bar, so a
  * reload does not repeat a stale complaint.
+ *
+ * When the server has switched the password login off, which it only does with a provider
+ * configured, the form and its hint are left out and the provider's button is the whole screen:
+ * a form the server would refuse is only a way to get an error.
  */
 const oidcFailed = "The login could not be completed. The server log says why.";
 
 const oidcErrors: Record<string, string> = {
-  unavailable: "The login provider could not be reached. Try again, or use the password.",
+  unavailable: "The login provider could not be reached. Try again.",
   denied: "The login provider did not sign you in.",
   expired: "That login had expired or was started in another browser. Please try again.",
   failed: oidcFailed,
@@ -32,25 +36,28 @@ const oidcErrors: Record<string, string> = {
   busy: "Too many logins were started from your address. Wait a minute and try again.",
 };
 
-function takeOidcError(): string | null {
+function takeOidcError(passwordLogin: boolean): string | null {
   const url = new URL(window.location.href);
   const reason = url.searchParams.get("oidc_error");
   if (reason === null) return null;
   url.searchParams.delete("oidc_error");
   window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  if (reason === "unavailable" && passwordLogin) {
+    return "The login provider could not be reached. Try again, or use the password.";
+  }
   return oidcErrors[reason] ?? oidcFailed;
 }
 
 export function Login() {
-  const { signIn, oidc } = useAuth();
+  const { signIn, oidc, passwordLogin } = useAuth();
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    const message = takeOidcError();
+    const message = takeOidcError(passwordLogin);
     if (message !== null) setError(message);
-  }, []);
+  }, [passwordLogin]);
 
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -82,44 +89,57 @@ export function Login() {
         <h1 className="gate-title">Orchestra</h1>
         <p className="gate-note">Sign in to watch the queue.</p>
 
-        <form className="gate-form" onSubmit={(e) => void onSubmit(e)}>
-          <label className="gate-label" htmlFor="password">
-            Password
-          </label>
-          <input
-            id="password"
-            name="password"
-            className="gate-input"
-            type="password"
-            autoComplete="current-password"
-            autoFocus
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            disabled={busy}
-          />
-          {error !== null && (
+        {passwordLogin ? (
+          <form className="gate-form" onSubmit={(e) => void onSubmit(e)}>
+            <label className="gate-label" htmlFor="password">
+              Password
+            </label>
+            <input
+              id="password"
+              name="password"
+              className="gate-input"
+              type="password"
+              autoComplete="current-password"
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              disabled={busy}
+            />
+            {error !== null && (
+              <p className="gate-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button className="gate-button" type="submit" disabled={busy || password === ""}>
+              {busy ? "Signing in…" : "Sign in"}
+            </button>
+          </form>
+        ) : (
+          error !== null && (
             <p className="gate-error" role="alert">
               {error}
             </p>
-          )}
-          <button className="gate-button" type="submit" disabled={busy || password === ""}>
-            {busy ? "Signing in…" : "Sign in"}
-          </button>
-        </form>
+          )
+        )}
 
         {oidc !== null && (
           <>
-            <p className="gate-or">or</p>
-            <a className="gate-button gate-button-alt" href={oidc.loginUrl}>
+            {passwordLogin && <p className="gate-or">or</p>}
+            <a
+              className={passwordLogin ? "gate-button gate-button-alt" : "gate-button gate-button-only"}
+              href={oidc.loginUrl}
+            >
               Log in with {oidc.name}
             </a>
           </>
         )}
 
-        <p className="gate-hint">
-          <code>orchestra dashboard</code> prints the password when it generates one, and keeps it
-          in <code>&lt;data&gt;/dashboard.secret</code>.
-        </p>
+        {passwordLogin && (
+          <p className="gate-hint">
+            <code>orchestra dashboard</code> prints the password when it generates one, and keeps
+            it in <code>&lt;data&gt;/dashboard.secret</code>.
+          </p>
+        )}
       </div>
     </div>
   );

@@ -18,23 +18,28 @@ interface AuthState {
   authenticated: boolean | null;
   /** The OpenID Connect provider the login screen offers beside the password, if any. */
   oidc: OidcProvider | null;
+  /** Whether the login screen offers the password form; off when the server refuses it. */
+  passwordLogin: boolean;
   signIn: (password: string) => Promise<boolean>;
   signOut: () => Promise<void>;
   /** Called when any request comes back 401, so the app falls back to the login screen. */
   onUnauthorized: () => void;
 }
 
-const AuthContext = createContext<AuthState | null>(null);
+/** Exported so a test can render a screen with the session state it describes. */
+export const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [oidc, setOidc] = useState<OidcProvider | null>(null);
+  const [passwordLogin, setPasswordLogin] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     void checkSession().then((info) => {
       if (cancelled) return;
       setOidc(info.oidc);
+      setPasswordLogin(info.passwordLogin);
       setAuthenticated(info.authenticated);
     });
     return () => {
@@ -56,8 +61,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const onUnauthorized = useCallback(() => setAuthenticated(false), []);
 
   const value = useMemo<AuthState>(
-    () => ({ authenticated, oidc, signIn, signOut, onUnauthorized }),
-    [authenticated, oidc, signIn, signOut, onUnauthorized],
+    () => ({ authenticated, oidc, passwordLogin, signIn, signOut, onUnauthorized }),
+    [authenticated, oidc, passwordLogin, signIn, signOut, onUnauthorized],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

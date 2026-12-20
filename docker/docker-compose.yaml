@@ -152,6 +152,9 @@ services:
       ORCHESTRA_OIDC_GROUPS_CLAIM: ${ORCHESTRA_OIDC_GROUPS_CLAIM:-}
       # Where browsers reach the dashboard; the redirect URI is <this>/api/oidc/callback.
       ORCHESTRA_PUBLIC_URL: ${ORCHESTRA_PUBLIC_URL:-}
+      # `false` leaves the provider the only browser login (the password form is hidden and
+      # refused); the password still works as the bearer token. Needs ORCHESTRA_OIDC_ISSUER.
+      ORCHESTRA_DASHBOARD_PASSWORD_LOGIN: ${ORCHESTRA_DASHBOARD_PASSWORD_LOGIN:-}
     # So the daemon is the container that renders config.json on a first `up`; the dashboard
     # never writes one. Compose only orders the *starts*, so the dashboard can come up before
     # config.json exists — the auth page re-reads it per request and fills in on its own.

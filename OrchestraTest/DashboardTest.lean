@@ -325,6 +325,92 @@ def cookieValue_findsTheSessionAmongOthers : Test := do
   TestM.assertEqual (cookieValue "orchestra_session=" sessionCookieName) (some "")
     (msg := "a cleared cookie reads as empty, which no session id ever equals")
 
+/-! ## Switching the password login off
+
+`--no-password-login` refuses `POST /api/login` and tells the login screen to leave the form out,
+while the password stays the bearer token scripts and the CLI send. -/
+
+@[test]
+def resolvePasswordLogin_readsTheFlagAndTheEnvironment : Test := do
+  let read (flag : Bool) (env : Option String) := (resolvePasswordLogin flag env).toOption
+  TestM.assertEqual (read false none) (some true) (msg := "on by default")
+  TestM.assertEqual (read false (some "  ")) (some true)
+    (msg := "a blank variable is the default, as compose writes an unset one")
+  TestM.assertEqual (read true none) (some false) (msg := "the flag turns it off")
+  TestM.assertEqual (read true (some "true")) (some false)
+    (msg := "and the flag wins over the variable")
+  for v in ["false", "FALSE", "0", "no", "off", " false "] do
+    TestM.assertEqual (read false (some v)) (some false) (msg := s!"'{v}' is off")
+  for v in ["true", "1", "yes", "On"] do
+    TestM.assertEqual (read false (some v)) (some true) (msg := s!"'{v}' is on")
+  TestM.assert (resolvePasswordLogin false (some "flase") matches .error _)
+    (msg := "a misspelt value is an error, not a guess")
+
+private def someProvider : Oidc.Config :=
+  { issuer := "https://id.example.com", clientId := "orchestra",
+    publicUrl := "http://127.0.0.1:8080", allow := { subjects := #["alice"] }, displayName := "pyle" }
+
+@[test]
+def checkPasswordLogin_refusesToStartWithNoWayIn : Test := do
+  TestM.assert (checkPasswordLogin false none matches .error _)
+    (msg := "no password login and no provider: no browser could log in, so the server refuses")
+  TestM.assert (checkPasswordLogin false (some someProvider) matches .ok ())
+    (msg := "with a provider it starts")
+  TestM.assert (checkPasswordLogin true none matches .ok ())
+    (msg := "the default, with no provider, is unchanged")
+  TestM.assert (checkPasswordLogin true (some someProvider) matches .ok ())
+    (msg := "and so is the default with one")
+
+private def password : String := "operator-password-0123456789"
+
+/-- Status line and body of one request to a server on `port`. -/
+private def curl (port : UInt16) (args : Array String) (path : String) : IO (String × String) := do
+  let out ← IO.Process.output { cmd := "curl", args := #["-s", "-m", "5",
+    "-w", "\n%{http_code}"] ++ args ++ #[s!"http://127.0.0.1:{port}{path}"] }
+  let lines := out.stdout.splitOn "\n"
+  return (lines.getLast!, "\n".intercalate lines.dropLast)
+
+private def loginArgs (pw : String) : Array String :=
+  #["-X", "POST", "-H", "Content-Type: application/json", "-d", s!"\{\"password\": \"{pw}\"}"]
+
+/-- What a server answers to a password login, a bearer request and the session probe. -/
+private def askServer (cfg : ServeConfig) :
+    IO ((String × String) × (String × String) × (String × String)) :=
+  Orchestra.withTempData "password-login" do
+    let (port, stop) ← Dashboard.serve cfg
+    tryFinally (do
+        let login ← curl port (loginArgs password) "/api/login"
+        let bearer ← curl port #["-o", "/dev/null", "-H", s!"Authorization: Bearer {password}"]
+          "/api/v1/overview"
+        let session ← curl port #[] "/api/session"
+        pure (login, bearer, session)) stop
+
+@[test]
+def withoutPasswordLogin_theFormIsRefusedAndTheBearerStillWorks : Test := do
+  let ((loginCode, loginBody), (bearerCode, _), (_, session)) ←
+    askServer { password, port := 0, oidc := some someProvider, passwordLogin := false }
+  TestM.assertEqual loginCode "403" (msg := "the right password is refused at /api/login")
+  TestM.assert ((Lean.Json.parse loginBody).toOption.bind
+      (·.getObjValAs? String "error" |>.toOption) |>.any (·.startsWith "password login is switched off"))
+    s!"with a JSON error that says why: {loginBody}"
+  TestM.assertEqual bearerCode "200" (msg := "the password still works as a bearer token")
+  let j := (Lean.Json.parse session).toOption
+  TestM.assertEqual (j.bind (·.getObjValAs? Bool "passwordLogin" |>.toOption)) (some false)
+    (msg := s!"the session probe tells the login screen to hide the form: {session}")
+  TestM.assertEqual (j.bind (·.getObjVal? "oidc" |>.toOption)
+      |>.bind (·.getObjValAs? String "name" |>.toOption)) (some "pyle")
+    (msg := "and still offers the provider")
+
+@[test]
+def byDefault_thePasswordLogsIn : Test := do
+  let ((loginCode, _), (bearerCode, _), (_, session)) ←
+    askServer { password, port := 0, oidc := some someProvider }
+  TestM.assertEqual loginCode "200" (msg := "the password logs a browser in")
+  TestM.assertEqual bearerCode "200" (msg := "and is the bearer token")
+  TestM.assertEqual ((Lean.Json.parse session).toOption.bind
+      (·.getObjValAs? Bool "passwordLogin" |>.toOption)) (some true)
+    (msg := s!"the session probe says the form is on: {session}")
+
 end OrchestraTest.Dashboard
 
 /-! ## Money in a sentence

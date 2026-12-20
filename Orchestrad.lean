@@ -77,6 +77,13 @@ on this host can read it; set ${Secret.passwordEnvVar} instead"
     | .error _ => none
   if let some c := oidc then
     for w in c.warnings do IO.eprintln s!"warning: {w}"
+  let passwordLogin ← match Dashboard.resolvePasswordLogin (p.hasFlag "no-password-login")
+      (← IO.getEnv Dashboard.passwordLoginEnvVar) with
+    | .ok b => pure b
+    | .error e => IO.eprintln s!"error: {e}"; return none
+  if let .error e := Dashboard.checkPasswordLogin passwordLogin oidc then
+    IO.eprintln s!"error: {e}"
+    return none
   let trustedProxies ← match p.flag? "trusted-proxy" |>.map (·.as! String) with
     | some s => pure (Oidc.parseTrustedProxies s)
     | none => pure (Oidc.parseTrustedProxies ((← IO.getEnv "ORCHESTRA_TRUSTED_PROXIES").getD ""))
@@ -84,7 +91,7 @@ on this host can read it; set ${Secret.passwordEnvVar} instead"
     IO.eprintln "warning: --insecure-cookie: the session cookie is sent over plain HTTP too"
   let (boundPort, _shutdown) ← Dashboard.serve
     { password, port := port.toUInt16, host, siteDir, configPath, sessionTtlSeconds := sessionTtl,
-      secureCookie := !p.hasFlag "insecure-cookie", trustedProxies, oidc }
+      secureCookie := !p.hasFlag "insecure-cookie", trustedProxies, oidc, passwordLogin }
   match siteDir with
   | some _ => IO.println s!"Orchestra API and dashboard on http://{host}:{boundPort}"
   | none   => IO.println s!"Orchestra API (no front-end) on http://{host}:{boundPort}"
@@ -96,12 +103,16 @@ on this host can read it; set ${Secret.passwordEnvVar} instead"
     IO.println ""
     IO.println "Generated on first run and saved to <data>/dashboard.secret. Set --password or"
     IO.println s!"${Secret.passwordEnvVar} to choose it yourself."
-  else
+  else if passwordLogin then
     IO.println "Log in with the configured password (--password / \
 $ORCHESTRA_DASHBOARD_PASSWORD / <data>/dashboard.secret)."
   IO.println "Scripts and the orchestra CLI authenticate with 'Authorization: Bearer <password>'."
   if let some c := oidc then
-    IO.println s!"Browsers may also log in with {c.displayName} (OpenID Connect, issuer {c.issuer})."
+    if passwordLogin then
+      IO.println s!"Browsers may also log in with {c.displayName} (OpenID Connect, issuer {c.issuer})."
+    else
+      IO.println s!"Browsers log in with {c.displayName} only (OpenID Connect, issuer {c.issuer}); \
+the password login is switched off."
     IO.println s!"Register this redirect URI with the provider: {c.redirectUri}"
   if siteDir.isNone then
     IO.println "Pass --site web/dist to serve the built front-end from here as well."
@@ -172,6 +183,9 @@ $ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIE
 group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
     "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
 $ORCHESTRA_OIDC_GROUPS_CLAIM)"
+    "no-password-login"; "Refuse browser logins with the password, leaving the OIDC provider \
+the only way in; the password stays the bearer token for scripts and the CLI (or \
+$ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false)"
 ]
 
 private def serveCmd : Cmd := `[Cli|
@@ -205,6 +219,9 @@ $ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIE
 group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
     "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
 $ORCHESTRA_OIDC_GROUPS_CLAIM)"
+    "no-password-login"; "Refuse browser logins with the password, leaving the OIDC provider \
+the only way in; the password stays the bearer token for scripts and the CLI (or \
+$ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false)"
     d, debug; "Print the landrun command before executing each task"
     parallel : Nat; "Maximum number of tasks to run in parallel"
     "parallel-per-repo" : Nat; "Maximum tasks on any one repository"

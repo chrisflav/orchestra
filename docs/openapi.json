@@ -734,7 +734,7 @@
       "get": {
         "tags": ["session"],
         "summary": "Whether the caller holds a valid credential",
-        "description": "Reachable without one, deliberately: it is what a client asks on load to decide between logging in and proceeding, and it discloses nothing that trying any other endpoint would not. `oidc` says whether the server also offers a login through an OpenID Connect provider, and what the login screen should call it.",
+        "description": "Reachable without one, deliberately: it is what a client asks on load to decide between logging in and proceeding, and it discloses nothing that trying any other endpoint would not. `oidc` says whether the server also offers a login through an OpenID Connect provider, and what the login screen should call it; `passwordLogin` whether `POST /api/login` accepts the password, so the login screen can leave the form out when it would not.",
         "security": [],
         "operationId": "getSession",
         "responses": {
@@ -744,9 +744,10 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["authenticated", "oidc"],
+                  "required": ["authenticated", "oidc", "passwordLogin"],
                   "properties": {
                     "authenticated": { "type": "boolean" },
+                    "passwordLogin": { "type": "boolean", "description": "Whether browsers may log in with the password at `POST /api/login`. `false` under `--no-password-login`, where only the provider in `oidc` is offered." },
                     "oidc": {
                       "description": "The provider browsers may log in through, or `null` when none is configured and the password is the only way in.",
                       "oneOf": [
@@ -854,7 +855,11 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": {
+            "description": "The password login is switched off on this server (`--no-password-login`); browsers log in through the OpenID Connect provider. The password still works as a bearer token.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
         }
       }
     },
