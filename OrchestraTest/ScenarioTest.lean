@@ -168,16 +168,23 @@ def aPullRequestTheTaskMayNotOpenIsRefused : Test := do
   TestM.assertEqual w.prsOpened.size 0
   TestM.assertEqual (statuses w) [("q-1", "done")] (msg := "the task itself is not failed for it")
   -- Behind kleis: GitHub is the proxy's, and the task's server serves none of it, whatever its
-  -- tools say. The same call, as the server is given it for such a task.
-  let refused := Server.evalGitHubToolCall (m := Fake.M)
-    { repo := some { upstream, fork }, allowedTools := ["create_pr"], installationId := some 7
-      issueNumber := none, prLabels := [], defaultOrganization := none } true
-    (Server.parseToolCall "create_pr" (Json.mkObj [("head", "fix")]))
-  match Fake.run refused gitHub with
-  | (.ok (some a), w) =>
-    TestM.assert (has a.compress "through a proxy") s!"refused behind kleis: {a.compress}"
-    TestM.assertEqual w.prsOpened.size 0
-  | _ => TestM.fail "the call was not answered"
+  -- tools say.
+  let ok (body : String) : Fake.ProbeAnswer := .respond 200 #[] body
+  let kleis : KleisConfig :=
+    { url := "https://kleis.test", issuerToken := "issuer", ttl := "2h", grants := ["orchestra-github"] }
+  let w := { gitHub with
+    agentScripts := [fixer]
+    kleisAnswers := [ok "{\"token\": \"tk\", \"revocation_id\": \"r1\", \"expires\": 99}",
+                     ok "{\"proxy\": {\"ca_pem\": \"CA\"}}", ok "{}"] }
+  let (_, w) ← runOk (do
+      submit { entry "q-1" "fix" ["create_pr"] with kleisSpec := some "worker" }
+      discard runUntilIdle) w { config := { appId := 1, privateKeyPath := "", kleis := some kleis } }
+  TestM.assert (has (answer w 0) "through a proxy") s!"refused behind kleis: {answer w 0}"
+  TestM.assertEqual w.prsOpened.size 0
+  TestM.assert (w.kleisCalls.size ≥ 2) "the task's token came from kleis"
+  TestM.assert (w.kleisCalls.any fun
+      | .post "/.kleis/v1/revoke" _ => true
+      | _ => false) "and is revoked when the task ends"
 
 @[test]
 def aRepositoryTheAppCannotPushToIsForkedAndTheTaskPushesThere : Test := do
