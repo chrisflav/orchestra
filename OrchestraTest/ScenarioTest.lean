@@ -108,18 +108,22 @@ def aUsageLimitOnOneSourceSendsTheRetryToTheNext : Test := do
   let w := { gitHub with
     agentScripts := [#[.say (initLine "s1")] ++ Fake.AgentStep.usageLimit (toString (t0 + 3600)),
                      #[.say (initLine "s2"), .say (resultLine "done")]] }
-  let (_, w) ← runOk (do
+  let (r, w) ← runOk (do
       submit (entry "q-1")
       discard runUntilIdle
+      let blocks label := return (← Usage.loadState "claude" label).blocks.map (·.untilEpoch)
+      let blocked ← fake (return (← blocks "a", ← blocks "b"))
       retry "q-1" "q-2"
-      discard runUntilIdle) w { config := cfg }
+      discard runUntilIdle
+      return blocked) w { config := cfg }
+  let some (blockedA, blockedB) := r | return
   TestM.assertEqual (statuses w) [("q-1", "unfinished"), ("q-2", "done")]
   TestM.assertEqual ((entryIn w "q-1").bind (·.resolvedAuthSource)) (some "a")
   TestM.assertEqual ((entryIn w "q-2").bind (·.resolvedAuthSource)) (some "b")
     (msg := "a is at its limit, so the retry runs on b")
   TestM.assert (said w |>.any (has · "Task unfinished")) "the daemon says why q-1 stopped"
-  TestM.assertEqual (w.usageWindows.map (·.label)).toList.eraseDups ["a"]
-    (msg := "the limit is recorded against a, and only a")
+  TestM.assertEqual blockedA #[some (t0 + 3600)] (msg := "the limit is recorded against a")
+  TestM.assertEqual blockedB #[] (msg := "and not against b")
   -- The retry continues q-1's conversation.
   TestM.assert (w.runsStarted.size == 2 && (w.runsStarted[1]!.2.2.contains "s1"))
     s!"resumed: {w.runsStarted.map (·.2.2)}"

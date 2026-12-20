@@ -1328,7 +1328,8 @@ network, no waiting, and no copy of the daemon's logic in the tests.
   instances answer anyway.
 - **The scheduler** (`OrchestraTest/Scenario.lean`). One worker: a step claims the next entry
   (`Daemon.decideClaim`, `Daemon.recordClaim`) and runs it to its end (`Daemon.runSlot`, whose
-  task runner is `startTask` then `runPrepared` in the fake sandbox) before the next step claims
+  task runner is `startTask` then `runPrepared` in the fake sandbox, given what `startTask`
+  settled through `Started.prepared`, as `runIOTask` is) before the next step claims
   again, so there is no slot table and no interleaving. What the skeleton hands the generic code is
   answered from the world: `taskHooks` serves the task's MCP server as `World.mcpServer` with what
   `runPrepared` decided it gets (`Server.State.gitHubScope`, whether GitHub is behind kleis), keeps
@@ -1352,7 +1353,7 @@ network, no waiting, and no copy of the daemon's logic in the tests.
   back after the step, so nothing the daemon would have done afterwards — closing the
   environment, writing the outcome — happened, and its entry is left `running` for the next start
   to find. A script can answer differently each time it runs (`World.scriptQueue`).
-- **Tests.** `ScenarioTest` (9): a task from its submission to its pull request (the agent's
+- **Tests.** `ScenarioTest` (10): a task from its submission to its pull request (the agent's
   branch pushed to the fork, `create_pr` from it on the upstream, validation passed, the session
   on the record), the merge refused while CI runs and made once it passed, the resident whose
   client queued it told, untrusted, and the dashboard's entry and its log naming the pull request;
@@ -1364,8 +1365,10 @@ network, no waiting, and no copy of the daemon's logic in the tests.
   token derived and revoked); a repository the App cannot push to, forked into the default
   organisation when the task is queued, and the task's push landing on the fork; a resident's
   inbox, where a `notify_senders` message and orchestra's own notice are untrusted and a stranger
-  is dropped; a hung streaming agent that ignores `SIGTERM`, killed after its grace; and a
-  validation that fails once, its output shown and the second attempt asked to fix it.
+  is dropped; a hung streaming agent that ignores `SIGTERM`, killed after its grace; a
+  validation that fails once, its output shown and the second attempt asked to fix it; and a
+  task whose scratch directory cannot be made, which fails and takes its checkout and
+  configuration copy with it.
 - **Not covered.** The hand-off of a task still running in its pod to the next daemon
   (`Daemon.findAdoptions`, `abandonAdoption`) stays `IO` and is `ReattachTest`'s, on the `local`
   backend; so are a concert's steps (`ConcertManager`), several workers interleaving (the claim's
