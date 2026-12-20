@@ -295,63 +295,58 @@ def agySetupMcp (home : System.FilePath) (agentHome : Option System.FilePath)
     try agyRemoveTree dir catch _ => pure ()
     throw e
 
-/-- Why `vault` cannot hold agy's Google sign-in, if it cannot: it has to be a directory no
-    sandbox is ever given. Not one every sandbox may write (`/tmp`), and not `home`, the home every
-    local run shares, nor anything in it that agy's sandbox grants (`.gemini`). A path elsewhere
-    is the operator's to keep private; orchestra's data directory (`agy/vault` in it) is one no
-    sandbox reaches (`Landrun.guardedDirs`). -/
-def agyVaultProblem? (vault : String) (home : Option String) : Option String :=
-  let norm (p : String) : String := if p.endsWith "/" && p.length > 1 then (p.dropEnd 1).toString else p
-  let v := norm vault
-  let within (dir : String) : Bool := v == norm dir || v.startsWith (norm dir ++ "/")
-  let shared := ["/tmp", "/var/tmp", "/dev/shm"]
-  if !(System.FilePath.mk v).isAbsolute then some s!"the agy vault {vault} is not an absolute path"
-  else if let some d := shared.find? within then
-    some s!"the agy vault {vault} is in {d}, which every sandbox may read"
-  else match home with
-    | some h =>
-      if v == norm h then some s!"the agy vault {vault} is the daemon's own home, which agy runs share"
-      else if within (System.FilePath.mk h / ".gemini").toString then
-        some s!"the agy vault {vault} is in {h}/.gemini, which agy's sandbox is granted"
-      else none
-    | none => none
-
 /-- The credential of an agy run on a Google sign-in held in `vault` (`AuthKind.googleSignin`): a
-    token file with an access token and no refresh token, from the vault's sign-in, which agy
-    itself refreshes there first when it has to (`AgyVault.issue`). -/
-def agyRunCredential (label vault : String) : IO RunCredential := do
-  if let some e := agyVaultProblem? vault (← IO.getEnv "HOME") then throw (IO.userError e)
-  let (content, usableUntil, secrets) ← AgyVault.issue (← AgyVault.ioOps) label vault
+    token file with an access token and no refresh token, from the vault's sign-in, which the `agy`
+    at `agyBinary` itself refreshes there first when it has to, or with `force` whatever its
+    expiry (`AgyVault.issue`). Where the vault may be is `AgyVault.check`'s to say. -/
+def agyRunCredential (label vault : String) (agyBinary : Option String) (force : Bool) :
+    IO RunCredential := do
+  let (content, usableUntil, secrets) ← AgyVault.issue (← AgyVault.ioOps agyBinary) label vault force
   return { content, usableUntil, secrets }
+
+/-- Write `content` to `path`, which must not exist in any form — not even as a link that leads
+    nowhere, which writing would follow — by way of a file beside it that is then renamed into
+    place, readable by its owner only. -/
+private def agyWriteNew (path : System.FilePath) (content : String) : IO Unit := do
+  if (← path.symlinkMetadata.toBaseIO) matches .ok _ then
+    throw (IO.userError s!"agy: {path} exists already")
+  let bytes ← IO.getRandomBytes 8
+  let tmp := path.withFileName s!".{path.fileName.getD "file"}.orchestra-{String.intercalate "-" (bytes.toList.map (toString ·.toNat))}"
+  if (← tmp.symlinkMetadata.toBaseIO) matches .ok _ then
+    throw (IO.userError s!"agy: {tmp} exists already")
+  let h ← IO.FS.Handle.mk tmp .writeNew
+  IO.Prim.setAccessRights tmp 0o600
+  h.putStr content
+  h.flush
+  IO.FS.rename tmp path
 
 /-- Put a run's token file (`agyRunCredential`) where agy looks for it in the run's home: in the
     run's own `antigravity-cli` (`agyRunHome`) when every run shares this machine's home, or
-    carried to the pod's home (`PathGrant.hostPath`) when the run has one of its own.
+    written into the pod's home (`Exec.Session.putHomeFile`) when the run has one of its own, with
+    no copy of it on this machine on the way.
 
-    In a shared home it refuses when that home holds a sign-in of its own: the run's directory
-    links every file of the shared `antigravity-cli`, and a sign-in there is one every agy sandbox
-    reads, which is what keeping it in the vault is for. -/
+    In a shared home it refuses when that home holds a sign-in of its own, or anything else by the
+    token file's name, a link included: the run's directory links every entry of the shared
+    `antigravity-cli`, and a sign-in there is one every agy sandbox reads, which is what keeping it
+    in the vault is for. -/
 def agyInstallToken (ctx : String) (agentHome : Option System.FilePath) (cred : RunCredential) :
-    IO (Array Exec.PathGrant) := do
-  if ctx.isEmpty then throw (IO.userError "agy: a Google sign-in needs HOME set for the daemon")
-  let dir := System.FilePath.mk ctx
+    IO CredentialFiles := do
   match agentHome with
   | none =>
+    if ctx.isEmpty then throw (IO.userError "agy: a Google sign-in needs HOME set for the daemon")
+    let dir := System.FilePath.mk ctx
     let state := dir / "home" / ".gemini" / "antigravity-cli"
     let file := dir / "home" / AgyVault.tokenRel
-    if ← file.pathExists then
+    if (← file.symlinkMetadata.toBaseIO) matches .ok _ then
       let shared := (← IO.getEnv "HOME").getD "~"
-      throw (IO.userError s!"agy: {shared}/{AgyVault.tokenRel} holds a Google sign-in, which every agy sandbox can read; with a google_signin source the sign-in belongs in the vault only. Remove that file (agy logout as the daemon's user) and sign in to the vault instead.")
+      throw (IO.userError s!"agy: {shared}/{AgyVault.tokenRel} exists (a Google sign-in, or a link), which every agy sandbox can read; with a google_signin source the sign-in belongs in the vault only. Remove that file (agy logout as the daemon's user) and sign in to the vault instead.")
     unless ← state.isDir do
       if (← state.symlinkMetadata.toBaseIO) matches .ok _ then IO.FS.removeFile state
       IO.FS.createDirAll state
-    agyWritePrivate file cred.content
-    return #[]
+    agyWriteNew file cred.content
+    return {}
   | some _ =>
-    let file := dir / "antigravity-oauth-token"
-    agyWritePrivate file cred.content
-    return #[{ path := AgyVault.tokenRel, access := .ro, scope := .home, from_ := .orchestra
-               hostPath := some file.toString }]
+    return { homeFiles := #[(AgyVault.tokenRel, cred.content)] }
 
 /-- Whether an agy run stopped because its access token lapsed: agy says so when it cannot
     refresh a token that has no refresh token, and after the browser sign-in it then falls back to
@@ -488,7 +483,7 @@ def agy : AgentDef where
   isUsageLimitError := agyUsageLimitError
   -- A Google sign-in is never handed to the run: a token file with only an access token is.
   runCredential src := match src.kind with
-    | .googleSignin vault => some (agyRunCredential src.label vault)
+    | .googleSignin vault agyBinary => some (agyRunCredential src.label vault agyBinary)
     | _ => none
   installCredential := agyInstallToken
   credentialLapsed := agyCredentialLapsed

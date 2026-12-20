@@ -179,6 +179,6 @@ def claude : AgentDef where
       | some url => vars.push ("ANTHROPIC_BASE_URL", url)
       | none => vars
     -- agy's only; refused for any other backend when the config is read.
-    | .googleSignin _ => #[]
+    | .googleSignin _ _ => #[]
 
 end Orchestra.AgentDef

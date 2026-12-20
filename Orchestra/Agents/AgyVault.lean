@@ -1,6 +1,7 @@
 import Orchestra.Dirs
 import Orchestra.Utils.Time
 import Orchestra.Effects.Clock
+import Orchestra.Exec.Backend
 import Lean.Data.Json
 import Std.Sync
 
@@ -51,6 +52,40 @@ def refreshBelowSecs : Int := 50 * 60
     (`Daemon`): often enough that the sign-in is used while no task runs, and that a revoked one
     shows in `orchestra usage` within the hour. -/
 def scheduleSecs : Int := 30 * 60
+
+/-- What `refreshBelow` is to force a refresh: more life than any token has left. -/
+def forceRefreshSecs : Int := 1000000000000
+
+/-- The directory in which a vault has to be: `agy` in orchestra's data directory, which landrun
+    refuses to grant any sandbox (`Landrun.guardedDirs`), and which no other grant reaches. -/
+def vaultsDir : IO System.FilePath := return (← Dirs.dataBase) / "agy"
+
+/-- Whether `path` is `dir` or inside it, both canonical. -/
+def pathWithin (path dir : String) : Bool :=
+  let dir := if dir.endsWith "/" && dir.length > 1 then (dir.dropEnd 1).toString else dir
+  path == dir || path.startsWith (if dir == "/" then dir else dir ++ "/")
+
+/-- `p` with every link resolved, or as written when it does not exist. -/
+private def canonical (p : String) : IO String := do
+  try return (← IO.FS.realPath p).toString catch _ => return p
+
+/-- Why `vault` cannot hold agy's Google sign-in, if it cannot: it has to be a directory inside
+    `vaultsDir` but not the run homes there (`runs`), compared with every link resolved, so a
+    link from there to a directory a sandbox is granted is refused as well. The status files beside
+    it are the daemon's own. -/
+def vaultLocationProblem? (vault : String) : IO (Option String) := do
+  if !(System.FilePath.mk vault).isAbsolute then
+    return some s!"the agy vault {vault} is not an absolute path"
+  let dir ← vaultsDir
+  let real ← try pure (some (← IO.FS.realPath vault).toString) catch _ => pure none
+  let some real := real
+    | return some s!"the agy vault {vault} does not exist; create it inside {dir} and sign in there"
+  let root ← canonical dir.toString
+  let runs ← canonical (dir / "runs").toString
+  if real == root || !pathWithin real root || pathWithin real runs then
+    return some s!"the agy vault {vault} has to be a directory of its own inside {dir} (not \
+{dir}/runs), where no sandbox is granted anything; it is {real}"
+  return none
 
 /-- The parts of agy's token file that matter here. -/
 structure VaultToken where
@@ -203,16 +238,31 @@ it; sign in again as the daemon's user: {signInCommand vault}")
 /-- One vault is refreshed by one agy at a time: two would race on its file. -/
 initialize vaultLock : Std.Mutex Unit ← Std.Mutex.new ()
 
-def withLock (x : IO α) : IO α := vaultLock.atomically (liftM x)
+/-- The file in a vault whose lock (`flock`) is held while its token is read, marked expired,
+    refreshed and put back, so that the daemon and `orchestra usage --refresh` never do it at
+    once. -/
+def lockRel : String := ".orchestra-vault.lock"
+
+/-- `x` holding `vault`'s file lock (`lockRel`), as well as this process's `vaultLock`. A vault
+    that does not exist has nothing to race on: `ensureFresh` says it is missing. -/
+def withLock (vault : String) (x : IO α) : IO α :=
+  let locked : IO α := do
+    let dir := System.FilePath.mk vault
+    unless ← dir.isDir do return ← x
+    let h ← IO.FS.Handle.mk (dir / lockRel) .append
+    h.lock
+    try x finally h.unlock
+  vaultLock.atomically (liftM locked)
 
 /-- `ensureFresh` under the lock, with the outcome kept as the source's `Status`. -/
 def check (ops : Ops) (label vault : String) (refreshBelow : Int := refreshBelowSecs) :
-    IO VaultToken := withLock do
+    IO VaultToken := withLock vault do
   let prev ← try loadStatus label catch _ => pure none
   let now ← ops.now
   let base : Status := { label, vault, checkedAt := now, ok := false
                          refreshedAt := prev.bind (·.refreshedAt) }
   try
+    if let some e ← vaultLocationProblem? vault then throw (IO.userError e)
     let (tok, refreshed) ← ensureFresh ops vault refreshBelow
     let st := { base with ok := true, validUntil := some tok.expiry, email := tok.email
                           refreshedAt := if refreshed then some now else base.refreshedAt }
@@ -222,46 +272,99 @@ def check (ops : Ops) (label vault : String) (refreshBelow : Int := refreshBelow
     try saveStatus { base with error := some (toString e) } catch _ => pure ()
     throw e
 
-/-- A run's credential from `vault`: refreshed by agy as needed, and only the access token. -/
-def issue (ops : Ops) (label vault : String) : IO (String × Int × List String) := do
-  let tok ← check ops label vault
+/-- A run's credential from `vault`: refreshed by agy as needed, and only the access token. With
+    `force`, refreshed by agy whatever its expiry says: the last token stopped working before it
+    should have, which is what a revoked sign-in looks like, and only a refresh tells. -/
+def issue (ops : Ops) (label vault : String) (force : Bool := false) :
+    IO (String × Int × List String) := do
+  let tok ← check ops label vault (if force then forceRefreshSecs else refreshBelowSecs)
   let usableUntil := tok.expiry - agyMarginSecs - safetySecs
   if usableUntil - (← ops.now) < minRunSecs then
     throw (IO.userError s!"agy's Google sign-in in {vault} gave a token that expires too soon \
 to start a run on ({Time.secsToIso8601 tok.expiry})")
   return ((runToken tok).compress, usableUntil, [tok.accessToken])
 
-/-- Run `agy` from `PATH`, or from `~/.local/bin` where the installer puts it, with `home` as its
-    home, for at most `timeoutMs`: a refresh that fails can fall through to agy's browser
-    sign-in, which waits a minute for nobody. Never in a sandbox, and never with a prompt: this
-    is agy looking after its own sign-in. -/
-def runAgyIO (realHome : Option String) (timeoutMs : Nat := 120000) (home : System.FilePath)
+/-- The `agy` the daemon runs in a vault: `configured` (`agy_binary` of the source), or
+    `~/.local/bin/agy` in the daemon's own home (`realHome`), where the installer puts it. Never
+    looked up on `PATH`. With every link resolved, and refused when that lies in a directory a
+    sandbox may write (`writable`, `TaskRunner.agentWritableDirs`): an `agy` an agent planted or
+    replaced there would be run with the vault as its home, where the refresh token is. -/
+def resolveAgy (configured : Option String) (realHome : Option String)
+    (writable : List String) : IO String := do
+  let some path := configured <|> realHome.map fun h =>
+      (System.FilePath.mk h / ".local" / "bin" / "agy").toString
+    | throw (IO.userError "agy: no HOME to find ~/.local/bin/agy in; set agy_binary on the \
+google_signin source")
+  unless (System.FilePath.mk path).isAbsolute do
+    throw (IO.userError s!"agy: agy_binary must be an absolute path, got {path}")
+  let real ← try IO.FS.realPath path
+    catch _ => throw (IO.userError s!"agy: {path} does not exist; install agy there or set \
+agy_binary on the google_signin source to where it is")
+  for w in writable do
+    let w' ← canonical w
+    if pathWithin real.toString w' then
+      throw (IO.userError s!"agy: refusing to run {path} ({real}) with a Google sign-in: it is in \
+{w}, which a sandbox may write. Install agy where no agent can write, such as ~/.local/bin, or \
+set agy_binary to such a place")
+  return real.toString
+
+/-- Run the `agy` at `cmd` (`resolveAgy`) with `home` as its home, for at most `timeoutMs`: a
+    refresh that fails can fall through to agy's browser sign-in, which waits a minute for nobody.
+    In a process group of its own, which is killed at the deadline; and what is still holding its
+    output then — a descendant that left the group — is not waited for, so the vault's lock is let
+    go of in time whatever agy left behind. Never in a sandbox, and never with a prompt: this is
+    agy looking after its own sign-in. -/
+def runAgyIO (cmd : String) (timeoutMs : Nat := 120000) (home : System.FilePath)
     (args : Array String) : IO (UInt32 × String) := do
-  let installed := realHome.map fun h => System.FilePath.mk h / ".local" / "bin" / "agy"
-  let cmd ← match installed with
-    | some p => if ← p.pathExists then pure p.toString else pure "agy"
-    | none => pure "agy"
   let child ← IO.Process.spawn {
-    cmd, args, stdin := .null, stdout := .piped, stderr := .piped
+    cmd, args, stdin := .null, stdout := .piped, stderr := .piped, setsid := true
     env := #[("HOME", some home.toString), ("AGY_CLI_DISABLE_AUTO_UPDATE", some "true"),
              ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", some "true"),
              ("DBUS_SESSION_BUS_ADDRESS", none), ("GEMINI_API_KEY", none)] }
-  let done ← IO.mkRef false
-  let _ ← IO.asTask (prio := .dedicated) do
-    let step := 500
-    for _ in [0:timeoutMs / step] do
-      if ← done.get then return
+  let outTask ← IO.asTask (prio := .dedicated) child.stdout.readToEnd
+  let errTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
+  let exited ← IO.mkRef (none : Option UInt32)
+  -- Done when agy has exited and both its pipes are closed.
+  let finished : IO Bool := do
+    if (← exited.get).isNone then
+      if let some c ← child.tryWait then exited.set (some c)
+    return (← exited.get).isSome && (← IO.hasFinished outTask) && (← IO.hasFinished errTask)
+  let step := 50
+  let mut waited := 0
+  while !(← finished) && waited < timeoutMs do
+    IO.sleep step.toUInt32
+    waited := waited + step
+  let timedOut := !(← finished)
+  if timedOut then
+    Exec.Handle.killGroup child.pid
+    Exec.Handle.killPid child.pid
+    -- The group's processes are gone and their ends of the pipes with them; a moment for the
+    -- readers to see that, and no more.
+    let mut grace := 0
+    while !(← finished) && grace < 2000 do
       IO.sleep step.toUInt32
-    unless ← done.get do child.kill
-  let errTask ← IO.asTask child.stderr.readToEnd
-  let out ← child.stdout.readToEnd
-  let err ← IO.ofExcept errTask.get
-  let code ← child.wait
-  done.set true
-  return (code, out ++ err)
+      grace := grace + step
+  let text (t : Task (Except IO.Error String)) : IO String := do
+    if ← IO.hasFinished t then
+      match t.get with
+      | .ok s => return s
+      | .error _ => return ""
+    else return ""
+  let out := (← text outTask) ++ (← text errTask)
+  let code := (← exited.get).getD 137
+  if timedOut then
+    return (if code == 0 then 124 else code,
+      out ++ s!"\nagy did not finish within {timeoutMs / 1000} s and was stopped")
+  return (code, out)
 
-/-- `Ops` on this machine. -/
-def ioOps : IO Ops := do
-  return { runAgy := runAgyIO (← IO.getEnv "HOME") }
+/-- `Ops` on this machine, running the `agy` `resolveAgy` finds for `configured`. Refuses before
+    `Exec.hardenPath` has said which directories a sandbox may write, which every command that can
+    reach a vault calls first. -/
+def ioOps (configured : Option String := none) : IO Ops := do
+  let some writable ← Exec.hardenedWritable
+    | throw (IO.userError "agy: the directories a sandbox may write are not known yet \
+(Exec.hardenPath), so no agy is run with a Google sign-in")
+  let cmd ← resolveAgy configured (← IO.getEnv "HOME") writable
+  return { runAgy := runAgyIO cmd }
 
 end Orchestra.AgyVault

@@ -30,6 +30,9 @@ def requestStop : IO Unit := stopRequestedRef.set true
 /-- The `PATH` this process started with, once `hardenPath` replaced its own. -/
 initialize startPathRef : IO.Ref (Option String) ← IO.mkRef none
 
+/-- The directories `hardenPath` was told a run may write (`agentWritableDirs`); `none` before. -/
+initialize hardenedWritableRef : IO.Ref (Option (List String)) ← IO.mkRef none
+
 /-- `path` without the entries a run could have written to: those inside a directory of
     `writable` (what an agent is granted to write), and the empty and relative ones, which name
     whatever directory a program happens to be started in. -/
@@ -56,12 +59,18 @@ def writablePathEntries (path : String) (writable : List String) : List String :
     given it, since their toolchains are exactly what lives there. At startup only, before any
     other thread reads the environment. -/
 def hardenPath (writable : List String) : IO Unit := do
+  hardenedWritableRef.set (some writable)
   let start ← match ← startPathRef.get with
     | some p => pure (some p)
     | none => IO.getEnv "PATH"
   let some path := start | return
   startPathRef.set (some path)
   Utils.Signals.setEnv "PATH" (hardenedPath path writable)
+
+/-- The directories a run may be granted to write, as `hardenPath` was last told them; `none`
+    before it ran. What a program the daemon runs with a secret of its own, by absolute path,
+    must not be inside (`AgyVault.resolveAgy`). -/
+def hardenedWritable : IO (Option (List String)) := hardenedWritableRef.get
 
 /-- The entries of this process's `PATH` that a run granted `writable` could write to, once
     `hardenPath` has made it the daemon's own; none before. `hardenPath` runs once, at the start,

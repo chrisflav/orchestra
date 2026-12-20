@@ -48,7 +48,9 @@
   missing or revoked sign-in fails the task with the command to sign in again, and
   `orchestra usage` shows whether the sign-in is valid and when agy last refreshed it. A
   `google_signin` run refuses to start while the daemon's own `~/.gemini/antigravity-cli` holds a
-  sign-in. See the README's *the agy backend* and `docs/agy-auth.md`, which also states the terms
+  sign-in. The vault has to be in `agy` in orchestra's data directory. The daemon runs
+  `~/.local/bin/agy` there, or the source's `agy_binary`, never one from `PATH`, and refuses one
+  that lies in a directory a sandbox may write. See the README's *the agy backend* and `docs/agy-auth.md`, which also states the terms
   risk.
 - agy run homes, and now their token files, are made in `agy/runs` in orchestra's data directory
   (mode `0700`) instead of the system's temporary directory, which every sandbox may write.

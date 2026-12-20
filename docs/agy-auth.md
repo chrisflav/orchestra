@@ -370,28 +370,42 @@ mid-run reload are all undocumented.
 What orchestra does, as built:
 
 - **The vault** is the directory a `google_signin` source names: agy's home for the sign-in, read
-  by the daemon only. It is never granted to a sandbox and never carried into a pod. orchestra
-  refuses a vault in `/tmp`, `/var/tmp` or `/dev/shm`, the daemon's home itself, or its
-  `~/.gemini`. `~/.local/share/orchestra/agy/vault` is a good choice, since landrun refuses every
-  grant that reaches orchestra's data directory.
+  by the daemon only. It is never granted to a sandbox and never carried into a pod. It has to be a
+  directory of its own in `agy` in orchestra's data directory, such as
+  `~/.local/share/orchestra/agy/vault`, but not in `agy/runs`. Links are resolved before the check.
+  landrun refuses every grant that reaches orchestra's data directory.
+- **The agy that refreshes** is `~/.local/bin/agy` of the daemon's home, or the source's
+  `agy_binary`. It is never looked up on `PATH`. It is refused when its real path lies in a directory
+  a sandbox may write (`TaskRunner.agentWritableDirs`), since it runs with the vault as its home.
+  `orchestra usage --refresh` checks the same.
 - **Refreshing.** Before each run, and every 30 minutes, the daemon reads the vault's token file.
   When the access token has less than 50 minutes left, it moves `expiry` into the past and runs
   `HOME=<vault> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage`,
-  outside any sandbox and with a two-minute limit. Then it reads the file again. If agy did not
+  outside any sandbox, in a process group of its own, and with a two-minute limit. At the limit
+  the group is killed, and output a leftover process still holds open is not waited for. A lock
+  file in the vault (`.orchestra-vault.lock`, `flock`) keeps the daemon and
+  `orchestra usage --refresh` from refreshing at once. Then it reads the file again. If agy did not
   refresh the token, orchestra puts the file back as it was and reports what agy said. An
   `invalid_grant` is reported as a revoked or expired sign-in, together with the command that signs
   in again.
 - **The run's file** is built from an allowlist of fields: `access_token`, `token_type`,
   `expiry`, `auth_method` and `id_token_email`. It is mode `0600`, in the run's own directory under
   `agy/runs` in orchestra's data directory (mode `0700`). Under landrun it is at
-  `.gemini/antigravity-cli/antigravity-oauth-token` of the run's home. In a pod it is carried to
-  the same path in the pod's home.
+  `.gemini/antigravity-cli/antigravity-oauth-token` of the run's home, written beside that path and
+  renamed into place, and refused if anything is there already, a link included. In a pod it is
+  written to the same path of the pod's home over `kubectl exec`, from memory
+  (`Session.putHomeFile`, which refuses links on the way).
 - **The 55-minute cap.** A run is stopped (`SIGTERM`) at the first output after `expiry` minus
   seven minutes. It is then continued with `--conversation <id>`, a fresh token and a short
   prompt saying the run was paused, at most 24 times. A run that ends with agy's
   `authentication failed or timed out` or `refresh token is not set` is continued the same way.
-  The parts share one log. Only the last part's result counts, so attempts, turns and usage are
-  not counted twice.
+  The parts share one log. The last part's result is the run's, with the turns, time and cost of
+  the parts before it added, so a continuation is not counted as an attempt and its turns are not
+  lost.
+- **A token that stops working early.** When a part lapses before its stop time, the sign-in may
+  have been revoked while the vault's token still looks fresh. The next token is then refreshed
+  by agy whatever its expiry. A failed refresh ends the task with the sign-in command and is
+  recorded in the status. A refreshed token that stops working early again ends it too.
 - **Status.** `orchestra usage` shows each `google_signin` source: valid or not, the account,
   until when the access token is good, when agy last refreshed it, and the last error.
   `--refresh` checks it now.

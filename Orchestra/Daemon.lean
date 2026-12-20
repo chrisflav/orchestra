@@ -926,14 +926,13 @@ daemon where they can be, finishing the rest before shutting down."
   -- good, and a revoked one is reported here rather than by the next task that needs it.
   let vaults := appConfig.agentAuthConfigs.toList.flatMap fun a =>
     a.authSources.toList.filterMap fun src => match src.kind with
-      | .googleSignin vault => some (src.label, vault)
+      | .googleSignin vault agyBinary => some (src.label, vault, agyBinary)
       | _ => none
   if !vaults.isEmpty then
     let _vaultTask ← IO.asTask (prio := .dedicated) do
       while !(← shutdownToken.isCancelled) do
-        let ops ← AgyVault.ioOps
-        for (label, vault) in vaults do
-          try discard <| AgyVault.check ops label vault
+        for (label, vault, agyBinary) in vaults do
+          try discard <| AgyVault.check (← AgyVault.ioOps agyBinary) label vault
           catch e => IO.eprintln s!"[agy] Google sign-in '{label}': {e}"
         for _ in List.range AgyVault.scheduleSecs.toNat do
           if ← shutdownToken.isCancelled then break

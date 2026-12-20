@@ -33,6 +33,47 @@ namespace Orchestra.Sandbox
 
 open Orchestra.Exec
 
+/-- The turns, time and cost of the parts of a run continued with a fresh credential whose results
+    are not the run's (`runAgent`): added to the one result that is, so that the run reports what
+    all its parts did. -/
+structure PartTotals where
+  turns : Option Nat := none
+  durationMs : Option Nat := none
+  costUsd : Option Lean.Json := none
+deriving Repr, Inhabited
+
+namespace PartTotals
+
+private def addOpt (a b : Option Nat) : Option Nat :=
+  match a, b with
+  | some x, some y => some (x + y)
+  | some x, none | none, some x => some x
+  | none, none => none
+
+/-- Costs are added when both are numbers; otherwise the one there is stands. -/
+private def addCost (a b : Option Lean.Json) : Option Lean.Json :=
+  match a, b with
+  | some x, some y => match x.getNum?, y.getNum? with
+    | .ok m, .ok n => some (Lean.ToJson.toJson (m.toFloat + n.toFloat))
+    | _, _ => some y
+  | some x, none | none, some x => some x
+  | none, none => none
+
+/-- `t` and what a result reported. -/
+def add (t : PartTotals) (numTurns durationMs : Option Nat) (costUsd : Option Lean.Json) :
+    PartTotals :=
+  { turns := addOpt t.turns numTurns, durationMs := addOpt t.durationMs durationMs
+    costUsd := addCost t.costUsd costUsd }
+
+/-- `e` with `t` added, when it is a result. -/
+def addTo (t : PartTotals) : StreamFormat.Event → StreamFormat.Event
+  | .result sub n d c res =>
+    let all := t.add n d c
+    .result sub all.turns all.durationMs all.costUsd res
+  | e => e
+
+end PartTotals
+
 /-- Result of launching an agent. -/
 structure LaunchResult where
   exitCode       : UInt32
@@ -53,6 +94,9 @@ structure LaunchResult where
   /-- True if the run was ended, or ended, because the credential it was handed as a file
       (`AgentDef.runCredential`) lapsed: a run `runAgent` continues with a fresh one. -/
   credentialLapsed : Bool := false
+  /-- What the results kept out of the log so far reported: this part's, and those of the parts
+      before it (`PartTotals`). -/
+  partTotals : PartTotals := {}
 
 /-- `s` capped to `maxPromptBytes`, saying so on stderr when it had to cut. `label` names which
     prompt overflowed, since the two are built from entirely different inputs and the fix
@@ -301,11 +345,12 @@ structure RunLogs (m : Type → Type) where
 
 /-- How a run is handed a credential as a file (`AgentHost.credential`). -/
 structure CredentialHost (m : Type → Type) where
-  /-- Mint one, for each launch and each continuation (`AgentDef.runCredential`). -/
-  issue : m RunCredential
+  /-- Mint one, for each launch and each continuation (`AgentDef.runCredential`); with `true`,
+      renewed first whatever it says about its expiry. -/
+  issue : (force : Bool) → m RunCredential
   /-- Put it where the run finds it (`AgentDef.installCredential`). -/
   install : (ctx : String) → (agentHome : Option System.FilePath) → RunCredential →
-    m (Array Exec.PathGrant)
+    m CredentialFiles
 
 /-- What a launch of the agent needs on orchestra's side of the sandbox (`runAgent`): the agent
     backend's MCP configuration (`AgentDef.setupMcp`, `cleanup`, `extractSessionId`), the console the
@@ -330,7 +375,7 @@ structure AgentHost (m : Type → Type) where
 def CredentialHost.io? [MonadLiftT IO m] (agentDef : AgentDef) (src : AuthSource) :
     Option (CredentialHost m) :=
   (agentDef.runCredential src).map fun issue =>
-    { issue := liftM issue
+    { issue := fun force => liftM (issue force)
       install := fun ctx agentHome cred => liftM (agentDef.installCredential ctx agentHome cred) }
 
 /-- `AgentHost` in `IO`: `agentDef`'s own functions, standard output, and the logs at
@@ -390,6 +435,8 @@ private structure ReadState where
   ending : Bool := false
   /-- The run's result said its credential had lapsed; kept out of the log, since the run goes on. -/
   lapsedResult : Bool := false
+  /-- What the results kept out of the log reported, with the parts before this one's. -/
+  partTotals : PartTotals := {}
 
 /-- `runAgent` once a run that orchestra reads has started: its output read to the end, its exit
     waited for, and what it said made into a `LaunchResult`. -/
@@ -397,7 +444,8 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
     [MonadClock m]
     (host : AgentHost m) (l : AgentLaunch) (run : MonadSandbox.Run m) (spec : RunSpec)
     (mcpContext : String) (cancelRequested : m Bool) (onSessionId : String → m Unit)
-    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential) :
+    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential)
+    (carried : PartTotals) :
     m (LaunchResult × RunLogs m) := do
   let agentDef := l.agentDef
   let replayBytes := runReplayBytes run
@@ -420,7 +468,7 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
   if replayBytes > 0 then
     host.say s!"  [sandbox] re-reading {replayBytes} bytes of output from before the \
   restart; showing what follows"
-  let mut st : ReadState := { skipLines := logs.skipLines }
+  let mut st : ReadState := { skipLines := logs.skipLines, partTotals := carried }
   -- Both streams, one line at a time, in the order they were written, until the run closes
   -- them (`MonadSandbox.runOutput`).
   repeat
@@ -454,14 +502,17 @@ continue its conversation with a fresh one"
       for event in events do
         -- The result of a run stopped for a fresh credential, or one that says the credential
         -- lapsed, is not the task's: the run goes on, and its last result is the one that counts.
-        if let .result sub _ _ _ res := event then
+        if let .result sub n d c res := event then
           if cred.isSome then
             let lapsed := match sub with
               | .error msg => agentDef.credentialLapsed (msg ++ "\n" ++ res)
               | _ => false
             if st.ending || lapsed then
-              st := { st with lapsedResult := st.lapsedResult || lapsed }
+              st := { st with lapsedResult := st.lapsedResult || lapsed
+                              partTotals := st.partTotals.add n d c }
               continue
+        -- The result that is the run's counts what the parts before it did as well.
+        let event := st.partTotals.addTo event
         if let .init sid _ := event then
           let first := st.sessionId.isNone
           st := { st with sessionId := some sid }
@@ -513,7 +564,7 @@ continue its conversation with a fresh one"
   let result : LaunchResult := { exitCode, sessionId, usageLimitHit, wasCancelled, credentialLapsed }
   return ({ result with
     resultSubtype := st.resultSubtype, resultText := st.resultText
-    rateLimitReset := st.rateLimitReset, secrets := logSecrets }, logs)
+    rateLimitReset := st.rateLimitReset, secrets := logSecrets, partTotals := st.partTotals }, logs)
 
 /-- The run's own home where the agent runs, when the session gives it one, for `setupMcp`: a
     backend that runs every task in this machine's `$HOME` has none. -/
@@ -526,7 +577,8 @@ def runHome [MonadSandbox m] (session : MonadSandbox.Sandbox m) : Option System.
 private def runSegment [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
     [MonadSandbox m] [MonadClock m] (host : AgentHost m) (session : MonadSandbox.Sandbox m)
     (l : AgentLaunch) (cancelRequested : m Bool) (onSessionId : String → m Unit)
-    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential) :
+    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential)
+    (carried : PartTotals) :
     m (LaunchResult × Option (RunLogs m)) := do
   let agentDef := l.agentDef
   -- Where the agent reaches the MCP server: loopback for a backend that runs it on this machine,
@@ -539,12 +591,15 @@ private def runSegment [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [Mo
   -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
   try
     -- The credential the run is handed as a file, beside its MCP configuration and carried with it.
-    let credFiles ← match cred with
+    let credFiles : CredentialFiles ← match cred with
       | some c => match host.credential with
         | some h => h.install mcpContext (runHome (m := m) session) c
-        | none => pure #[]
-      | none => pure #[]
-    let mcpFiles := mcpFiles ++ credFiles
+        | none => pure {}
+      | none => pure {}
+    -- Written into the run's own home directly, never staged as a file on this machine.
+    for (rel, content) in credFiles.homeFiles do
+      putHomeFile session rel "0600" content
+    let mcpFiles := mcpFiles ++ credFiles.grants
     -- The config `setupMcp` just wrote is on this machine; the agent may not be. It could not be
     -- staged when the session opened — it did not exist then, since it holds an address that needs
     -- a server that is started after the session — so it is carried across now, before launch.
@@ -615,7 +670,7 @@ private def runSegment [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [Mo
       tryCatchThe IO.Error
         (do
           let res ← superviseRun host l run spec mcpContext cancelRequested onSessionId
-            onSecrets logs? cred
+            onSecrets logs? cred carried
           return (res.1, some res.2))
         fun e => do
           -- Its output could not be read: killed rather than left working, unwatched, until the
@@ -655,8 +710,11 @@ log is written.
 A run handed a credential that lapses (`AgentHost.credential`, agy's Google sign-in) is one launch
 for the caller however long it takes: before the credential lapses the run is stopped, and its
 conversation continued (`resume`) with a fresh credential, in the same logs, as often as it needs
-(`maxContinuations`). The caller sees the last part's result alone, so nothing it counts per launch
-— attempts, turns, usage — counts a continuation again.
+(`maxContinuations`). The caller sees one result, the last part's, with the turns, time and cost
+of the parts before it added (`PartTotals`), so a continuation is never counted as an attempt of
+its own and what it did is not lost. A part whose token stopped working before its `usableUntil`
+— a revoked sign-in — is continued only on a credential renewed first (`CredentialHost.issue`), and
+a renewal that fails, or a renewed token that stops working early as well, ends the run.
 -/
 def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
     [MonadSandbox m] [MonadClock m] (host : AgentHost m) (session : MonadSandbox.Sandbox m)
@@ -666,18 +724,36 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
     (onSecrets : List String → m Unit := fun _ => pure ()) : m LaunchResult := do
   let mut l := l
   let mut logs : Option (RunLogs m) := none
+  let mut carried : PartTotals := {}
+  -- Whether the next credential is to be renewed first: the last one stopped working before its
+  -- `usableUntil`, which no token agy has not been told to drop does — a revoked sign-in, say.
+  let mut force := false
   let baseRunId := l.runId
   for k in [0:maxContinuations + 1] do
     -- Minted before each part, by the backend: for agy that is the official CLI refreshing its own
-    -- sign-in, in the vault, and a file with only the access token for the run.
+    -- sign-in, in the vault, and a file with only the access token for the run. A refresh that
+    -- fails throws, saying why, and the task stops there rather than starting a part that cannot
+    -- sign in either.
     let cred ← match host.credential with
-      | some h => some <$> h.issue
+      | some h => some <$> h.issue force
       | none => pure none
-    let (r, logs') ← runSegment host session l cancelRequested onSessionId onSecrets logs cred
+    let (r, logs') ← runSegment host session l cancelRequested onSessionId onSecrets logs cred carried
     logs := logs'
+    carried := r.partTotals
     match r.sessionId with
     | some sid =>
       if r.credentialLapsed && !l.interactiveAgent && k < maxContinuations then
+        let early := match cred with
+          | some c => (← epochSecs) < c.usableUntil
+          | none => false
+        if early && force then
+          throwThe IO.Error (IO.userError "the run's sign-in token stopped working before it \
+should have, again right after the sign-in was renewed; check the sign-in (orchestra usage \
+--refresh)")
+        force := early
+        if early then
+          host.say "  [sandbox] the run's sign-in token stopped working early; renewing the sign-in \
+before continuing"
         host.say s!"  [sandbox] continuing conversation {sid} with a fresh sign-in token"
         -- Its own run id, so that an execution backend that keeps runs by id does not take the
         -- continuation for the part that ended. The system prompt is in the conversation already.

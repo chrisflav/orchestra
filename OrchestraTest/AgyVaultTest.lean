@@ -33,8 +33,10 @@ private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length
 /-- 2026-12-20T12:00:00Z. -/
 private def t0 : Int := 1797768000
 
+/-- A vault where one has to be (`AgyVault.vaultsDir`), in the data directory `withData` made. -/
 private def newVault (content : Option String) : IO System.FilePath := do
-  let dir ← IO.FS.createTempDir
+  let bytes ← IO.getRandomBytes 4
+  let dir := (← AgyVault.vaultsDir) / s!"vault-{bytes.toList.map (·.toNat)}"
   IO.FS.createDirAll (dir / ".gemini/antigravity-cli")
   if let some c := content then IO.FS.writeFile (dir / AgyVault.tokenRel) c
   return dir
@@ -154,12 +156,126 @@ def aRevokedSignInIsReportedAndTheFileKept : Test := withData do
   IO.FS.removeDirAll vault
 
 @[test]
-def aVaultHasToBeOutOfEverySandbox : Test := do
-  let home := some "/home/op"
-  for (v, ok) in [("/tmp/vault", false), ("/home/op", false), ("/home/op/.gemini/vault", false),
-                  ("vault", false), ("/home/op/.local/share/orchestra/agy/vault", true),
-                  ("/srv/agy-vault", true)] do
-    TestM.assertEqual (AgentDef.agyVaultProblem? v home).isNone ok (msg := v)
+def aVaultHasToBeInOrchestrasAgyDirectory : Test := withData do
+  let agy ← AgyVault.vaultsDir
+  IO.FS.createDirAll (agy / "vault")
+  IO.FS.createDirAll (agy / "runs" / "run-1")
+  let outside ← IO.FS.createTempDir
+  -- A link from where a vault may be to a directory a sandbox may be granted is no vault.
+  discard <| IO.Process.output { cmd := "ln", args := #["-s", outside.toString, (agy / "linked").toString] }
+  for (v, ok) in [((agy / "vault").toString, true), (agy.toString, false),
+                  ((agy / "runs" / "run-1").toString, false), ((agy / "linked").toString, false),
+                  (outside.toString, false), ((agy / "missing").toString, false), ("vault", false)] do
+    TestM.assertEqual (← AgyVault.vaultLocationProblem? v).isNone ok (msg := v)
+  -- And `check` refuses it, saying so in the status, before agy is run.
+  IO.FS.createDirAll (outside / ".gemini/antigravity-cli")
+  IO.FS.writeFile (outside / AgyVault.tokenRel) (vaultToken "a" "2026-12-20T12:20:00Z")
+  let calls ← IO.mkRef #[]
+  let ops : AgyVault.Ops := { now := pure t0, runAgy := fakeAgy calls fun _ => pure (0, "") }
+  try
+    discard <| AgyVault.issue ops "me" outside.toString
+    TestM.fail "a vault outside orchestra's agy directory is refused"
+  catch e => TestM.assert (mentions (toString e) "inside") (toString e)
+  TestM.assertEqual (← calls.get).size 0
+  let some st ← AgyVault.loadStatus "me" | TestM.fail "recorded"
+  TestM.assert (!st.ok && (st.error.getD "").length > 0) "and shown as not usable"
+  IO.FS.removeDirAll outside
+
+/-! ## The `agy` that refreshes a vault -/
+
+private def writeScript (path : System.FilePath) (body : String) : IO Unit := do
+  IO.FS.writeFile path s!"#!/bin/sh\n{body}\n"
+  IO.Prim.setAccessRights path 0o755
+
+private def ln (target link : System.FilePath) : IO Unit :=
+  discard <| IO.Process.output { cmd := "ln", args := #["-sf", target.toString, link.toString] }
+
+@[test]
+def onlyAnAgyNoSandboxCanWriteIsRun : Test := do
+  let home ← IO.FS.createTempDir
+  let writable ← IO.FS.createTempDir
+  IO.FS.createDirAll (home / ".local/bin")
+  let agy := home / ".local/bin/agy"
+  writeScript agy "exit 0"
+  let real ← IO.FS.realPath agy
+  TestM.assertEqual (← AgyVault.resolveAgy none (some home.toString) [writable.toString])
+    real.toString (msg := "~/.local/bin/agy by default")
+  -- Never from PATH: with no HOME and nothing configured there is nothing to run.
+  try
+    discard <| AgyVault.resolveAgy none none [writable.toString]
+    TestM.fail "no PATH lookup"
+  catch e => TestM.assert (mentions (toString e) "agy_binary") (toString e)
+  -- A link from ~/.local/bin into a directory a sandbox may write is followed, and refused.
+  writeScript (writable / "agy") "exit 0"
+  IO.FS.removeFile agy
+  ln (writable / "agy") agy
+  try
+    discard <| AgyVault.resolveAgy none (some home.toString) [writable.toString]
+    TestM.fail "an agy a sandbox could have replaced is not run"
+  catch e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  -- And so is a configured one there, or one that is not there at all.
+  for bad in [(writable / "agy").toString, (home / "nothing").toString, "agy"] do
+    try
+      discard <| AgyVault.resolveAgy (some bad) (some home.toString) [writable.toString]
+      TestM.fail s!"refused: {bad}"
+    catch _ => pure ()
+  IO.FS.removeDirAll home
+  IO.FS.removeDirAll writable
+
+@[test]
+def aRefreshThatLeavesItsOutputOpenIsStoppedInTime : Test := do
+  let dir ← IO.FS.createTempDir
+  -- agy that exits and leaves a child holding its output, and one that hangs with a child that
+  -- left its process group: neither keeps the caller past the deadline for long.
+  writeScript (dir / "leaves") "echo refreshed\n(sleep 30) &\nexit 0"
+  writeScript (dir / "escapes") "echo started\nsetsid sleep 30 &\nsleep 30"
+  for (name, said) in [("leaves", "refreshed"), ("escapes", "started")] do
+    let start ← IO.monoMsNow
+    let (code, out) ← AgyVault.runAgyIO (dir / name).toString 1000 dir #["usage"]
+    let took := (← IO.monoMsNow) - start
+    TestM.assert (took < 8000) s!"{name}: returned after {took} ms"
+    TestM.assert (code != 0 && mentions out "did not finish") s!"{name}: {code} {out}"
+    TestM.assert (mentions out said) s!"{name}: what it said before is kept: {out}"
+  -- One that finishes is waited for, its output and exit code as they were.
+  writeScript (dir / "ok") "echo fine; echo warn >&2; exit 3"
+  let (code, out) ← AgyVault.runAgyIO (dir / "ok").toString 10000 dir #[]
+  TestM.assertEqual code 3
+  TestM.assert (mentions out "fine" && mentions out "warn") out
+  IO.FS.removeDirAll dir
+
+@[test]
+def aVaultIsLockedAcrossProcesses : Test := withData do
+  let vault ← newVault (vaultToken "ya29.fresh" "2026-12-20T12:55:00Z")
+  let ops : AgyVault.Ops := { now := pure t0, runAgy := fun _ _ => pure (0, "") }
+  let heldInside ← AgyVault.withLock vault.toString do
+    -- Another open of the lock file, as another process would make it, cannot take the lock.
+    let other ← IO.FS.Handle.mk (vault / AgyVault.lockRel) .append
+    let got ← other.tryLock
+    if got then other.unlock
+    return !got
+  TestM.assert heldInside "the lock file is locked while the vault is worked on"
+  let other ← IO.FS.Handle.mk (vault / AgyVault.lockRel) .append
+  TestM.assert (← other.tryLock) "and let go of after"
+  other.unlock
+  discard <| AgyVault.issue ops "me" vault.toString
+  IO.FS.removeDirAll vault
+
+@[test]
+def aForcedIssueRefreshesAFreshToken : Test := withData do
+  let vault ← newVault (vaultToken "ya29.fresh" "2026-12-20T12:55:00Z")
+  let calls ← IO.mkRef #[]
+  let ops : AgyVault.Ops := {
+    now := pure t0
+    runAgy := fakeAgy calls fun _ =>
+      pure (1, "token refresh failed: oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"") }
+  try
+    discard <| AgyVault.issue ops "me" vault.toString (force := true)
+    TestM.fail "a revoked sign-in is found out by the forced refresh"
+  catch e => TestM.assert (mentions (toString e) "revoked") (toString e)
+  TestM.assertEqual (← calls.get).size 1 (msg := "agy was asked, though the token had 55 minutes")
+  let some st ← AgyVault.loadStatus "me" | TestM.fail "recorded"
+  TestM.assert (!st.ok && mentions (st.error.getD "") "revoked") s!"{repr st}"
+  IO.FS.removeDirAll vault
 
 private def userHome : IO System.FilePath := do
   let home ← IO.FS.createTempDir
@@ -184,8 +300,9 @@ def aRunHomeIsPrivateAndHoldsItsOwnToken : Test := withData do
   TestM.assertEqual (← modeOf ctx) "700"
   let some runHome := env.findSome? fun (k, v) => if k == "HOME" then v else none
     | TestM.fail "HOME"
-  let grants ← AgentDef.agy.installCredential ctx none cred
-  TestM.assertEqual grants.size 0 (msg := "the token is in the run's home, granted already")
+  let files' ← AgentDef.agy.installCredential ctx none cred
+  TestM.assertEqual (files'.grants.size, files'.homeFiles.size) (0, 0)
+    (msg := "the token is in the run's home, granted already")
   let file := System.FilePath.mk runHome / AgyVault.tokenRel
   TestM.assertEqual (← IO.FS.readFile file) cred.content
   TestM.assertEqual (← modeOf file) "600"
@@ -211,6 +328,17 @@ def aSignInInTheSharedHomeIsRefused : Test := withData do
     TestM.fail "a sign-in every sandbox reads is not run beside"
   catch e => TestM.assert (mentions (toString e) "every agy sandbox can read") (toString e)
   AgentDef.agy.cleanup ctx
+  -- A link there that leads nowhere is refused too, and nothing is written through it.
+  let target := home / "planted-token"
+  IO.FS.removeFile (home / AgyVault.tokenRel)
+  ln target (home / AgyVault.tokenRel)
+  let (ctx, _, _) ← AgentDef.agySetupMcp home none { host := "127.0.0.1", port := 1111 }
+  try
+    discard <| AgentDef.agy.installCredential ctx none cred
+    TestM.fail "a dangling link is not written through"
+  catch e => TestM.assert (mentions (toString e) "every agy sandbox can read") (toString e)
+  TestM.assert (!(← target.pathExists)) "the link's target was not created"
+  AgentDef.agy.cleanup ctx
   IO.FS.removeDirAll home
 
 @[test]
@@ -218,13 +346,13 @@ def aPodIsCarriedTheTokenNeverTheVault : Test := withData do
   let home ← userHome
   let vault ← newVault (vaultToken "a" "2026-12-20T13:00:00Z")
   let (ctx, _, files) ← AgentDef.agySetupMcp home (some "/work/home") { host := "o", port := 1 }
-  let grants ← AgentDef.agy.installCredential ctx (some "/work/home") cred
-  match grants with
-  | #[g] =>
-    TestM.assertEqual (g.path, g.scope, g.access) (AgyVault.tokenRel, Exec.Scope.home, Exec.Access.ro)
-    TestM.assert ((g.hostPath.getD "").startsWith ctx) "from the run's own directory"
-  | _ => TestM.fail s!"one file, got {grants.size}"
-  for g in files ++ grants do
+  let out ← AgentDef.agy.installCredential ctx (some "/work/home") cred
+  TestM.assertEqual out.grants.size 0 (msg := "nothing staged through a file on this machine")
+  TestM.assertEqual out.homeFiles #[(AgyVault.tokenRel, cred.content)]
+    (msg := "written into the pod's home directly")
+  TestM.assert (!(← (System.FilePath.mk ctx / "antigravity-oauth-token").pathExists))
+    "and not into the run's directory here"
+  for g in files do
     TestM.assert (!mentions g.path vault.toString && !mentions (g.hostPath.getD "") vault.toString)
       s!"the vault is never carried: {repr g}"
   AgentDef.agy.cleanup ctx
@@ -254,17 +382,20 @@ private def host (withCredential : Bool := true) : Sandbox.AgentHost Fake.M wher
     logLine "logs opened"
     return { raw := fun _ => Fake.advance 600, event := fun l => logLine s!"event:{l}" }
   credential := if withCredential then some {
-    issue := do
+    issue := fun force => do
       let now ← epochSecs
-      logLine "issued"
+      logLine (if force then "issued forced" else "issued")
       return { content := "{}", usableUntil := now + 1800, secrets := [s!"ya29.token-{now}"] }
-    install := fun _ _ _ => do logLine "installed"; pure #[] } else none
+    install := fun _ _ c => do
+      logLine "installed"
+      pure { homeFiles := #[(AgyVault.tokenRel, c.content)] } } else none
 
-private def launch (scripts : List (Array Fake.AgentStep)) (withCredential : Bool := true) :
+private def launch (scripts : List (Array Fake.AgentStep)) (withCredential : Bool := true)
+    (h : Sandbox.AgentHost Fake.M := host withCredential) :
     Except IO.Error Sandbox.LaunchResult × Fake.World :=
   Fake.run (do
     let s ← openSandbox { workdir := "w", label := "t1" }
-    Sandbox.runAgent (host withCredential) s
+    Sandbox.runAgent h s
       { agentDef := AgentDef.agy, repoPath := "w", prompt := "fix it", serverPort := 1, ghToken := ""
         systemPrompt := some "be careful", runId := some "agent-0" })
     { agentScripts := scripts, epoch := t0 }
@@ -303,6 +434,42 @@ def aRunWhoseTokenLapsedIsContinuedToo : Test := do
   TestM.assertEqual w.runsStarted.size 2
   TestM.assertEqual (count w fun l => mentions l "event:" && mentions l "authentication failed") 0
     (msg := "the lapsed part's result is kept out of the log")
+  -- It lapsed long before its `usableUntil`: the next token is renewed first, whatever its expiry.
+  TestM.assertEqual (w.log.filter (mentions · "issued")) #["issued", "issued forced"]
+
+@[test]
+def aSignInThatCannotBeRenewedEndsTheRun : Test := do
+  let revoked : Sandbox.AgentHost Fake.M := { host with
+    credential := some {
+      issue := fun force => do
+        if force then throw (IO.userError "agy's Google sign-in in /v was revoked or has expired")
+        let now ← epochSecs
+        return { content := "{}", usableUntil := now + 1800 }
+      install := fun _ _ _ => pure {} } }
+  let (r, w) := launch [#[.say initLine, .say lapsedLine, .exit 1],
+    #[.say initLine, .say resultLine, .exit 0]] (h := revoked)
+  match r with
+  | .error e => TestM.assert (mentions (toString e) "revoked") (toString e)
+  | .ok _ => TestM.fail "a revoked sign-in is the task's error"
+  TestM.assertEqual w.runsStarted.size 1 (msg := "no second part is started")
+  -- A renewed token that stops working early again ends the run as well, not 24 parts later.
+  let (r, w) := launch (List.replicate 5 #[.say initLine, .say lapsedLine, .exit 1])
+  match r with
+  | .error e => TestM.assert (mentions (toString e) "again") (toString e)
+  | .ok _ => TestM.fail "a sign-in that keeps failing is the task's error"
+  TestM.assertEqual w.runsStarted.size 2
+
+@[test]
+def aContinuedRunCountsEveryPartsTurns : Test := do
+  let (r, w) := launch [#[.say initLine, .say stepLine, .say stepLine, .say resultLine, .hang],
+    #[.say initLine, .say resultLine, .exit 0]]
+  let .ok _ := r | TestM.fail "the run threw"
+  TestM.assertEqual w.runsStarted.size 2
+  let results := w.log.filter fun l => mentions l "event:" && mentions l "\"result\""
+  TestM.assertEqual results.size 1
+  TestM.assert (results.all (mentions · "\"num_turns\":6")) s!"both parts' turns: {results}"
+  -- Written into the run's home, not carried as a file.
+  TestM.assertEqual (w.sandboxes.foldl (· + ·.homeFiles.size) 0) 2
 
 @[test]
 def withoutACredentialNothingIsContinued : Test := do
@@ -314,8 +481,8 @@ def withoutACredentialNothingIsContinued : Test := do
 @[test]
 def aRunThatCannotGetATokenDoesNotStart : Test := do
   let failing : Sandbox.AgentHost Fake.M := { host with
-    credential := some { issue := throw (IO.userError "no sign-in in the vault"),
-                         install := fun _ _ _ => pure #[] } }
+    credential := some { issue := fun _ => throw (IO.userError "no sign-in in the vault"),
+                         install := fun _ _ _ => pure {} } }
   let (r, w) := Fake.run (do
     let s ← openSandbox { workdir := "w", label := "t1" }
     Sandbox.runAgent failing s

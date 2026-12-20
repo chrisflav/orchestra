@@ -80,7 +80,7 @@ def configSecrets (cfg : AppConfig) : List String :=
       | .oauthToken t => some t
       | .apiKey k _   => some k
       -- A path; the tokens behind it are a run's own (`RunCredential.secrets`).
-      | .googleSignin _ => none
+      | .googleSignin _ _ => none
   let opts := [cfg.claudeToken, cfg.anthropicApiKey, cfg.anthropicAuthToken,
                cfg.kleis.map (·.issuerToken)].filterMap id
   ([cfg.pat] ++ cfg.patEntries.toList.map (·.token) ++ opts ++ fromSources).filter

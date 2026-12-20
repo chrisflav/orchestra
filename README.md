@@ -149,15 +149,20 @@ sign-in out of every sandbox:
   HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login --no-browser
   ```
 
-  orchestra's data directory (`~/.local/share/orchestra`) is a good place, because no sandbox
-  grant may reach into it. orchestra refuses a vault in `/tmp`, in the daemon's home itself, or in
-  its `~/.gemini`.
+  The vault has to be a directory of its own in `agy` in orchestra's data directory
+  (`~/.local/share/orchestra/agy`, but not `agy/runs`), because no sandbox grant may reach into
+  it. orchestra resolves links before it checks, and refuses a vault anywhere else.
 - Configure it as the source of the `agy` backend:
 
   ```json
   "agents": [{"name": "agy", "auth_sources": [
     {"label": "google", "google_signin": "/home/orchestra/.local/share/orchestra/agy/vault"}]}]
   ```
+
+  The daemon runs `~/.local/bin/agy` of its own home in the vault, where agy's installer puts it,
+  and never an `agy` found on `PATH`. If agy is elsewhere, set `"agy_binary": "/abs/path/agy"` on
+  the source. orchestra refuses to run an agy whose real path (links resolved) lies in a
+  directory a sandbox may write, such as `~/.elan` or `~/.cache`.
 
 - Only the official, unmodified `agy` refreshes the token, in the vault (`HOME=<vault> agy usage`),
   before a run when the token is more than ten minutes old and every 30 minutes while the daemon
@@ -172,7 +177,10 @@ sign-in out of every sandbox:
   continuation is told to carry on where it stopped. The stop is checked whenever the run writes
   output. A run that is silent past that point, for example while a long command runs, fails
   when agy next needs the token ("authentication failed or timed out"), and is continued the same
-  way.
+  way. The result counts the turns and time of every part.
+- A token that stops working well before it should, as after a revocation, makes orchestra have
+  agy refresh the vault before the run goes on. If that fails, the task fails with the command to
+  sign in again, and `orchestra usage` shows the error.
 - Your own `~/.gemini/antigravity-cli` must hold no sign-in: every agy sandbox reads it. A
   `google_signin` run refuses to start while `antigravity-oauth-token` is there. Sign out there
   (`agy logout`) and sign in to the vault instead.
@@ -183,8 +191,9 @@ sign-in out of every sandbox:
   permission after an update, or, for a Workspace account, when the admin's Google Cloud session
   length runs out (1 to 24 hours).
 - Under the [kubernetes execution backend](docs/kubernetes.md) the vault stays on the daemon's
-  machine. The run's token file is carried into the pod's home like its `mcp_config.json`, and
-  the pod's image must not contain a sign-in of its own.
+  machine. The run's token file is written into the pod's home over `kubectl exec`, from memory,
+  with no copy of it in a file on the daemon's machine, and the pod's image must not contain a
+  sign-in of its own.
 
 **The terms risk, plainly.** Section 6 of Antigravity's terms forbids using its OAuth tokens in
 third-party software, and Google has suspended Antigravity access, not the Google account, for

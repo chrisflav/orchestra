@@ -1755,6 +1755,9 @@ private def queueCmd : Cmd := `[Cli|
 private def usageHandler (p : Parsed) : IO UInt32 := do
   let configPath := p.flag? "config" |>.map (·.as! String)
   let appConfig ← loadAppConfig (configPath.map System.FilePath.mk)
+  -- As `orchestra run` does (`runHandler`): `--refresh` runs agy with a vault as its home, and the
+  -- programs this command starts are found only where no agent can write.
+  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
   let backends : List String := match p.flag? "backend" |>.map (·.as! String) with
     | some b => [b]
     | none   => appConfig.agentAuthConfigs.toList.map (fun a => a.name)
@@ -1804,16 +1807,16 @@ private def usageHandler (p : Parsed) : IO UInt32 := do
           | none   => s!"BLOCKED ({r})"
       let vault := (TaskRunner.authSourceFor appConfig backend (some label)).bind fun src =>
         match src.kind with
-        | .googleSignin v => some v
+        | .googleSignin v agyBinary => some (v, agyBinary)
         | _ => none
       let kind := if (Usage.oauthTokenOf appConfig backend label).isSome then "oauth"
         else if vault.isSome then "google-signin" else "api-key"
       IO.println s!"  {label} [{kind}]: {verdict}"
       -- A Google sign-in held in agy's vault: whether it is still good, as the daemon last found
       -- it (`AgyVault.check`), or as found now with `--refresh`, which has agy refresh it.
-      if let some v := vault then
+      if let some (v, agyBinary) := vault then
         if pollMode == 2 then
-          try discard <| AgyVault.check (← AgyVault.ioOps) label v
+          try discard <| AgyVault.check (← AgyVault.ioOps agyBinary) label v
           catch e => IO.println s!"    sign-in check failed: {e}"
         match ← AgyVault.loadStatus label with
         | none => IO.println s!"    sign-in: not checked yet (vault {v})"
