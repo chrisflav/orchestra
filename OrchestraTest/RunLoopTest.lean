@@ -199,7 +199,7 @@ def runPrepared_aTaskRunsInItsOwnCheckoutAndLeavesNothingBehind : Test := do
   -- The workspace, then the session, the server, the agent and validation, then the clean-up.
   TestM.assertEqual (w.workspaceCalls.toList.take 2).length 2
   TestM.assertEqual (w.sandboxes.map (·.closed)) #[true] (msg := "the environment was closed once")
-  TestM.assertEqual (w.scriptsRun.map (·.2.1)) #["configs/chrisflav-agents/orchestra/t1/.orchestra/validation.sh"]
+  TestM.assertEqual (w.scriptsRun.map (·.2.1)) #["repos/chrisflav-agents/orchestra-tasks/t1.config/.orchestra/validation.sh"]
   TestM.assert (w.log.contains "validation 0 true") "validation's result is recorded"
   let stops := w.log.filter (· == "mcp stopped")
   TestM.assert (stops.size ≥ 1) "the MCP server was stopped"

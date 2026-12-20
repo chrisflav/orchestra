@@ -556,4 +556,63 @@ def theCliPortIsReadFromALoopbackUrl : Test := do
     (msg := "a remote server is not this machine's port")
   TestM.assertEqual (loopbackPort? "http://10.0.0.1:8080") none
 
+/-! ## What the daemon runs, and what outlives a task -/
+
+@[test]
+def theDaemonsPathKeepsNothingAnAgentCanWrite : Test := do
+  let path := "/home/o/.elan/bin:/usr/local/bin:/home/o/.local/bin::.:bin:/tmp/x:/usr/bin"
+  TestM.assertEqual (hardenedPath path ["/home/o/.elan", "/home/o/.cache/", "/tmp"])
+    "/usr/local/bin:/home/o/.local/bin:/usr/bin"
+    (msg := "agent-writable, empty and relative entries are gone, the rest keep their order")
+  TestM.assertEqual (hardenedPath "/home/o/.elanx/bin" ["/home/o/.elan"]) "/home/o/.elanx/bin"
+    (msg := "a sibling with a longer name is not inside")
+
+/-- A run of a session that leaves its process group (`setsid`) is still killed when the session
+    closes: it carries the session's mark. -/
+@[test]
+def whatLeavesItsGroupIsKilledByTheSessionsMark : Test := do
+  let g ← ProcessGroups.new
+  let spec := g.tag { command := "sh", workdir := "." }
+  let child ← IO.Process.spawn {
+    cmd := "sh", args := #["-c", "setsid sleep 30 </dev/null >/dev/null 2>&1 & exit 0"]
+    env := spec.env.map fun (k, v) => (k, some v), setsid := true
+    stdin := .null, stdout := .null, stderr := .null }
+  g.add child.pid
+  discard <| child.wait
+  -- The background `sleep` is in a session of its own by now.
+  let mut before := #[]
+  for _ in [0:50] do
+    before ← ProcessGroups.marked g.marker
+    if !before.isEmpty then break
+    IO.sleep 50
+  TestM.assert (!before.isEmpty) "the escaped process carries the mark"
+  g.killAll
+  let mut after := before
+  for _ in [0:50] do
+    after ← ProcessGroups.marked g.marker
+    if after.isEmpty then break
+    IO.sleep 50
+  TestM.assert after.isEmpty s!"and is gone once the session closes ({after})"
+
+/-- Input a program never reads is written under its timeout, not before it. -/
+@[test]
+def runProcessTimesOutAProgramThatNeverReadsItsInput : Test := do
+  let input := String.ofList (List.replicate (1024 * 1024) 'x')
+  let t0 ← IO.monoMsNow
+  let out ← Process.runProcessIO { cmd := "sleep", args := #["30"], stdin := .piped } input
+    (some 500)
+  let ms := (← IO.monoMsNow) - t0
+  TestM.assert out.timedOut "it timed out"
+  TestM.assert (ms < 10000) s!"rather than blocking on the write ({ms} ms)"
+
+/-- A spawned process that has been waited for is not signalled again: its pid may be another's. -/
+@[test]
+def aReapedProcessIsNotKilled : Test := do
+  let p ← Process.spawnIO { cmd := "true", stdin := .null }
+  TestM.assertEqual (← p.wait) 0
+  -- Nothing to hit; and safe.
+  p.kill
+  p.terminate
+  TestM.assertEqual (← p.tryWait) (some 0) (msg := "the exit code is kept")
+
 end OrchestraTest.Exec
