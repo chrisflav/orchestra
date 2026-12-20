@@ -1755,6 +1755,9 @@ private def queueCmd : Cmd := `[Cli|
 private def usageHandler (p : Parsed) : IO UInt32 := do
   let configPath := p.flag? "config" |>.map (·.as! String)
   let appConfig ← loadAppConfig (configPath.map System.FilePath.mk)
+  -- As `orchestra run` does (`runHandler`): `--refresh` runs agy with a vault as its home, and the
+  -- programs this command starts are found only where no agent can write.
+  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
   let backends : List String := match p.flag? "backend" |>.map (·.as! String) with
     | some b => [b]
     | none   => appConfig.agentAuthConfigs.toList.map (fun a => a.name)
@@ -1802,8 +1805,31 @@ private def usageHandler (p : Parsed) : IO UInt32 := do
           match until' with
           | some u => s!"BLOCKED ({r}, resets {Usage.relativeToNow u now})"
           | none   => s!"BLOCKED ({r})"
-      let kind := if (Usage.oauthTokenOf appConfig backend label).isSome then "oauth" else "api-key"
+      let vault := (TaskRunner.authSourceFor appConfig backend (some label)).bind fun src =>
+        match src.kind with
+        | .googleSignin v agyBinary => some (v, agyBinary)
+        | _ => none
+      let kind := if (Usage.oauthTokenOf appConfig backend label).isSome then "oauth"
+        else if vault.isSome then "google-signin" else "api-key"
       IO.println s!"  {label} [{kind}]: {verdict}"
+      -- A Google sign-in held in agy's vault: whether it is still good, as the daemon last found
+      -- it (`AgyVault.check`), or as found now with `--refresh`, which has agy refresh it.
+      if let some (v, agyBinary) := vault then
+        if pollMode == 2 then
+          try discard <| AgyVault.check (← AgyVault.ioOps agyBinary) label v
+          catch e => IO.println s!"    sign-in check failed: {e}"
+        match ← AgyVault.loadStatus label with
+        | none => IO.println s!"    sign-in: not checked yet (vault {v})"
+        | some st =>
+          let state := if st.ok then "valid" else "NOT USABLE"
+          let who := (st.email.map (s!" as {·}")).getD ""
+          IO.println s!"    sign-in{who}: {state}, checked {Time.secsToIso8601 st.checkedAt}"
+          if let some u := st.validUntil then
+            IO.println s!"    access token good until {Time.secsToIso8601 u}"
+          match st.refreshedAt with
+          | some r => IO.println s!"    last refreshed by agy at {Time.secsToIso8601 r}"
+          | none => IO.println "    not refreshed by this daemon yet"
+          if let some e := st.error then IO.println s!"    error: {e}"
       if let some e := st.lastError then
         IO.println s!"    last poll error: {e}"
       if let some pa := st.pollAfter then

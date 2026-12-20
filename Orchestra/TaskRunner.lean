@@ -338,6 +338,18 @@ def resolveAuthEnv (appConfig : AppConfig) (agentDef : AgentDef)
       let vars := agentDef.envVarsOfAuthSource src
       return vars.map fun (k, value) => (k, some value)
 
+/-- The auth source a run on `backendName` uses, named or the default, the way `resolveAuthEnv`
+    picks it; `none` when there is none, or no single one to pick. -/
+def authSourceFor (appConfig : AppConfig) (backendName : String) (requestedLabel : Option String) :
+    Option AuthSource := do
+  let agentAuth ← appConfig.agentAuthConfigs.find? (·.name == backendName)
+  let label ← match requestedLabel, agentAuth.defaultAuthSources with
+    | some l, _ => some l
+    | none, [d] => some d
+    | none, [] => if agentAuth.authSources.size == 1 then some agentAuth.authSources[0]!.label else none
+    | none, _ => none
+  agentAuth.authSources.find? (·.label == label)
+
 /-- Read back the status an agent-less backend (`triage`) wrote for itself.
 
     Those two save their own task record and return before the agent loop, so this is how their
@@ -802,6 +814,10 @@ structure TaskHooks (m : Type → Type) where
   logFiles : (debug : Bool) → (attempt : Nat) → m (Option System.FilePath × Option System.FilePath)
   /-- What a launch writes on the daemon's side, to these logs. -/
   agentHost : AgentDef → (debugLogFile logFile : Option System.FilePath) → Sandbox.AgentHost m
+  /-- The credential a run on the agent, its backend and the auth source is handed as a file
+      (`AgentDef.runCredential`): agy's on a Google sign-in. -/
+  runCredential : AgentDef → String → Option String → Option (Sandbox.CredentialHost m) :=
+    fun _ _ _ => none
   /-- `TaskLog.writeValidation`. -/
   writeValidation : (attempt : Nat) → (passed : Bool) → (output : String) →
     (secrets : List String) → m Unit
@@ -1358,7 +1374,9 @@ of its own.")
       let apiKeyEnv ← hooks.resolveAuthEnv agentDef backendName authLabel
       let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
       let (debugLogFile, taskLogFile) ← hooks.logFiles p.debug attempt
-      Sandbox.runAgent (hooks.agentHost agentDef debugLogFile taskLogFile) session
+      let host := hooks.agentHost agentDef debugLogFile taskLogFile
+      let host := { host with credential := hooks.runCredential agentDef backendName authLabel }
+      Sandbox.runAgent host session
         { agentDef, repoPath, prompt, serverPort := port, ghToken := token
           debug := p.debug, pluginDirs, memoryDirs
           subAgent := ioTask.agent, model := ioTask.model, systemPrompt
@@ -1485,6 +1503,8 @@ def TaskHooks.io {i o : ResultType} [MonadLiftT IO m] (appConfig : AppConfig) (i
     let taskLogFile := some ((← Dirs.dataBase) / "logs" / repoLogDir ioTask.repo / s!"{taskId}{suffix}.log")
     return (debugLogFile, taskLogFile))
   agentHost agentDef debugLogFile logFile := Sandbox.AgentHost.io agentDef debugLogFile logFile
+  runCredential agentDef backendName label :=
+    (authSourceFor appConfig backendName label).bind (Sandbox.CredentialHost.io? agentDef)
   writeValidation attempt passed output secrets :=
     liftM (TaskLog.writeValidation ioTask.repo taskId attempt passed output secrets)
   cancelRequested := liftM (show IO Bool from match cancelToken with

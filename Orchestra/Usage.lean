@@ -1468,6 +1468,7 @@ def oauthTokenOf (cfg : AppConfig) (backend label : String) : Option String := d
   match src.kind with
   | .oauthToken t => some t
   | .apiKey _ _   => none
+  | .googleSignin _ _ => none
 
 /-- Poll one source and fold the result into its persisted state. `.ok false` means the source
     has nothing to poll (not an OAuth source), which is not an error.

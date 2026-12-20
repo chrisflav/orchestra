@@ -1111,6 +1111,12 @@ inductive AuthKind where
   | oauthToken (token : String)
   /-- An API key with an optional base URL. -/
   | apiKey (key : String) (baseUrl : Option String := none)
+  /-- A Google sign-in that agy keeps in `vault`, a home directory only the daemon reads: agy's own
+      state, signed in once there by the operator. Each run gets a short-lived access token
+      from it and never the sign-in itself (`AgyVault`). agy's only. `agyBinary` is the `agy` the
+      daemon runs in the vault (`agy_binary`); `~/.local/bin/agy` when unset
+      (`AgyVault.resolveAgy`). -/
+  | googleSignin (vault : String) (agyBinary : Option String := none)
 deriving Repr, Inhabited
 
 instance : FromJson AuthKind where
@@ -1121,7 +1127,15 @@ instance : FromJson AuthKind where
     if let .ok key := j.getObjValAs? String "api_key" then
       let baseUrl := j.getObjValAs? String "base_url" |>.toOption
       return .apiKey key baseUrl
-    .error "expected \"oauth_token\" or \"api_key\" field"
+    if let .ok vault := j.getObjValAs? String "google_signin" then
+      if !(System.FilePath.mk vault).isAbsolute then
+        .error s!"google_signin must be an absolute path (the vault directory), got {vault}"
+      let agyBinary := j.getObjValAs? String "agy_binary" |>.toOption
+      if let some b := agyBinary then
+        if !(System.FilePath.mk b).isAbsolute then
+          .error s!"agy_binary must be an absolute path, got {b}"
+      return .googleSignin vault agyBinary
+    .error "expected \"oauth_token\", \"api_key\" or \"google_signin\" field"
 
 instance : ToJson AuthKind where
   toJson
@@ -1132,6 +1146,9 @@ instance : ToJson AuthKind where
         | some url => fields ++ [("base_url", Json.str url)]
         | none => fields
       Json.mkObj fields
+    | .googleSignin vault agyBinary =>
+      Json.mkObj ([("google_signin", Json.str vault)] ++
+        (agyBinary.map fun b => [("agy_binary", Json.str b)]).getD [])
 
 /-- A single authentication source for an agent backend. -/
 structure AuthSource where
@@ -1190,6 +1207,9 @@ instance : FromJson AgentAuthConfig where
   fromJson? j := do
     let name             ← j.getObjValAs? String "name"
     let authSources       := j.getObjValAs? (Array AuthSource) "auth_sources" |>.toOption |>.getD #[]
+    -- Only agy can use a Google sign-in; any other backend would run with no credential at all.
+    if name != "agy" && authSources.any (·.kind matches .googleSignin _ _) then
+      throw s!"google_signin sources are agy's only, not {name}'s"
     -- One key, two spellings: a bare string is the pre-pool syntax and still pins, a list pools.
     -- Kept as one key so there is no second field to disagree with the first about what the
     -- default is.

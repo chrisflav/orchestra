@@ -133,14 +133,75 @@ where you sign in. orchestra runs it as `agy --print <prompt> --output-format st
 daemon's environment. orchestra passes it as `GEMINI_API_KEY`, and a source's `base_url` as
 `GOOGLE_GEMINI_BASE_URL`. A key can be scoped, and revoked without touching your Google account.
 
-A Google sign-in works differently, and is riskier. agy keeps it in the OS keyring, or in a file
-when no keyring is reachable. Inside the sandbox no keyring is: the environment carries no D-Bus
-address. So the sign-in has to be in that file. The agent can read the file, and it has open
-network access, so a prompt-injected agent can send your Google sign-in token anywhere. Two things
-here are **unverified**: where the file-backed token lands (agy's changelog and troubleshooting
-docs suggest `~/.gemini/antigravity-cli`), and whether a sign-in made where no keyring is reachable,
-for example over SSH or in the container, is then used inside the sandbox. Nobody has tested a real
-sign-in with orchestra yet.
+**Signing in with a Google subscription: a `google_signin` source.** Without an API key (a Google
+AI Pro or Ultra subscription has none), agy needs a Google sign-in, and a sign-in is a refresh
+token: in a sandbox, a prompt-injected agent could send it anywhere, and it stays valid until you
+revoke Antigravity in your Google account (`agy logout` revokes nothing). So orchestra keeps the
+sign-in out of every sandbox:
+
+- The sign-in lives in a **vault**: a home directory of agy's own that only the daemon reads, which
+  no sandbox and no pod is ever given. Sign in there once, interactively, as the user the daemon
+  runs as:
+
+  ```
+  VAULT=~/.local/share/orchestra/agy/vault
+  mkdir -p $VAULT && chmod 700 $VAULT
+  HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login --no-browser
+  ```
+
+  The vault has to be a directory of its own in `agy` in orchestra's data directory
+  (`~/.local/share/orchestra/agy`, but not `agy/runs`), because no sandbox grant may reach into
+  it. orchestra resolves links before it checks, and refuses a vault anywhere else.
+- Configure it as the source of the `agy` backend:
+
+  ```json
+  "agents": [{"name": "agy", "auth_sources": [
+    {"label": "google", "google_signin": "/home/orchestra/.local/share/orchestra/agy/vault"}]}]
+  ```
+
+  The daemon runs `~/.local/bin/agy` of its own home in the vault, where agy's installer puts it,
+  and never an `agy` found on `PATH`. If agy is elsewhere, set `"agy_binary": "/abs/path/agy"` on
+  the source. orchestra refuses to run an agy whose real path (links resolved) lies in a
+  directory a sandbox may write, such as `~/.elan` or `~/.cache`.
+
+- Only the official, unmodified `agy` refreshes the token, in the vault (`HOME=<vault> agy usage`),
+  before a run when the token is more than ten minutes old and every 30 minutes while the daemon
+  runs. orchestra never calls Google's token endpoint itself. To get a whole hour from a refresh,
+  it marks the vault's token expired before it runs agy, which is the one edit it makes to agy's
+  file.
+- Each run gets a token file of its own that holds only the access token and its expiry, never
+  the refresh token. agy uses such a file until five minutes before it expires, and does not read
+  a replaced one. So orchestra stops a run about seven minutes before its token expires and
+  continues the same conversation (`--conversation`) with a fresh token. That happens inside one
+  attempt: the task stays one task, with one log, one result and one validation, and the
+  continuation is told to carry on where it stopped. The stop is checked whenever the run writes
+  output. A run that is silent past that point, for example while a long command runs, fails
+  when agy next needs the token ("authentication failed or timed out"), and is continued the same
+  way. The result counts the turns and time of every part.
+- A token that stops working well before it should, as after a revocation, makes orchestra have
+  agy refresh the vault before the run goes on. If that fails, the task fails with the command to
+  sign in again, and `orchestra usage` shows the error.
+- Your own `~/.gemini/antigravity-cli` must hold no sign-in: every agy sandbox reads it. A
+  `google_signin` run refuses to start while `antigravity-oauth-token` is there. Sign out there
+  (`agy logout`) and sign in to the vault instead.
+- `orchestra usage` shows whether the sign-in is valid, for whom, until when its access token is
+  good, and when agy last refreshed it; `--refresh` checks it now. A missing or revoked sign-in
+  fails the task with the command to sign in again, and the daemon logs it at start-up and on
+  each check. Signing in again is always manual: after a revocation, when agy asks for a new
+  permission after an update, or, for a Workspace account, when the admin's Google Cloud session
+  length runs out (1 to 24 hours).
+- Under the [kubernetes execution backend](docs/kubernetes.md) the vault stays on the daemon's
+  machine. The run's token file is written into the pod's home over `kubectl exec`, from memory,
+  with no copy of it in a file on the daemon's machine, and the pod's image must not contain a
+  sign-in of its own.
+
+**The terms risk, plainly.** Section 6 of Antigravity's terms forbids using its OAuth tokens in
+third-party software, and Google has suspended Antigravity access, not the Google account, for
+it. Running the unmodified agy headless is explicitly allowed, and here agy does every refresh
+itself. But orchestra still copies an access token that agy minted from the vault into another agy
+run. The terms do not address that case, so it is not settled. If your Antigravity access matters
+to you, use an API key, or a Google account for orchestra alone. The details are in
+[docs/agy-auth.md](docs/agy-auth.md).
 
 **State.** agy's settings, conversations and logs live in `~/.gemini/antigravity-cli`. The sandbox
 grants that directory read-only, with write access only where a run stores its own output:
@@ -150,12 +211,17 @@ grants that directory read-only, with write access only where a run stores its o
 Those directories only exist after agy's first start, so run it once before the first task. The `conversation_id` of a run is its session id, so a follow-up resumes
 it with `--conversation`. MCP servers come from `~/.gemini/config/mcp_config.json` and nowhere else:
 agy has no flag, variable or setting that names another file. So each run gets a home of its own,
-a directory orchestra makes for the run and points `HOME` at. Every entry of your home is a
+a directory orchestra makes for the run and points `HOME` at. Run directories are made in
+`agy/runs` in orchestra's data directory, readable by the daemon's user only. A run is granted its
+own directory there, and no sandbox can read another run's MCP configuration, relay token or
+Google token. Every entry of your home is a
 symbolic link there, so agy and the commands it runs find your sign-in, settings, conversations,
 git configuration and toolchains where they always are. The sandbox still decides what may be
 read or written, on the paths the links lead to, exactly as before. The one exception is
 `.gemini/config/mcp_config.json`: that is the run's own copy of yours, with orchestra's server
-added as `agent`. orchestra reads your file and never writes it. Two agy runs never see each
+added as `agent`. orchestra reads your file and never writes it. `.gemini/antigravity-cli` is a
+directory of the run's own too, of links to every entry of yours, so that a run on a Google
+sign-in can be given its own token file there. Two agy runs never see each
 other's server, so agy tasks run in parallel like any other backend's, within `parallel` and
 `parallel_per_repo`. Conversations are still stored in your
 `~/.gemini/antigravity-cli/conversations`, so `--conversation` resumes one from any later run.

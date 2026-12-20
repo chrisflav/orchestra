@@ -920,6 +920,23 @@ daemon where they can be, finishing the rest before shutting down."
         for _ in List.range Usage.pollIntervalSecs.toNat do
           if ← shutdownToken.isCancelled then break
           IO.sleep 1000
+  -- agy's Google sign-ins (`AgyVault`): each vault checked at start-up and then every
+  -- `AgyVault.scheduleSecs`, and refreshed there by agy itself when its token is getting old. So
+  -- the sign-in stays in use while no agy task runs, `orchestra usage` says whether it is still
+  -- good, and a revoked one is reported here rather than by the next task that needs it.
+  let vaults := appConfig.agentAuthConfigs.toList.flatMap fun a =>
+    a.authSources.toList.filterMap fun src => match src.kind with
+      | .googleSignin vault agyBinary => some (src.label, vault, agyBinary)
+      | _ => none
+  if !vaults.isEmpty then
+    let _vaultTask ← IO.asTask (prio := .dedicated) do
+      while !(← shutdownToken.isCancelled) do
+        for (label, vault, agyBinary) in vaults do
+          try discard <| AgyVault.check (← AgyVault.ioOps agyBinary) label vault
+          catch e => IO.eprintln s!"[agy] Google sign-in '{label}': {e}"
+        for _ in List.range AgyVault.scheduleSecs.toNat do
+          if ← shutdownToken.isCancelled then break
+          IO.sleep 1000
   -- Listeners: one fiber each, and the *set* of them is rescanned rather than fixed at
   -- start-up.
   --

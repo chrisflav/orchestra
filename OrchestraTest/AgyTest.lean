@@ -322,7 +322,7 @@ def twoAgyRunsReadMcpConfigsOfTheirOwn : Test := do
     ["config.json", "mcp_config.json"] (msg := "and nothing is put beside it")
   -- Everything else is the user's own, through links: the conversations a resumed run reads,
   -- agy's other configuration, git's.
-  for rel in [".gemini/antigravity-cli", ".gemini/config/config.json", ".gitconfig"] do
+  for rel in [".gemini/antigravity-cli/conversations", ".gemini/config/config.json", ".gitconfig"] do
     TestM.assert (← isLink (System.FilePath.mk h1 / rel)) s!"{rel} is a link"
   TestM.assertEqual (← IO.FS.readFile (System.FilePath.mk h2 /
       ".gemini/antigravity-cli/conversations/c1.db")) "conversation"

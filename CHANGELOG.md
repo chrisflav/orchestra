@@ -38,6 +38,27 @@
 
 ### Other changes
 
+- **agy with a Google subscription sign-in.** A `google_signin` auth source of the `agy` backend
+  names a vault: a directory of agy's own where the operator signs in once, as the daemon's user,
+  and which no sandbox or pod is ever given. The official `agy` refreshes the token there
+  (`agy usage`), before each run and every 30 minutes; orchestra never calls Google's token
+  endpoint. Each run gets a token file with only the access token and its expiry, never the
+  refresh token. Because agy does not re-read that file, a run is stopped shortly before its token
+  expires and its conversation continued with a fresh token, within the same attempt and log. A
+  missing or revoked sign-in fails the task with the command to sign in again, and
+  `orchestra usage` shows whether the sign-in is valid and when agy last refreshed it. A
+  `google_signin` run refuses to start while the daemon's own `~/.gemini/antigravity-cli` holds a
+  sign-in. The vault has to be in `agy` in orchestra's data directory. The daemon runs
+  `~/.local/bin/agy` there, or the source's `agy_binary`, never one from `PATH`, and refuses one
+  that lies in a directory a sandbox may write. See the README's *the agy backend* and `docs/agy-auth.md`, which also states the terms
+  risk.
+- agy run homes, and now their token files, are made in `agy/runs` in orchestra's data directory
+  (mode `0700`) instead of the system's temporary directory, which every sandbox may write.
+  `~/.gemini/antigravity-cli` in a run's home is now a directory of links to your entries rather
+  than one link.
+- The MCP files a backend writes for a run (`mcpFiles`) are granted to the run, and carried into
+  a pod's home, for vibe (`VIBE_HOME`) and pi as well, not only for agy.
+
 - **agy tasks run in parallel.** Each agy run gets a home of its own: `HOME` points at a directory
   orchestra makes for the run, with every entry of your home linked in. The exception is
   `~/.gemini/config/mcp_config.json`, where the run has its own copy of yours with orchestra's

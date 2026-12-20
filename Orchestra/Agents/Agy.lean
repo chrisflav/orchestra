@@ -1,6 +1,7 @@
 import Orchestra.AgentDef
 import Orchestra.StreamFormat
 import Orchestra.PromptArg
+import Orchestra.Agents.AgyVault
 import Lean.Data.Json
 
 open Lean (Json)
@@ -169,7 +170,8 @@ partial def agyRemoveTree (dir : System.FilePath) : IO Unit := do
 
     Three levels, because the file is three levels down: `run` links everything in `home` but
     `.gemini`, `run/.gemini` everything in `.gemini` but `config`, and `run/.gemini/config`
-    everything in `config` but `mcp_config.json`. So agy, and every command it runs, finds what
+    everything in `config` but `mcp_config.json`. `run/.gemini/antigravity-cli` is a directory
+    of links to everything in the shared one, where a per-run token file can go. So agy, and every command it runs, finds what
     it would find in `home` — its sign-in, its settings, its conversations, git's configuration,
     the toolchains — at the same names, and the sandbox decides what of it may be read or written
     exactly as before: Landlock checks the path a link leads to, which is the user's own. A
@@ -180,11 +182,21 @@ def agyRunHome (home run : System.FilePath) (mcp : Exec.McpEndpoint) : IO Unit :
   let gemini := home / ".gemini"
   let config := gemini / "config"
   let config' := run / ".gemini" / "config"
+  let state := gemini / "antigravity-cli"
+  let state' := run / ".gemini" / "antigravity-cli"
   agyLinkEntries home run ".gemini"
   IO.FS.createDirAll config'
   agyLinkEntries gemini (run / ".gemini") "config"
   agyLinkEntries config config' "mcp_config.json"
   agyWritePrivate (run / agyMcpConfigRel) (← agyRunMcpConfig home mcp)
+  -- `antigravity-cli` as a directory of the run's own too, of links to every entry of the shared
+  -- one, so that a run on a Google sign-in can be given its token file there (`agyInstallToken`).
+  -- Only when the shared one exists: linking it is what was here before, and agy's first start
+  -- creates it.
+  if ← state.isDir then
+    IO.FS.removeFile state'
+    IO.FS.createDir state'
+    agyLinkEntries state state' ""
 
 /-- Where a daemon before this release kept the user's own `mcp_config.json` while a run had
     orchestra's in its place, and the mark that there was none. -/
@@ -218,6 +230,39 @@ def agyRestoreMcpConfig (home : System.FilePath) : IO Unit := do
     quietly (IO.FS.removeFile path)
     quietly (IO.FS.removeFile absent)
 
+/-- Where the runs' own directories are made: `agy/runs` in orchestra's data directory, readable by
+    the daemon's user alone. Not `/tmp`: a run's directory holds its `mcp_config.json`, with a
+    relay token in it, and its Google token, and every sandbox may write `/tmp`, so an agent of
+    another task could read them, or swap the links a run is about to follow. The data directory
+    is one no sandbox is granted (`Landrun.guardedDirs`); each run is granted its own directory
+    under it, and nothing else of it. -/
+def agyRunsDir : IO System.FilePath := do
+  let base := (← Dirs.dataBase) / "agy"
+  let runs := base / "runs"
+  IO.FS.createDirAll runs
+  IO.Prim.setAccessRights base 0o700
+  IO.Prim.setAccessRights runs 0o700
+  return runs
+
+/-- A new directory of one run's own, under `agyRunsDir`. -/
+def agyRunDir : IO System.FilePath := do
+  let runs ← agyRunsDir
+  let mut attempt := 0
+  repeat
+    let bytes ← IO.getRandomBytes 8
+    let name := "run-" ++ String.join (bytes.toList.map fun b =>
+      let h := (Nat.toDigits 16 b.toNat)
+      String.ofList (if h.length < 2 then '0' :: h else h))
+    let dir := runs / name
+    try
+      IO.FS.createDir dir
+      IO.Prim.setAccessRights dir 0o700
+      return dir
+    catch e =>
+      attempt := attempt + 1
+      if attempt ≥ 5 then throw e
+  throw (IO.userError "agy: could not make a run directory")
+
 /-- The MCP setup of one agy run (`AgentDef.setupMcp`), with this machine's `$HOME` as `home`: the
     run's context (a directory of its own, removed by `cleanup`), its environment, and what it
     wrote, to grant and carry.
@@ -230,7 +275,7 @@ def agyRestoreMcpConfig (home : System.FilePath) : IO Unit := do
 def agySetupMcp (home : System.FilePath) (agentHome : Option System.FilePath)
     (mcp : Exec.McpEndpoint) : IO (String × Array (String × Option String) × Array Exec.PathGrant) := do
   agyRestoreMcpConfig home
-  let dir ← IO.FS.createTempDir
+  let dir ← agyRunDir
   try
     match agentHome with
     | none =>
@@ -249,6 +294,66 @@ def agySetupMcp (home : System.FilePath) (agentHome : Option System.FilePath)
   catch e =>
     try agyRemoveTree dir catch _ => pure ()
     throw e
+
+/-- The credential of an agy run on a Google sign-in held in `vault` (`AuthKind.googleSignin`): a
+    token file with an access token and no refresh token, from the vault's sign-in, which the `agy`
+    at `agyBinary` itself refreshes there first when it has to, or with `force` whatever its
+    expiry (`AgyVault.issue`). Where the vault may be is `AgyVault.check`'s to say. -/
+def agyRunCredential (label vault : String) (agyBinary : Option String) (force : Bool) :
+    IO RunCredential := do
+  let (content, usableUntil, secrets) ← AgyVault.issue (← AgyVault.ioOps agyBinary) label vault force
+  return { content, usableUntil, secrets }
+
+/-- Write `content` to `path`, which must not exist in any form — not even as a link that leads
+    nowhere, which writing would follow — by way of a file beside it that is then renamed into
+    place, readable by its owner only. -/
+private def agyWriteNew (path : System.FilePath) (content : String) : IO Unit := do
+  if (← path.symlinkMetadata.toBaseIO) matches .ok _ then
+    throw (IO.userError s!"agy: {path} exists already")
+  let bytes ← IO.getRandomBytes 8
+  let tmp := path.withFileName s!".{path.fileName.getD "file"}.orchestra-{String.intercalate "-" (bytes.toList.map (toString ·.toNat))}"
+  if (← tmp.symlinkMetadata.toBaseIO) matches .ok _ then
+    throw (IO.userError s!"agy: {tmp} exists already")
+  let h ← IO.FS.Handle.mk tmp .writeNew
+  IO.Prim.setAccessRights tmp 0o600
+  h.putStr content
+  h.flush
+  IO.FS.rename tmp path
+
+/-- Put a run's token file (`agyRunCredential`) where agy looks for it in the run's home: in the
+    run's own `antigravity-cli` (`agyRunHome`) when every run shares this machine's home, or
+    written into the pod's home (`Exec.Session.putHomeFile`) when the run has one of its own, with
+    no copy of it on this machine on the way.
+
+    In a shared home it refuses when that home holds a sign-in of its own, or anything else by the
+    token file's name, a link included: the run's directory links every entry of the shared
+    `antigravity-cli`, and a sign-in there is one every agy sandbox reads, which is what keeping it
+    in the vault is for. -/
+def agyInstallToken (ctx : String) (agentHome : Option System.FilePath) (cred : RunCredential) :
+    IO CredentialFiles := do
+  match agentHome with
+  | none =>
+    if ctx.isEmpty then throw (IO.userError "agy: a Google sign-in needs HOME set for the daemon")
+    let dir := System.FilePath.mk ctx
+    let state := dir / "home" / ".gemini" / "antigravity-cli"
+    let file := dir / "home" / AgyVault.tokenRel
+    if (← file.symlinkMetadata.toBaseIO) matches .ok _ then
+      let shared := (← IO.getEnv "HOME").getD "~"
+      throw (IO.userError s!"agy: {shared}/{AgyVault.tokenRel} exists (a Google sign-in, or a link), which every agy sandbox can read; with a google_signin source the sign-in belongs in the vault only. Remove that file (agy logout as the daemon's user) and sign in to the vault instead.")
+    unless ← state.isDir do
+      if (← state.symlinkMetadata.toBaseIO) matches .ok _ then IO.FS.removeFile state
+      IO.FS.createDirAll state
+    agyWriteNew file cred.content
+    return {}
+  | some _ =>
+    return { homeFiles := #[(AgyVault.tokenRel, cred.content)] }
+
+/-- Whether an agy run stopped because its access token lapsed: agy says so when it cannot
+    refresh a token that has no refresh token, and after the browser sign-in it then falls back to
+    times out. -/
+def agyCredentialLapsed (output : String) : Bool :=
+  containsCI output "refresh token is not set" ||
+    containsCI output "authentication failed or timed out"
 
 /-- The one argument a headless run's prompt travels in: the system prompt, a rule, the prompt.
 
@@ -376,6 +481,12 @@ def agy : AgentDef where
       let dir := System.FilePath.mk ctx
       if ← dir.pathExists then agyRemoveTree dir
   isUsageLimitError := agyUsageLimitError
+  -- A Google sign-in is never handed to the run: a token file with only an access token is.
+  runCredential src := match src.kind with
+    | .googleSignin vault agyBinary => some (agyRunCredential src.label vault agyBinary)
+    | _ => none
+  installCredential := agyInstallToken
+  credentialLapsed := agyCredentialLapsed
   -- An API key is the Gemini API's. agy uses it only with `"modelProvider": "gemini"` in its
   -- `settings.json`, which is the user's to set; a sign-in has no variable to carry it.
   envVarsOfAuthSource src := match src.kind with
