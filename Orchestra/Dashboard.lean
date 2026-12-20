@@ -2665,6 +2665,15 @@ but no OpenID Connect provider is configured (--oidc-issuer / ${Oidc.envIssuer})
 could log in. Configure a provider, or leave the password login on."
   else .ok ()
 
+/-- The password-login decision `orchestrad` makes at start-up, before it binds a port: the flag and
+    the variable read by `resolvePasswordLogin`, then refused by `checkPasswordLogin` if no browser
+    could log in. An error here means the server does not start. -/
+def startupPasswordLogin (noPasswordLogin : Bool) (env : Option String)
+    (oidc : Option Oidc.Config) : Except String Bool := do
+  let passwordLogin ← resolvePasswordLogin noPasswordLogin env
+  checkPasswordLogin passwordLogin oidc
+  return passwordLogin
+
 /-- Live server state: the config plus the set of issued sessions.
 
     An in-memory store, so a restart logs everyone out. That is the honest behaviour for a
