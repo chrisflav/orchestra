@@ -503,7 +503,8 @@ def run (cfg : Config) : IO UInt32 := do
     IO.eprintln s!"Not starting: listener(s) {String.intercalate ", " unauthorized.toList} \
 have an empty authorized_users and config.json sets none. An empty list used to admit every \
 GitHub user and now admits nobody. List the GitHub logins that may trigger them in \
-authorized_users (the listener's or config.json's), or write [\"*\"] to admit everyone."
+authorized_users (the listener's or config.json's), or write [\"*\"] to admit everyone. \
+Disabled listeners count too: one enabled later would admit nobody."
     Queue.deletePid
     return 1
   -- Before any task is given a memory directory: an old shared tree is moved into the

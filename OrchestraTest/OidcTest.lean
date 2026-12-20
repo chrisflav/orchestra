@@ -496,6 +496,12 @@ def clientKey_seesThroughAProxyOnly : Test := do
     (msg := "a trusted peer with no header is counted as itself")
   TestM.assertEqual (clientKey (some "172.18.0.1") (some "1.2.3.4") trusted) "172.18.0.1"
     (msg := "outside the trusted network")
+  TestM.assertEqual (clientKey (some "::ffff:172.17.0.1") (some "198.51.100.9") trusted)
+    "198.51.100.9" (msg := "an IPv4-mapped IPv6 peer matches as the IPv4 address it maps")
+  TestM.assertEqual (clientKey (some "::FFFF:127.0.0.1") (some "198.51.100.9") trusted)
+    "198.51.100.9"
+  TestM.assertEqual (clientKey (some "::ffff:172.18.0.1") (some "1.2.3.4") trusted)
+    "::ffff:172.18.0.1"
   TestM.assertEqual (clientKey none none) "unknown"
 
 /-- Nothing is trusted by default: a loopback or private peer is no longer taken to be a proxy,

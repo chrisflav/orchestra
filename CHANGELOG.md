@@ -19,13 +19,16 @@
   `<data>/memory/<owner>/<name>` (lowercased). No memory directory is inside another any more, so
   a task given global memory no longer reaches every repository's. The daemon and
   `orchestra run` move an existing tree at start-up, once; see the README's *memory directories*
-  for how ambiguous names are handled.
+  for how ambiguous names are handled. **With the Kubernetes backend, let running tasks finish
+  before upgrading:** a task the new daemon adopts across the upgrade keeps its pod's old memory
+  mounts, so what it writes to memory is not copied back.
 - **Repository names are validated.** `owner/name` must use GitHub's characters (owner: letters,
   digits, `-`, `_`, starting with a letter or digit; name: letters, digits, `.`, `-`, `_`, not `.`
   or `..`). A policy's `owner/*` is still accepted.
-- **The dashboard's session cookie is `Secure` by default.** Browsers store it over HTTPS and on
-  `http://localhost`. `--insecure-cookie` turns it off for plain HTTP on any other address;
-  `--secure-cookie` is accepted and does nothing.
+- **The dashboard's session cookie is `Secure` by default.** Browsers store it over HTTPS, and
+  Chromium and Firefox also on `http://localhost`; Safari does not, so a plain-HTTP login there
+  fails silently. `--insecure-cookie` turns it off for plain HTTP (Safari on localhost, or any
+  other address); `--secure-cookie` is accepted and does nothing.
 - **`X-Forwarded-For` is only believed from `--trusted-proxy` peers** (or
   `$ORCHESTRA_TRUSTED_PROXIES`). Before, any loopback or private peer was taken for a proxy. A
   deployment behind a reverse proxy should list it, or logins through it share one rate limit.

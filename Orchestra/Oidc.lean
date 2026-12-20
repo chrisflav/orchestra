@@ -804,9 +804,22 @@ private def ipv4ToNat? (addr : String) : Option Nat :=
     else none
   | _ => none
 
+/-- `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, as a dual-stack socket reports an
+    IPv4 peer) written as the IPv4 address it is; anything else unchanged. -/
+def unmapIpv4 (addr : String) : String :=
+  let lower := addr.toLower
+  let prefix_ := "::ffff:"
+  if lower.startsWith prefix_ then
+    let rest := (lower.drop prefix_.length).toString
+    if (ipv4ToNat? rest).isSome then rest else addr
+  else addr
+
 /-- Whether `addr` is matched by the trusted-proxy entry `entry`: the same address, or, for an
-    IPv4 `a.b.c.d/n`, one inside that network. -/
+    IPv4 `a.b.c.d/n`, one inside that network. An IPv4-mapped IPv6 address on either side is taken
+    as the IPv4 address it maps (`unmapIpv4`). -/
 def proxyEntryMatches (entry addr : String) : Bool :=
+  let entry := unmapIpv4 entry
+  let addr := unmapIpv4 addr
   match entry.splitOn "/" with
   | [net, bits] =>
     match ipv4ToNat? net, bits.toNat?, ipv4ToNat? addr with

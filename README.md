@@ -1762,13 +1762,16 @@ cookies survive the provider's cross-site redirect while the session cookie stay
 
 The server binds loopback unless `--host` says otherwise — it is plain HTTP behind that
 password, so anything wider wants TLS in front. The session cookie is `Secure`, so it is only ever
-sent over HTTPS; browsers also store a `Secure` cookie on `http://localhost`, which keeps the
-default loopback setup working. `--insecure-cookie` drops `Secure`, for plain HTTP on another
-address during local development only (it replaces `--secure-cookie`, now the default and
+sent over HTTPS; Chromium and Firefox also store a `Secure` cookie on `http://localhost`, which
+keeps the default loopback setup working. Safari does not: over plain HTTP, even on localhost, it
+drops the cookie and the login fails without an error, so use `--insecure-cookie` there.
+`--insecure-cookie` drops `Secure`, for plain HTTP on another address during local development
+only (it replaces `--secure-cookie`, now the default and
 accepted for compatibility).
 
 Behind a reverse proxy, list it in `--trusted-proxy` (or `$ORCHESTRA_TRUSTED_PROXIES`): addresses
-or IPv4 networks such as `172.16.0.0/12`, comma-separated. Only a listed peer's `X-Forwarded-For`
+or IPv4 networks such as `172.16.0.0/12`, comma-separated. A peer reported as an IPv4-mapped IPv6
+address (`::ffff:172.17.0.1`) is matched as the IPv4 address it maps. Only a listed peer's `X-Forwarded-For`
 and `X-Forwarded-Proto` are believed; nothing is by default. When a trusted proxy reports HTTPS,
 responses carry `Strict-Transport-Security`. Every response carries a
 `Content-Security-Policy-Report-Only` (same-origin scripts, styles, images and connections, no

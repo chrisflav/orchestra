@@ -1206,7 +1206,9 @@ def SourceConfig.authorizedUsers? : SourceConfig → Option (List String)
 /-- The names of the listeners in `configs` that would admit nobody: a source that filters on its
     author, with no `authorized_users` of its own and none in the global config. Before `"*"` was
     required for "everyone", that configuration admitted every GitHub user, so a daemon finding
-    one refuses to start rather than silently turn it off — or, read the old way, leave it open. -/
+    one refuses to start rather than silently turn it off — or, read the old way, leave it open.
+    A listener the operator has disabled counts too: enabling it later, while the daemon runs,
+    would otherwise give one that silently admits nobody. -/
 def unauthorizedListeners (configs : Array (String × ListenerConfig))
     (globalUsers : List String) : Array String :=
   configs.filterMap fun (name, cfg) =>

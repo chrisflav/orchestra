@@ -137,7 +137,7 @@ private def namesPassword (key : String) : Bool :=
     message that may reach a log. libpq takes several spellings, and each is covered:
 
     - the user information of a URL, `postgresql://user:password@host` — the password percent-
-      encoded or not, and up to the last `@` before the path, since an unencoded `@` in it is
+      encoded or not, and up to the last `@`, since an unencoded `@`, `?` or `/` in it is
       what a careless URL has;
     - a URL's query parameters, `?password=…` or `&sslpassword=…`, the name possibly encoded;
     - the `key=value` form, `host=h password=secret` or `password = 'it''s quoted'`.
@@ -147,28 +147,29 @@ def redactDatabaseUrl (s : String) : String :=
   match s.splitOn "://" with
   | scheme :: restParts@(_ :: _) =>
     let rest := "://".intercalate restParts
-    -- The query, if any, is what follows the first `?`.
-    let (beforeQuery, query) := match rest.splitOn "?" with
-      | [b] => (b, none)
-      | b :: q => (b, some ("?".intercalate q))
-      | [] => (rest, none)
-    -- The user information ends at the last `@` before the query.
-    let ats := beforeQuery.splitOn "@"
-    let base := if ats.length < 2 then beforeQuery else
-      let userinfo := "@".intercalate ats.dropLast
-      let hostAndPath := ats.getLast!
-      let userinfo := match userinfo.splitOn ":" with
-        | [] | [_] => userinfo
-        | user :: _ => s!"{user}:***"
-      s!"{userinfo}@{hostAndPath}"
-    let query := query.map fun q =>
-      "&".intercalate <| (q.splitOn "&").map fun kv =>
+    -- The user information ends at the last `@`. It is found before the query is split off: a
+    -- password may hold an unencoded `?` or `/`, which would otherwise end the authority early.
+    -- An `@` inside the query instead hides the host too, which errs on the safe side.
+    let ats := rest.splitOn "@"
+    let (userinfo, afterAt) := if ats.length < 2 then (none, rest)
+      else (some ("@".intercalate ats.dropLast), ats.getLast!)
+    let userinfo := userinfo.map fun u => match u.splitOn ":" with
+      | [] | [_] => redactQuery u
+      | user :: _ => s!"{user}:***"
+    let afterAt := redactQuery afterAt
+    s!"{scheme}://{userinfo.map (· ++ "@") |>.getD ""}{afterAt}"
+  | _ => redactKeywordValue s
+where
+  /-- `s` with every query parameter (after its first `?`) whose key names a password as `***`. -/
+  redactQuery (s : String) : String :=
+    match s.splitOn "?" with
+    | [] | [_] => s
+    | b :: q =>
+      let q := "&".intercalate <| (("?".intercalate q).splitOn "&").map fun kv =>
         match kv.splitOn "=" with
         | k :: _ :: _ => if namesPassword k then s!"{k}=***" else kv
         | _ => kv
-    s!"{scheme}://{base}{query.map ("?" ++ ·) |>.getD ""}"
-  | _ => redactKeywordValue s
-where
+      s!"{b}?{q}"
   /-- The `key=value` form: every value whose key names a password becomes `***`. -/
   redactKeywordValue (s : String) : String := Id.run do
     let cs := s.toList.toArray

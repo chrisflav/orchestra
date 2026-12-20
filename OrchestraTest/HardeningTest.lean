@@ -24,6 +24,9 @@ private def hidden (url : String) (secret : String := "s3cr%40t") : TestM Unit :
 def redactDatabaseUrl_coversEveryPasswordSpelling : Test := do
   hidden "postgresql://orchestra:s3cr%40t@db:5432/orchestra"
   hidden "postgres://orchestra:s3cr@t@db/orchestra" "s3cr@t"
+  hidden "postgres://orchestra:s3cr?t/x@db/orchestra" "s3cr"
+  hidden "postgres://orchestra:a/b?c@db/orchestra?sslpassword=s3cr%40t" "a/b"
+  hidden "postgresql://db/x?application_name=a@b&password=s3cr%40t"
   hidden "postgresql://db/orchestra?user=o&password=s3cr%40t&sslmode=require"
   hidden "postgresql://db/orchestra?sslmode=require&pass%77ord=s3cr%40t"
   hidden "postgresql://db/orchestra?sslpassword=s3cr%40t"
