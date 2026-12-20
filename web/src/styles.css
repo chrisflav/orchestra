@@ -1299,6 +1299,13 @@ a.row:hover .row-title {
 .gate-button-alt:hover {
   border-color: var(--strings);
 }
+/* The provider login when the password form is switched off: the only way in, so filled like the
+   password button it replaces, but still a link. */
+.gate-button-only {
+  display: block;
+  text-align: center;
+  text-decoration: none;
+}
 .gate-hint {
   margin-top: 22px;
   font-size: 12.5px;

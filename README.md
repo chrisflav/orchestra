@@ -1743,6 +1743,7 @@ flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an envir
 | `--oidc-groups-claim` | `ORCHESTRA_OIDC_GROUPS_CLAIM` | The ID-token claim `group:` entries are matched against (default `groups`). |
 | `--oidc-scopes` | `ORCHESTRA_OIDC_SCOPES` | Default `openid email profile`, plus `groups` when the allowlist has a `group:` entry; `openid` is always added. An explicit list is taken as written, and one without `groups` beside `group:` entries is warned about at start-up. |
 | `--oidc-name` | `ORCHESTRA_OIDC_NAME` | What the button calls the provider. |
+| `--no-password-login` | `ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false` | Browsers log in through the provider only: the login page shows just the *Log in with …* button, and `POST /api/login` answers `403`. The password stays the bearer token, so `Authorization: Bearer <password>`, `<data>/dashboard.secret` and the `orchestra` CLI work as before. Refused at start-up when no provider is configured. |
 
 ```sh
 ORCHESTRA_OIDC_CLIENT_SECRET_FILE=~/.config/orchestra/oidc.secret \

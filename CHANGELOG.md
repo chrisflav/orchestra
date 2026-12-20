@@ -38,6 +38,11 @@
 
 ### Other changes
 
+- The dashboard's password login can be switched off with `--no-password-login` or
+  `ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false`, leaving the OpenID Connect provider the only way a
+  browser logs in: the login page shows only the provider's button and `POST /api/login` answers
+  `403`. The password keeps working as the bearer token for scripts and the `orchestra` CLI.
+  The server refuses to start with it when no provider is configured. Off by default.
 - Comments, reviews and replies an agent posts through the `comment` tool carry an invisible
   marker, and listeners skip anything carrying it. Text an agent posts some other way (`gh api`
   with the PAT, say) carries no marker; it is kept out by the rule on the PAT's account above,

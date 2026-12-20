@@ -690,6 +690,7 @@ private def dashboardHandler (p : Parsed) : IO UInt32 := do
     ++ passNatFlag p "port" ++ passFlag p "host"
     ++ passFlag p "site" ++ passFlag p "config" ++ passNatFlag p "session-ttl"
     ++ passSwitch p "secure-cookie" ++ passSwitch p "insecure-cookie" ++ passFlag p "trusted-proxy"
+    ++ passSwitch p "no-password-login"
     ++ #["oidc-issuer", "oidc-client-id", "oidc-client-secret-file", "public-url", "oidc-scopes",
          "oidc-name", "oidc-allow", "oidc-groups-claim"].flatMap (passFlag p ·)
   -- The password goes to `orchestrad` in its environment, which only it can read, rather than on
@@ -1908,6 +1909,9 @@ $ORCHESTRA_OIDC_CLIENT_SECRET_FILE, or the secret itself in $ORCHESTRA_OIDC_CLIE
 group:<name> (or $ORCHESTRA_OIDC_ALLOW)"
     "oidc-groups-claim" : String; "ID-token claim holding groups (default: groups; or \
 $ORCHESTRA_OIDC_GROUPS_CLAIM)"
+    "no-password-login"; "Refuse browser logins with the password, leaving the OIDC provider \
+the only way in; the password stays the bearer token for scripts and the CLI (or \
+$ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false)"
 ]
 
 -- All optional tool permission tokens recognised by --tools.

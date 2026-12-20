@@ -707,14 +707,28 @@ export interface SessionInfo {
   authenticated: boolean;
   /** `null` when the server has no provider configured, so the password is the only way in. */
   oidc: OidcProvider | null;
+  /**
+   * Whether the server accepts the password at `POST /api/login`. `false` when the operator has
+   * switched it off (`--no-password-login`) and the provider is the only way in. A server that
+   * does not say is one from before the setting existed, which always accepted it.
+   */
+  passwordLogin: boolean;
 }
 
 /** Whether the browser currently holds a valid session, and which logins are on offer. */
 export async function checkSession(): Promise<SessionInfo> {
   const response = await fetch("/api/session", { credentials: "same-origin" });
-  if (!response.ok) return { authenticated: false, oidc: null };
-  const body = (await response.json()) as { authenticated?: boolean; oidc?: OidcProvider | null };
-  return { authenticated: body.authenticated === true, oidc: body.oidc ?? null };
+  if (!response.ok) return { authenticated: false, oidc: null, passwordLogin: true };
+  const body = (await response.json()) as {
+    authenticated?: boolean;
+    oidc?: OidcProvider | null;
+    passwordLogin?: boolean;
+  };
+  return {
+    authenticated: body.authenticated === true,
+    oidc: body.oidc ?? null,
+    passwordLogin: body.passwordLogin !== false,
+  };
 }
 
 
