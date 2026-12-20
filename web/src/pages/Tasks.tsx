@@ -1,46 +1,71 @@
+import { useState } from "react";
 import { useParams } from "react-router-dom";
 import { CancelTask } from "../components/CancelTask";
 import { Empty, List, Row } from "../components/List";
 import { LogView } from "../components/LogView";
-import { Facts, LivePage, Section } from "../components/Page";
+import { Facts, LivePage, PAGE_SIZE, Pager, Section, usePageOffset } from "../components/Page";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
 import { repoLabel } from "../format";
 
 export function Tasks() {
+  const [offset, setOffset] = usePageOffset();
   return (
-    <LivePage endpoint="tasks" title="Tasks">
+    <LivePage
+      endpoint="tasks"
+      // A row shows one line of a prompt; the whole of it is on the task's own page.
+      query={{ brief: true, limit: PAGE_SIZE, offset }}
+      title="Tasks"
+    >
       {(data) => (
-        <List>
-          {data.items.length === 0 ? (
-            <Empty>No tasks have run yet.</Empty>
-          ) : (
-            data.items.map((t) => (
-              <Row
-                key={t.id}
-                to={`/tasks/${encodeURIComponent(t.id)}`}
-                title={t.prompt}
-                end={<Status status={t.status} />}
-                meta={[
-                  t.label,
-                  repoLabel(t.fork),
-                  <Time key="t" iso={t.createdAt} />,
-                  t.series ? `series ${t.series}` : "",
-                ]}
-              />
-            ))
-          )}
-        </List>
+        <>
+          <List>
+            {data.items.length === 0 ? (
+              <Empty>No tasks have run yet.</Empty>
+            ) : (
+              data.items.map((t) => (
+                <Row
+                  key={t.id}
+                  to={`/tasks/${encodeURIComponent(t.id)}`}
+                  title={t.prompt}
+                  end={<Status status={t.status} />}
+                  meta={[
+                    t.label,
+                    repoLabel(t.fork),
+                    <Time key="t" iso={t.createdAt} />,
+                    t.series ? `series ${t.series}` : "",
+                  ]}
+                />
+              ))
+            )}
+          </List>
+          <Pager
+            offset={offset}
+            shown={data.items.length}
+            total={data.total}
+            onChange={setOffset}
+          />
+        </>
       )}
     </LivePage>
   );
 }
 
+/**
+ * How much of a run's log its page asks for at first, and the most it will ask for. A long run's
+ * log is thousands of events and megabytes; the tail is what a reader opens the page for, and the
+ * whole window is sent again whenever the running task adds to it.
+ */
+const LOG_TAIL = 100;
+const LOG_MAX = 10000;
+
 export function TaskDetail() {
   const { id = "" } = useParams();
+  const [logLimit, setLogLimit] = useState(LOG_TAIL);
   return (
     <LivePage
       endpoint={`tasks/${id}`}
+      query={{ logLimit }}
       title="Task"
       qualifier={id}
       missing={{
@@ -91,6 +116,9 @@ export function TaskDetail() {
               events={data.log}
               total={data.logTotal}
               truncated={data.logTruncated}
+              onShowEarlier={
+                logLimit < LOG_MAX ? () => setLogLimit(Math.min(logLimit * 4, LOG_MAX)) : undefined
+              }
               // Nothing to show means three different things, and only the status separates
               // them: a run whose log is missing, one that has not been picked up yet, and an
               // entry that reached a terminal status without ever starting one.

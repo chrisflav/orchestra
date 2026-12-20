@@ -113,10 +113,14 @@ RUN useradd --create-home agent
 USER agent
 ```
 
-The pod carries no `securityContext`, deliberately: `runAsUser` in the manifest would be
-orchestra overriding a decision the image already makes, and getting it wrong means a uid with no
-passwd entry, which several toolchains will not start under. So the image's own `USER` is the only
-thing that decides, and it is the image's job to set it.
+The agent's container has a restrictive `securityContext`: `allowPrivilegeEscalation: false`, every
+capability dropped, and the `RuntimeDefault` seccomp profile. So `sudo` and other setuid programs do
+nothing in the pod, and an image whose tasks need them has to install what they need at build time.
+It names no uid, deliberately: `runAsUser` in the manifest would be orchestra overriding a decision
+the image already makes, and getting it wrong means a uid with no passwd entry, which several
+toolchains will not start under. So the image's own `USER` is the only thing that decides, and it is
+the image's job to set it. The pod mounts no service account token unless
+`execution.options.service_account` names one.
 
 Nothing has to be granted for that to work. Every directory orchestra mounts — the checkout's
 parent, `$HOME`, the control directory — is an `emptyDir`, which the kubelet creates

@@ -45,6 +45,7 @@ private def completionHost : QueueNotify.CompletionHost Fake.M where
     and feed `feed-a` connected. -/
 private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads Fake.M where
   taskLogLines _ id := return [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
+  taskLogSummary _ id := return TaskLog.summarizeLog [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
   listenerCount := return 3
   residentDay _ := return "2026-07-24"
   residentFeeds _ := return feeds
@@ -370,5 +371,58 @@ def queueEntryLog_isReadFromTheHostWithTheSecrets : Test := do
   TestM.assert (mentions (at? badView []) "badRequest: 'view' must be one of") (msg := at? badView [])
   TestM.assertEqual (at? nothing []) "notFound"
   TestM.assertEqual (at? unrun ["total"]) "0" (msg := "an entry that never ran has no log")
+
+/-! ## Lists as a page shows them -/
+
+private def longPrompt (id : String) : String :=
+  s!"# {id}\n\n" ++ String.join (List.replicate 40 "a long paragraph of the issue text. ")
+
+/-- `brief=true` cuts every listed item's prompt, on the queue, the tasks and the overview, and
+    leaves the item's own read and a read without it alone. A list row shows one line of a prompt,
+    and whole prompts were most of what these lists weighed. -/
+@[test]
+def lists_briefCutsThePromptsAndNothingElse : Test := do
+  let entries := (List.range 3).map fun i =>
+    { entry s!"q{i}" s!"2026-07-23T1{i}:00:00Z" (status := if i == 0 then .running else .pending)
+      with prompt := longPrompt s!"q{i}" }
+  let (r, _) ← runFake (do
+    TaskStore.saveTask { id := "t0", createdAt := "2026-07-23T09:00:00Z", repo := none,
+                         prompt := longPrompt "t0" }
+    return (← read "queue" none [("brief", "true")], ← read "queue",
+      ← read "tasks" none [("brief", "true")], ← read "overview" none [("brief", "true")],
+      ← read "queue/q1", ← read "queue" none [("brief", "yes")])) (worldWith entries)
+  let some (brief, full, tasks, overview, detail, bad) := r | return
+  let prompts (r : Option ApiResult) (key : String) : List String :=
+    match payload r with
+    | .ok j => match j.getObjValAs? (Array Json) key with
+      | .ok xs => xs.toList.filterMap fun i => (i.getObjValAs? String "prompt").toOption
+      | .error _ => []
+    | .error _ => []
+  let cut := (longPrompt "q2").take briefPromptChars |>.toString |>.append "…"
+  TestM.assertEqual (prompts brief "items").head? (some cut)
+    (msg := "a brief list carries the head of each prompt, marked as cut")
+  TestM.assertEqual (ids brief) (ids full) (msg := "and the same items as a read without it")
+  TestM.assertEqual (prompts full "items").head? (some (longPrompt "q2"))
+    (msg := "a read without `brief` carries the whole prompt, as API clients expect")
+  TestM.assert ((prompts tasks "items").all (·.length == briefPromptChars + 1))
+    s!"the task list is cut too: {prompts tasks "items"}"
+  TestM.assert (((prompts overview "activeQueue") ++ prompts overview "recentTasks").all
+      (·.length == briefPromptChars + 1))
+    "and so are the overview's two lists"
+  TestM.assertEqual (at? detail ["prompt"]) (Json.str (longPrompt "q1")).compress
+    (msg := "an entry's own read keeps all of it")
+  TestM.assert (mentions (at? bad []) "badRequest: 'brief'") (msg := at? bad [])
+
+/-- An offset past the most a page may carry is honoured rather than clamped to it: a history
+    longer than that has to be reachable to its end. -/
+@[test]
+def lists_anOffsetPastTheLargestPageIsHonoured : Test := do
+  let entries := (List.range 600).map fun i =>
+    entry s!"q{i}" (Usage.secsToIso8601 (t0 - 86400 + Int.ofNat i))
+  let (r, _) ← runFake (do
+    return (← read "queue" none [("limit", "2"), ("offset", "598")])) (worldWith entries)
+  let some page := r | return
+  TestM.assertEqual (ids page) ["q1", "q0"] (msg := "the oldest two, at the end of the history")
+  TestM.assertEqual (at? page ["offset"]) "598"
 
 end OrchestraTest.DashboardEffects

@@ -90,8 +90,8 @@ def cancelDuringValidationKillsTheScript : Test := do
       let token ← Std.CancellationToken.new
       let first ← attempt dir token "exit 0"
       cancelAfter token 300
-      let r ← timed (RepoConfig.runValidation Exec.Local.session dir (some dir)
-        (cancel := some token))
+      let r ← timed (withSession Exec.Local.session (RepoConfig.runValidation (m := SandboxT IO)
+        Exec.Local.session dir (some dir) (cancel := some token)))
       return (r.1, r.2, first.wasCancelled)
   TestM.assert (!attemptCancelled) "the agent attempt before it ended by itself"
   TestM.assert (!valid) "a killed validation does not pass"
@@ -102,7 +102,8 @@ def cancelDuringValidationKillsTheScript : Test := do
 def validationWithAnUncancelledTokenRunsToTheEnd : Test := do
   let (valid, out) ← withValidation "echo checked\nexit 0\n" fun dir => do
     let token ← Std.CancellationToken.new
-    RepoConfig.runValidation Exec.Local.session dir (some dir) (cancel := some token)
+    withSession Exec.Local.session (RepoConfig.runValidation (m := SandboxT IO)
+        Exec.Local.session dir (some dir) (cancel := some token))
   TestM.assert valid "the script passed"
   TestM.assertEqual out "checked" (msg := "and its output was captured")
 
@@ -114,7 +115,8 @@ def cancelBetweenRetriesIsSeenByTheNextAttempt : Test := do
     withValidation "echo failing\nexit 1\n" fun dir => do
       let token ← Std.CancellationToken.new
       discard <| attempt dir token "exit 0"
-      discard <| RepoConfig.runValidation Exec.Local.session dir (some dir) (cancel := some token)
+      discard <| withSession Exec.Local.session (RepoConfig.runValidation (m := SandboxT IO)
+        Exec.Local.session dir (some dir) (cancel := some token))
       let reasonBefore ← token.getCancellationReason
       -- The cancel lands after validation failed and before the retry starts.
       token.cancel .cancel
@@ -153,8 +155,10 @@ private def loop (dir : System.FilePath) (token : Std.CancellationToken) (script
   TaskRunner.attemptLoop maxAttempts 0 none ""
     (cancelRequested := return (← token.getCancellationReason) == some .cancel)
     (runAttempt := fun n _ _ => attempt dir token (scripts.getD n (scripts.getLastD "exit 0")))
-    (validate := fun _ => do
-      let r ← RepoConfig.runValidation Exec.Local.session dir (some dir) (cancel := some token)
+    (say := IO.println)
+    (validate := fun _ _ => do
+      let r ← withSession Exec.Local.session (RepoConfig.runValidation (m := SandboxT IO)
+        Exec.Local.session dir (some dir) (cancel := some token))
       afterValidation
       return some r)
 
@@ -183,7 +187,8 @@ def cancelDuringAfterHookLeavesTheTaskCompleted : Test := do
     let token ← Std.CancellationToken.new
     let out ← loop dir token ["exit 0"]
     cancelAfter token 200
-    let (_, ms) ← timed (RepoConfig.runHook Exec.Local.session dir (some dir) "after.sh")
+    let (_, ms) ← timed (withSession Exec.Local.session (RepoConfig.runHook (m := SandboxT IO)
+      Exec.Local.session dir (some dir) "after.sh"))
     return (out, ← token.getCancellationReason, ms)
   TestM.assert (reason == some .cancel) "the cancel landed while after.sh ran"
   TestM.assert (ms ≥ 900) s!"after.sh ran to its end ({ms} ms)"
@@ -200,7 +205,7 @@ def cancelAfterAUsageLimitLeavesTheTaskUnfinished : Test := do
       (runAttempt := fun _ _ _ => do
         let r ← attempt dir token "exit 1"
         return { r with usageLimitHit := true })
-      (validate := fun _ => pure none)
+      (validate := fun _ _ => pure none) (say := IO.println)
     token.cancel .cancel
     return out
   TestM.assert (verdicts out == (.unfinished, .unfinished)) "the task is unfinished in record and queue"

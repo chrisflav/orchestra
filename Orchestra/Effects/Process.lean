@@ -94,7 +94,9 @@ class MonadProcess (m : Type → Type) where
   /-- Ask the process to stop: `SIGTERM`, to the process only. -/
   terminateProcess : Proc → m Unit
   /-- Stop the process now: `SIGKILL`, and to its whole process group when it was started with
-      `setsid`. Safe on one that has already exited. -/
+      `setsid`. Safe on one that has already exited: no signal reaches its id once it has been
+      waited for, since the id may belong to another process by then (only its group is still
+      killed, for what it left running). -/
   killProcess : Proc → m Unit
   /-- Run `spec` to the end: `input` written to its standard input when that is `.piped` (and then
       closed), both streams read whole, and its exit code. With `timeoutMs`, a program still
@@ -118,53 +120,104 @@ structure ProcessIO where
   stdin : IO.Ref (Option IO.FS.Handle)
   /-- The lines of both streams, closed when both have ended. -/
   lines : Std.CloseableChannel.Sync (ProcessStream × String)
+  /-- A read of either stream that failed rather than reaching its end. `nextOutput` throws it once
+      the lines read before it are taken, rather than answering a cut-off stream as a finished one. -/
+  readFailure : IO.Ref (Option IO.Error)
   wait : IO UInt32
   tryWait : IO (Option UInt32)
   terminate : IO Unit
   kill : IO Unit
   /-- How many bytes at the start of stdout an earlier daemon already read (`Exec.Handle`). -/
   replayBytes : Nat := 0
+  /-- Whether the process has the stream at all: a run given orchestra's terminal has none. -/
+  hasStdout : Bool := true
+  hasStderr : Bool := true
+  /-- Called once orchestra is done with the run: retires what watches it (`Exec.killOnCancel`).
+      Safe to call more than once. -/
+  release : IO Unit := pure ()
 
 /-- `line` without one trailing line break. -/
 def chompLine (line : String) : String :=
   if line.endsWith "\n" then String.ofList line.toList.dropLast else line
 
 /-- Read `h` line by line into `out`, on a thread of its own, and close `out` when the last of the
-    `open_` readers is done. -/
+    `open_` readers is done. A read that fails is kept in `failure` (the first one only), for
+    `nextOutput` to throw. -/
 private def pump (out : Std.CloseableChannel.Sync (ProcessStream × String)) (open_ : IO.Ref Nat)
-    (stream : ProcessStream) (h : IO.FS.Handle) : IO Unit := do
+    (failure : IO.Ref (Option IO.Error)) (stream : ProcessStream) (h : IO.FS.Handle) : IO Unit := do
   discard <| IO.asTask (prio := .dedicated) do
     try
       repeat do
         let line ← h.getLine
         if line.isEmpty then break
         discard <| (out.send (stream, chompLine line)).toBaseIO
+    catch e =>
+      failure.modify (·.orElse fun _ => some e)
     finally
       if (← open_.modifyGet fun n => (n - 1, n - 1)) == 0 then
         discard <| out.close.toBaseIO
 
-/-- Start draining `stdout` and `stderr`, whichever are there, into a new channel. -/
+/-- Start draining `stdout` and `stderr`, whichever are there, into a new channel, and the cell a
+    failed read is kept in. -/
 def pumpStreams (stdout stderr : Option IO.FS.Handle) :
-    IO (Std.CloseableChannel.Sync (ProcessStream × String)) := do
+    IO (Std.CloseableChannel.Sync (ProcessStream × String) × IO.Ref (Option IO.Error)) := do
   let out ← Std.CloseableChannel.Sync.new
+  let failure ← IO.mkRef none
   let streams := stdout.toArray.map (ProcessStream.stdout, ·) ++
     stderr.toArray.map (ProcessStream.stderr, ·)
   let open_ ← IO.mkRef streams.size
   if streams.isEmpty then discard <| out.close.toBaseIO
-  for (s, h) in streams do pump out open_ s h
-  return out
+  for (s, h) in streams do pump out open_ failure s h
+  return (out, failure)
+
+/-- `nextOutput` in `IO`: the next line, and once there are none, the read that failed if one
+    did. -/
+def nextOutputIO (p : ProcessIO) : IO (Option (ProcessStream × String)) := do
+  match ← p.lines.recv with
+  | some l => return some l
+  | none =>
+    if let some e ← p.readFailure.get then throw e
+    return none
 
 /-- A `ProcessIO` over a run an execution backend started (`Exec.Session.start`). -/
-def ofHandle (h : Exec.Handle) : IO ProcessIO := do
+def ofHandle (h : Exec.Handle) (release : IO Unit := pure ()) : IO ProcessIO := do
+  let (lines, readFailure) ← pumpStreams h.stdout h.stderr
   return {
-    label := h.id, stdin := ← IO.mkRef h.stdin, lines := ← pumpStreams h.stdout h.stderr
+    label := h.id, stdin := ← IO.mkRef h.stdin, lines, readFailure
     wait := h.wait, tryWait := h.tryWait, terminate := h.terminate, kill := h.kill
-    replayBytes := h.replayBytes }
+    replayBytes := h.replayBytes, release
+    hasStdout := h.stdout.isSome, hasStderr := h.stderr.isSome }
 
-/-- `Exec.Handle.killPid`, and with `group` the process group too. -/
-private def killChild (pid : UInt32) (group : Bool) : IO Unit := do
-  if group then Exec.Handle.killGroup pid
-  Exec.Handle.killPid pid
+/-- Wait for `step` to answer, asking again at growing intervals (10 ms, doubling up to 100 ms). -/
+private partial def pollUntil (step : IO (Option UInt32)) (delayMs : UInt32 := 10) : IO UInt32 := do
+  if let some c ← step then return c
+  IO.sleep delayMs
+  pollUntil step (min (delayMs * 2) 100)
+
+/-- The wait, the try-wait, the terminate and the kill of child `pid`, such that no signal is sent
+    to `pid` once the child has been reaped. A reaped pid is free, and the kernel may give it to an
+    unrelated process: a `kill` sent then would hit that one. So the child is only ever reaped under
+    a lock (`tryWait`, polled by `wait`), which a signal is sent under while the child is not
+    reaped yet. A child started with `setsid` (`group`) has its process group killed after it was
+    reaped too: what it left running keeps the group's id in use, so the id still names them. Only
+    a group that has emptied and whose id an unrelated process has taken for a group of its own
+    could be hit; a pidfd would be needed to rule that out. -/
+private def guardedChild (pid : UInt32) (group : Bool) (tryWait : IO (Option UInt32))
+    (terminate : IO Unit) : IO (IO UInt32 × IO (Option UInt32) × IO Unit × IO Unit) := do
+  let reaped ← Std.Mutex.new (none : Option UInt32)
+  let step : IO (Option UInt32) := reaped.atomically do
+    if let some c ← get then return some c
+    let r ← tryWait
+    if r.isSome then set r
+    return r
+  let signal (act : IO Unit) (afterReap : IO Unit) : IO Unit := do
+    let wasReaped ← reaped.atomically do
+      if (← get).isSome then return true
+      act
+      return false
+    if wasReaped then afterReap
+  return (pollUntil step, step, signal terminate (pure ()),
+    signal (Exec.Handle.killChild pid group) (if group then Exec.Handle.killGroup pid else pure ()))
 
 /-- `spec` as `IO.Process.spawn` takes it, both output streams piped. -/
 abbrev spawnArgs (spec : ProcessSpec) (stdin : IO.Process.Stdio) : IO.Process.SpawnArgs :=
@@ -173,29 +226,25 @@ abbrev spawnArgs (spec : ProcessSpec) (stdin : IO.Process.Stdio) : IO.Process.Sp
 
 /-- `spawnProcess` in `IO`. -/
 def spawnIO (spec : ProcessSpec) : IO ProcessIO := do
+  let make {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg)
+      (stdout stderr : IO.FS.Handle) (stdin : Option IO.FS.Handle) : IO ProcessIO := do
+    let (wait, tryWait, terminate, kill) ← guardedChild child.pid spec.setsid child.tryWait
+      (try child.kill catch _ => pure ())
+    let (lines, readFailure) ← pumpStreams (some stdout) (some stderr)
+    return {
+      label := s!"pid {child.pid}", stdin := ← IO.mkRef stdin, lines, readFailure
+      wait, tryWait, terminate, kill }
   match spec.stdin with
   | .piped =>
     let child ← IO.Process.spawn (spawnArgs spec .piped)
     let (stdin, child) ← child.takeStdin
-    return {
-      label := s!"pid {child.pid}", stdin := ← IO.mkRef (some stdin)
-      lines := ← pumpStreams (some child.stdout) (some child.stderr)
-      wait := child.wait, tryWait := child.tryWait
-      terminate := (try child.kill catch _ => pure ()), kill := killChild child.pid spec.setsid }
+    make child child.stdout child.stderr (some stdin)
   | .null =>
     let child ← IO.Process.spawn (spawnArgs spec .null)
-    return {
-      label := s!"pid {child.pid}", stdin := ← IO.mkRef none
-      lines := ← pumpStreams (some child.stdout) (some child.stderr)
-      wait := child.wait, tryWait := child.tryWait
-      terminate := (try child.kill catch _ => pure ()), kill := killChild child.pid spec.setsid }
+    make child child.stdout child.stderr none
   | .inherit =>
     let child ← IO.Process.spawn (spawnArgs spec .inherit)
-    return {
-      label := s!"pid {child.pid}", stdin := ← IO.mkRef none
-      lines := ← pumpStreams (some child.stdout) (some child.stderr)
-      wait := child.wait, tryWait := child.tryWait
-      terminate := (try child.kill catch _ => pure ()), kill := killChild child.pid spec.setsid }
+    make child child.stdout child.stderr none
 
 /-- `writeStdin` in `IO`. -/
 def writeStdinIO (p : ProcessIO) (text : String) : IO Unit := do
@@ -204,10 +253,10 @@ def writeStdinIO (p : ProcessIO) (text : String) : IO Unit := do
   h.putStr text
   h.flush
 
-/-- `runProcess` in `IO`, once the process is started: its two streams read to the end, with a
-    timeout that asks it to stop. What `Repo.runGit` did inline. -/
+/-- `runProcess` in `IO`, once the process is started: `feed` writing its input, its two streams
+    read to the end, with a timeout that asks it to stop. What `Repo.runGit` did inline. -/
 private def collect (stdout stderr : IO.FS.Handle) (kill : IO Unit)
-    (wait : IO UInt32) (timeoutMs : Option Nat) : IO ProcessOutput := do
+    (wait : IO UInt32) (timeoutMs : Option Nat) (feed : IO Unit := pure ()) : IO ProcessOutput := do
   -- `exited` is set, under its lock, before the child is reaped, and the kill happens under the
   -- same lock only while it is unset: so the pid killed is still this process's, never a recycled
   -- one.
@@ -224,6 +273,10 @@ private def collect (stdout stderr : IO.FS.Handle) (kill : IO Unit)
         unless ← get do
           timedOut.set true
           kill
+  -- The input is written on a thread of its own, once the timeout runs: a program that never reads
+  -- it would otherwise block the write, and with it everything after, past any timeout; and one
+  -- that writes a pipe's worth before it reads needs its output drained meanwhile.
+  let feedTask ← IO.asTask (prio := .dedicated) feed
   -- stderr is drained on its own task while stdout is read here. Reading one to the end before
   -- the other deadlocks as soon as the program writes more than a pipe buffer to the second: a
   -- fetch that reports every branch of a busy repository blocks on stderr while this waits on
@@ -235,6 +288,10 @@ private def collect (stdout stderr : IO.FS.Handle) (kill : IO Unit)
     | .error e => throw e
   exited.atomically (set true)
   let exitCode ← wait
+  -- A write that failed is the caller's to hear, as it was when the input was written first;
+  -- unless the program was killed for its time, which is what broke the pipe.
+  if let .error e ← IO.wait feedTask then
+    unless ← timedOut.get do throw e
   return { exitCode, stdout := out, stderr := err, timedOut := ← timedOut.get }
 
 /-- `runProcess` in `IO`. -/
@@ -244,11 +301,9 @@ def runProcessIO (spec : ProcessSpec) (input : String) (timeoutMs : Option Nat) 
   | .piped =>
     let child ← IO.Process.spawn (spawnArgs spec .piped)
     let (stdin, child) ← child.takeStdin
-    stdin.putStr input
-    stdin.flush
-    -- Dropped here, which is the end of input the program waits for.
+    -- `stdin` is dropped when the write is done, which is the end of input the program waits for.
     collect child.stdout child.stderr (try child.kill catch _ => pure ())
-      child.wait timeoutMs
+      child.wait timeoutMs (feed := do stdin.putStr input; stdin.flush)
   | .null =>
     let child ← IO.Process.spawn (spawnArgs spec .null)
     collect child.stdout child.stderr (try child.kill catch _ => pure ())
@@ -263,7 +318,7 @@ end Process
 instance : MonadProcess IO where
   Proc := Process.ProcessIO
   spawnProcess := Process.spawnIO
-  nextOutput p := p.lines.recv
+  nextOutput := Process.nextOutputIO
   writeStdin := Process.writeStdinIO
   closeStdin p := p.stdin.set none
   waitProcess p := p.wait

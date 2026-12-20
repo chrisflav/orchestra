@@ -35,6 +35,7 @@ private def runFake (x : Fake.M α) (w : Fake.World) : TestM (Option α × Fake.
 
 private def host : HostReads Fake.M where
   taskLogLines _ _ := return []
+  taskLogSummary _ _ := return {}
   listenerCount := return 0
   residentDay _ := return "2026-07-24"
   residentFeeds _ := return [("feed-a", { name := "zulip", site := "zulip.example" })]

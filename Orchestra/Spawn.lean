@@ -244,13 +244,15 @@ instruction"
   let repo ← match r.repo with
     | none => .ok ctx.repo
     | some want =>
-      if p.repos.any (·.covers want) then .ok (some want)
+      -- Admitted as GitHub compares names; queued under the name without `.git`
+      -- (`Repository.withoutGitSuffix`), since everything downstream uses it literally.
+      if RepoPattern.admits p.repos want then .ok (some want.withoutGitSuffix)
       else if p.repos.isEmpty then
         .error s!"this task may not choose the repository of a task it queues, only inherit its \
 own ({ctx.repo.map (·.toString) |>.getD "none"}); no repositories are listed in its spawn policy"
       else
         .error s!"repository {want} is not one this task may queue onto; the spawn policy \
-allows {String.intercalate ", " (p.repos.map (·.toString))}"
+allows {RepoPattern.describe p.repos}"
   if r.checkout.isSome && repo.isNone then
     .error "'checkout' names a commit of the queued task's repository, and it has none"
   -- Named means listed, and nothing named means none — not this task's (see the module docs).

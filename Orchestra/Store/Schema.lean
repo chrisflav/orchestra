@@ -19,6 +19,7 @@ import Orchestra.Store.Migrations.QueueEntryNotify
 import Orchestra.Store.Migrations.QueueNotifyCursor
 import Orchestra.Store.Migrations.RecordNumbers
 import Orchestra.Store.Migrations.RecordNumberUnique
+import Orchestra.Store.Migrations.ConcertRunStatus
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -481,7 +482,8 @@ def target : DatabaseRecipe :=
     |>.withIndexes "concert_run" (tableIndexes ConcertRunRowIndex
         [{ name := "idx_concert_run_started_at_id",
            keys := [{ column := .started_at, direction := .desc },
-                    { column := .id, direction := .desc }] }])
+                    { column := .id, direction := .desc }] },
+         { name := "idx_concert_run_status", keys := [{ column := .status }] }])
     |>.withIndexes "interactive_session" (tableIndexes InteractiveSessionRowIndex
         [{ name := "idx_interactive_session_created_at_id",
            keys := [{ column := .created_at, direction := .desc },
@@ -529,6 +531,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0019_queue_entry_notify,
    Orchestra.Store.Migrations.migration_0020_queue_notify_cursor,
    Orchestra.Store.Migrations.migration_0021_record_numbers,
-   Orchestra.Store.Migrations.migration_0022_record_number_unique]
+   Orchestra.Store.Migrations.migration_0022_record_number_unique,
+   Orchestra.Store.Migrations.migration_0023_concert_run_status]
 
 end Orchestra.Store

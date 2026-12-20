@@ -3,6 +3,7 @@ import Orchestra.Concert
 import Orchestra.ConcertManager
 import Orchestra.Config
 import Orchestra.Daemon.Decisions
+import Orchestra.Daemon.Step
 import Orchestra.DaemonRequest
 import Orchestra.GitHub
 import Orchestra.Listener
@@ -382,14 +383,6 @@ resuming it instead if its pod cannot be reached"
   catch e => IO.eprintln s!"  Could not sweep leftover task_run_state rows: {e}"
   return out
 
-/-- Whether a picked-up task whose run threw goes back to being resumed from its conversation,
-    rather than being failed: when it said it could not be picked up (`Exec.reattachFailed`), and
-    whenever it threw before it was a running task again (`TaskRunner.Reattach.started`) — a token
-    that could not be minted, an identity no longer configured, a backend that would not build.
-    Failing it there would leave its agent working in a pod nobody watches. -/
-def fallsBackToResume (reattachFailed started : Bool) : Bool :=
-  reattachFailed || !started
-
 /-- Let go of everything a picked-up task held that will not be used now: its pod (and with it
     whatever is still running there — a continuation is about to take its workspace), its record of
     where it was and the kleis token on it, the MCP port kept for it. Its task record is marked
@@ -418,19 +411,18 @@ private def sourceRepos : Listener.SourceConfig → List Listener.RepoEntry
   | .githubLabels (repos := r) .. => r
   | _ => []
 
-/-- The keys of `kcfg`'s `images` that no repository in `known` names, where an `owner/*` entry of
-    a policy's `repos` names every repository of that owner (`Repository.covers`): a pin for
-    `lana-agents/oka` is matched by a policy that admits `lana-agents/*`, since that is a
-    repository the policy lets work run against. Without its wildcard, which is no repository's
-    name, it would be reported as matching nothing. Without regard to case, as
-    `Kubernetes.Config.unmatchedPins` is. -/
-def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String) : List String :=
-  let lowered (s : String) : Option Repository := (Repository.parse s.toLower).toOption
-  let wildcards := known.filterMap lowered |>.filter (·.name == "*")
+/-- The keys of `kcfg`'s `images` that no repository in `known` names and no policy's `repos` list
+    in `policies` admits (`RepoPattern.admits`): a pin for `lana-agents/oka` is matched by a policy
+    that admits `lana-agents/*`, since that is a repository the policy lets work run against, and a
+    pin for `lana-agents/secrets` is not when the same policy excludes it. Without its wildcard,
+    which is no repository's name, the first would be reported as matching nothing. Without regard
+    to case, as `Kubernetes.Config.unmatchedPins` is. -/
+def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String)
+    (policies : List (List RepoPattern)) : List String :=
   kcfg.unmatchedPins known |>.filter fun pin =>
-    match lowered pin with
-    | some r => !wildcards.any (·.covers r)
-    | none => true
+    match Repository.parse pin with
+    | .ok r => !policies.any (RepoPattern.admits · r)
+    | .error _ => true
 
 /-- Say once, at startup, which `execution.options.images` keys name no repository orchestra has
     been told about anywhere — a listener's sources and action, or a listener's
@@ -445,14 +437,15 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
     let .ok kcfg := Exec.Kubernetes.Config.fromJson appConfig.execution.options | return
     if kcfg.repoImages.isEmpty then return
     let mut known : Array String := #[]
+    let mut policies : Array (List RepoPattern) := #[]
     for (_, l) in ← Listener.loadAllListenerConfigs do
       known := known ++ ((sourceRepos l.source).map (·.upstream.toString)).toArray
       if !l.action.upstream.isEmpty && (l.action.upstream.splitOn "{{").length == 1 then
         known := known.push l.action.upstream
-      known := known ++ ((l.action.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
+      if let some sp := l.action.spawnPolicy then policies := policies.push sp.repos
     for c in ← ApiClient.loadAllClients do
-      known := known ++ c.policy.repos.toArray.map (·.toString)
-    let unmatched := unmatchedPinsCovering kcfg known.toList
+      policies := policies.push c.policy.repos
+    let unmatched := unmatchedPinsCovering kcfg known.toList policies.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \
 which no listener, API client or spawn policy names (matching ignores case). A misspelt key pins nothing."
@@ -482,6 +475,9 @@ def run (cfg : Config) : IO UInt32 := do
   -- Read before the sweep, which now depends on it: what a task can be carried on in is the
   -- execution backend's business.
   let appConfig ← loadAppConfig (cfg.configPath.map System.FilePath.mk)
+  -- Before anything is started: from here on the programs the daemon runs itself are found only
+  -- where no agent can write (`Exec.hardenPath`).
+  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
   -- The execution backend's own settings, read once now. A backend whose `execution.options`
   -- cannot be read fails every task it is given, and some of what it reads strictly is a statement
   -- of what must not happen — an `absolute` image pin, an `allowed_task_images` list — so a daemon
@@ -869,136 +865,43 @@ daemon where they can be, finishing the rest before shutting down."
   -- slot: index of the per-repo task slot reserved for this entry by `claimNextEntry`.
   -- The slot directory is prepared (created if absent, otherwise reset to a clean default
   -- branch) inside the try below. The slot is released by `runEntry`, which wraps this.
+  -- Helper: run one queue entry to completion and update its status (`Daemon.runSlot`, the
+  -- per-slot step), and signal the ConcertManager if the entry belongs to a concert.
+  -- slot: index of the per-repo task slot reserved for this entry by `claimNextEntry`.
+  -- The slot directory is prepared (created if absent, otherwise reset to a clean default
+  -- branch) by the task runner, inside the step. The slot is released by `runEntry`, which wraps
+  -- this.
   let runEntryBody (entry : Queue.QueueEntry) (slot : Nat)
       (taskToken : Std.CancellationToken)
       (resumeFrom : Option String) (authSource : Option String)
       -- A task the previous daemon handed over, carried on rather than started.
-      (reattach : Option TaskRunner.Reattach) : IO Unit := do
-    -- Terminal writes (`Daemon.finishEntry`), with the cancel note whoever pulled the token left.
-    let finish (status : Queue.QueueStatus) (taskId : Option String)
-        (outputJson : Option Lean.Json) (why : Option String := none) : IO Unit :=
-      finishEntry entry (Queue.takeCancelNote entry.id) status taskId outputJson why
-    let task : Task := {
-      i := entry.inputType, o := entry.outputType
-      ioTask := {
-        repo             := entry.repo
-        mode             := entry.mode
-        prompt           := entry.prompt
-        goal             := entry.goal
-        agent            := entry.agent
-        systemPrompt     := entry.systemPrompt
-        prependPrompt    := entry.prependPrompt
-        backend          := entry.backend
-        model            := entry.model
-        budget           := entry.budget
-        memory           := entry.memory
-        identity         := entry.identity
-        kleisToken       := entry.kleisToken
-        kleisSpec        := entry.kleisSpec
-        kleisRoleSpec    := entry.kleisRoleSpec
-        kleisNarrow      := entry.kleisNarrow
-        authSource       := entry.authSource
-        authSources      := entry.authSources
-        authMode         := entry.authMode
-        tools            := entry.tools
-        readOnly         := entry.readOnly
-        priority         := entry.priority
-        issueNumber        := entry.issueNumber
-        prLabels           := entry.prLabels
-        triageAddLabels    := entry.triageAddLabels
-        triageRemoveLabels := entry.triageRemoveLabels
-        spawnPolicy        := entry.spawnPolicy
-        executionImage     := entry.executionImage
-        checkout           := entry.checkout
-        resources          := entry.resources
-        nodeSelector       := entry.nodeSelector
-        apiClient          := entry.apiClient
-      }
-    }
-    try
-      -- Inside the `try` so that a bad per-entry config path is reported as a failed
-      -- entry rather than escaping and taking the worker down with it.
-      let entryCfg ← match entry.configPath with
-        | none    => pure appConfig
-        | some cp => loadAppConfig (some (System.FilePath.mk cp))
-      -- Preparing the slot sits inside the `try` so that a failure here — a clone that
-      -- cannot be created, a fetch that cannot reach GitHub — is reported through the same
-      -- path as any other task failure: the entry is marked failed, a pre-claimed issue is
-      -- released, and a concert waiting on this step is signalled instead of hanging until
-      -- the daemon shuts down.
+      (reattach : Option TaskRunner.Reattach) : IO Unit :=
+    runSlot appConfig slotsHoldTrees (entry := entry) {
       -- `resumeFrom` for a continuation that got its predecessor's slot back: the resumed
       -- agent's context describes a tree it expects to still be there. `ensureSlot` re-checks
       -- that the tree really is the predecessor's before keeping it.
       -- `occupant` stamps this entry as the owner of the tree it leaves behind, which is what
       -- a later continuation of *this* task will check.
-      -- `runTask` prepares the slot itself, since doing so needs the installation token.
-      let (taskId, taskStatus, outputJson) ← TaskRunner.runTask entryCfg task 0 cfg.debug
-        (continuesFrom := entry.continuesFrom) (series := entry.series)
-        (cancelToken := some taskToken) (interactive := false)
-        (slotOverride := some { slot, occupant := some entry.id, resumeFrom })
-        (preresolvedAuth := authSource)
-        (onStart := announceTask entry) (reattach := reattach)
-        (handOverable := Queue.handOverable entry (sameExecutionAs entryCfg appConfig))
-      if let some (key, out) ← recordOutcome entry (Queue.takeCancelNote entry.id) taskId taskStatus
-          outputJson IO.println then
-        ConcertManager.signal concertMgr key out
-    catch e =>
-      -- With no status to go by, the token is all there is: a run that threw after a cancel
-      -- was most likely brought down by it.
-      let explicitlyCancelled := (← taskToken.getCancellationReason) == some .cancel
-      -- A task picked up from the previous daemon that failed before it was a running task again
-      -- (`TaskRunner.Reattach.started`): whatever the error, its agent may still be working in a
-      -- pod nobody now watches. That pod goes, with what was kept for it — its record of where it
-      -- was, its kleis token, its MCP port — and the task is resumed from its conversation below,
-      -- as any task a restart interrupted is.
-      let abandoned ← match reattach with
-        | some r => pure (fallsBackToResume (Exec.isReattachFailed e) (← r.started.get))
-        | none => pure false
-      let mut podGone := true
-      if abandoned then
-        if let some r := reattach then
-          IO.eprintln s!"  Queue entry {entry.label} could not be picked up: {e}"
-          podGone ← abandonAdoption appConfig r
-      if explicitlyCancelled then
-        IO.eprintln s!"  Task cancelled (with error: {e})"
-        try finish .cancelled none none (some s!"cancelled ({e})") catch _ => pure ()
-        ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
-      else if Exec.isNoRoom e then
-        -- Nowhere to run it yet, and nothing wrong with it: back in the queue (`Daemon.putBack`).
-        -- Unless the daemon is stopping: then it is put back as it was, for the next start to
-        -- claim.
-        let stopping ← Exec.stopRequested
-        try
-          putBack entry (Queue.takeCancelNote entry.id) stopping (Exec.isNoRoomAway e)
-            (toString e) IO.println
-        catch _ => pure ()
-      else if abandoned then
-        -- What it would have been without the hand-off: interrupted by the restart, and resumed in
-        -- a new pod from its conversation (`Queue.resumeInterrupted`) — this entry alone, under a
-        -- lock, so two of these at once cannot both decide from the same snapshot of the queue
-        -- and queue the same continuation twice. Only once its old pod is confirmed gone; until
-        -- then it is left on the interrupted list for a later start, whose `reclaim` removes the
-        -- pod before anything is resumed.
-        try
-          finish .unfinished none none (some s!"could not be picked up after a daemon restart: {e}")
-          if appConfig.queue.resumeAfterRestart && !slotsHoldTrees then
-            if !podGone then
-              IO.eprintln s!"  Queue entry {entry.label}: its old pod could not be confirmed gone, so \
-it is not resumed now; the next start removes the pod and resumes it"
-              Queue.recordInterrupted #[entry.id]
-            else
-              resumeMutex.lock
-              try
-                let n ← Queue.resumeInterrupted IO.println appConfig.execution (← Usage.nowEpoch)
-                  (only := some #[entry.id])
-                if n == 0 then
-                  IO.println s!"  Queue entry {entry.label} stays unfinished (see above for why)"
-              finally resumeMutex.unlock
-        catch e2 => IO.eprintln s!"  Could not resume queue entry {entry.label} either: {e2}"
-      else
-        IO.eprintln s!"Queue entry {entry.label} failed: {e}"
-        try finish .failed none none (some s!"failed: {e}") catch _ => pure ()
-        ConcertManager.signal concertMgr (entry.concertStepKey.getD "") none
+      runTask := fun entryCfg task =>
+        TaskRunner.runTask entryCfg task 0 cfg.debug
+          (continuesFrom := entry.continuesFrom) (series := entry.series)
+          (cancelToken := some taskToken) (interactive := false)
+          (slotOverride := some { slot, occupant := some entry.id, resumeFrom })
+          (preresolvedAuth := authSource)
+          (onStart := announceTask entry) (reattach := reattach)
+          (handOverable := Queue.handOverable entry (sameExecutionAs entryCfg appConfig))
+      signalConcert := fun key out => ConcertManager.signal concertMgr key out
+      takeCancelNote := Queue.takeCancelNote entry.id
+      cancelRequested := return (← taskToken.getCancellationReason) == some .cancel
+      stopping := Exec.stopRequested
+      reattachStarted := reattach.mapM (·.started.get)
+      abandonAdoption := match reattach with
+        | some r => abandonAdoption appConfig r
+        | none => pure true
+      withResumeLock := fun act => do
+        resumeMutex.lock
+        try act finally resumeMutex.unlock
+      say := IO.println }
   -- The release wraps the *whole* body, not just the part that runs the task: an exception
   -- anywhere in it would otherwise escape past the release and leak the slot. A leaked slot is
   -- never recovered, so a handful of them permanently shrink the pool until the daemon is

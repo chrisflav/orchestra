@@ -1,5 +1,5 @@
 import { Empty, List, Row } from "../components/List";
-import { PageHead, Section } from "../components/Page";
+import { PAGE_SIZE, PageHead, Pager, Section, shownOf, usePageOffset } from "../components/Page";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
 import { repoLabel } from "../format";
@@ -18,8 +18,11 @@ import { useLiveData } from "../useLiveData";
  * shows two things asks for two things, and each is independently pageable.
  */
 export function Queue() {
-  const entries = useLiveData("queue");
-  const concerts = useLiveData("concerts");
+  const [offset, setOffset] = usePageOffset();
+  const [concertOffset, setConcertOffset] = usePageOffset("concerts");
+  // A row shows one line of a prompt; the whole of it is on the entry's own page.
+  const entries = useLiveData("queue", { brief: true, limit: PAGE_SIZE, offset });
+  const concerts = useLiveData("concerts", { limit: PAGE_SIZE, offset: concertOffset });
 
   const error = entries.error ?? concerts.error;
   if (error !== null) {
@@ -45,15 +48,13 @@ export function Queue() {
     );
   }
 
-  const shown = (n: number, total: number) => (n === total ? `${total}` : `${n} of ${total}`);
-
   return (
     <>
       <PageHead title="Queue" live={entries.live && concerts.live} />
 
       <Section
         title="Concert runs"
-        meta={shown(concerts.data.items.length, concerts.data.total)}
+        meta={shownOf(concerts.data.items.length, concerts.data.total)}
       >
         <List>
           {concerts.data.items.length === 0 ? (
@@ -70,9 +71,15 @@ export function Queue() {
             ))
           )}
         </List>
+        <Pager
+          offset={concertOffset}
+          shown={concerts.data.items.length}
+          total={concerts.data.total}
+          onChange={setConcertOffset}
+        />
       </Section>
 
-      <Section title="Entries" meta={shown(entries.data.items.length, entries.data.total)}>
+      <Section title="Entries" meta={shownOf(entries.data.items.length, entries.data.total)}>
         <List>
           {entries.data.items.length === 0 ? (
             <Empty>The queue is empty.</Empty>
@@ -96,6 +103,12 @@ export function Queue() {
             ))
           )}
         </List>
+        <Pager
+          offset={offset}
+          shown={entries.data.items.length}
+          total={entries.data.total}
+          onChange={setOffset}
+        />
       </Section>
     </>
   );

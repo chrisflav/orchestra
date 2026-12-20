@@ -27,6 +27,13 @@ def install : IO Unit := installHandlers
     exit" and a second as "stop now", mirroring `queue shutdown` and `queue shutdown --force`. -/
 def count : IO UInt32 := signalCount
 
+@[extern "lean_orchestra_setenv"]
+private opaque setEnvImpl (name value : @& String) : IO Unit
+
+/-- Set `name` to `value` in this process's environment, which every program it starts from then on
+    inherits. Only at startup, before other threads read the environment (`Exec.hardenPath`). -/
+def setEnv (name value : String) : IO Unit := setEnvImpl name value
+
 @[extern "lean_orchestra_exit_now"]
 private opaque exitNowImpl (code : UInt8) : IO Unit
 

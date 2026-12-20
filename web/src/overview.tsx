@@ -13,8 +13,11 @@ import { useLiveData } from "./useLiveData";
  */
 const OverviewContext = createContext<LiveData<Overview> | null>(null);
 
+/** The overview's lists show one line of each prompt, so they are asked for brief. */
+const OVERVIEW_QUERY = { brief: true };
+
 export function OverviewProvider({ children }: { children: ReactNode }) {
-  const live = useLiveData("overview");
+  const live = useLiveData("overview", OVERVIEW_QUERY);
   return <OverviewContext.Provider value={live}>{children}</OverviewContext.Provider>;
 }
 

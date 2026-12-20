@@ -102,7 +102,7 @@ private def fullEntry : Queue.QueueEntry := {
   triageRemoveLabels := ["stale"]
   listenerName       := some "labels"
   spawnPolicy        := some { backends := ["claude"], models := ["opus"], tools := ["comment"]
-                               repos := [{ owner := "acme", name := "widgets" }]
+                               repos := [{ repo := { owner := "acme", name := "widgets" } }]
                                maxTasks := 3, maxBudget := some 2.5
                                priority := 4, readOnly := some false }
   spawnedBy          := some "t-parent"
@@ -470,5 +470,82 @@ def oneStoreFailingLeavesTheOthers : Test := do
   TestM.assert run.isSome "and so are the concert runs"
   TestM.assert (!(marks.map (·.1)).contains "tasks")
     s!"the store that failed is not marked, so the next start tries it again: {marks.toList}"
+
+/-! ## Connections are kept between calls -/
+
+/-- The server process behind the connection a `Store.run` was given. -/
+private def backendPid : IO String := do
+  let rows ← Orchestra.Store.run <| PostgreSQL.rowsOf "SELECT pg_backend_pid() AS pid"
+  return ((rows[0]?.bind (·.get? "pid")).join).getD ""
+
+/-- A connection a call is done with serves the next one, rather than each call paying for a
+    handshake and an authentication of its own. That cost is what made a dashboard page that reads
+    fifty listeners' states open fifty connections every time it was rendered. -/
+@[test]
+def aConnectionIsReusedByTheNextCall : Test := do
+  let (first, second) ← withTempData do
+    Orchestra.Store.closeIdleConnections
+    pure (← backendPid, ← backendPid)
+  TestM.assert (!first.isEmpty) "the backend pid is read"
+  TestM.assertEqual second first (msg := "the second call runs on the first call's connection")
+
+/-- Calls running at the same time are never handed the same connection: a connection is held by
+    one call for as long as it runs, so one thread's transaction cannot wrap another's statements. -/
+@[test]
+def callsRunningAtOnceHoldConnectionsOfTheirOwn : Test := do
+  let pids ← withTempData do
+    Orchestra.Store.closeIdleConnections
+    let tasks ← (List.range 4).mapM fun _ => IO.asTask (prio := .dedicated) do
+      Orchestra.Store.run do
+        let rows ← PostgreSQL.rowsOf "SELECT pg_backend_pid() AS pid, pg_sleep(0.3)"
+        pure (((rows[0]?.bind (·.get? "pid")).join).getD "")
+    tasks.mapM fun t => do IO.ofExcept (← IO.wait t)
+  TestM.assertEqual pids.eraseDups.length 4
+    (msg := s!"four overlapping calls ran on four connections: {pids}")
+
+/-- A connection left inside a transaction — an `IO` error thrown out of the middle of one — is not
+    handed to the next caller, whose statements would otherwise run inside that transaction. -/
+@[test]
+def aConnectionLeftInATransactionIsNotReused : Test := do
+  let (inside, after, open_) ← withTempData do
+    Orchestra.Store.closeIdleConnections
+    let inside ← backendPid
+    let _ ← (Orchestra.Store.run do
+        PostgreSQL.execIgnoring "BEGIN"
+        let _ ← (throw (IO.userError "interrupted") : IO Unit)
+        pure ()).toBaseIO
+    let after ← backendPid
+    let rows ← Orchestra.Store.run <|
+      PostgreSQL.rowsOf "SELECT CASE WHEN now() = statement_timestamp() THEN 'no' ELSE 'yes' END AS t"
+    pure (inside, after, ((rows[0]?.bind (·.get? "t")).join).getD "")
+  TestM.assert (inside != after) "the connection the failed call held is not the one handed out next"
+  TestM.assertEqual open_ "no" (msg := "and the next call is not inside anybody's transaction")
+
+/-- How many idle connections are kept is bounded, whatever was open at once before. -/
+@[test]
+def theIdleConnectionsAreBounded : Test := do
+  let open_ ← withTempData do
+    Orchestra.Store.closeIdleConnections
+    let tasks ← (List.range (Orchestra.Store.maxIdle + 4)).mapM fun _ =>
+      IO.asTask (prio := .dedicated) do
+        Orchestra.Store.run (PostgreSQL.execIgnoring "SELECT pg_sleep(0.2)")
+    for t in tasks do let _ ← IO.wait t
+    let rows ← Orchestra.Store.run <| PostgreSQL.rowsOf
+      "SELECT count(*) AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+       AND datname = current_database() AND state = 'idle' AND application_name = ''"
+    pure (((rows[0]?.bind (·.get? "n")).join).bind String.toNat? |>.getD 0)
+  TestM.assert (open_ + 1 ≤ Orchestra.Store.maxIdle)
+    s!"at most {Orchestra.Store.maxIdle} connections are kept, the one in use among them: {open_}"
+
+/-- The overview's count of running concerts is the database's count of them, whatever else the
+    history holds. -/
+@[test]
+def runningConcertsAreCountedByTheDatabase : Test := do
+  let n ← withTempData do
+    for (id, status) in [("c1", Queue.ConcertStatus.running), ("c2", .done), ("c3", .running),
+                         ("c4", .failed), ("c5", .cancelled)] do
+      Queue.saveConcertRun { id, startedAt := s!"2026-09-13T10:0{id.drop 1}:00Z", status }
+    Queue.runningConcertCount
+  TestM.assertEqual n 2
 
 end OrchestraTest.StoreTest

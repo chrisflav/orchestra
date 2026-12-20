@@ -62,6 +62,12 @@ class MonadWorkspace (m : Type → Type) where
   poolOccupant : (fork : Option Repository) → (slot : Nat) → m (Option String)
   /-- Whether `path` is there. -/
   workspacePathExists : (path : System.FilePath) → m Bool
+  /-- The text of the file at `path` on the daemon's side (a configuration copy, a marker), or `none`
+      when there is no file there. -/
+  readWorkspaceFile : (path : System.FilePath) → m (Option String)
+  /-- Write `content` to the file at `path` on the daemon's side, replacing it whole
+      (`Utils.writeFileReplacing`). -/
+  writeWorkspaceFile : (path : System.FilePath) → (content : String) → m Unit
   /-- Remove `path` and everything below it, saying so rather than throwing when it cannot be
       (`Repo.removeTaskDir`). -/
   removeTaskDir : (path : System.FilePath) → m Unit
@@ -71,7 +77,8 @@ class MonadWorkspace (m : Type → Type) where
 
 export MonadWorkspace (ensureCloned ensureSlot ensureTaskCheckout prepareCheckout prepareScripts
   checkoutConfigPath ensureCheckoutTmp seedPath ensureTaskWorkspace ensureWorkspace
-  ensureAdhocWorkspace poolOccupant workspacePathExists removeTaskDir removeCheckoutDirs)
+  ensureAdhocWorkspace poolOccupant workspacePathExists readWorkspaceFile writeWorkspaceFile
+  removeTaskDir removeCheckoutDirs)
 
 instance : MonadWorkspace IO where
   ensureCloned fork upstream interactive token := Repo.ensureCloned fork upstream interactive token
@@ -91,6 +98,10 @@ instance : MonadWorkspace IO where
   ensureAdhocWorkspace occupant resumeFrom := Repo.ensureAdhocWorkspace occupant resumeFrom
   poolOccupant := Repo.poolOccupant
   workspacePathExists path := path.pathExists
+  readWorkspaceFile path := do
+    if ← path.isDir then return none
+    if ← path.pathExists then return some (← IO.FS.readFile path) else return none
+  writeWorkspaceFile := Utils.writeFileReplacing
   removeTaskDir := Repo.removeTaskDir
   removeCheckoutDirs := Repo.removeCheckoutDirs
 
@@ -113,6 +124,8 @@ instance (priority := low) (m n) [MonadLift m n] [MonadWorkspace m] : MonadWorks
     liftM (ensureAdhocWorkspace occupant resumeFrom : m System.FilePath)
   poolOccupant fork slot := liftM (poolOccupant fork slot : m (Option String))
   workspacePathExists path := liftM (workspacePathExists path : m Bool)
+  readWorkspaceFile path := liftM (readWorkspaceFile path : m (Option String))
+  writeWorkspaceFile path content := liftM (writeWorkspaceFile path content : m Unit)
   removeTaskDir path := liftM (removeTaskDir path : m Unit)
   removeCheckoutDirs fork taskId := liftM (removeCheckoutDirs fork taskId : m Unit)
 

@@ -48,7 +48,7 @@ included. Use it only where Landlock is unavailable."
     which `onGroup` is told of (`ProcessGroups`). One given orchestra's terminal does not: a new
     session has no controlling terminal, and a person at that terminal is there to stop it. -/
 def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : IO Handle := do
-  let env := spec.env.map fun (k, v) => (k, some v)
+  let env := spec.env.map (fun (k, v) => (k, some v)) ++ (← agentPathEnv spec)
   match spec.stdio with
   | .inherit =>
     let child ← IO.Process.spawn {
@@ -79,7 +79,7 @@ def session : Session where
   mcpEndpoint := pure
   describe := describe
   start := fun spec => start spec
-  runScript := hostRunScript
+  runScript := fun spec => hostRunScript spec
   close := pure ()
 
 /-- `session`, for one task: closing it kills every process group its runs were started in, so
@@ -87,7 +87,8 @@ def session : Session where
 def newSession : IO Session := do
   let groups ← ProcessGroups.new
   return { session with
-    start := fun spec => start spec groups.add
+    start := fun spec => start (groups.tag spec) groups.add
+    runScript := fun spec => hostRunScript spec #[(ProcessGroups.markerVar, groups.marker)]
     close := groups.killAll }
 
 /-- Unconfined local execution as an execution backend.
