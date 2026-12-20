@@ -244,13 +244,12 @@ def closingALocalSessionEndsWhatItsRunsLeftBehind : Test := do
 
 @[test]
 def claudeConnectsToTheEndpointItIsGiven : Test := do
-  -- Claude stands in for the four backends: `pi` and `agy` write their MCP
-  -- configuration to a fixed path under `$HOME` — the very thing that makes them
-  -- `parallelSafe := false` — and
-  -- `vibe` injects its entry into the user's own `~/.vibe/config.toml`, so exercising any of
-  -- them here would write to the config of whoever is running the suite.
+  -- Claude stands in for the four backends: `pi` writes its MCP configuration to a fixed path
+  -- under `$HOME` — the very thing that makes it `parallelSafe := false` — `agy` builds a home of
+  -- its own out of the suite runner's (`AgyTest` does that on a home of its own), and `vibe`
+  -- copies the user's own `~/.vibe/config.toml`.
   let mcp : McpEndpoint := { host := "orchestra.internal", port := 9999 }
-  let (configPath, _, files) ← AgentDef.claude.setupMcp mcp none none
+  let (configPath, _, files) ← AgentDef.claude.setupMcp none mcp none none
   let contents ← IO.FS.readFile (System.FilePath.mk configPath)
   AgentDef.claude.cleanup configPath
   TestM.assert (AgentDef.containsCI contents "orchestra.internal") "the host reaches the config"

@@ -127,7 +127,7 @@ def pi : AgentDef where
   -- Configure MCP connectivity via pi-mcp-adapter.  Writes ~/.pi/agent/mcp.json
   -- with a stdio MCP server pointing at the Orchestra MCP server on the given port.
   -- Saves any existing mcp.json so cleanup can restore it.
-  setupMcp mcp _model _systemPrompt := do
+  setupMcp _agentHome mcp _model _systemPrompt := do
     let (cmd, cmdArgs) := mcp.stdioCommand
     let mcpConfig := Json.mkObj [("mcpServers", Json.mkObj [
       ("orchestra", Json.mkObj [

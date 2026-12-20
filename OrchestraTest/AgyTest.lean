@@ -249,9 +249,9 @@ def agyAddsItsServerBesideTheUsersOwn : Test := do
       s!"an unreadable file ({broken}) still gets the server"
 
 @[test]
-def agyIsExclusiveAndSelectable : Test := do
-  TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "agy")) false
-    (msg := "agy shares ~/.gemini/config/mcp_config.json between runs")
+def agyIsParallelSafeAndSelectable : Test := do
+  TestM.assertEqual (TaskRunner.backendIsParallelSafe (some "agy")) true
+    (msg := "each agy run reads an MCP configuration of its own")
   TestM.assertEqual (TaskRunner.agentDefOfBackend (some "agy")).command "agy"
     (msg := "the backend name selects it")
 
@@ -274,65 +274,128 @@ def agyCannotWriteTheMcpConfigLaterRunsRead : Test := do
     "never written"
   TestM.assert (g.rw.contains "/dev/ptmx") "run_command needs a pseudo-terminal"
 
-/-! ## Review fixes: the user's MCP config, the prompt argument, terminals, tool states -/
-
-private def mcpServers (home : System.FilePath) : IO Json := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (home / ".gemini/config/mcp_config.json")))
-  return j.getObjValD "mcpServers"
+/-! ## A run's own MCP configuration, the prompt argument, terminals, tool states -/
 
 private def modeOf (p : System.FilePath) : IO String := do
   return (← IO.Process.output { cmd := "stat", args := #["-c", "%a", p.toString] }).stdout.trimAscii.toString
 
-@[test]
-def agyPutsTheUsersMcpConfigBackExactly : Test := do
-  let mcp : Exec.McpEndpoint := { host := "127.0.0.1", port := 4711, token := some "secret-token" }
+/-- A home as agy leaves it after a sign-in: the user's MCP servers, a conversation, and git's
+    configuration beside it. -/
+private def userHome (mine : String) : IO System.FilePath := do
   let home ← IO.FS.createTempDir
-  let path := home / ".gemini/config/mcp_config.json"
-  -- No file: one is made for the run, readable by its owner only, and removed afterwards.
-  AgentDef.agySetupMcp home mcp
-  TestM.assert ((← mcpServers home).getObjVal? "agent" |>.toOption).isSome "orchestra's server"
-  TestM.assertEqual (← modeOf path) "600" (msg := "a file holding a relay token is private")
-  AgentDef.agyRestoreMcpConfig home
-  TestM.assert (!(← path.pathExists)) "no file before, none after"
-  -- An empty file stays an empty file.
-  IO.FS.writeFile path ""
-  AgentDef.agySetupMcp home mcp
-  AgentDef.agyRestoreMcpConfig home
-  TestM.assert (← path.pathExists) "an empty file is not deleted"
-  TestM.assertEqual (← IO.FS.readFile path) "" (msg := "and is put back empty")
-  -- The user's own, byte for byte, comments and all.
-  let mine := "// mine\n{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}\n"
-  IO.FS.writeFile path mine
-  AgentDef.agySetupMcp home mcp
-  AgentDef.agyRestoreMcpConfig home
-  TestM.assertEqual (← IO.FS.readFile path) mine (msg := "the user's file, unchanged")
-  let left ← (home / ".gemini/config").readDir
-  TestM.assertEqual (left.map (·.fileName)).toList ["mcp_config.json"]
-    (msg := "no backup or marker left behind")
+  IO.FS.createDirAll (home / ".gemini/config")
+  IO.FS.createDirAll (home / ".gemini/antigravity-cli/conversations")
+  IO.FS.writeFile (home / ".gemini/config/mcp_config.json") mine
+  IO.FS.writeFile (home / ".gemini/config/config.json") "{}"
+  IO.FS.writeFile (home / ".gemini/antigravity-cli/conversations/c1.db") "conversation"
+  IO.FS.writeFile (home / ".gitconfig") "[user]\n"
+  return home
+
+private def envHome (env : Array (String × Option String)) : Option String :=
+  env.findSome? fun (k, v) => if k == "HOME" then v else none
+
+private def isLink (p : System.FilePath) : IO Bool := do
+  return (← p.symlinkMetadata).type == .symlink
+
+@[test]
+def twoAgyRunsReadMcpConfigsOfTheirOwn : Test := do
+  let mine := "{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}\n"
+  let home ← userHome mine
+  let (ctx1, env1, files1) ← AgentDef.agySetupMcp home none
+    { host := "127.0.0.1", port := 1111, token := some "token-one" }
+  let (ctx2, env2, files2) ← AgentDef.agySetupMcp home none { host := "127.0.0.1", port := 2222 }
+  let (some h1, some h2) := (envHome env1, envHome env2)
+    | TestM.fail "each run is given a HOME"
+  TestM.assert (h1 != h2 && ctx1 != ctx2) "two runs, two homes"
+  let cfg1 ← IO.FS.readFile (System.FilePath.mk h1 / ".gemini/config/mcp_config.json")
+  let cfg2 ← IO.FS.readFile (System.FilePath.mk h2 / ".gemini/config/mcp_config.json")
+  TestM.assert (AgentDef.containsCI cfg1 "1111" && !AgentDef.containsCI cfg1 "2222")
+    s!"the first run's file has its own server only: {cfg1}"
+  TestM.assert (AgentDef.containsCI cfg2 "2222" && !AgentDef.containsCI cfg2 "token-one")
+    s!"and the second's its own: {cfg2}"
+  TestM.assert (AgentDef.containsCI cfg1 "sqlite-mcp") "the user's servers are in both"
+  TestM.assertEqual (← modeOf (System.FilePath.mk h1 / ".gemini/config/mcp_config.json")) "600"
+    (msg := "a file holding a relay token is private")
+  TestM.assertEqual (← IO.FS.readFile (home / ".gemini/config/mcp_config.json")) mine
+    (msg := "the user's own file is not written")
+  TestM.assertEqual ((← (home / ".gemini/config").readDir).map (·.fileName) |>.qsort (· < ·)).toList
+    ["config.json", "mcp_config.json"] (msg := "and nothing is put beside it")
+  -- Everything else is the user's own, through links: the conversations a resumed run reads,
+  -- agy's other configuration, git's.
+  for rel in [".gemini/antigravity-cli", ".gemini/config/config.json", ".gitconfig"] do
+    TestM.assert (← isLink (System.FilePath.mk h1 / rel)) s!"{rel} is a link"
+  TestM.assertEqual (← IO.FS.readFile (System.FilePath.mk h2 /
+      ".gemini/antigravity-cli/conversations/c1.db")) "conversation"
+    (msg := "a conversation another run wrote can be resumed")
+  TestM.assert (!(← isLink (System.FilePath.mk h1 / ".gemini/config/mcp_config.json")))
+    "only the MCP configuration is the run's own"
+  TestM.assert (files1.any fun g => g.path == h1 && g.access == .ro && g.from_ == .orchestra)
+    "the run's home is granted, read-only"
+  TestM.assert (files2.all (·.hostPath.isNone)) "and there is nothing to carry"
+  -- Granted to the run even when its `/tmp` is not: a task with a scratch directory of its own.
+  let spec := Sandbox.specFor AgentDef.agy "/work" { host := "127.0.0.1", port := 1111 } ""
+    #[] #[] #[] #[] false #[] {} none "/scratch" files1
+  TestM.assert (spec.grants.any (·.path == h1)) "the sandbox lets the run read its home"
+  -- Cleaning up removes the run's home and nothing the links lead to.
+  AgentDef.agy.cleanup ctx1
+  AgentDef.agy.cleanup ctx2
+  TestM.assert (!(← System.FilePath.pathExists ctx1) && !(← System.FilePath.pathExists ctx2))
+    "the runs' directories are gone"
+  TestM.assertEqual (← IO.FS.readFile (home / ".gemini/antigravity-cli/conversations/c1.db"))
+    "conversation" (msg := "the user's conversations are not")
+  TestM.assert (← (home / ".gitconfig").pathExists) "nor anything else of theirs"
   IO.FS.removeDirAll home
 
 @[test]
-def agyARunThatNeverCleanedUpIsUndoneByTheNext : Test := do
-  let home ← IO.FS.createTempDir
-  let path := home / ".gemini/config/mcp_config.json"
+def anAgyRunInAHomeOfItsOwnIsHandedItsFile : Test := do
+  -- A pod's home is the run's own already: the file is carried there, from the run's directory.
+  let mine := "{\"mcpServers\":{}}"
+  let home ← userHome mine
+  let (ctx, env, files) ← AgentDef.agySetupMcp home (some "/work/home")
+    { host := "orchestra.internal", port := 4711 }
+  TestM.assert (envHome env).isNone "HOME is the pod's"
+  match files with
+  | #[g] =>
+    TestM.assertEqual (g.path, g.scope) (".gemini/config/mcp_config.json", Exec.Scope.home)
+      (msg := "where agy reads it, in the run's home")
+    match g.hostPath with
+    | some src =>
+      TestM.assert (src.startsWith ctx) "from the run's own directory"
+      TestM.assert (AgentDef.containsCI (← IO.FS.readFile src) "orchestra.internal")
+        "with the address the pod reaches"
+    | none => TestM.fail "not from the daemon's home"
+  | _ => TestM.fail s!"one file, got {files.size}"
+  TestM.assertEqual (← IO.FS.readFile (home / ".gemini/config/mcp_config.json")) mine
+    (msg := "the daemon's own file is not written")
+  AgentDef.agy.cleanup ctx
+  TestM.assert (!(← System.FilePath.pathExists ctx)) "and the run's directory goes"
+  IO.FS.removeDirAll home
+
+@[test]
+def anOldDaemonsEditIsUndone : Test := do
+  -- A daemon before runs had homes of their own merged its server into the user's file and kept
+  -- the original beside it; one stopped before it put it back left both behind.
   let mine := "{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}"
-  IO.FS.createDirAll (home / ".gemini/config")
-  IO.FS.writeFile path mine
-  -- The first run is killed before `cleanup`; the second starts on top of its file.
-  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 1111, token := some "dead-token" }
-  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 2222 }
-  let during ← IO.FS.readFile path
-  TestM.assert (!AgentDef.containsCI during "1111" && !AgentDef.containsCI during "dead-token")
-    s!"the dead run's server is gone; got {during}"
+  let home ← userHome "{\"mcpServers\":{\"agent\":{\"command\":\"dead-relay\"}}}"
+  IO.FS.writeFile (home / ".gemini/config/mcp_config.json.orchestra-backup") mine
+  let (ctx, env, _) ← AgentDef.agySetupMcp home none { host := "127.0.0.1", port := 2222 }
+  TestM.assertEqual (← IO.FS.readFile (home / ".gemini/config/mcp_config.json")) mine
+    (msg := "the user's own file is back")
+  TestM.assert (!(← (home / ".gemini/config/mcp_config.json.orchestra-backup").pathExists))
+    "and the backup is gone"
+  let run := (envHome env).getD ""
+  let cfg ← IO.FS.readFile (System.FilePath.mk run / ".gemini/config/mcp_config.json")
+  TestM.assert (!AgentDef.containsCI cfg "dead-relay" && AgentDef.containsCI cfg "2222")
+    s!"the run is built on the user's file, not the dead run's: {cfg}"
+  AgentDef.agy.cleanup ctx
+  -- No file before the old run: its file and the mark are removed.
+  IO.FS.writeFile (home / ".gemini/config/mcp_config.json.orchestra-absent") ""
   AgentDef.agyRestoreMcpConfig home
-  TestM.assertEqual (← IO.FS.readFile path) mine (msg := "the user's own file, not orchestra's")
-  -- Likewise when there was no file at all: the dead run's is removed by the next setup's
-  -- restore, not saved as the user's.
-  IO.FS.removeFile path
-  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 1111 }
-  AgentDef.agySetupMcp home { host := "127.0.0.1", port := 2222 }
+  TestM.assert (!(← (home / ".gemini/config/mcp_config.json").pathExists)) "no file, as before"
+  TestM.assert (!(← (home / ".gemini/config/mcp_config.json.orchestra-absent").pathExists))
+    "nor the mark"
+  -- Nothing left: nothing to do.
   AgentDef.agyRestoreMcpConfig home
-  TestM.assert (!(← path.pathExists)) "no file, as before the first run"
   IO.FS.removeDirAll home
 
 @[test]

@@ -203,6 +203,19 @@ def stagedPathsKeepTheirAbsolutePosition : Test := do
     "an absolute path means the same thing on both sides"
 
 @[test]
+def aFileOfOneRunIsCarriedFromWhereItWasWritten : Test := do
+  -- agy reads its MCP servers from one path in its home. Written there in the daemon's home, two
+  -- tasks' pods would be handed one file; written in a run's own directory instead, it has to be
+  -- carried from there to that path in the pod's home.
+  let g : PathGrant := { path := ".gemini/config/mcp_config.json", access := .ro, scope := .home
+                         from_ := .orchestra, hostPath := some "/tmp/run-1/mcp_config.json" }
+  let st := stagedPaths (config) "/home/daemon" { sampleSession with grants := #[g] }
+  TestM.assertEqual (st.map (·.hostPath)) #["/tmp/run-1/mcp_config.json"]
+    (msg := "from the run's own file, not the daemon's home")
+  TestM.assertEqual (st.map (·.podPath))
+    #[(PathGrant.resolve (config).homePath g).path] (msg := "to the path in the pod's home")
+
+@[test]
 def aMemoryDirectoryComesBackWhateverSyncBackSays : Test := do
   -- `sync_back` is about the checkout: an operator turns it off because the agent pushes its work
   -- and nothing local reads the tree afterwards. That is not a reason to throw away what the agent

@@ -170,12 +170,14 @@ def specFor (agentDef : AgentDef) (repoPath : System.FilePath) (mcp : McpEndpoin
     (ghToken : String) (agentEnv extraEnv : Array (String × Option String))
     (pluginDirs memoryDirs : Array String) (readOnly : Bool) (extraPorts : Array Nat)
     (additionalPaths : SandboxPaths) (kleis : Option Kleis.Launch := none)
-    (tmpDir : String := "/tmp") : RunSpec :=
+    (tmpDir : String := "/tmp") (mcpFiles : Array PathGrant := #[]) : RunSpec :=
   { command := agentDef.command
     workdir := repoPath
+    -- What `setupMcp` wrote is granted as well as carried: it is not always somewhere the rest
+    -- already covers (a task with a scratch directory of its own has no `/tmp`).
     grants  := grantsFor agentDef.sandboxPaths additionalPaths repoPath readOnly
                  pluginDirs memoryDirs tmpDir
-                 ++ (kleis.map (·.files)).getD #[]
+                 ++ (kleis.map (·.files)).getD #[] ++ mcpFiles
     ports   := portsFor agentDef.sandboxPaths additionalPaths mcp
                  (extraPorts ++ (kleis.map (·.port)).toArray)
     -- With kleis the sandbox holds no GitHub token at all, whatever the caller passed: the
@@ -299,7 +301,8 @@ structure RunLogs (m : Type → Type) where
     trace is followed on, and the run's logs. Files on this machine, which stay `IO`
     (`AgentHost.io`); a test hands in functions of its own. -/
 structure AgentHost (m : Type → Type) where
-  setupMcp : Exec.McpEndpoint → (model systemPrompt : Option String) →
+  setupMcp : (agentHome : Option System.FilePath) → Exec.McpEndpoint →
+    (model systemPrompt : Option String) →
     m (String × Array (String × Option String) × Array Exec.PathGrant)
   cleanup : String → m Unit
   extractSessionId : String → m (Option String)
@@ -313,7 +316,8 @@ structure AgentHost (m : Type → Type) where
     appended to for a run picked up after a restart). -/
 def AgentHost.io [MonadLiftT IO m] (agentDef : AgentDef)
     (debugLogFile logFile : Option System.FilePath) : AgentHost m where
-  setupMcp mcp model systemPrompt := liftM (agentDef.setupMcp mcp model systemPrompt : IO _)
+  setupMcp agentHome mcp model systemPrompt :=
+    liftM (agentDef.setupMcp agentHome mcp model systemPrompt : IO _)
   cleanup ctx := liftM (agentDef.cleanup ctx : IO _)
   extractSessionId ctx := liftM (agentDef.extractSessionId ctx : IO _)
   say line := liftM (do let out ← IO.getStdout; out.putStrLn line; out.flush : IO Unit)
@@ -458,6 +462,11 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
     resultSubtype := st.resultSubtype, resultText := st.resultText
     rateLimitReset := st.rateLimitReset, secrets := logSecrets }
 
+/-- The run's own home where the agent runs, when the session gives it one, for `setupMcp`: a
+    backend that runs every task in this machine's `$HOME` has none. -/
+def runHome [MonadSandbox m] (session : MonadSandbox.Sandbox m) : Option System.FilePath :=
+  (sandboxInfo (m := m) session).agentHome.map System.FilePath.mk
+
 /--
 Launch the coding agent in `session` — the environment the configured execution backend opened for
 this task — and supervise the run: its output read line by line, the console and the logs written,
@@ -484,7 +493,8 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
   -- and whatever a remote one says instead. Resolved before `setupMcp`, which writes it into the
   -- agent's config file.
   let mcp ← sandboxEndpoint session { host := "127.0.0.1", port := l.serverPort, token := l.mcpToken }
-  let (mcpContext, agentEnv, mcpFiles) ← host.setupMcp mcp l.model l.systemPrompt
+  let (mcpContext, agentEnv, mcpFiles) ←
+    host.setupMcp (runHome (m := m) session) mcp l.model l.systemPrompt
   -- Everything after `setupMcp` runs under `finally`, so that its config is put back however the
   -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
   try
@@ -533,7 +543,7 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
           l.budget prompt
     let spec : RunSpec :=
       { specFor agentDef l.repoPath mcp l.ghToken agentEnv l.extraEnv l.pluginDirs l.memoryDirs
-          l.readOnly l.extraPorts l.additionalPaths l.kleis l.tmpDir with
+          l.readOnly l.extraPorts l.additionalPaths l.kleis l.tmpDir mcpFiles with
         args  := mergeSettingsArgs (goalArgs ++ thinkingArgs ++ attributionArgs) ++ agentArgs
         stdio := if l.interactiveAgent then .inherit else .piped
         runId := l.runId
@@ -684,7 +694,8 @@ def startStreaming [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSa
     (thinkingDisplay : Option String := none) :
     m (Option (MonadSandbox.Run m × String)) := do
   let mcp ← sandboxEndpoint session { host := "127.0.0.1", port := serverPort, token := mcpToken }
-  let (mcpContext, agentEnv, mcpFiles) ← host.setupMcp mcp opts.model opts.systemPrompt
+  let (mcpContext, agentEnv, mcpFiles) ←
+    host.setupMcp (runHome (m := m) session) mcp opts.model opts.systemPrompt
   -- Carried to wherever the agent runs, for the same reason as on the queued path: this file
   -- holds the address of the tools, and it was written here.
   provideFiles session mcpFiles
@@ -706,7 +717,7 @@ def startStreaming [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSa
   let thinkingArgs ← thinkingArgsFor agentDef thinkingDisplay
   let spec : RunSpec :=
     { specFor agentDef repoPath mcp ghToken agentEnv extraEnv pluginDirs memoryDirs readOnly
-        extraPorts additionalPaths kleis with
+        extraPorts additionalPaths kleis (mcpFiles := mcpFiles) with
       args  := thinkingArgs ++ agentArgs
       -- The mode that keeps stdin open: a turn is a line written to it, and closing it is how the
       -- conversation ends.

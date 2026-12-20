@@ -762,7 +762,7 @@ deriving Repr, BEq, Inhabited
 def stagedPaths (cfg : Config) (hostHome : String) (spec : SessionSpec)
     (workspaceMount : Option String := none) : Array StagedPath :=
   spec.grants.filter (·.from_ == .orchestra) |>.map fun g =>
-    let hostPath := (PathGrant.resolve hostHome g).path
+    let hostPath := g.hostPath.getD (PathGrant.resolve hostHome g).path
     let podPath  := (PathGrant.resolve cfg.homePath g).path
     let isWorkspace := podPath == spec.workdir.toString
     -- On a task volume the checkout lives at one fixed path, whatever it is called here: see
@@ -2535,8 +2535,10 @@ from the start ({n} bytes read before)"
       -- Only orchestra's own content travels; a grant naming something the image supplies has
       -- nothing to carry, exactly as when the session was opened.
       for g in grants do
+        -- From where orchestra wrote it, when that is not the same place in this machine's home:
+        -- a file one run alone reads at a fixed path in its home (`PathGrant.hostPath`).
         if g.from_ == .orchestra then
-          stagePath cfg podName (PathGrant.resolve home g).path
+          stagePath cfg podName (g.hostPath.getD (PathGrant.resolve home g).path)
             (PathGrant.resolve ecfg.homePath g).path
     -- Into the pod's own home, which is the run's alone (on a task volume, the chain's).
     putHomeFile := fun rel mode content =>

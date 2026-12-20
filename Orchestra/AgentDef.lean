@@ -59,8 +59,14 @@ structure AgentDef where
       elsewhere is neither the agent's `/tmp` nor its `$HOME`. Every path written has to be
       declared here — as an `.orchestra` grant, home-scoped when it was written under `$HOME` — so
       that `Exec.Session.provide` can carry it to wherever the agent actually is. The failure of
-      omitting one is silent in the same way: an agent with no tools that does the task anyway. -/
-  setupMcp : Exec.McpEndpoint → Option String → Option String
+      omitting one is silent in the same way: an agent with no tools that does the task anyway.
+
+      The first argument is the run's own home where the agent runs, for an execution backend that
+      gives each run one (`Exec.Session.agentHome`), and `none` where every run shares this
+      machine's `$HOME`. A backend whose CLI reads its configuration from one fixed path in the
+      home must not write that path in a shared home — a second task's run would read it — and
+      can in a home of the run's own. -/
+  setupMcp : (agentHome : Option System.FilePath) → Exec.McpEndpoint → Option String → Option String
            → IO (String × Array (String × Option String) × Array Exec.PathGrant)
   /-- Build command-line args for a specific invocation.
       Receives: context string from setupMcp, plugin directories, sub-agent name,
