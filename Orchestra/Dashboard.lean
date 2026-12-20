@@ -2660,7 +2660,7 @@ def resolvePasswordLogin (noPasswordLogin : Bool) (env : Option String) : Except
     no provider to log in through instead. -/
 def checkPasswordLogin (passwordLogin : Bool) (oidc : Option Oidc.Config) : Except String Unit :=
   if !passwordLogin && oidc.isNone then
-    .error s!"the password login is switched off (--no-password-login / {passwordLoginEnvVar}), \
+    .error s!"the password login is switched off (--no-password-login / ${passwordLoginEnvVar}=false), \
 but no OpenID Connect provider is configured (--oidc-issuer / ${Oidc.envIssuer}), so no browser \
 could log in. Configure a provider, or leave the password login on."
   else .ok ()
