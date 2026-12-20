@@ -49,7 +49,8 @@ worked on need to build. The same list the daemon's own machine needs, minus `la
 And a `USER` that is not root: Claude Code refuses `--dangerously-skip-permissions` under uid 0,
 which is how orchestra runs it, so a root image fails every task before the agent starts. The
 container's `securityContext` (`agentSecurityContext`) drops every capability, forbids privilege
-escalation and asks for the default seccomp profile, but names no uid — the image's own `USER` is
+escalation and asks for the runtime's default seccomp profile unless the operator configured
+another (`seccompFor`), but names no uid — the image's own `USER` is
 what decides, and the volumes mounted
 below are `emptyDir`s, which the kubelet creates world-writable, so an unprivileged user needs
 nothing granted to write the checkout, its home, or the control directory. `docs/kubernetes.md`
@@ -138,6 +139,88 @@ structure RepoPin where
   image    : String
   absolute : Bool := false
 deriving Repr, Inhabited, BEq
+
+/-- The seccomp profile the agent's container runs under (`execution.options.seccomp_profile`),
+    written `RuntimeDefault`, `Unconfined` or `Localhost:<path>`.
+
+    `RuntimeDefault` is the default, and it blocks one thing a task may need: containerd's and
+    Docker's profiles refuse `clone`, `clone3` and `unshare` with `CLONE_NEWUSER` to a process
+    without `CAP_SYS_ADMIN`, so a tool that sandboxes itself with an unprivileged user namespace —
+    a non-setuid `bwrap` — fails with "No permissions to create new namespace". `Localhost` names a
+    profile file under the kubelet's seccomp root (`/var/lib/kubelet/seccomp`) that allows exactly
+    that; the repository ships one (`docker/seccomp/user-namespaces.json`, `docs/kubernetes.md`).
+    `Unconfined` turns filtering off and is there for diagnosing, not for running.
+
+    Whatever the profile, the container keeps `allowPrivilegeEscalation: false` and drops every
+    capability (`agentSecurityContext`). -/
+inductive SeccompProfile where
+  | runtimeDefault
+  | unconfined
+  /-- A path relative to the kubelet's seccomp root, checked by `SeccompProfile.parse`. -/
+  | localhost (path : String)
+deriving Repr, Inhabited, DecidableEq
+
+/-- Read a seccomp profile as written in the configuration. A `Localhost` path has to be relative
+    (the kubelet resolves it under its seccomp root, and refuses an absolute one only when the pod
+    is created — once per task), must not climb out with `..`, and is held to the characters a
+    file name is spelled with. -/
+def SeccompProfile.parse (s : String) : Except String SeccompProfile :=
+  match s with
+  | "RuntimeDefault" => .ok .runtimeDefault
+  | "Unconfined"     => .ok .unconfined
+  | _ =>
+    if s.startsWith "Localhost:" then
+      let p := (s.drop "Localhost:".length).toString
+      if p.isEmpty then
+        .error "'Localhost:' needs a path to a profile, relative to the kubelet's seccomp root \
+(e.g. 'Localhost:orchestra/user-namespaces.json')"
+      else if p.startsWith "/" then
+        .error s!"'{s}' names an absolute path; a Localhost profile is relative to the kubelet's \
+seccomp root (/var/lib/kubelet/seccomp), e.g. 'Localhost:orchestra/user-namespaces.json'"
+      else if (p.splitOn "/").any (fun c => c == ".." || c == "." || c.isEmpty) then
+        .error s!"'{s}' is not a plain path below the kubelet's seccomp root ('..', '.' and empty \
+components are refused)"
+      else if !p.all (fun c => c.isAlphanum || "._-/".any (· == c)) then
+        .error s!"'{s}' has characters a profile path cannot have (letters, digits, '.', '_', '-' \
+and '/' only)"
+      else .ok (.localhost p)
+    else
+      .error s!"'{s}' is not a seccomp profile; use RuntimeDefault, Unconfined or Localhost:<path \
+relative to the kubelet's seccomp root>"
+
+/-- The profile as the configuration writes it. -/
+def SeccompProfile.render : SeccompProfile → String
+  | .runtimeDefault => "RuntimeDefault"
+  | .unconfined     => "Unconfined"
+  | .localhost p    => s!"Localhost:{p}"
+
+/-- The profile as a `securityContext.seccompProfile`. -/
+def SeccompProfile.toJson : SeccompProfile → Json
+  | .runtimeDefault => Json.mkObj [("type", .str "RuntimeDefault")]
+  | .unconfined     => Json.mkObj [("type", .str "Unconfined")]
+  | .localhost p    => Json.mkObj [("type", .str "Localhost"), ("localhostProfile", .str p)]
+
+/-- Why `k` cannot be a key of `seccomp_profiles.images`, if it cannot. A key is an image
+    reference matched exactly, so it needs the tag or digest every image `imageFor` returns
+    carries, or a prefix ending in `/`; `ghcr.io/acme/tool` is neither and would match nothing. -/
+def seccompImageKeyError? (k : String) : Option String :=
+  if let some e := imageRefError? k then some e
+  else if k.endsWith "/" then none
+  else
+    let last := (k.splitOn "/").getLast!
+    if last.contains ':' || last.contains '@' then none
+    else some s!"'{k}' is neither an image with a tag or digest ('{k}:<tag>', '{k}@sha256:…'), \
+matched exactly, nor a prefix ending in '/' ('{k}/'), so it would match no image"
+
+/-- Why `k` cannot be a key of `seccomp_profiles.repositories`, if it cannot: it has to be a
+    repository's `owner/name`. -/
+def seccompRepoKeyError? (k : String) : Option String :=
+  let ok (c : Char) := c.isAlphanum || c == '-' || c == '_' || c == '.'
+  match k.splitOn "/" with
+  | [o, n] =>
+    if !o.isEmpty && !n.isEmpty && o.all ok && n.all ok then none
+    else some s!"'{k}' is not a repository's owner/name"
+  | _ => some s!"'{k}' is not a repository's owner/name (e.g. 'acme/widgets')"
 
 /-- What this backend needs from `execution.options`.
 
@@ -293,6 +376,17 @@ structure Config where
       one, and neither is what "the same daemon" means across a restart. Two daemons sharing a
       namespace are best told apart here, though nothing depends on it. -/
   inst : String := "default"
+  /-- The agent container's seccomp profile when no override applies (`seccomp_profile`).
+      `RuntimeDefault` unless configured; see `SeccompProfile` and `seccompFor`. -/
+  seccompProfile : SeccompProfile := .runtimeDefault
+  /-- Profiles per image (`seccomp_profiles.images`): keyed by an image reference with a tag or
+      digest, matched exactly and with regard to case, or by a prefix ending in `/` matching every
+      image under it, as `allowed_task_images` is. Applies only to an image the operator's
+      configuration chose (`seccompFor`). -/
+  imageSeccompProfiles : Array (String × SeccompProfile) := #[]
+  /-- Profiles per repository (`seccomp_profiles.repositories`), keyed by `owner/name` and matched
+      without regard to case, as the repository pins under `images` are (`Config.pinFor`). -/
+  repoSeccompProfiles : Array (String × SeccompProfile) := #[]
 deriving Inhabited
 
 /-- Where orchestra keeps its own files in the pod: the environment for each command. An
@@ -462,6 +556,43 @@ entry, which would match nothing"
 references or prefixes ending in '/', not {other.compress}"
     | .ok other => throw s!"kubernetes: execution.options.allowed_task_images must be a list, not \
 {other.compress}"
+  -- Strict: a profile that failed to read would be a task running under a different filter than
+  -- the one written down — either the tool it was loosened for fails in every task, or the
+  -- loosening reaches pods it was not meant for.
+  let seccomp (key : String) (v : Json) : Except String SeccompProfile :=
+    match v with
+    | .str s => match SeccompProfile.parse s with
+      | .ok p    => pure p
+      | .error e => throw s!"kubernetes: execution.options.{key}: {e}"
+    | other => throw s!"kubernetes: execution.options.{key} must be a string (RuntimeDefault, \
+Unconfined or Localhost:<path>), not {other.compress}"
+  let seccompProfile ← match j.getObjVal? "seccomp_profile" with
+    | .error _ | .ok .null => pure .runtimeDefault
+    | .ok v => seccomp "seccomp_profile" v
+  -- A key that can never match would be an override that silently applies to nothing.
+  let keyError (key k : String) : Option String :=
+    if key == "images" then seccompImageKeyError? k else seccompRepoKeyError? k
+  let seccompMap (key : String) (sub : Json) : Except String (Array (String × SeccompProfile)) :=
+    match sub.getObjVal? key with
+    | .error _ | .ok .null => pure #[]
+    | .ok (.obj kvs) => kvs.toArray.mapM fun (k, v) => do
+        if k.isEmpty then
+          throw s!"kubernetes: execution.options.seccomp_profiles.{key} has an empty key"
+        if let some e := keyError key k then
+          throw s!"kubernetes: execution.options.seccomp_profiles.{key}: {e}"
+        pure (k, ← seccomp s!"seccomp_profiles.{key}.{k}" v)
+    | .ok other => throw s!"kubernetes: execution.options.seccomp_profiles.{key} must be an \
+object, not {other.compress}"
+  let (imageSeccompProfiles, repoSeccompProfiles) ← match j.getObjVal? "seccomp_profiles" with
+    | .error _ | .ok .null => pure (#[], #[])
+    | .ok sub@(.obj kvs) => do
+      if let some (k, _) := kvs.toArray.find? (fun (k, _) => k != "images" && k != "repositories")
+      then
+        throw s!"kubernetes: execution.options.seccomp_profiles has '{k}'; only 'images' and \
+'repositories' are understood"
+      pure (← seccompMap "images" sub, ← seccompMap "repositories" sub)
+    | .ok other => throw s!"kubernetes: execution.options.seccomp_profiles must be an object with \
+'images' and/or 'repositories', not {other.compress}"
   if j.getObjVal? "home_claim" |>.toOption |>.isSome then
     throw "kubernetes: execution.options.home_claim is gone: it gave every agent one shared \
 $HOME. Use task_volumes, which gives each task chain its own checkout and home"
@@ -492,6 +623,9 @@ $HOME. Use task_volumes, which gives each task chain its own checkout and home"
     allowedTaskImages
     allowRepoImage := j.getObjValAs? Bool "allow_repo_image" |>.toOption |>.getD true
     inst
+    seccompProfile
+    imageSeccompProfiles
+    repoSeccompProfiles
   }
 
 /-- Whether `ref` is something that can be an image reference at all (`Exec.imageRefError?`). -/
@@ -517,6 +651,43 @@ def Config.unmatchedPins (cfg : Config) (known : List String) : List String :=
 def taskImageAllowed (cfg : Config) (image : String) : Bool :=
   cfg.allowedTaskImages.isEmpty ||
     cfg.allowedTaskImages.any fun a => a == image || (a.endsWith "/" && image.startsWith a)
+
+/-- The image a task runs in (`imageFor`, which explains the order), and whether it came from the
+    operator's configuration — a pin, absolute or ordinary, or the configured default — rather than
+    from the task (`taskImage`) or the repository's `.orchestra/config.json`. `seccompFor` applies
+    an image's profile only in the first case, so that naming an image is not a way to choose a
+    profile. -/
+def imageChoice (cfg : Config) (spec : SessionSpec) : Except String (String × Bool) :=
+  let pin := spec.repo.bind (cfg.pinFor ·)
+  match pin with
+  | some p =>
+    if p.absolute then .ok (p.image, true) else fromTask (some p.image)
+  | none => fromTask none
+where
+  fromTask (pinned : Option String) : Except String (String × Bool) :=
+    match spec.taskImage with
+    | some image =>
+      match imageRefError? image with
+      | some e => .error s!"the task asks to run in an unusable image: {e}"
+      | none =>
+        if taskImageAllowed cfg image then .ok (image, false)
+        else .error s!"the task asks to run in '{image}', which is not one of the task images \
+this daemon allows ({String.intercalate ", " cfg.allowedTaskImages.toList}); widen \
+execution.options.allowed_task_images, or name an image it lists"
+    | none =>
+      match pinned with
+      | some p => .ok (p, true)
+      | none =>
+        match (if cfg.allowRepoImage then spec.image else none) with
+        | none          => .ok (cfg.image, true)
+        | some declared =>
+          if !validImageRef declared then
+            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not a usable image reference"
+          else if cfg.allowedImagePrefixes.isEmpty
+                  || cfg.allowedImagePrefixes.any (fun p => declared.startsWith p) then
+            .ok (declared, false)
+          else
+            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not under any of the image prefixes this daemon allows a repository to name ({String.intercalate ", " cfg.allowedImagePrefixes.toList}). Pin the repository under execution.options.images instead, or widen allowed_image_prefixes."
 
 /-- The image a task runs in, or why the one it asked for cannot be used.
 
@@ -550,36 +721,7 @@ def taskImageAllowed (cfg : Config) (image : String) : Bool :=
     and a row of the queue table are read leniently (`FromJson QueueEntry`, `QueueEntry.ofRow?`),
     since orchestra wrote them — and what is returned here goes into the pod manifest verbatim. -/
 def imageFor (cfg : Config) (spec : SessionSpec) : Except String String :=
-  let pin := spec.repo.bind (cfg.pinFor ·)
-  match pin with
-  | some p =>
-    if p.absolute then .ok p.image else fromTask (some p.image)
-  | none => fromTask none
-where
-  fromTask (pinned : Option String) : Except String String :=
-    match spec.taskImage with
-    | some image =>
-      match imageRefError? image with
-      | some e => .error s!"the task asks to run in an unusable image: {e}"
-      | none =>
-        if taskImageAllowed cfg image then .ok image
-        else .error s!"the task asks to run in '{image}', which is not one of the task images \
-this daemon allows ({String.intercalate ", " cfg.allowedTaskImages.toList}); widen \
-execution.options.allowed_task_images, or name an image it lists"
-    | none =>
-      match pinned with
-      | some p => .ok p
-      | none =>
-        match (if cfg.allowRepoImage then spec.image else none) with
-        | none          => .ok cfg.image
-        | some declared =>
-          if !validImageRef declared then
-            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not a usable image reference"
-          else if cfg.allowedImagePrefixes.isEmpty
-                  || cfg.allowedImagePrefixes.any (fun p => declared.startsWith p) then
-            .ok declared
-          else
-            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not under any of the image prefixes this daemon allows a repository to name ({String.intercalate ", " cfg.allowedImagePrefixes.toList}). Pin the repository under execution.options.images instead, or widen allowed_image_prefixes."
+  (·.1) <$> imageChoice cfg spec
 
 /-! ## The pod
 
@@ -702,14 +844,51 @@ def nodeSelectorFor (cfg : Config) (spec : SessionSpec) : Option Json :=
   | some n@(.obj _) => some n
   | _ => cfg.nodeSelector
 
+/-- The seccomp profile a task's agent container runs under, `image` being the one `imageFor`
+    chose. Three answers, most specific first:
+
+    1. **The repository's** (`seccomp_profiles.repositories`), matched without regard to case.
+    2. **The image's** (`seccomp_profiles.images`): an exact reference, else the longest prefix
+       ending in `/` that matches. The tool that needs a user namespace usually comes with the
+       image — a reviewer's image running `bwrap` — whatever repository it is pointed at. Only an
+       image the operator's configuration chose counts (`imageChoice`): a pin or the default
+       image. An image a task (`taskImage`) or a repository's `.orchestra/config.json` named gets
+       no image entry, even one that matches, since otherwise naming an image would be a way to
+       pick a profile.
+    3. **`seccomp_profile`**, `RuntimeDefault` unless configured.
+
+    So only the operator's configuration chooses a profile, and only it decides who gets one:
+    nothing a task or a repository writes can move a task from one profile to another. -/
+def seccompFor (cfg : Config) (spec : SessionSpec) (image : String) : SeccompProfile :=
+  let byRepo := spec.repo.bind fun r =>
+    cfg.repoSeccompProfiles.find? (·.1.toLower == r.toLower) |>.map (·.2)
+  let operatorImage := match imageChoice cfg spec with
+    | .ok (chosen, fromOperator) => fromOperator && chosen == image
+    | .error _ => false
+  let byImage := if !operatorImage then none else
+    match cfg.imageSeccompProfiles.find? (·.1 == image) with
+    | some (_, p) => some p
+    | none =>
+      let prefixes := cfg.imageSeccompProfiles.filter fun (k, _) =>
+        k.endsWith "/" && image.startsWith k
+      let longest : Option (String × SeccompProfile) :=
+        prefixes.foldl (init := none) fun best (k, p) =>
+          match best with
+          | some (bk, _) => if k.length > bk.length then some (k, p) else best
+          | none         => some (k, p)
+      longest.map (·.2)
+  (byRepo <|> byImage).getD cfg.seccompProfile
+
 /-- The agent container's `securityContext`: no privilege escalation (`setuid` binaries such as
-    `sudo` do nothing), no capabilities, and the runtime's default seccomp profile. It names no uid:
-    the image's own `USER` decides that (`docs/kubernetes.md`), and a uid the image does not know
-    breaks toolchains that look themselves up. -/
-def agentSecurityContext : Json := Json.mkObj [
+    `sudo` do nothing), no capabilities, and the seccomp profile `seccompFor` chose — the runtime's
+    default unless the operator configured another. The first two hold whatever the profile is: a
+    profile that allows user namespaces lets a process create one, not gain anything outside it.
+    It names no uid: the image's own `USER` decides that (`docs/kubernetes.md`), and a uid the
+    image does not know breaks toolchains that look themselves up. -/
+def agentSecurityContext (seccomp : SeccompProfile := .runtimeDefault) : Json := Json.mkObj [
   ("allowPrivilegeEscalation", .bool false),
   ("capabilities", Json.mkObj [("drop", .arr #[.str "ALL"])]),
-  ("seccompProfile", Json.mkObj [("type", .str "RuntimeDefault")])]
+  ("seccompProfile", seccomp.toJson)]
 
 /-- The pod manifest for a task. -/
 def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
@@ -773,7 +952,7 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     ("image", .str image),
     ("command", .arr #[.str "/bin/sh", .str "-c", .str idleScript]),
     ("workingDir", .str controlPath),
-    ("securityContext", agentSecurityContext),
+    ("securityContext", agentSecurityContext (seccompFor cfg spec image)),
     ("env", .arr #[Json.mkObj [("name", .str "HOME"), ("value", .str cfg.homePath)]]),
     ("volumeMounts", .arr mounts)
   ] ++ (match cfg.imagePullPolicy with
@@ -790,6 +969,8 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
         ("name", .str "open-workspace"),
         ("image", .str image),
         ("command", .arr #[.str "/bin/sh", .str "-c", .str s!"chmod 1777 {shellEscape tv.mountPath}"]),
+        -- Always the runtime's default profile: this runs one `chmod` as root, and nothing in
+        -- it needs a namespace.
         ("securityContext", Json.mkObj [("runAsUser", .num 0),
           ("allowPrivilegeEscalation", .bool false),
           ("seccompProfile", Json.mkObj [("type", .str "RuntimeDefault")])]),
