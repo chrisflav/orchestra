@@ -13,6 +13,7 @@ import OrchestraTest.ProcessEffectsTest
 import OrchestraTest.WorkspaceEffectsTest
 import OrchestraTest.SandboxEffectsTest
 import OrchestraTest.RunLoopTest
+import OrchestraTest.ScenarioTest
 import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.ResidentEffectsTest
 import OrchestraTest.DashboardEffectsTest
