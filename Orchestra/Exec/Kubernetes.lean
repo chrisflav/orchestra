@@ -47,8 +47,10 @@ later, `McpEndpoint.relayScript`), `tar`, `git`, the agent CLI, what the run hel
 worked on need to build. The same list the daemon's own machine needs, minus `landrun`.
 
 And a `USER` that is not root: Claude Code refuses `--dangerously-skip-permissions` under uid 0,
-which is how orchestra runs it, so a root image fails every task before the agent starts. Nothing
-here sets a `securityContext` — the image's own `USER` is what decides, and the volumes mounted
+which is how orchestra runs it, so a root image fails every task before the agent starts. The
+container's `securityContext` (`agentSecurityContext`) drops every capability, forbids privilege
+escalation and asks for the default seccomp profile, but names no uid — the image's own `USER` is
+what decides, and the volumes mounted
 below are `emptyDir`s, which the kubelet creates world-writable, so an unprivileged user needs
 nothing granted to write the checkout, its home, or the control directory. `docs/kubernetes.md`
 has the reasoning.
@@ -700,6 +702,15 @@ def nodeSelectorFor (cfg : Config) (spec : SessionSpec) : Option Json :=
   | some n@(.obj _) => some n
   | _ => cfg.nodeSelector
 
+/-- The agent container's `securityContext`: no privilege escalation (`setuid` binaries such as
+    `sudo` do nothing), no capabilities, and the runtime's default seccomp profile. It names no uid:
+    the image's own `USER` decides that (`docs/kubernetes.md`), and a uid the image does not know
+    breaks toolchains that look themselves up. -/
+def agentSecurityContext : Json := Json.mkObj [
+  ("allowPrivilegeEscalation", .bool false),
+  ("capabilities", Json.mkObj [("drop", .arr #[.str "ALL"])]),
+  ("seccompProfile", Json.mkObj [("type", .str "RuntimeDefault")])]
+
 /-- The pod manifest for a task. -/
 def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     (staged : Array StagedPath) (workspaceClaim : Option String := none) : Json :=
@@ -762,6 +773,7 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     ("image", .str image),
     ("command", .arr #[.str "/bin/sh", .str "-c", .str idleScript]),
     ("workingDir", .str controlPath),
+    ("securityContext", agentSecurityContext),
     ("env", .arr #[Json.mkObj [("name", .str "HOME"), ("value", .str cfg.homePath)]]),
     ("volumeMounts", .arr mounts)
   ] ++ (match cfg.imagePullPolicy with
@@ -778,7 +790,9 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
         ("name", .str "open-workspace"),
         ("image", .str image),
         ("command", .arr #[.str "/bin/sh", .str "-c", .str s!"chmod 1777 {shellEscape tv.mountPath}"]),
-        ("securityContext", Json.mkObj [("runAsUser", .num 0)]),
+        ("securityContext", Json.mkObj [("runAsUser", .num 0),
+          ("allowPrivilegeEscalation", .bool false),
+          ("seccompProfile", Json.mkObj [("type", .str "RuntimeDefault")])]),
         ("volumeMounts", .arr #[Json.mkObj [("name", .str workspaceVolumeName),
                                             ("mountPath", .str tv.mountPath)]])
       ] ++ (match cfg.imagePullPolicy with
@@ -790,6 +804,9 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
     if spec.resident.isSome then [] else [("activeDeadlineSeconds", .num cfg.deadlineSeconds)]
   let podSpec := Json.mkObj ([
     ("restartPolicy", .str "Never")] ++ deadline ++ [
+    -- No API credentials for the agent unless the operator named a service account for it: the
+    -- namespace's default one is not orchestra's to hand to a task.
+    ("automountServiceAccountToken", .bool cfg.serviceAccount.isSome),
     ("containers", .arr #[container]),
     ("volumes", .arr volumes)
   ] ++ initContainers ++ (match cfg.serviceAccount with
@@ -884,7 +901,7 @@ def execArgs (cfg : Config) (podName : String) (interactive : Bool)
 /-- `tar` flags for every extraction that happens *inside* the pod.
 
     The agent does not run as root there — it cannot, since the CLIs refuse
-    `--dangerously-skip-permissions` under uid 0, and the pod carries no `securityContext` for
+    `--dangerously-skip-permissions` under uid 0, and the pod's `securityContext` names no uid for
     orchestra to say otherwise with. So the user extracting owns neither the mount points nor the
     archive's recorded ownership, and plain `tar -x` fails on the first of the three:
 

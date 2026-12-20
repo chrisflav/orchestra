@@ -1,6 +1,8 @@
 import Lean.Data.Json
 import Orchestra.Exec.Backend
 import Orchestra.Repo
+import Orchestra.Effects.Workspace
+import Orchestra.Effects.Sandbox
 
 open Lean (Json FromJson)
 
@@ -52,21 +54,21 @@ instance : FromJson RepoConfig where
     configuration and hooks come from the upstream's default branch, copied by the daemon into a
     directory of its own before any agent runs, and a task with no copy — one with no repository —
     has none. -/
-private def orchestraDir (configRoot : Option System.FilePath) : IO (Option System.FilePath) := do
+private def orchestraDir [Monad m] [MonadWorkspace m] (configRoot : Option System.FilePath) :
+    m (Option System.FilePath) := do
   let some root := configRoot | return none
   let newDir := root / ".orchestra"
-  if ← newDir.pathExists then return some newDir
+  if ← workspacePathExists newDir then return some newDir
   let oldDir := root / ".agent"
-  if ← oldDir.pathExists then return some oldDir
+  if ← workspacePathExists oldDir then return some oldDir
   return none
 
 /-- Load `config.json` from the copy at `configRoot` (see `orchestraDir`). Returns defaults if there
     is no copy, or the file is absent or unparseable. -/
-def loadRepoConfig (configRoot : Option System.FilePath) : IO RepoConfig := do
+def loadRepoConfig [Monad m] [MonadWorkspace m] (configRoot : Option System.FilePath) :
+    m RepoConfig := do
   let some dir ← orchestraDir configRoot | return {}
-  let configPath := dir / "config.json"
-  if !(← configPath.pathExists) then return {}
-  let contents ← IO.FS.readFile configPath
+  let some contents ← readWorkspaceFile (dir / "config.json") | return {}
   match Json.parse contents with
   | .error _ => return {}
   | .ok j =>
@@ -103,19 +105,20 @@ A backend that runs it elsewhere is granted the copy read-only and carries it th
 
 /--
 Run `<name>` from the copy at `configRoot` as a bash script with the repository as the working
-directory. Does nothing if there is no copy or the script does not exist. Throws if the script
-exits non-zero.
+directory, in `session`. Does nothing if there is no copy or the script does not exist. Throws if
+the script exits non-zero.
 -/
-def runHook (session : Exec.Session) (repoPath : System.FilePath)
+def runHook [Monad m] [MonadExceptOf IO.Error m] [MonadWorkspace m] [MonadSandbox m]
+    (session : MonadSandbox.Sandbox m) (repoPath : System.FilePath)
     (configRoot : Option System.FilePath) (name : String) (runId : Option String := none) :
-    IO Unit := do
+    m Unit := do
   let some dir ← orchestraDir configRoot | return
   let hookPath := dir / name
-  if !(← hookPath.pathExists) then return
-  let result ← session.runScript {
+  if !(← workspacePathExists hookPath) then return
+  let result ← runScript session {
     path := hookPath.toString, workdir := repoPath, stdio := .inherit, runId }
   if result.exitCode != 0 then
-    throw (.userError s!"hook {name} failed with exit code {result.exitCode}")
+    throwThe IO.Error (.userError s!"hook {name} failed with exit code {result.exitCode}")
 
 /--
 Run `init.sh` once after the repository is first cloned. Completion is recorded beside the tree
@@ -128,33 +131,36 @@ a session that starts fresh every task (`freshEnvironment`) runs the hook every 
 marker. A repository's `init.sh` should be idempotent, and the ones that install a toolchain or
 warm a cache already are: they check before they fetch.
 -/
-def runInitIfNeeded (session : Exec.Session) (repoPath : System.FilePath)
-    (configRoot : Option System.FilePath) (runId : Option String := none) : IO Unit := do
+def runInitIfNeeded [Monad m] [MonadExceptOf IO.Error m] [MonadWorkspace m] [MonadSandbox m]
+    (session : MonadSandbox.Sandbox m) (repoPath : System.FilePath)
+    (configRoot : Option System.FilePath) (runId : Option String := none) : m Unit := do
   let some _ ← orchestraDir configRoot | return
   let markerPath := Repo.initMarkerPath repoPath
-  if (← markerPath.pathExists) && !session.freshEnvironment then return
+  if (← workspacePathExists markerPath) && !(sandboxInfo session).freshEnvironment then return
   runHook session repoPath configRoot "init.sh" runId
-  Utils.writeFileReplacing markerPath ""
+  writeWorkspaceFile markerPath ""
 
 /-- Returns `true` if the copy at `configRoot` has a `validation.sh`. -/
-def hasValidationScript (configRoot : Option System.FilePath) : IO Bool := do
+def hasValidationScript [Monad m] [MonadWorkspace m] (configRoot : Option System.FilePath) :
+    m Bool := do
   let some dir ← orchestraDir configRoot | return false
-  return (← (dir / "validation.sh").pathExists)
+  workspacePathExists (dir / "validation.sh")
 
 /--
-Run `validation.sh` from the copy at `configRoot`.
+Run `validation.sh` from the copy at `configRoot`, in `session`.
 Returns `(true, "")` if the script passes (exit 0) or does not exist.
 Returns `(false, output)` if the script exits non-zero, where `output` is the
 combined stdout and stderr of the script. Does not throw.
 -/
-def runValidation (session : Exec.Session) (repoPath : System.FilePath)
+def runValidation [Monad m] [MonadWorkspace m] [MonadSandbox m]
+    (session : MonadSandbox.Sandbox m) (repoPath : System.FilePath)
     (configRoot : Option System.FilePath) (runId : Option String := none)
     (cancel : Option Std.CancellationToken := none) :
-    IO (Bool × String) := do
+    m (Bool × String) := do
   let some dir ← orchestraDir configRoot | return (true, "")
   let hookPath := dir / "validation.sh"
-  if !(← hookPath.pathExists) then return (true, "")
-  let result ← session.runScript {
+  if !(← workspacePathExists hookPath) then return (true, "")
+  let result ← runScript session {
     path := hookPath.toString, workdir := repoPath, stdio := .piped, runId, cancel }
   return (result.exitCode == 0, result.output)
 

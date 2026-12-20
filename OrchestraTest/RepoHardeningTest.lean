@@ -485,8 +485,9 @@ def validationRunsTheDaemonsCopy : Test := do
     let session : Exec.Session := { Exec.Landrun.session with
       runScript := fun spec => do seen.modify (·.push spec); Exec.hostRunScript spec }
     let config ← Repo.prepareScripts fork fork "t-hook" dir (url := some url)
-    let (_, out) ← RepoConfig.runValidation session dir (some config)
-    let without ← RepoConfig.runValidation session dir none
+    let (_, out) ← withSession session
+      (RepoConfig.runValidation (m := SandboxT IO) session dir (some config))
+    let without ← withSession session (RepoConfig.runValidation (m := SandboxT IO) session dir none)
     return (out, ← seen.get, without)
   TestM.assertEqual out "BASE" (msg := "validation ran the default branch's scripts, lib.sh too")
   TestM.assertEqual specs.size 1 (msg := "once: a task with no copy runs no validation at all")
@@ -508,7 +509,8 @@ def validationUsesTheDefaultBranchesScript : Test := do
     discard <| git dir #["checkout", "-q", "-b", "pr"]
     IO.FS.writeFile (dir / ".orchestra" / "validation.sh") "echo PR; exit 0\n"
     discard <| git dir #["commit", "-q", "-am", "pr"]
-    RepoConfig.runValidation Exec.Landrun.session dir (some config)
+    withSession Exec.Landrun.session
+      (RepoConfig.runValidation (m := SandboxT IO) Exec.Landrun.session dir (some config))
   TestM.assert (!valid) "the pull request did not get to pass its own validation"
   TestM.assertEqual out "BASE" (msg := "the default branch's script ran")
 

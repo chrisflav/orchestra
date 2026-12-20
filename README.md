@@ -886,9 +886,9 @@ clients or agents. A checkout is refused for the `triage` backend, which runs no
 **What isolation is not.** It holds within git only. The agent still has the network, the token
 the task was given, and the memories it is granted; a determined task can fetch what came after
 the commit from GitHub itself. For a scored task, withhold those as well — a read-only token, a
-kleis narrowing, `memory: "none"`. On `landrun` an isolated task gets a scratch directory of its
-own as `TMPDIR` instead of the shared `/tmp`, so it cannot read what other tasks leave there; on
-`local`, which confines nothing, `isolate` is refused.
+kleis narrowing, `memory: "none"`. On `landrun`, as every task with a repository, an isolated task
+gets a scratch directory of its own as `TMPDIR` instead of the shared `/tmp`, so it cannot read what
+other tasks leave there; on `local`, which confines nothing, `isolate` is refused.
 
 A task file, a queue entry, `queue_task` and an API client's request may carry a checkout; a retry,
 a restart resume and the continuations built from a task record carry it on. On `kubernetes` with
@@ -1000,12 +1000,21 @@ could set `core.hooksPath` or a `url.*.insteadOf` there would run code, or redir
 next time the daemon touched a clone. `~/.config/gh` is not granted at all: its `hosts.yml` is the
 operator's own GitHub login, and an agent's `gh` authenticates with the `GH_TOKEN` it is given.
 
+**The daemon's own programs are not the agents'.** At its start the daemon drops from its own `PATH`
+every directory an agent may write (`~/.elan`, `~/.cache`, `/tmp`, the data directory, …), so the
+`git`, `gh`, `kubectl` and `landrun` it runs with its credentials are never one an agent put there.
+Agents and the repository's scripts are still given the `PATH` the daemon started with. Nor is a
+run's environment on `landrun`'s command line, which every process on the machine can read: the
+values travel in `landrun`'s own environment, by name.
+
 **Nothing an agent started outlives its task.** Landlock limits what a process may touch, not how
 long it lives. Each agent run (under `landrun` and `local` alike) is started in a session and
 process group of its own, and when the task ends every one of those groups is killed. A build
 server or a `nohup`ed loop the agent left behind cannot go on writing to the clone the next task
-is handed. A process that leaves its group by calling `setsid` itself does escape this; only a
-cgroup could catch it. An interactive run in orchestra's own terminal keeps the terminal's group.
+is handed. A process that leaves its group by calling `setsid` itself is found by a mark every run of
+the task carries in its environment (`ORCHESTRA_SESSION`), and killed too; only one that also clears
+its environment escapes, which a cgroup or a PID namespace would catch. An interactive run in
+orchestra's own terminal keeps the terminal's group.
 Being in sessions of their own, the daemon's agent runs are also out of reach of the terminal the
 daemon was started from: Ctrl-C there signals the daemon alone, not the agents. An agent run
 ends with its task; one left behind by a daemon that was killed outright has to be stopped by

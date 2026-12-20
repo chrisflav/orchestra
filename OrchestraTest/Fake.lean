@@ -107,6 +107,8 @@ structure ScriptedProcess where
   hangs : Bool := false
   /-- What it writes in answer to each text written to its standard input. -/
   replies : String → Array (ProcessStream × String) := fun _ => #[]
+  /-- It does not stop when it is asked to (`SIGTERM`); only a kill ends it. -/
+  ignoresTerm : Bool := false
 
 /-- Which spawns a script answers. -/
 structure ProcessRule where
@@ -131,6 +133,9 @@ structure FakeProcess where
   stdinClosed : Bool := false
   /-- The signal it was stopped with: 15 by `terminate`, 9 by `kill`. -/
   signal : Option Nat := none
+  /-- What it says in answer to each of the next texts written to its input, in turn, before
+      `script.replies` (a scripted agent's `.turn`s). -/
+  turnReplies : List (Array (ProcessStream × String)) := []
 
 namespace FakeProcess
 
@@ -206,6 +211,15 @@ inductive AgentStep where
   | hang
   /-- Exit with this code; nothing after it happens. -/
   | exit (code : UInt32)
+  /-- For a run talked to over its input (`.stream`): what it says on stdout in answer to the next
+      turn written to its input. The steps after the first `turn` are all `turn`s; they are
+      answered one per turn, in order. -/
+  | turn (lines : List String)
+  /-- From here on the agent does not stop when it is asked to (`SIGTERM`); only a kill ends it. -/
+  | ignoreTerm
+  /-- The task is cancelled while the agent works (`Fake.World.cancelled`): a run started with a
+      cancel to watch (`RunSpec.cancel`) is killed there, and nothing after it happens. -/
+  | cancel
 deriving BEq, Repr
 
 /-- An agent that hits a subscription's usage limit: what Claude Code prints, and exit 1. -/
@@ -417,6 +431,11 @@ structure World where
   /-- When set, opening a session fails with this message and opens nothing (an `Exec.noRoom`
       message for a full cluster). -/
   sandboxFailure : Option String := none
+  /-- The task was cancelled (`.cancel`): what a task's cancel token says in `IO`. Set by a
+      scripted agent's `AgentStep.cancel`, or by the test. -/
+  cancelled : Bool := false
+  /-- The runs `releaseRun` was called on, by index of their process. -/
+  runsReleased : Array Nat := #[]
   /-- Every session opened, oldest first. -/
   sandboxes : Array FakeSandbox := #[]
   /-- The agents the sandbox runs, one per run started, in order. A run with none left throws. -/
@@ -1050,8 +1069,13 @@ private def writeFake (i : Nat) (text : String) : M Unit := do
   let p ← processAt i
   unless p.spec.stdin == .piped && !p.stdinClosed do
     throw (IO.userError s!"fake process {i} ({p.spec.cmd}): its standard input is not open")
-  setProcess i fun p => { p with
-    stdinWritten := p.stdinWritten.push text, pending := p.pending ++ (p.script.replies text).toList }
+  setProcess i fun p =>
+    let (turn, rest) := match p.turnReplies with
+      | t :: rest => (t, rest)
+      | [] => (#[], [])
+    { p with
+      stdinWritten := p.stdinWritten.push text, turnReplies := rest
+      pending := p.pending ++ turn.toList ++ (p.script.replies text).toList }
 
 private def waitFake (i : Nat) : M UInt32 := do
   let p ← processAt i
@@ -1066,7 +1090,8 @@ private def tryWaitFake (i : Nat) : M (Option UInt32) := do
 /-- Stop process `i` with `signal`, unless it has stopped already. -/
 private def signalFake (i : Nat) (signal : Nat) : M Unit := do
   let p ← processAt i
-  if p.running then setProcess i ({ · with signal := some signal })
+  if p.running && !(signal == 15 && p.script.ignoresTerm) then
+    setProcess i ({ · with signal := some signal })
 
 instance : MonadProcess M where
   Proc := Nat
@@ -1204,15 +1229,45 @@ private partial def descends (w : World) (id ancestor : String) : Bool :=
 
 instance : MonadGit M where
   gitClone url dest _ := cloneFake url dest
-  gitFetch dir remote _ _ := do
+  gitFetch dir remote refspecs _ := do
     gitRemote
     let d ← repoAt dir
     let url ← urlIn d remote
     let r ← remoteOf url
-    let name := if url == remote then "FETCH_HEAD" else remote
-    let fetched := r.branches.map fun (b, c) => (s!"{name}/{b}", c)
-    setDir dir { d with
-      branches := d.branches.filter (fun (b, _) => (fetched.lookup b).isNone) ++ fetched }
+    let named := url != remote
+    -- A refspec's source, as the remote's branch it names.
+    let branchOf (ref : String) : String :=
+      if ref.startsWith "refs/heads/" then (ref.drop 11).toString else ref
+    -- A refspec's destination, as the fake keeps refs: `refs/remotes/o/b` is `o/b`, a branch its name.
+    let localOf (ref : String) : String :=
+      if ref.startsWith "refs/remotes/" then (ref.drop 13).toString else branchOf ref
+    -- What each refspec fetches, and where it lands, if anywhere: `FETCH_HEAD` alone for a source
+    -- with no destination, as git does.
+    let mut fetched : List (String × Option String) := []
+    if refspecs.isEmpty then
+      -- The remote's configured refspec for a name; its `HEAD` alone, into `FETCH_HEAD`, for a URL.
+      if named then
+        let some c := r.branches.lookup r.defaultBranch
+          | throw (IO.userError s!"fake git: {url} has no {r.defaultBranch}")
+        fetched := (c, none) :: r.branches.map fun (b, c) => (c, some s!"{remote}/{b}")
+      else
+        let some c := r.branches.lookup r.defaultBranch
+          | throw (IO.userError s!"fake git: {url} has no {r.defaultBranch}")
+        fetched := [(c, none)]
+    else
+      for spec in refspecs do
+        let spec := if spec.startsWith "+" then (spec.drop 1).toString else spec
+        let (src, dst) := match spec.splitOn ":" with
+          | [src, dst] => (src, if dst.isEmpty then none else some (localOf dst))
+          | _ => (spec, none)
+        let some c := r.branches.lookup (branchOf src)
+          | throw (IO.userError s!"fatal: couldn't find remote ref {src}")
+        fetched := fetched ++ [(c, dst)]
+    let updates := fetched.filterMap fun (c, dst) => dst.map ((·, c))
+    -- `FETCH_HEAD` is the first thing fetched, whatever else was updated.
+    let fetchHead := (fetched.head?.map (·.1)).toList.map (("FETCH_HEAD", ·))
+    let keep := d.branches.filter fun (b, _) => b != "FETCH_HEAD" && (updates.lookup b).isNone
+    setDir dir { d with branches := keep ++ updates ++ fetchHead }
   gitRevParse dir rev := do resolve (← repoAt dir) rev
   gitCurrentBranch dir := return (← repoAt dir).branch
   gitCheckout dir rev := do
@@ -1381,7 +1436,21 @@ instance : MonadWorkspace M where
   workspacePathExists p := do
     let key := dirKey p
     return (← get).dirs.any fun (k, d) =>
-      k == key || k.startsWith (key ++ "/") || d.files.any fun (f, _) => s!"{k}/{f}" == key
+      k == key || k.startsWith (key ++ "/") || d.files.any fun (f, _) =>
+        s!"{k}/{f}" == key || s!"{k}/{f}".startsWith (key ++ "/")
+  readWorkspaceFile p := do
+    let key := dirKey p
+    return (← get).dirs.findSome? fun (k, d) =>
+      d.files.findSome? fun (f, c) => if s!"{k}/{f}" == key then some c else none
+  writeWorkspaceFile p content := do
+    let key := dirKey p
+    let w ← get
+    -- In the directory that holds it, or one of its own, as a file at the top of it.
+    match w.dirs.find? fun (k, _) => key.startsWith (k ++ "/") with
+    | some (k, _) => writeFile k (key.drop (k.length + 1)).toString content
+    | none =>
+      let parent := (p.parent.getD ".").toString
+      setDir parent { files := [((p.fileName.getD key), content)] }
   removeTaskDir p := do
     wsCall s!"removeTaskDir {p}"
     removeDir p
@@ -1410,10 +1479,23 @@ private def openFake (spec : Exec.SessionSpec) (snapshot : Option Json) : M (Nat
     label := spec.label, workdir := spec.workdir.toString, info, reopened := snapshot.isSome } }
   return (w.sandboxes.size, info)
 
-/-- Do `steps` in `workdir`: the output they make, the exit code, and whether the agent hangs. -/
-private def actOut (workdir : System.FilePath) (steps : List AgentStep) :
-    M (Array (ProcessStream × String) × UInt32 × Bool) := do
+/-- How a scripted agent's run ends once its steps are done. -/
+private structure ActedOut where
+  output : Array (ProcessStream × String) := #[]
+  exitCode : UInt32 := 0
+  hangs : Bool := false
+  ignoresTerm : Bool := false
+  /-- Killed (`SIGKILL`) for a cancel it was watched for. -/
+  killed : Bool := false
+  /-- What it answers each turn written to its input with (`AgentStep.turn`). -/
+  turns : List (Array (ProcessStream × String)) := []
+
+/-- Do `steps` in `workdir`, for a run that is killed on a cancel when `watched`. -/
+private def actOut (workdir : System.FilePath) (steps : List AgentStep) (watched : Bool) :
+    M ActedOut := do
   let mut out := #[]
+  let mut turns := #[]
+  let mut ignoresTerm := false
   for step in steps do
     match step with
     | .write path content => writeFile workdir path content
@@ -1425,9 +1507,18 @@ private def actOut (workdir : System.FilePath) (steps : List AgentStep) :
       catch e => out := out.push (.stderr, toString e)
     | .say line => out := out.push (.stdout, line)
     | .sayErr line => out := out.push (.stderr, line)
-    | .hang => return (out, 0, true)
-    | .exit code => return (out, code, false)
-  return (out, 0, false)
+    | .hang => return { output := out, hangs := true, turns := turns.toList, ignoresTerm }
+    | .ignoreTerm => ignoresTerm := true
+    | .exit code => return { output := out, exitCode := code, turns := turns.toList }
+    | .turn lines => turns := turns.push (lines.toArray.map (ProcessStream.stdout, ·))
+    | .cancel =>
+      modify fun w => { w with cancelled := true }
+      if watched then return { output := out, killed := true, turns := turns.toList }
+  return { output := out, turns := turns.toList }
+
+/-- Whether the task was cancelled: `World.cancelled`. What a generic run asks where `IO` asks the
+    task's cancel token. -/
+def cancelRequested : M Bool := return (← get).cancelled
 
 instance : MonadSandbox M where
   Sandbox := Nat × SandboxInfo
@@ -1444,11 +1535,17 @@ instance : MonadSandbox M where
       | [] => throw (IO.userError s!"fake sandbox: no agent scripted for {spec.command}")
       | a :: rest => modify (fun w => { w with agentScripts := rest }) *> pure a
     modify fun w => { w with runsStarted := w.runsStarted.push (s.1, spec.command, spec.args) }
-    let (output, exitCode, hangs) ← actOut spec.workdir steps.toList
+    let acted ← actOut spec.workdir steps.toList spec.cancel.isSome
     let pspec : ProcessSpec := {
       cmd := spec.command, args := spec.args, env := spec.env.map fun (k, v) => (k, some v)
       cwd := some spec.workdir, stdin := if spec.stdio == .stream then .piped else .null }
-    let i ← startProcess pspec { output, exitCode, hangs }
+    -- A run given orchestra's terminal has no streams to read: what it says goes to the terminal.
+    let output := if spec.stdio == .inherit then #[] else acted.output
+    let i ← startProcess pspec
+      { output, exitCode := acted.exitCode, hangs := acted.hangs || acted.killed
+        ignoresTerm := acted.ignoresTerm }
+    setProcess i fun p => { p with
+      turnReplies := acted.turns, signal := if acted.killed then some 9 else none }
     return { process := i, label := s!"fake-run-{i}" }
   runScript s spec := do
     discard <| sandboxAt s.1
@@ -1476,5 +1573,6 @@ instance : MonadSandbox M where
   tryWaitRun r := tryWaitFake r.process
   terminateRun r := signalFake r.process 15
   killRun r := signalFake r.process 9
+  releaseRun r := modify fun w => { w with runsReleased := w.runsReleased.push r.process }
 
 end Orchestra.Fake
