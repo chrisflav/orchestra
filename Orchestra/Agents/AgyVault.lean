@@ -47,6 +47,11 @@ def minRunSecs : Int := 10 * 60
     minutes old, and a run gets at least `refreshBelowSecs - agyMarginSecs - safetySecs`. -/
 def refreshBelowSecs : Int := 50 * 60
 
+/-- How often the daemon checks each vault, refreshing it when its token is getting old
+    (`Daemon`): often enough that the sign-in is used while no task runs, and that a revoked one
+    shows in `orchestra usage` within the hour. -/
+def scheduleSecs : Int := 30 * 60
+
 /-- The parts of agy's token file that matter here. -/
 structure VaultToken where
   /-- The whole file, as agy wrote it. -/

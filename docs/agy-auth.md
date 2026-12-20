@@ -1,5 +1,10 @@
 # agy's Google sign-in: can orchestra hold it and refresh it?
 
+**Status: design (a′) is implemented** as the `google_signin` auth source of the `agy` backend
+(`Orchestra/Agents/AgyVault.lean`, README "the agy backend"). The operator's side is at the end,
+in [Operating (a′)](#6-operating-a). The rest of this note is the research it rests on, as
+written for #244.
+
 This note is research for the `agy` backend (#243). It covers no code. The question is whether
 orchestra can keep agy's Google sign-in itself and refresh it, so that the agent only ever sees a
 short-lived access token, and how long the sign-in lasts.
@@ -359,6 +364,71 @@ token it holds.
 
 Re-check all of this after agy updates. The file format, the 5-minute margin, and the missing
 mid-run reload are all undocumented.
+
+## 6. Operating (a′)
+
+What orchestra does, as built:
+
+- **The vault** is the directory a `google_signin` source names: agy's home for the sign-in, read
+  by the daemon only. It is never granted to a sandbox and never carried into a pod. orchestra
+  refuses a vault in `/tmp`, `/var/tmp` or `/dev/shm`, the daemon's home itself, or its
+  `~/.gemini`. `~/.local/share/orchestra/agy/vault` is a good choice, since landrun refuses every
+  grant that reaches orchestra's data directory.
+- **Refreshing.** Before each run, and every 30 minutes, the daemon reads the vault's token file.
+  When the access token has less than 50 minutes left, it moves `expiry` into the past and runs
+  `HOME=<vault> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage`,
+  outside any sandbox and with a two-minute limit. Then it reads the file again. If agy did not
+  refresh the token, orchestra puts the file back as it was and reports what agy said. An
+  `invalid_grant` is reported as a revoked or expired sign-in, together with the command that signs
+  in again.
+- **The run's file** is built from an allowlist of fields: `access_token`, `token_type`,
+  `expiry`, `auth_method` and `id_token_email`. It is mode `0600`, in the run's own directory under
+  `agy/runs` in orchestra's data directory (mode `0700`). Under landrun it is at
+  `.gemini/antigravity-cli/antigravity-oauth-token` of the run's home. In a pod it is carried to
+  the same path in the pod's home.
+- **The 55-minute cap.** A run is stopped (`SIGTERM`) at the first output after `expiry` minus
+  seven minutes. It is then continued with `--conversation <id>`, a fresh token and a short
+  prompt saying the run was paused, at most 24 times. A run that ends with agy's
+  `authentication failed or timed out` or `refresh token is not set` is continued the same way.
+  The parts share one log. Only the last part's result counts, so attempts, turns and usage are
+  not counted twice.
+- **Status.** `orchestra usage` shows each `google_signin` source: valid or not, the account,
+  until when the access token is good, when agy last refreshed it, and the last error.
+  `--refresh` checks it now.
+
+**On a host.** Sign in once as the daemon's user:
+
+```
+VAULT=~/.local/share/orchestra/agy/vault
+mkdir -p $VAULT && chmod 700 $VAULT
+HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login --no-browser
+```
+
+Then remove any sign-in from the daemon's own `~/.gemini/antigravity-cli` (`agy logout`):
+orchestra refuses to start a `google_signin` run beside one, because every agy sandbox can read
+it. Run `orchestra usage --refresh` to check.
+
+**In Kubernetes.** The daemon and its vault stay where the daemon runs. If the daemon itself runs
+in a pod, the vault has to be on a volume only that pod mounts, for example a small
+`ReadWriteOnce` claim at `~/.local/share/orchestra/agy/vault`. Sign in with `kubectl exec` into the
+daemon's pod, using the same command. Agent pods get only the per-run token file. Their image
+must not contain a sign-in of its own in `~/.gemini/antigravity-cli`.
+
+**Manual check: a continued run after its home is gone.** Each part of a run has a home of its own,
+which is removed when the part ends. agy writes its conversations and `brain` artifacts through
+the links into the shared `~/.gemini/antigravity-cli`, so a continuation reads them there. The
+tests check this with files. They cannot check whether agy records `$HOME`-based absolute paths
+inside a conversation. To check that against a real agy:
+
+1. Start an agy task on a `google_signin` source whose prompt makes agy write a plan or another
+   artifact (it lands in `~/.gemini/antigravity-cli/brain/<conversation>/`).
+2. Either let it run past about 50 minutes, or set the vault's `expiry` to 12 minutes from now
+   first, so that the run is stopped and continued within a few minutes.
+3. In the task's log, check that the continuation (`continuing conversation …`) reads or updates
+   that artifact without a "no such file" error from a path under `agy/runs/run-…`.
+
+A failure there would mean agy keeps absolute paths of the home it ran in. The fix would then be a
+home path that stays the same for every part of a run.
 
 ## Sources
 

@@ -27,6 +27,7 @@ import OrchestraTest.KleisLiveTest
 import OrchestraTest.LabelIssueTest
 import OrchestraTest.StreamFormatTest
 import OrchestraTest.AgyTest
+import OrchestraTest.AgyVaultTest
 import OrchestraTest.StreamArgsTest
 import OrchestraTest.InteractiveWireTest
 import OrchestraTest.InteractiveStoreTest
