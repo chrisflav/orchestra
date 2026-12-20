@@ -27,6 +27,11 @@ def redactDatabaseUrl_coversEveryPasswordSpelling : Test := do
   hidden "postgres://orchestra:s3cr?t/x@db/orchestra" "s3cr"
   hidden "postgres://orchestra:a/b?c@db/orchestra?sslpassword=s3cr%40t" "a/b"
   hidden "postgresql://db/x?application_name=a@b&password=s3cr%40t"
+  hidden "postgresql://db:5432/x?application_name=a@b&password=s3cr%40t"
+  hidden "postgresql://u:pw@db/x?options=a:b@c&password=s3cr%40t"
+  hidden "postgresql://u:pw@db/x?options=a:b@c&password=s3cr%40t" "pw"
+  hidden "postgresql://db/x?application_name=x:y@z&password=s3cr%40t"
+  hidden "postgres://orchestra:1234/5@db/orchestra" "1234/5"
   hidden "postgresql://db/orchestra?user=o&password=s3cr%40t&sslmode=require"
   hidden "postgresql://db/orchestra?sslmode=require&pass%77ord=s3cr%40t"
   hidden "postgresql://db/orchestra?sslpassword=s3cr%40t"
@@ -38,6 +43,13 @@ def redactDatabaseUrl_coversEveryPasswordSpelling : Test := do
   TestM.assertEqual (Store.redactDatabaseUrl "host=db password='a b' dbname=x")
     "host=db password=*** dbname=x"
   TestM.assertEqual (Store.redactDatabaseUrl "postgresql://db/x") "postgresql://db/x"
+  TestM.assertEqual
+    (Store.redactDatabaseUrl "postgresql://u:pw@db/x?options=a:b@c&password=s3cr")
+    "postgresql://u:***@db/x?options=a:b@c&password=***"
+    (msg := "an `@` in the query is not taken for the end of the user information")
+  TestM.assertEqual
+    (Store.redactDatabaseUrl "postgresql://db/x?application_name=x:y@z&password=s3cr")
+    "postgresql://db/x?application_name=x:y@z&password=***"
 
 /-! ## Log lines -/
 

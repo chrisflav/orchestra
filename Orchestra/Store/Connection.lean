@@ -155,27 +155,40 @@ def redactDatabaseUrl (s : String) : String :=
   match s.splitOn "://" with
   | scheme :: restParts@(_ :: _) =>
     let rest := "://".intercalate restParts
-    -- The user information ends at the last `@`. It is found before the query is split off: a
-    -- password may hold an unencoded `?` or `/`, which would otherwise end the authority early.
-    -- An `@` inside the query instead hides the host too, which errs on the safe side.
-    -- With no `:` before it there is no password there, and the query is redacted as it stands.
-    let ats := rest.splitOn "@"
-    let userinfo := "@".intercalate ats.dropLast
-    match userinfo.splitOn ":" with
-    | user :: _ :: _ => s!"{scheme}://{user}:***@{redactQuery ats.getLast!}"
-    | _ => s!"{scheme}://{redactQuery rest}"
+    -- The authority runs up to the first `/`, `?` or `#`; the user information ends at the
+    -- last `@` inside it, so that an `@` in a query value is not taken for one.
+    let authority := (rest.toList.takeWhile fun c => c != '/' && c != '?' && c != '#')
+    let authority := String.ofList authority
+    if (authority.splitOn "@").length > 1 then
+      let ats := authority.splitOn "@"
+      let after := String.ofList (rest.toList.drop authority.length)
+      withUserinfo scheme ("@".intercalate ats.dropLast) (ats.getLast! ++ after)
+    else if (rest.splitOn "@").length > 1 && (authority.splitOn ":").length > 1 then
+      -- No `@` in the authority, but one later and a `:` before the first `/`, `?` or `#`:
+      -- either a password with an unencoded `/`, `?` or `#` in it (`user:a/b@host`), or a port
+      -- with an `@` in the query (`host:5432/x?a=b@c`). The two cannot be told apart, so both
+      -- are redacted: everything up to the last `@` as user information, and every
+      -- password-named parameter after it, wherever a `?` or `&` begins one. The second reading
+      -- loses the host from the message; it gives away nothing.
+      let ats := rest.splitOn "@"
+      withUserinfo scheme ("@".intercalate ats.dropLast) ats.getLast!
+    else s!"{scheme}://{redactParams rest}"
   | _ => redactKeywordValue s
 where
-  /-- `s` with every query parameter (after its first `?`) whose key names a password as `***`. -/
-  redactQuery (s : String) : String :=
-    match s.splitOn "?" with
-    | [] | [_] => s
-    | b :: q =>
-      let q := "&".intercalate <| (("?".intercalate q).splitOn "&").map fun kv =>
+  /-- `scheme://userinfo@tail`, with the password in `userinfo` and those in `tail` as `***`. -/
+  withUserinfo (scheme userinfo tail : String) : String :=
+    match userinfo.splitOn ":" with
+    | user :: _ :: _ => s!"{scheme}://{user}:***@{redactParams tail}"
+    | _ => s!"{scheme}://{userinfo}@{redactParams tail}"
+  /-- `s` with every `key=value` parameter whose key names a password as `***`, where a
+      parameter begins after any `?` or `&`. A `?` inside a query value is taken as beginning
+      one too, which errs on the safe side. -/
+  redactParams (s : String) : String :=
+    "&".intercalate <| (s.splitOn "&").map fun piece =>
+      "?".intercalate <| (piece.splitOn "?").map fun kv =>
         match kv.splitOn "=" with
         | k :: _ :: _ => if namesPassword k then s!"{k}=***" else kv
         | _ => kv
-      s!"{b}?{q}"
   /-- The `key=value` form: every value whose key names a password becomes `***`. -/
   redactKeywordValue (s : String) : String := Id.run do
     let cs := s.toList.toArray
