@@ -701,6 +701,7 @@ instance : MonadQueueStore M where
   queueEntryEventRows entryId := return (← get).queueEvents.filter (·.entry_id == entryId)
   concertRunRowsWithId id := return (← get).concertRuns.filter (·.id == id)
   concertRunRows := return runsNewestFirst (← get).concertRuns
+  concertRunCount status := return ((← get).concertRuns.filter (·.status == status)).size
   concertRunPage bound skip take := do
     let all := runsNewestFirst ((← get).concertRuns.filter fun r => decide (bound ≤ r.started_at))
     return (all.extract skip (skip + take), all.size)

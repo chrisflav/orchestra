@@ -60,26 +60,6 @@ def validationFile (dir : System.FilePath) (id : String) (attempt : Nat) : Syste
 def completeLines (raw : String) : Array String :=
   ((raw.splitOn "\n").dropLast.filter (!·.trimAscii.isEmpty)).toArray
 
-private def readLines (path : System.FilePath) : IO (Array String) := do
-  return completeLines (← IO.FS.readFile path)
-
-/-- Each attempt's lines, in order, up to the first attempt that has no file. -/
-def attemptLines (repo : Option RepoPair) (id : String) : IO (Array (Array String)) := do
-  let dir ← logDir repo
-  let mut out : Array (Array String) := #[]
-  for attempt in [0:maxAttempts] do
-    let path := attemptFile dir id attempt
-    if !(← path.pathExists) then break
-    out := out.push (← readLines path)
-  return out
-
-/-- Every attempt's lines, concatenated: the run's whole agent trace. Unredacted — for the
-    operator's own routes and for summaries; a client is served `load`. -/
-def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) := do
-  -- Joined once at the end rather than appended to per attempt: this runs on every SSE tick,
-  -- and `++` would recopy the whole run's log for each retry it has been through.
-  return ((← attemptLines repo id).map (·.toList)).toList.flatten
-
 /-! ## Validation records -/
 
 /-- How much of a validation's output is kept: the end of it, which is where a build or a test
@@ -160,17 +140,27 @@ summary, reads the same files. What has been read, redacted and parsed is kept: 
 and modification time have not changed is not read again, and one that has grown is read only from
 where the last read stopped. -/
 
-/-- What has been made of one file so far. -/
-private structure FileCache where
+/-- How far one file has been read: enough to tell, next time, whether it has only grown since. -/
+private structure Progress where
   size : UInt64
   mtime : IO.FS.SystemTime
   /-- The first bytes of the file, so a file written anew from its start is not mistaken for one
       that grew. -/
   head : ByteArray
-  /-- Bytes made into `events`: up to and including the last newline read. -/
+  /-- Bytes consumed: up to and including the last newline read. -/
   consumed : Nat
+
+/-- What has been made of one file so far: its events, parsed and redacted with the secrets
+    `secretsKey` hashes. -/
+private structure FileCache where
+  progress : Progress
   events : Array Json
   secretsKey : UInt64
+
+/-- One file's complete lines as they were written, unredacted (`taskLogLines`). -/
+private structure LineCache where
+  progress : Progress
+  lines : Array String
 
 /-- A whole run as last loaded: the size and time of each of its files, and the items. -/
 private structure RunCache where
@@ -183,6 +173,7 @@ private structure RunCache where
 def maxCachedLogs : Nat := 64
 
 private initialize fileCache : IO.Ref (Std.HashMap String FileCache) ← IO.mkRef {}
+private initialize lineCache : IO.Ref (Std.HashMap String LineCache) ← IO.mkRef {}
 private initialize runCache : IO.Ref (Std.HashMap String RunCache) ← IO.mkRef {}
 
 private def headBytes : Nat := 64
@@ -196,23 +187,23 @@ private def stampOf (path : System.FilePath) : IO (Option (UInt64 × IO.FS.Syste
 private def sameBytes (a b : ByteArray) : Bool :=
   a.size == b.size && (List.range a.size).all fun i => a.get! i == b.get! i
 
-/-- The events of the file at `path`, parsed and redacted, its last line left out while it is
-    incomplete; reading only what was appended since the last call. -/
-private def readEvents (path : System.FilePath) (secrets : List String) (key : UInt64)
-    (stamp : UInt64 × IO.FS.SystemTime) : IO (Array Json) := do
+/-- Read the complete lines of the file at `path` (whose size and time are `stamp`) that `prev`
+    has not seen: only what was appended, when the file has merely grown since `prev`, and the whole
+    file otherwise. Answers how far the file has now been read, whether the lines continue the ones
+    `prev` saw (`false`: start again from these), and the lines. The last line is left out while
+    it has no newline after it: it is still being written. -/
+private def readAppended (path : System.FilePath) (stamp : UInt64 × IO.FS.SystemTime)
+    (prev : Option Progress) : IO (Progress × Bool × Array String) := do
   let (size, mtime) := stamp
-  let cached := (← fileCache.get)[path.toString]?
-  if let some c := cached then
-    if c.secretsKey == key && c.size == size && c.mtime == mtime then return c.events
   let fileSize := size.toNat
   let head ← Utils.FileRange.read path 0 (min headBytes fileSize)
-  let (from_, prior, keptHead) := match cached with
+  let (from_, continues, keptHead) := match prev with
     | some c =>
-      if c.secretsKey == key && c.consumed ≤ fileSize &&
+      if c.consumed ≤ fileSize &&
           sameBytes (head.extract 0 (min c.head.size head.size)) c.head &&
-          c.head.size == min headBytes c.consumed then (c.consumed, c.events, c.head)
-      else (0, #[], ByteArray.empty)
-    | none => (0, #[], ByteArray.empty)
+          c.head.size == min headBytes c.consumed then (c.consumed, true, c.head)
+      else (0, false, ByteArray.empty)
+    | none => (0, false, ByteArray.empty)
   -- Only what was appended since the last read: a follower of a long run looks every second.
   let bytes ← Utils.FileRange.read path from_ (fileSize - from_)
   -- Up to the last newline: what follows it is a line still being written.
@@ -223,18 +214,64 @@ private def readEvents (path : System.FilePath) (secrets : List String) (key : U
     if bytes.get! j == 10 then
       lastNl := some j
       break
-  let (events, consumed) ← match lastNl with
-    | none => pure (prior, from_)
+  let (lines, consumed) := match lastNl with
+    | none => (#[], from_)
     | some nl =>
       let chunk := String.fromUTF8? (bytes.extract 0 (nl + 1)) |>.getD ""
-      let lines := (chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)
-      pure (prior ++ (lines.map (parseLine secrets)).toArray, from_ + nl + 1)
+      (((chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)).toArray, from_ + nl + 1)
   let newHead := if keptHead.size == min headBytes consumed then keptHead
     else head.extract 0 (min headBytes consumed)
-  let entry : FileCache := { size, mtime, head := newHead, consumed, events, secretsKey := key }
-  fileCache.modify fun m =>
-    (if m.size ≥ maxCachedLogs && !m.contains path.toString then {} else m).insert path.toString entry
+  return ({ size, mtime, head := newHead, consumed }, continues, lines)
+
+/-- Put `v` under `key`, clearing the cache first when it is full and `key` is new. -/
+private def remember {α : Type} (cache : IO.Ref (Std.HashMap String α)) (key : String) (v : α) :
+    IO Unit :=
+  cache.modify fun m => (if m.size ≥ maxCachedLogs && !m.contains key then {} else m).insert key v
+
+/-- The events of the file at `path`, parsed and redacted, its last line left out while it is
+    incomplete; reading only what was appended since the last call. -/
+private def readEvents (path : System.FilePath) (secrets : List String) (key : UInt64)
+    (stamp : UInt64 × IO.FS.SystemTime) : IO (Array Json) := do
+  let cached := (← fileCache.get)[path.toString]?.filter (·.secretsKey == key)
+  if let some c := cached then
+    if c.progress.size == stamp.1 && c.progress.mtime == stamp.2 then return c.events
+  let (progress, continues, lines) ← readAppended path stamp (cached.map (·.progress))
+  let prior := if continues then (cached.map (·.events)).getD #[] else #[]
+  let events := prior ++ lines.map (parseLine secrets)
+  remember fileCache path.toString { progress, events, secretsKey := key }
   return events
+
+/-- The complete lines of the file at `path`, as written; reading only what was appended since
+    the last call, and nothing while the file has not changed. -/
+private def readLines (path : System.FilePath) : IO (Array String) := do
+  let some stamp ← stampOf path | return #[]
+  let cached := (← lineCache.get)[path.toString]?
+  if let some c := cached then
+    if c.progress.size == stamp.1 && c.progress.mtime == stamp.2 then return c.lines
+  let (progress, continues, lines) ← readAppended path stamp (cached.map (·.progress))
+  let lines := if continues then ((cached.map (·.lines)).getD #[]) ++ lines else lines
+  remember lineCache path.toString { progress, lines }
+  return lines
+
+/-- Each attempt's lines, in order, up to the first attempt that has no file.
+
+    Read through the same cache as `load`'s events: the dashboard's page of a run reads this on
+    every tick of its stream, and a run's log is megabytes that only ever grow at the end. -/
+def attemptLines (repo : Option RepoPair) (id : String) : IO (Array (Array String)) := do
+  let dir ← logDir repo
+  let mut out : Array (Array String) := #[]
+  for attempt in [0:maxAttempts] do
+    let path := attemptFile dir id attempt
+    if !(← path.pathExists) then break
+    out := out.push (← readLines path)
+  return out
+
+/-- Every attempt's lines, concatenated: the run's whole agent trace. Unredacted — for the
+    operator's own routes and for summaries; a client is served `load`. -/
+def taskLogLines (repo : Option RepoPair) (id : String) : IO (List String) := do
+  -- Joined once at the end rather than appended to per attempt: this runs on every SSE tick,
+  -- and `++` would recopy the whole run's log for each retry it has been through.
+  return ((← attemptLines repo id).map (·.toList)).toList.flatten
 
 /-- The run `id` (on `repo`) as numbered, redacted items. `secrets` are scrubbed by value as well
     as by shape (`Redact.redact`). Nothing is read again while no file of the run has changed,
@@ -264,9 +301,7 @@ def load (repo : Option RepoPair) (id : String) (secrets : List String := []) :
         pure (if raw.endsWith "\n" then some (parseLine secrets raw.trimAscii.toString) else none)
     validations := validations.push v
   let items := collectParsed attempts validations
-  runCache.modify fun m =>
-    (if m.size ≥ maxCachedLogs && !m.contains runKey then {} else m).insert runKey
-      { stamp := stamps, secretsKey := key, items }
+  remember runCache runKey { stamp := stamps, secretsKey := key, items }
   return items
 
 /-! ## Views -/
@@ -364,9 +399,16 @@ def summarizeLog (lines : List String) : LogSummary := Id.run do
   let mut sum : LogSummary := {}
   for line in lines do
     -- Pull requests from any line: a `create_pr` answer is a tool result, a mention is text.
-    for url in pullRequestUrls line do
-      unless sum.pullRequests.contains url do
-        sum := { sum with pullRequests := sum.pullRequests.push url }
+    -- Looked for only where there can be one: a summary reads every line of a run, and on every
+    -- tick of a page that shows it.
+    if line.contains "github.com/" then
+      for url in pullRequestUrls line do
+        unless sum.pullRequests.contains url do
+          sum := { sum with pullRequests := sum.pullRequests.push url }
+    -- Only a `result` event says how the run ended, and its `type` is the JSON string `"result"`
+    -- however the line is spaced. Parsing every line to find the few that are was most of the
+    -- cost of a summary.
+    unless line.contains "\"result\"" do continue
     let some j := (Json.parse line).toOption | continue
     unless (j.getObjValAs? String "type").toOption == some "result" do continue
     let cost := match j.getObjVal? "total_cost_usd" with
@@ -379,6 +421,25 @@ def summarizeLog (lines : List String) : LogSummary := Id.run do
         | a, none        => a
       endReason := (j.getObjValAs? String "subtype").toOption.orElse fun _ => sum.endReason
       numTurns := (j.getObjValAs? Nat "num_turns").toOption.orElse fun _ => sum.numTurns }
+  return sum
+
+private initialize summaryCache :
+    IO.Ref (Std.HashMap String (Array (UInt64 × IO.FS.SystemTime) × LogSummary)) ← IO.mkRef {}
+
+/-- `summarizeLog` of run `id`'s lines (`taskLogLines`), worked out again only when one of its
+    files has changed. A finished run's never do, and the dashboard asks for the summary of the run
+    an entry became on every tick of that entry's page. -/
+def logSummary (repo : Option RepoPair) (id : String) : IO LogSummary := do
+  let dir ← logDir repo
+  let mut stamps : Array (UInt64 × IO.FS.SystemTime) := #[]
+  for attempt in [0:maxAttempts] do
+    let some st ← stampOf (attemptFile dir id attempt) | break
+    stamps := stamps.push st
+  let key := (dir / id).toString
+  if let some (seen, sum) := (← summaryCache.get)[key]? then
+    if seen == stamps then return sum
+  let sum := summarizeLog (← taskLogLines repo id)
+  remember summaryCache key (stamps, sum)
   return sum
 
 /-- One attempt, in a line: how the agent's run ended, what validation said, its pull requests. -/

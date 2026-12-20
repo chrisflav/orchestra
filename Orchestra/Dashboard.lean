@@ -358,6 +358,42 @@ private def defaultLimit : Nat := 50
     cannot turn a single request into an unbounded read of the task store. -/
 private def maxLimit : Nat := 500
 
+/-- Ceiling on `offset`. Not a bound on a page, which `maxLimit` is: an offset is where a page
+    starts, and a history longer than a page has to be reachable past its first `maxLimit` items.
+    Capping it at `maxLimit`, as it was, made everything older than the newest 550 unreachable
+    while answering as though the offset had been honoured. -/
+private def maxOffset : Nat := 1000000000
+
+/-- How much of a list item's `prompt` a `brief=true` read carries (`briefPrompts`). -/
+def briefPromptChars : Nat := 200
+
+/-- `brief=true` or `brief=false` (the default). -/
+private def briefParam (q : Std.Http.URI.Query) : Except String Bool :=
+  match q.get "brief" with
+  | none | some "false" => .ok false
+  | some "true" => .ok true
+  | some raw => .error s!"'brief' must be 'true' or 'false', got '{raw}'"
+
+/-- A list as a list shows it: every item's `prompt` cut to its first `briefPromptChars`
+    characters. The lists of entries and runs carry each one's prompt, which for a task written
+    as an issue is kilobytes, and a row shows one line of it; fifty rows of whole prompts were most
+    of the bytes of the queue, the task list and the overview. The item's detail still has all of
+    it, and so does a read without `brief`, which is what an API client gets unless it asks.
+
+    Applied to the arrays a list or the overview carries: `items`, `activeQueue`, `recentTasks`.
+    Public, so that `OrchestraTest.Dashboard` can pin it. -/
+def briefPrompts (j : Json) : Json :=
+  let cut (item : Json) : Json :=
+    match item.getObjValAs? String "prompt" with
+    | .ok p =>
+      if p.length ≤ briefPromptChars then item
+      else item.setObjVal! "prompt" (Json.str ((p.take briefPromptChars).toString ++ "…"))
+    | .error _ => item
+  ["items", "activeQueue", "recentTasks"].foldl (init := j) fun j key =>
+    match j.getObjVal? key with
+    | .ok (.arr xs) => j.setObjVal! key (Json.arr (xs.map cut))
+    | _ => j
+
 /-- How much of a task's log a response carries when `logLimit` is absent.
 
     Bounded by default because this payload is re-sent on every SSE tick: an agent that has
@@ -425,7 +461,7 @@ private def refuse (q : Query) (name : String) (why : String) : Except String Un
 /-- Parse the page for a collection ordered by time. -/
 private def parsePage (q : Query) : Except String Page := do
   let size   ← natParam q "limit" defaultLimit maxLimit
-  let skip   ← natParam q "offset" 0 maxLimit
+  let skip   ← natParam q "offset" 0 maxOffset
   let since ← match q.get "since" with
     | none     => pure none
     | some raw =>
@@ -439,7 +475,7 @@ private def parsePage (q : Query) : Except String Page := do
 private def parseUnorderedPage (q : Query) : Except String Page := do
   refuse q "since" "is not supported by this collection, which is not ordered by time"
   let size   ← natParam q "limit" defaultLimit maxLimit
-  let skip   ← natParam q "offset" 0 maxLimit
+  let skip   ← natParam q "offset" 0 maxOffset
   return { size, skip, since := none }
 
 /-- The one collection envelope.
@@ -638,6 +674,8 @@ private def taskRecJson (r : TaskStore.TaskRecord) : Json :=
     ("upstream",      optStr (r.repo.map (·.upstream.toString))),
     ("fork",          optStr (r.repo.map (·.fork.toString))),
     ("prompt",        r.prompt),
+    -- Its first line, for a list that shows one line per run (as `queueEntryJson` has it).
+    ("promptPreview", promptPreview r.prompt),
     ("series",        optStr r.series),
     ("backend",       optStr r.backend),
     ("model",         optStr r.model),
@@ -683,6 +721,9 @@ private def readSecrets (configPath : Option System.FilePath) : IO (List String)
 structure HostReads (m : Type → Type) where
   /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
   taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- What run `id`'s log says it spent and how it ended (`TaskLog.logSummary`): `summarizeLog` of
+      `taskLogLines`, which the host keeps rather than working out again on every read. -/
+  taskLogSummary : (repo : Option RepoPair) → (id : String) → m TaskLog.LogSummary
   /-- How many listener files there are (`Listener.loadAllListenerConfigs`). -/
   listenerCount : m Nat
   /-- Today's budget day in zone `tz` (`Resident.today`). -/
@@ -702,6 +743,7 @@ def hostReads (configPath : Option System.FilePath) : HostReads IO where
   secrets := readSecrets configPath
   completions := QueueNotify.host
   taskLogLines := TaskLog.taskLogLines
+  taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
   residentFeeds := Resident.Zulip.feedsOf
@@ -947,9 +989,8 @@ private def overviewApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [Mon
   let byStatus ← Queue.countByStatus
   let entries  ← Queue.activeEntries
   let listeners ← h.listenerCount
-  let concerts ← Queue.loadAllConcertRuns
+  let runningConcerts ← Queue.runningConcertCount
   let (authFree, authTotal) ← authCounts configPath
-  let rConcerts := concerts.filter (·.status == .running)
   -- Running first, then pending, each newest first — the order the panel is read in.
   let active := entries.filter (·.status == .running) ++ entries.filter (·.status == .pending)
   let recent ← TaskStore.recent 10
@@ -958,7 +999,7 @@ private def overviewApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [Mon
       ("running",    ToJson.toJson (byStatus .running)),
       ("pending",    ToJson.toJson (byStatus .pending)),
       ("failed",     ToJson.toJson (byStatus .failed)),
-      ("concerts",   ToJson.toJson rConcerts.size),
+      ("concerts",   ToJson.toJson runningConcerts),
       ("listeners",  ToJson.toJson listeners),
       ("totalTasks", ToJson.toJson (← TaskStore.count)),
       ("authFree",   ToJson.toJson authFree),
@@ -1284,7 +1325,7 @@ private def taskSummaryJson [Monad m] [MonadLogger m] [MonadTaskRead m] (h : Hos
     (e : Queue.QueueEntry) : m Json := do
   let some tid := e.taskId | return .null
   let record ← TaskStore.loadTask tid
-  let sum := TaskLog.summarizeLog (← h.taskLogLines e.repo tid)
+  let sum ← h.taskLogSummary e.repo tid
   return Json.mkObj [
     ("id",           tid),
     ("number",       optNum (record.bind (·.number))),
@@ -1676,14 +1717,11 @@ private def residentInboxApi [Monad m] [MonadLogger m] [MonadInteractiveStore m]
     ("total", ToJson.toJson total),
     ("limit", ToJson.toJson atMost)]
 
-/-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
-    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
-    asks this. `none` for a kind that is none of these.
-    Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
+/-- `renderStoreApi` without `brief`.
 
     Detail kinds run their component through `safeSegment` first: every one of them ends up
     in a filename, and this is the only place that check can be made once for all of them. -/
-def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+private def renderStoreApiCore [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
     [MonadConfig m] [MonadUsageStore m] [MonadQueueRead m] [MonadTaskRead m]
     [MonadInteractiveStore m] [MonadResidentStore m] [MonadIdentityStore m] [MonadListenerStore m]
     (h : HostReads m) (configPath : Option System.FilePath) (kind : String)
@@ -1809,6 +1847,29 @@ def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLog
       | some j => return some (.ok j)
       | none   => return some .notFound
   return none
+
+/-- Dispatch an `/api/…` or `/sse/…` kind that reads the stores to the matching builder: every
+    kind but the configuration (`listeners`, `skills`), which `renderApi` answers in `IO` before it
+    asks this. `none` for a kind that is none of these.
+    Generic, so `OrchestraTest.DashboardEffects` runs it against a fake world, and public for that.
+
+    `brief=true` on the lists a page shows one line of each item of — the queue, the tasks and the
+    overview — cuts their prompts (`briefPrompts`). -/
+def renderStoreApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
+    [MonadConfig m] [MonadUsageStore m] [MonadQueueRead m] [MonadTaskRead m]
+    [MonadInteractiveStore m] [MonadResidentStore m] [MonadIdentityStore m] [MonadListenerStore m]
+    (h : HostReads m) (configPath : Option System.FilePath) (kind : String)
+    (q : Std.Http.URI.Query) (client : Option ApiClient.ApiClient) : m (Option ApiResult) := do
+  let brief ← if kind == "overview" || kind == "queue" || kind == "tasks" then
+      match briefParam q with
+      | .error e => return some (.badRequest e)
+      | .ok b => pure b
+    else pure false
+  let r ← renderStoreApiCore h configPath kind q client
+  if !brief then return r
+  return r.map fun
+    | .ok j => .ok (briefPrompts j)
+    | other => other
 
 /-- Dispatch an `/api/…` or `/sse/…` kind to the matching builder: the configuration here, in
     `IO`, and every other kind through `renderStoreApi`. -/
@@ -2918,16 +2979,32 @@ private def sseFrame (payload : String) : String :=
   (lines.map (fun l => "data: " ++ l) |> String.intercalate "\n") ++ "\n\n"
 
 /-- Refresh interval for SSE pushes, in milliseconds. -/
-private def sseIntervalMs : Std.Time.Millisecond.Offset := 2000
+private def sseIntervalMs : Nat := 2000
 
-/-- Ticks between keep-alive comments when nothing has changed — 8s at the 2s interval above.
+/-- How often a waiting stream writes an SSE comment (`:`), in milliseconds.
 
-    Chosen against the server rather than a proxy, for the reason `transcriptKeepAliveTicks`
-    spells out: `Std.Http`'s `lingeringTimeout` closes a connection ten seconds after the last
-    byte moves, whatever a proxy in front of it would have tolerated. At the previous 30s every
-    quiet dashboard stream was cut at ten seconds and rebuilt by `EventSource`, three requests
-    every ten seconds per open tab, for as long as nothing was happening. -/
-private def sseKeepAliveTicks : Nat := 4
+    Not for the client, which ignores comments, and not only for proxies: for the server. When a
+    client goes away, `Std.Http`'s connection loop finds the socket at end of input and polls it
+    again at once, and again, until the next write to the response fails — a core's worth of
+    spinning for every stream a browser closes. Every page change closes one, and a stream that
+    wrote only when its payload changed or on an eight-second keep-alive spun for up to ten
+    seconds each time. Writing three bytes every fifth of a second bounds that to well under one, and
+    the write that fails is also what ends the stream's loop.
+
+    It is also the keep-alive: `lingeringTimeout` closes a connection ten seconds after the last
+    byte moves in either direction (see `transcriptKeepAliveTicks`), and this moves one well
+    inside that. -/
+private def pulseMs : Nat := 200
+
+/-- Wait `ms` milliseconds, writing an SSE comment into `out` every `pulseMs` (`pulseMs`). Throws,
+    like any write, once the client has gone, which is what ends the stream. -/
+private def pause (out : Body.Stream) (ms : Nat) : Async Unit := do
+  let mut left := ms
+  while left > 0 do
+    let slice := min left pulseMs
+    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat slice)
+    out.send (Chunk.ofByteArray ":\n\n".toUTF8)
+    left := left - slice
 
 /-- Push `kind` into `out` until the client goes away.
 
@@ -2938,7 +3015,7 @@ private def sseKeepAliveTicks : Nat := 4
     A disconnected client surfaces as a throw from `send` once the connection is torn down,
     which ends the generator and closes the stream. -/
 private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String) (q : Query)
-    (client : Option ApiClient.ApiClient) (lastSent : String) (idleTicks : Nat) : Async Unit := do
+    (client : Option ApiClient.ApiClient) (lastSent : String) : Async Unit := do
   -- A builder that throws (config momentarily unreadable) skips this tick
   -- rather than closing the stream: the client keeps the last good frame on screen and picks
   -- the next one up when the condition clears. Closing would instead blank the page and set
@@ -2951,18 +3028,14 @@ private partial def sseLoop (st : ServeState) (out : Body.Stream) (kind : String
   -- stream ends. The status was already sent, so the client learns by the stream closing.
   | .ok .notFound | .ok (.badRequest _) => return
   | .error _ =>
-    Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q client lastSent idleTicks
+    pause out sseIntervalMs
+    sseLoop st out kind q client lastSent
   | .ok (.ok j) =>
     let payload := Json.compress j
-    let (frame, idleTicks) :=
-      if payload != lastSent then (some (sseFrame payload), 0)
-      else if idleTicks + 1 ≥ sseKeepAliveTicks then (some ": keep-alive\n\n", 0)
-      else (none, idleTicks + 1)
-    if let some f := frame then
-      out.send (Chunk.ofByteArray f.toUTF8)
-    Std.Async.sleep sseIntervalMs
-    sseLoop st out kind q client payload idleTicks
+    if payload != lastSent then
+      out.send (Chunk.ofByteArray (sseFrame payload).toUTF8)
+    pause out sseIntervalMs
+    sseLoop st out kind q client payload
 
 /-! ### How many streams a client holds
 
@@ -3024,7 +3097,7 @@ private def sseResponse (st : ServeState) (kind : String) (q : Query)
     let first := Json.compress j
     eventStream client fun out => do
       out.send (Chunk.ofByteArray (sseFrame first).toUTF8)
-      sseLoop st out kind q client first 0
+      sseLoop st out kind q client first
 
 
 /-! ### The one stream that carries a cursor
@@ -3044,16 +3117,17 @@ and neither misses one. -/
     finds nothing costs one read of a file that has not changed. -/
 private def transcriptIntervalMs : Std.Time.Millisecond.Offset := 300
 
-/-- Keep-alive after this many quiet ticks — six seconds at the interval above.
+/-- Keep-alive after this many quiet ticks — 0.6 seconds at the interval above.
 
-    Chosen against the server rather than against a proxy, because the server is the stricter of
-    the two: `Std.Http`'s `lingeringTimeout` closes a connection ten seconds after the last byte
-    moves in either direction, whatever a proxy in front of it would have tolerated. A quiet
-    conversation writes nothing at all, so anything above ten seconds here is a stream that drops
-    on every pause in the conversation — which is most of a chat. Measured, not assumed: a
-    transcript stream fed an event a second stays up indefinitely, and the same stream left quiet
-    was closed at ten seconds exactly. -/
-private def transcriptKeepAliveTicks : Nat := 20
+    Two reasons, both about the server rather than a proxy. `Std.Http`'s `lingeringTimeout` closes
+    a connection ten seconds after the last byte moves in either direction, whatever a proxy in
+    front of it would have tolerated; a quiet conversation writes nothing at all, so a stream that
+    stayed quiet longer than that dropped on every pause in the conversation. Measured, not
+    assumed: a transcript stream fed an event a second stays up indefinitely, and the same stream
+    left quiet was closed at ten seconds exactly. And a stream whose client has gone keeps the
+    server's connection loop spinning until the next write fails (`pulseMs`), so the quiet between
+    writes is also how long each closed chat costs a core. -/
+private def transcriptKeepAliveTicks : Nat := 2
 
 /-- One SSE frame carrying its own `id`, so a reconnect can say where it got to. -/
 private def sseFrameWithId (seq : Nat) (payload : String) : String :=
@@ -3165,8 +3239,9 @@ The completions stream is the same over `QueueNotify.feed`: a frame whenever one
 entries ends, its `id:` the cursor to resume from. -/
 
 /-- How often an entry's log is looked at for new items, and keep-alive after this many quiet
-    ticks: five seconds, inside the server's ten-second idle limit (see `transcriptKeepAliveTicks`). -/
-private def queueLogIntervalMs : Std.Time.Millisecond.Offset := 1000
+    ticks: five seconds, inside the server's ten-second idle limit (see `transcriptKeepAliveTicks`).
+    The wait between ticks writes a comment every `pulseMs` as well (`pause`). -/
+private def queueLogIntervalMs : Nat := 1000
 private def queueLogKeepAliveTicks : Nat := 5
 
 /-- One tick of a log follower at `cursor`, having sent `historySent` history entries: the frame to
@@ -3222,7 +3297,7 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
   | .error _ =>
     -- A torn read; the next tick gets it whole. Counted towards the keep-alive all the same.
     let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
-    Std.Async.sleep queueLogIntervalMs
+    pause out queueLogIntervalMs
     queueLogLoop configPath out id view limit cursor historySent idleTicks
   | .ok (some (e, history, items)) =>
     let (frame, newCursor, over) := queueLogStep e history items view cursor historySent limit
@@ -3232,11 +3307,11 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
       if over then return
       -- A full page means more behind it: no sleep, as for the transcript.
       unless (f.getObjValAs? Bool "more").toOption == some true do
-        Std.Async.sleep queueLogIntervalMs
+        pause out queueLogIntervalMs
       queueLogLoop configPath out id view limit newCursor history.size 0
     | none =>
       let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
-      Std.Async.sleep queueLogIntervalMs
+      pause out queueLogIntervalMs
       queueLogLoop configPath out id view limit newCursor historySent idleTicks
 
 /-- The log stream of entry `queue/{id}/log`, or `none` when `kind` does not name one. A `404` or
@@ -3272,7 +3347,7 @@ private def queueLogResponse (configPath : Option System.FilePath) (kind : Strin
 
 /-- How often the completions stream looks, and keep-alive after this many quiet ticks (eight
     seconds). -/
-private def completionsIntervalMs : Std.Time.Millisecond.Offset := 2000
+private def completionsIntervalMs : Nat := 2000
 private def completionsKeepAliveTicks : Nat := 4
 
 private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
@@ -3288,7 +3363,7 @@ private partial def completionsLoop (configPath : Option System.FilePath) (out :
           ("items", Json.arr (cs.map (·.toJson))), ("cursor", ToJson.toJson next)]).compress).toUTF8)
         pure (next, 0)
     | .error _ => pure (cursor, ← keepAlive out idleTicks completionsKeepAliveTicks)
-  Std.Async.sleep completionsIntervalMs
+  pause out completionsIntervalMs
   completionsLoop configPath out client cursor idleTicks
 
 /-- The completions stream, or `none` when `kind` is not `queue/completions`. -/
