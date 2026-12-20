@@ -76,9 +76,11 @@ def runSecrets (ghToken : String) (mcpToken : Option String) (env : Array (Strin
 /-- The credentials an orchestra configuration holds, to scrub by value from what a client reads. -/
 def configSecrets (cfg : AppConfig) : List String :=
   let fromSources := cfg.agentAuthConfigs.toList.flatMap fun a =>
-    a.authSources.toList.map fun s => match s.kind with
-      | .oauthToken t => t
-      | .apiKey k _   => k
+    a.authSources.toList.filterMap fun s => match s.kind with
+      | .oauthToken t => some t
+      | .apiKey k _   => some k
+      -- A path; the tokens behind it are a run's own (`RunCredential.secrets`).
+      | .googleSignin _ => none
   let opts := [cfg.claudeToken, cfg.anthropicApiKey, cfg.anthropicAuthToken,
                cfg.kleis.map (·.issuerToken)].filterMap id
   ([cfg.pat] ++ cfg.patEntries.toList.map (·.token) ++ opts ++ fromSources).filter

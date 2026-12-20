@@ -792,6 +792,7 @@ private def authSourceJson [Monad m] [MonadUsageStore m] [MonadLogger m] (backen
   let (kind, baseUrl) := match src.kind with
     | .oauthToken _    => ("oauth", none)
     | .apiKey _ base   => ("api-key", base)
+    | .googleSignin _  => ("google-signin", none)
   let (state, reason, availableAt) := match Usage.availabilityOf st none now with
     | .available   => ("available", none, none)
     | .blocked u r => ("blocked", some r, u)
@@ -951,10 +952,11 @@ private def usageSourceJson [Monad m] [MonadUsageStore m] [MonadLogger m] (backe
   return Json.mkObj [
     ("label",    src.label),
     ("backend",  backend),
-    ("kind",     match src.kind with | .oauthToken _ => "oauth" | .apiKey _ _ => "api-key"),
+    ("kind",     match src.kind with
+      | .oauthToken _ => "oauth" | .apiKey _ _ => "api-key" | .googleSignin _ => "google-signin"),
     -- An API-key source bills per token against an organisation: it has no subscription window,
     -- so empty history on one is the expected state rather than a gap.
-    ("pollable", Json.bool (match src.kind with | .oauthToken _ => true | .apiKey _ _ => false)),
+    ("pollable", Json.bool (src.kind matches .oauthToken _)),
     ("sessions", Json.arr (tail fun w => w.kind == .session)),
     ("weeks",    Json.arr (tail isWeekly)),
     ("other",    Json.arr (tail fun w => !(w.kind == .session || isWeekly w)))

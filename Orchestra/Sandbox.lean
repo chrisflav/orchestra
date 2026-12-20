@@ -50,6 +50,9 @@ structure LaunchResult where
   rateLimitReset : Option String := none
   /-- The credentials the run was handed (`Redact.runSecrets`), as `onSecrets` was told them. -/
   secrets        : List String := []
+  /-- True if the run was ended, or ended, because the credential it was handed as a file
+      (`AgentDef.runCredential`) lapsed: a run `runAgent` continues with a fresh one. -/
+  credentialLapsed : Bool := false
 
 /-- `s` capped to `maxPromptBytes`, saying so on stderr when it had to cut. `label` names which
     prompt overflowed, since the two are built from entirely different inputs and the fix
@@ -296,6 +299,14 @@ structure RunLogs (m : Type → Type) where
   /-- How many events at the start of the structured log an earlier daemon already wrote. -/
   skipLines : Nat := 0
 
+/-- How a run is handed a credential as a file (`AgentHost.credential`). -/
+structure CredentialHost (m : Type → Type) where
+  /-- Mint one, for each launch and each continuation (`AgentDef.runCredential`). -/
+  issue : m RunCredential
+  /-- Put it where the run finds it (`AgentDef.installCredential`). -/
+  install : (ctx : String) → (agentHome : Option System.FilePath) → RunCredential →
+    m (Array Exec.PathGrant)
+
 /-- What a launch of the agent needs on orchestra's side of the sandbox (`runAgent`): the agent
     backend's MCP configuration (`AgentDef.setupMcp`, `cleanup`, `extractSessionId`), the console the
     trace is followed on, and the run's logs. Files on this machine, which stay `IO`
@@ -310,6 +321,17 @@ structure AgentHost (m : Type → Type) where
   say : String → m Unit
   /-- Open the run's logs, for a run of which an earlier daemon already read `replayBytes` bytes. -/
   openLogs : (replayBytes : Nat) → m (RunLogs m)
+  /-- The credential a run is handed as a file (`AgentDef.runCredential`); `none` for a run whose
+      credentials are all in its environment. -/
+  credential : Option (CredentialHost m) := none
+
+/-- `CredentialHost` in `IO`, for a run of `agentDef` on `src`, when the backend hands that
+    source's runs a credential as a file. -/
+def CredentialHost.io? [MonadLiftT IO m] (agentDef : AgentDef) (src : AuthSource) :
+    Option (CredentialHost m) :=
+  (agentDef.runCredential src).map fun issue =>
+    { issue := liftM issue
+      install := fun ctx agentHome cred => liftM (agentDef.installCredential ctx agentHome cred) }
 
 /-- `AgentHost` in `IO`: `agentDef`'s own functions, standard output, and the logs at
     `debugLogFile` (each raw line, created fresh) and `logFile` (each event, redacted; kept and
@@ -364,21 +386,31 @@ private structure ReadState where
   said : Option String := none
   /-- Everything the run wrote on stderr. -/
   stderr : String := ""
+  /-- The run was asked to stop because its credential is about to lapse (`superviseRun`). -/
+  ending : Bool := false
+  /-- The run's result said its credential had lapsed; kept out of the log, since the run goes on. -/
+  lapsedResult : Bool := false
 
 /-- `runAgent` once a run that orchestra reads has started: its output read to the end, its exit
     waited for, and what it said made into a `LaunchResult`. -/
 private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSandbox m]
+    [MonadClock m]
     (host : AgentHost m) (l : AgentLaunch) (run : MonadSandbox.Run m) (spec : RunSpec)
     (mcpContext : String) (cancelRequested : m Bool) (onSessionId : String → m Unit)
-    (onSecrets : List String → m Unit) : m LaunchResult := do
+    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential) :
+    m (LaunchResult × RunLogs m) := do
   let agentDef := l.agentDef
   let replayBytes := runReplayBytes run
-  let logs ← host.openLogs replayBytes
+  -- A continuation (`runAgent`) writes on in the logs its first launch opened.
+  let logs ← match logs? with
+    | some logs => pure { logs with skipLines := 0 }
+    | none => host.openLogs replayBytes
   -- The credentials this run is handed, taken out of every line before it is written: the log
   -- outlives the run, and an API client may read it (`Orchestra.Redact`).
   -- The spec's environment is all of them: the backend's own (`setupMcp`), the caller's and
-  -- kleis's.
-  let logSecrets := Redact.runSecrets l.ghToken l.mcpToken spec.env
+  -- kleis's, and the credential it was handed as a file.
+  let logSecrets := (Redact.runSecrets l.ghToken l.mcpToken spec.env ++
+    ((cred.map (·.secrets)).getD []).filter (·.length ≥ Redact.minSecretLength)).eraseDups
   try onSecrets logSecrets
   catch e : IO.Error => logLine s!"  [sandbox] warning: could not hand on the run's secrets: {e}"
   -- A run this daemon picked up from the one before it is read from its beginning, which is how
@@ -393,6 +425,15 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
   -- them (`MonadSandbox.runOutput`).
   repeat
     let some (stream, line) ← runOutput run | break
+    -- A run on a credential that lapses is stopped before it does, to go on with a fresh one: the
+    -- agent does not read a replaced file. Checked as its output arrives; a run that says nothing
+    -- past the deadline is caught by what it says when the credential fails (`credentialLapsed`).
+    if let some c := cred then
+      if !st.ending && (← epochSecs) ≥ c.usableUntil then
+        host.say "  [sandbox] the run's sign-in token is about to expire; stopping the run to \
+continue its conversation with a fresh one"
+        try terminateRun run catch _ : IO.Error => pure ()
+        st := { st with ending := true }
     match stream with
     | .stderr =>
       -- Shown, and kept for usage-limit detection.
@@ -411,6 +452,16 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
       -- One line can carry several events — an assistant message that thinks, narrates and
       -- then calls a tool is three — so each is handled in the order the agent emitted it.
       for event in events do
+        -- The result of a run stopped for a fresh credential, or one that says the credential
+        -- lapsed, is not the task's: the run goes on, and its last result is the one that counts.
+        if let .result sub _ _ _ res := event then
+          if cred.isSome then
+            let lapsed := match sub with
+              | .error msg => agentDef.credentialLapsed (msg ++ "\n" ++ res)
+              | _ => false
+            if st.ending || lapsed then
+              st := { st with lapsedResult := st.lapsedResult || lapsed }
+              continue
         if let .init sid _ := event then
           let first := st.sessionId.isNone
           st := { st with sessionId := some sid }
@@ -456,38 +507,27 @@ private def superviseRun [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
     else match st.resultSubtype with
       | some (.error _) => 1
       | _               => 0
-  let usageLimitHit := agentDef.isUsageLimitError effectiveExit combinedOutput
-  let result : LaunchResult := { exitCode, sessionId, usageLimitHit, wasCancelled }
-  return { result with
+  let credentialLapsed := cred.isSome && !wasCancelled &&
+    (st.ending || st.lapsedResult || agentDef.credentialLapsed combinedOutput)
+  let usageLimitHit := !credentialLapsed && agentDef.isUsageLimitError effectiveExit combinedOutput
+  let result : LaunchResult := { exitCode, sessionId, usageLimitHit, wasCancelled, credentialLapsed }
+  return ({ result with
     resultSubtype := st.resultSubtype, resultText := st.resultText
-    rateLimitReset := st.rateLimitReset, secrets := logSecrets }
+    rateLimitReset := st.rateLimitReset, secrets := logSecrets }, logs)
 
 /-- The run's own home where the agent runs, when the session gives it one, for `setupMcp`: a
     backend that runs every task in this machine's `$HOME` has none. -/
 def runHome [MonadSandbox m] (session : MonadSandbox.Sandbox m) : Option System.FilePath :=
   (sandboxInfo (m := m) session).agentHome.map System.FilePath.mk
 
-/--
-Launch the coding agent in `session` — the environment the configured execution backend opened for
-this task — and supervise the run: its output read line by line, the console and the logs written,
-the session id announced, and the end read for a usage limit.
-
-The agent backend's `setupMcp` hook runs before launch to configure MCP connectivity, at the
-address the session says the MCP server is reachable at. Returns a `LaunchResult` with the exit
-code, session ID, and usage-limit flag.
-
-`cancelRequested` says whether the task was cancelled, which is how a run that ended is told from
-one that was killed for it; the kill itself is the sandbox's (`RunSpec.cancel`). `onSessionId` is
-called with the session id the moment the agent's stream announces it, at most once; a throw is
-logged and swallowed, since failing to record the id is no reason to stop the agent that owns it.
-`onSecrets` is called with the credentials this run was handed (`Redact.runSecrets`) before its
-log is written.
--/
-def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
-    [MonadSandbox m] (host : AgentHost m) (session : MonadSandbox.Sandbox m) (l : AgentLaunch)
-    (cancelRequested : m Bool := pure false)
-    (onSessionId : String → m Unit := fun _ => pure ())
-    (onSecrets : List String → m Unit := fun _ => pure ()) : m LaunchResult := do
+/-- One launch of the agent, in `runAgent`: its MCP configuration and its credential written, the
+    run started and supervised to its end, and the configuration removed. A continuation writes on
+    in `logs?`, the logs the first part opened; the logs are returned for the next. -/
+private def runSegment [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
+    [MonadSandbox m] [MonadClock m] (host : AgentHost m) (session : MonadSandbox.Sandbox m)
+    (l : AgentLaunch) (cancelRequested : m Bool) (onSessionId : String → m Unit)
+    (onSecrets : List String → m Unit) (logs? : Option (RunLogs m)) (cred : Option RunCredential) :
+    m (LaunchResult × Option (RunLogs m)) := do
   let agentDef := l.agentDef
   -- Where the agent reaches the MCP server: loopback for a backend that runs it on this machine,
   -- and whatever a remote one says instead. Resolved before `setupMcp`, which writes it into the
@@ -498,6 +538,13 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
   -- Everything after `setupMcp` runs under `finally`, so that its config is put back however the
   -- launch ends: a failed start, a throw while streaming, or the normal end of the run.
   try
+    -- The credential the run is handed as a file, beside its MCP configuration and carried with it.
+    let credFiles ← match cred with
+      | some c => match host.credential with
+        | some h => h.install mcpContext (runHome (m := m) session) c
+        | none => pure #[]
+      | none => pure #[]
+    let mcpFiles := mcpFiles ++ credFiles
     -- The config `setupMcp` just wrote is on this machine; the agent may not be. It could not be
     -- staged when the session opened — it did not exist then, since it holds an address that needs
     -- a server that is started after the session — so it is carried across now, before launch.
@@ -563,9 +610,13 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
         let exitCode ← waitRun run
         let wasCancelled ← cancelRequested
         let sessionId ← host.extractSessionId mcpContext
-        return ({ exitCode, sessionId, usageLimitHit := false, wasCancelled } : LaunchResult)
+        return (({ exitCode, sessionId, usageLimitHit := false, wasCancelled } : LaunchResult),
+          (none : Option (RunLogs m)))
       tryCatchThe IO.Error
-        (superviseRun host l run spec mcpContext cancelRequested onSessionId onSecrets)
+        (do
+          let res ← superviseRun host l run spec mcpContext cancelRequested onSessionId
+            onSecrets logs? cred
+          return (res.1, some res.2))
         fun e => do
           -- Its output could not be read: killed rather than left working, unwatched, until the
           -- session closes.
@@ -575,6 +626,66 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
       releaseRun run
   finally
     host.cleanup mcpContext
+
+/-- What a run continued with a fresh credential is told: nothing has happened to its task. -/
+def continuationPrompt : String :=
+  "(orchestra: this run was paused for a moment to renew its sign-in. Nothing else has changed. \
+Carry on with the task exactly where you left off.)"
+
+/-- How many times one launch is continued with a fresh credential: a day's worth of runs on
+    hour-long tokens, which no task should need. -/
+def maxContinuations : Nat := 24
+
+/--
+Launch the coding agent in `session` — the environment the configured execution backend opened for
+this task — and supervise the run: its output read line by line, the console and the logs written,
+the session id announced, and the end read for a usage limit.
+
+The agent backend's `setupMcp` hook runs before launch to configure MCP connectivity, at the
+address the session says the MCP server is reachable at. Returns a `LaunchResult` with the exit
+code, session ID, and usage-limit flag.
+
+`cancelRequested` says whether the task was cancelled, which is how a run that ended is told from
+one that was killed for it; the kill itself is the sandbox's (`RunSpec.cancel`). `onSessionId` is
+called with the session id the moment the agent's stream announces it, at most once; a throw is
+logged and swallowed, since failing to record the id is no reason to stop the agent that owns it.
+`onSecrets` is called with the credentials this run was handed (`Redact.runSecrets`) before its
+log is written.
+
+A run handed a credential that lapses (`AgentHost.credential`, agy's Google sign-in) is one launch
+for the caller however long it takes: before the credential lapses the run is stopped, and its
+conversation continued (`resume`) with a fresh credential, in the same logs, as often as it needs
+(`maxContinuations`). The caller sees the last part's result alone, so nothing it counts per launch
+— attempts, turns, usage — counts a continuation again.
+-/
+def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger m]
+    [MonadSandbox m] [MonadClock m] (host : AgentHost m) (session : MonadSandbox.Sandbox m)
+    (l : AgentLaunch)
+    (cancelRequested : m Bool := pure false)
+    (onSessionId : String → m Unit := fun _ => pure ())
+    (onSecrets : List String → m Unit := fun _ => pure ()) : m LaunchResult := do
+  let mut l := l
+  let mut logs : Option (RunLogs m) := none
+  let baseRunId := l.runId
+  for k in [0:maxContinuations + 1] do
+    -- Minted before each part, by the backend: for agy that is the official CLI refreshing its own
+    -- sign-in, in the vault, and a file with only the access token for the run.
+    let cred ← match host.credential with
+      | some h => some <$> h.issue
+      | none => pure none
+    let (r, logs') ← runSegment host session l cancelRequested onSessionId onSecrets logs cred
+    logs := logs'
+    match r.sessionId with
+    | some sid =>
+      if r.credentialLapsed && !l.interactiveAgent && k < maxContinuations then
+        host.say s!"  [sandbox] continuing conversation {sid} with a fresh sign-in token"
+        -- Its own run id, so that an execution backend that keeps runs by id does not take the
+        -- continuation for the part that ended. The system prompt is in the conversation already.
+        l := { l with resume := some sid, prompt := continuationPrompt, systemPrompt := none
+                      runId := baseRunId.map (s!"{·}-{k + 1}") }
+      else return r
+    | none => return r
+  throwThe IO.Error (IO.userError "runAgent: continued more often than it may be")
 
 /-- Whether the run ended because someone cancelled it, as opposed to any other reason the token
     may have been signalled for. -/

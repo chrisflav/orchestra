@@ -37,6 +37,19 @@ structure StreamOptions where
       typed. Off by default: it multiplies the volume of the transcript several times over. -/
   partialMessages : Bool := false
 
+/-- A credential minted for one run of the agent, and handed to it as a file (`AgentDef.runCredential`).
+
+    It lapses: `usableUntil` is the last moment, in epoch seconds, the run may still be relying on
+    it. A run that outlives it is ended before then and continued with a fresh one
+    (`Sandbox.runAgent`), since the agent does not read a replaced file. -/
+structure RunCredential where
+  /-- What the file holds. -/
+  content : String
+  /-- The epoch second by which the run has to be done with it. -/
+  usableUntil : Int
+  /-- The parts of `content` that are secret, taken out of every line of the run's log. -/
+  secrets : List String := []
+
 /-- Describes how to invoke and communicate with a specific coding agent backend. -/
 structure AgentDef where
   /-- The executable name (e.g., "claude"). -/
@@ -131,6 +144,18 @@ structure AgentDef where
       Called to determine which environment variables to inject when a specific auth source is selected.
       Authentication kinds not supported by the backend produce an empty array. -/
   envVarsOfAuthSource : AuthSource → Array (String × String)
+  /-- A credential each run on `src` is given as a file of its own, minted for it before it starts
+      and again for each continuation (`RunCredential`); `none` for a source whose credential is
+      an environment variable (`envVarsOfAuthSource`), which is every source of every backend but
+      agy's Google sign-in. -/
+  runCredential : AuthSource → Option (IO RunCredential) := fun _ => none
+  /-- Put `cred` where the run finds it: in the run's context `ctx` (`setupMcp`'s), with
+      `agentHome` as `setupMcp` was given it. Returns the paths to carry, as `setupMcp` does. -/
+  installCredential : (ctx : String) → (agentHome : Option System.FilePath) → RunCredential →
+      IO (Array Exec.PathGrant) := fun _ _ _ => pure #[]
+  /-- Whether a run that ended with this output (stderr and the result's text) stopped because
+      its `RunCredential` had lapsed, which is a run to continue with a fresh one, not a failure. -/
+  credentialLapsed : String → Bool := fun _ => false
   /-- Whether two tasks on this backend may run at the same time in one daemon.
 
       False for backends whose CLI keeps per-run state at a fixed, process-global location —
