@@ -223,7 +223,8 @@ private def prepareHandler (p : Parsed) : IO UInt32 := do
           image   := repoConfig.image }
       catch e => do Repo.removeTaskDir configRoot; throw e
     try
-      withSession session (RepoConfig.runInitIfNeeded (m := SandboxT IO) session slotPath (some configRoot))
+      withSession session
+        (RepoConfig.runInitIfNeeded (m := SandboxT IO) session slotPath (some configRoot))
     finally
       session.close
       Repo.removeTaskDir configRoot
