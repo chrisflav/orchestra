@@ -114,8 +114,9 @@ USER agent
 ```
 
 The agent's container has a restrictive `securityContext`: `allowPrivilegeEscalation: false`, every
-capability dropped, and the `RuntimeDefault` seccomp profile. So `sudo` and other setuid programs do
-nothing in the pod, and an image whose tasks need them has to install what they need at build time.
+capability dropped, and the `RuntimeDefault` seccomp profile unless you configure another (see
+[a seccomp profile that allows user namespaces](#a-seccomp-profile-that-allows-user-namespaces)).
+So `sudo` and other setuid programs do nothing in the pod, and an image whose tasks need them has to install what they need at build time.
 It names no uid, deliberately: `runAsUser` in the manifest would be orchestra overriding a decision
 the image already makes, and getting it wrong means a uid with no passwd entry, which several
 toolchains will not start under. So the image's own `USER` is the only thing that decides, and it is
@@ -132,6 +133,91 @@ and it names no uid. `$HOME` is empty at the start and the CLI creates its own s
 
 The daemon does not have to run as that user, or as anyone in particular. Everything it does to
 the pod is a `kubectl exec`, which lands as the image's user whoever the daemon is.
+
+### a seccomp profile that allows user namespaces
+
+The runtime's default seccomp profile (`RuntimeDefault`, which on containerd and k3s is Docker's
+default profile) refuses `clone`, `clone3` and `unshare` with `CLONE_NEWUSER` to a process without
+`CAP_SYS_ADMIN` — and the agent's container has no capabilities. So a tool that sandboxes itself in
+an unprivileged user namespace fails in a task pod; a non-setuid `bwrap` says
+`No permissions to create new namespace`. diff-reviewer's `try-suggestion` and `fetch-build` are
+two such tools.
+
+`execution.options.seccomp_profile` picks the profile instead:
+
+| value | what the pod gets |
+| --- | --- |
+| `RuntimeDefault` *(default)* | the runtime's default profile, as before |
+| `Localhost:<path>` | the profile file at `<path>` under the kubelet's seccomp root (`/var/lib/kubelet/seccomp`); relative, no `..` |
+| `Unconfined` | no seccomp filtering at all — for finding out whether seccomp is the problem, not for running |
+
+`allowPrivilegeEscalation: false` and the dropped capabilities stay whatever the profile is.
+
+It can be narrowed to the images or repositories that need it, under `seccomp_profiles`. An image
+key is a reference matched exactly, or a prefix ending in `/` matching every image under it (the
+longest one wins); a repository key is `owner/name`, matched without regard to case. A
+repository's entry beats an image's, and either beats `seccomp_profile`. Only this configuration
+chooses a profile — nothing a repository or a task writes can.
+
+```json
+"execution": {
+  "backend": "kubernetes",
+  "options": {
+    "mcp_host": "orchestra.orchestra.svc.cluster.local",
+    "seccomp_profiles": {
+      "images": { "ghcr.io/chrisflav/diff-reviewer/": "Localhost:orchestra/user-namespaces.json" },
+      "repositories": { "acme/sandboxed-builds": "Localhost:orchestra/user-namespaces.json" }
+    }
+  }
+}
+```
+
+A value that is none of the three, or a `Localhost` path that is absolute or climbs out with `..`,
+stops the daemon at start-up with the reason, rather than failing every pod the API server is
+asked for.
+
+**The profile this repository ships**, `docker/seccomp/user-namespaces.json`, is the default
+profile resolved for a container with no capabilities on amd64 and arm64, plus exactly what a
+non-setuid `bwrap` needs:
+
+- `clone` and `unshare` when the flags include `CLONE_NEWUSER`. The default already allows `clone`
+  without namespace flags; without `CAP_SYS_ADMIN` the kernel accepts the other namespace flags
+  only together with a new user namespace, so these rules open nothing else.
+- `mount`, `umount2` and `pivot_root`, to build the sandbox's root in its new mount namespace. The
+  kernel allows them only with `CAP_SYS_ADMIN` over that mount namespace, which a capability-less
+  container has only inside a user namespace it made itself.
+- `clone3` stays `ENOSYS`, as in the default: its flags are behind a pointer the filter cannot
+  read, and glibc and musl fall back to `clone`, whose flags it can.
+- `mount_setattr` is `ENOSYS` too, so a newer `bwrap` falls back to remounting with `mount`.
+- `setns` is not added. `bwrap` uses it only for `--userns`, `--userns2` and `--pidns`, which pass
+  in a namespace made elsewhere.
+
+What it does widen is the kernel surface a task can reach — user namespaces are where many
+container escapes have started — so give it to the images that need it rather than to everything.
+The file is generated from Docker's template (`moby/profiles`, `seccomp/default.json`) by
+`docker/seccomp/generate.py`, which explains why the template cannot be installed as it is: its
+`includes` and `excludes` are resolved by Docker and containerd for their built-in profile, but a
+`Localhost` file is handed to the runtime as written, where those keys mean nothing and every
+capability-gated rule would apply.
+
+**Installing it on a k3s node.** The kubelet reads `Localhost` profiles from
+`/var/lib/kubelet/seccomp` on the node the pod lands on (k3s uses the same path), so copy it to
+every node a task can be scheduled on:
+
+```sh
+sudo install -D -m 0644 docker/seccomp/user-namespaces.json \
+  /var/lib/kubelet/seccomp/orchestra/user-namespaces.json
+```
+
+and refer to it as `Localhost:orchestra/user-namespaces.json`. No restart is needed; the file is
+read when a container starts. A pod whose profile is missing on its node fails to start
+(`CreateContainerError`, `cannot load seccomp profile`), which the startup timeout reports. If
+nodes are selected by `node_selector`, the file only has to be on those. Unprivileged user
+namespaces also have to be allowed by the node's kernel (`sysctl kernel.unprivileged_userns_clone`
+on Debian kernels, `user.max_user_namespaces` above 0, and on Ubuntu 24.04
+`kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile for `bwrap`).
+
+To check it from inside a pod: `bwrap --unshare-all --ro-bind / / true` exits 0.
 
 ### the image orchestra publishes
 
@@ -1151,6 +1237,8 @@ the cluster was actually asked for.
 | `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count, up to a cap of the room wait plus twice this ([several nodes](#several-nodes)) |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
+| `seccomp_profile` | `RuntimeDefault` | the agent container's seccomp profile: `RuntimeDefault`, `Unconfined` or `Localhost:<path under /var/lib/kubelet/seccomp>` ([user namespaces](#a-seccomp-profile-that-allows-user-namespaces)) |
+| `seccomp_profiles` | `{}` | per-image (`images`, exact or prefix ending in `/`) and per-repository (`repositories`, `owner/name`) overrides of `seccomp_profile`; a repository's beats an image's |
 | `instance` | `default` | value of the `orchestra.dev/instance` label on every pod, for selecting one daemon's pods by hand; informational — the startup cleanup decides by the daemon's own database, not by this. 1–63 of letters, digits, `.`, `_`, `-` |
 
 ## keeping the MCP server to one namespace

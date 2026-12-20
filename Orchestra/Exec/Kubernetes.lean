@@ -158,7 +158,7 @@ inductive SeccompProfile where
   | unconfined
   /-- A path relative to the kubelet's seccomp root, checked by `SeccompProfile.parse`. -/
   | localhost (path : String)
-deriving Repr, Inhabited, BEq
+deriving Repr, Inhabited, DecidableEq
 
 /-- Read a seccomp profile as written in the configuration. A `Localhost` path has to be relative
     (the kubelet resolves it under its seccomp root, and refuses an absolute one only when the pod
@@ -825,12 +825,13 @@ def seccompFor (cfg : Config) (spec : SessionSpec) (image : String) : SeccompPro
     | none =>
       let prefixes := cfg.imageSeccompProfiles.filter fun (k, _) =>
         k.endsWith "/" && image.startsWith k
-      prefixes.foldl (init := none) fun best (k, p) =>
-        match best with
-        | some (bk, _) => if k.length > bk.length then some (k, p) else best
-        | none         => some (k, p)
-      |>.map (·.2)
-  byRepo <|> byImage |>.getD cfg.seccompProfile
+      let longest : Option (String × SeccompProfile) :=
+        prefixes.foldl (init := none) fun best (k, p) =>
+          match best with
+          | some (bk, _) => if k.length > bk.length then some (k, p) else best
+          | none         => some (k, p)
+      longest.map (·.2)
+  (byRepo <|> byImage).getD cfg.seccompProfile
 
 /-- The agent container's `securityContext`: no privilege escalation (`setuid` binaries such as
     `sudo` do nothing), no capabilities, and the seccomp profile `seccompFor` chose — the runtime's
