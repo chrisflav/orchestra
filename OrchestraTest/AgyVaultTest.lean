@@ -30,6 +30,9 @@ private def withData (act : TestM α) : TestM α := do
 
 private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
 
+/-- Where the stand-in agy is said to be (`Ops.agy`): what a sign-in command names. -/
+private def testAgy : String := "/opt/agy-test/bin/agy"
+
 /-- 2026-12-20T12:00:00Z. -/
 private def t0 : Int := 1797768000
 
@@ -77,7 +80,7 @@ def malformedVaultFilesAreRefused : Test := do
 def aFreshVaultIsNotRefreshed : Test := withData do
   let vault ← newVault (vaultToken "ya29.fresh" "2026-12-20T12:55:00Z")
   let calls ← IO.mkRef #[]
-  let ops : AgyVault.Ops := { now := pure t0, runAgy := fakeAgy calls fun _ => pure (0, "") }
+  let ops : AgyVault.Ops := { now := pure t0, agy := testAgy, runAgy := fakeAgy calls fun _ => pure (0, "") }
   let (cont, until', secrets) ← AgyVault.issue ops "me" vault.toString
   TestM.assertEqual (← calls.get).size 0 (msg := "agy is not run for a token with 55 minutes left")
   TestM.assertEqual until' (t0 + 55 * 60 - 7 * 60) (msg := "the run stops 7 minutes before expiry")
@@ -91,6 +94,7 @@ def anOldTokenIsRefreshedByAgyInTheVault : Test := withData do
   let calls ← IO.mkRef #[]
   let ops : AgyVault.Ops := {
     now := pure t0
+    agy := testAgy
     runAgy := fakeAgy calls fun file => do
       IO.FS.writeFile file (vaultToken "ya29.new" "2026-12-20T12:59:59Z")
       pure (0, "usage") }
@@ -113,13 +117,14 @@ def anOldTokenIsRefreshedByAgyInTheVault : Test := withData do
 def aMissingSignInSaysHowToSignIn : Test := withData do
   let vault ← newVault none
   let calls ← IO.mkRef #[]
-  let ops : AgyVault.Ops := { now := pure t0, runAgy := fakeAgy calls fun _ => pure (0, "") }
+  let ops : AgyVault.Ops := { now := pure t0, agy := testAgy, runAgy := fakeAgy calls fun _ => pure (0, "") }
   try
     discard <| AgyVault.issue ops "me" vault.toString
     TestM.fail "no sign-in, no run"
   catch e =>
-    TestM.assert (mentions (toString e) "agy login --no-browser" &&
-      mentions (toString e) s!"HOME={vault}") (toString e)
+    -- By the absolute path of the agy the daemon runs, never `agy` as PATH finds it.
+    TestM.assert (mentions (toString e) s!"{testAgy} login --no-browser" &&
+      mentions (toString e) s!"HOME={vault}" && !mentions (toString e) " agy login") (toString e)
   let some st ← AgyVault.loadStatus "me" | TestM.fail "recorded"
   TestM.assert (!st.ok && st.error.isSome) "and shown as not usable"
   -- A file without a refresh token cannot be renewed.
@@ -138,13 +143,15 @@ def aRevokedSignInIsReportedAndTheFileKept : Test := withData do
   let calls ← IO.mkRef #[]
   let ops : AgyVault.Ops := {
     now := pure t0
+    agy := testAgy
     runAgy := fakeAgy calls fun _ =>
       pure (1, "token refresh failed: oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"") }
   try
     discard <| AgyVault.issue ops "me" vault.toString
     TestM.fail "a revoked sign-in starts no run"
   catch e =>
-    TestM.assert (mentions (toString e) "revoked" && mentions (toString e) "agy login") (toString e)
+    TestM.assert (mentions (toString e) "revoked" && mentions (toString e) s!"{testAgy} login")
+      (toString e)
   TestM.assertEqual (← IO.FS.readFile (vault / AgyVault.tokenRel)) original
     (msg := "the vault's file is put back as it was")
   -- agy that cannot be run at all, or that hangs and is killed, is a failure too.
@@ -171,7 +178,7 @@ def aVaultHasToBeInOrchestrasAgyDirectory : Test := withData do
   IO.FS.createDirAll (outside / ".gemini/antigravity-cli")
   IO.FS.writeFile (outside / AgyVault.tokenRel) (vaultToken "a" "2026-12-20T12:20:00Z")
   let calls ← IO.mkRef #[]
-  let ops : AgyVault.Ops := { now := pure t0, runAgy := fakeAgy calls fun _ => pure (0, "") }
+  let ops : AgyVault.Ops := { now := pure t0, agy := testAgy, runAgy := fakeAgy calls fun _ => pure (0, "") }
   try
     discard <| AgyVault.issue ops "me" outside.toString
     TestM.fail "a vault outside orchestra's agy directory is refused"
@@ -179,6 +186,10 @@ def aVaultHasToBeInOrchestrasAgyDirectory : Test := withData do
   TestM.assertEqual (← calls.get).size 0
   let some st ← AgyVault.loadStatus "me" | TestM.fail "recorded"
   TestM.assert (!st.ok && (st.error.getD "").length > 0) "and shown as not usable"
+  -- Not even a lock file is made there, directly or through the link.
+  TestM.assert (!(← (outside / AgyVault.lockRel).pathExists)) "no lock file outside"
+  discard <| (AgyVault.check ops "me" (agy / "linked").toString).toBaseIO
+  TestM.assert (!(← (outside / AgyVault.lockRel).pathExists)) "none through a link either"
   IO.FS.removeDirAll outside
 
 /-! ## The `agy` that refreshes a vault -/
@@ -223,6 +234,161 @@ def onlyAnAgyNoSandboxCanWriteIsRun : Test := do
   IO.FS.removeDirAll writable
 
 @[test]
+def aTaskGrantingItsAgyIsRefused : Test := do
+  let home ← IO.FS.createTempDir
+  let tools ← IO.FS.createTempDir
+  IO.FS.createDirAll (tools / "bin")
+  IO.FS.createDirAll (tools / "other")
+  writeScript (tools / "bin/agy") "exit 0"
+  let cfg (agyBinary : Option String) : AppConfig :=
+    { appId := 0, privateKeyPath := ""
+      agentAuthConfigs := #[{ name := "agy", authSources :=
+        #[{ label := "google", kind := .googleSignin "/vault" agyBinary }] }] }
+  let configured := cfg (some (tools / "bin/agy").toString)
+  -- A grant of the agy a source runs, of its directory or of one above it is refused; one beside
+  -- it is not.
+  for (w, refused) in [((tools / "bin/agy").toString, true), ((tools / "bin").toString, true),
+                       (tools.toString, true), ("/", true), ((tools / "other").toString, false)] do
+    let problem ← TaskRunner.agyGrantProblem? configured [w] (some home.toString)
+    TestM.assertEqual problem.isSome refused (msg := w)
+  -- `~/.local/bin/agy` when none is configured, with its links resolved.
+  IO.FS.createDirAll (home / ".local/bin")
+  ln (tools / "bin/agy") (home / ".local/bin/agy")
+  let some e ← TaskRunner.agyGrantProblem? (cfg none) [(tools / "bin").toString] (some home.toString)
+    | TestM.fail "the default agy, linked into a granted directory, is refused"
+  TestM.assert (mentions e "a sandbox may write") e
+  -- A configuration without a Google sign-in has no agy to keep safe.
+  TestM.assert (← TaskRunner.agyGrantProblem? { appId := 0, privateKeyPath := "" }
+    [tools.toString] (some home.toString)).isNone "nothing to refuse"
+  IO.FS.removeDirAll home
+  IO.FS.removeDirAll tools
+
+@[test]
+def aTasksGrantsKeepTheDaemonsAgyFromRunning : Test := withData do
+  let tools ← IO.FS.createTempDir
+  writeScript (tools / "agy") "exit 0"
+  let before ← Exec.hardenedWritable
+  -- Nothing to widen before `hardenPath`: no agy runs with a sign-in then anyway.
+  Exec.hardenedWritableRef.set none
+  Exec.widenHardenedWritable [tools.toString]
+  TestM.assert (← Exec.hardenedWritable).isNone "still unknown"
+  Exec.hardenedWritableRef.set (some ["/nonexistent-orchestra-test"])
+  let fine ← (AgyVault.ioOps (some (tools / "agy").toString)).toBaseIO
+  -- Granted by a task after the daemon started: refused from then on.
+  Exec.widenHardenedWritable [tools.toString, tools.toString]
+  let widened ← Exec.hardenedWritable
+  let refused ← (AgyVault.ioOps (some (tools / "agy").toString)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  TestM.assert (fine matches .ok _) "run before the grant"
+  TestM.assertEqual widened (some ["/nonexistent-orchestra-test", tools.toString])
+  match refused with
+  | .ok _ => TestM.fail "an agy a task's grant reaches is not run"
+  | .error e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  IO.FS.removeDirAll tools
+
+@[test]
+def aLinkASandboxCouldRepointIsRefused : Test := do
+  let home ← IO.FS.createTempDir
+  let writable ← IO.FS.createTempDir
+  let safe ← IO.FS.createTempDir
+  writeScript (safe / "agy") "exit 0"
+  let real := (← IO.FS.realPath (safe / "agy")).toString
+  -- The link itself in a granted directory, pointing at an agy no sandbox can write: an agent
+  -- could point it at a shell instead.
+  ln (safe / "agy") (writable / "agy")
+  for (configured, place) in [((writable / "agy").toString, "it is"),
+                              -- ~/.local/bin/agy -> <granted>/agy -> the real one.
+                              ((home / ".local/bin/agy").toString, "the link")] do
+    IO.FS.createDirAll (home / ".local/bin")
+    ln (writable / "agy") (home / ".local/bin/agy")
+    try
+      discard <| AgyVault.resolveAgy (some configured) (some home.toString) [writable.toString]
+      TestM.fail s!"a link a sandbox could repoint is not followed to run agy: {configured}"
+    catch e =>
+      TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+      TestM.assert (mentions (toString e) place) (toString e)
+  -- A directory on the way that is a link in a granted directory counts as well.
+  IO.FS.removeFile (home / ".local/bin/agy")
+  IO.FS.createDirAll (safe / "bin")
+  writeScript (safe / "bin/agy") "exit 0"
+  ln (safe / "bin") (writable / "bin")
+  ln (writable / "bin") (home / "tools")
+  try
+    discard <| AgyVault.resolveAgy (some (home / "tools/agy").toString) none [writable.toString]
+    TestM.fail "a linked directory a sandbox could repoint is not followed to run agy"
+  catch e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  -- Links none of which a sandbox can change are fine, and the path as configured is what an
+  -- operator is told to sign in with.
+  IO.FS.removeFile (home / "tools")
+  ln (safe / "agy") (home / ".local/bin/agy")
+  TestM.assertEqual (← AgyVault.resolveAgy none (some home.toString) [writable.toString]) real
+  let before ← Exec.hardenedWritable
+  Exec.hardenedWritableRef.set (some [writable.toString])
+  let ops ← withData do (AgyVault.ioOps (some (home / ".local/bin/agy").toString)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  match ops with
+  | .ok ops => TestM.assertEqual ops.agy (home / ".local/bin/agy").toString
+  | .error e => TestM.fail s!"a safe chain of links is refused: {e}"
+  for d in [home, writable, safe] do IO.FS.removeDirAll d
+
+/-- Stand-in for a process that has just started, such as the daemon after a restart or
+    `orchestra usage --refresh`: what `Exec.hardenPath` records for a configuration of its own that
+    grants nothing near the test's agy (`agentWritableDirs` would say `/tmp`, where it is). -/
+private def freshProcess : IO Unit :=
+  Exec.hardenedWritableRef.set (some ["/nonexistent-orchestra-test"])
+
+@[test]
+def aGrantIsRememberedAcrossProcesses : Test := withData do
+  let home ← IO.FS.createTempDir
+  let tools ← IO.FS.createTempDir
+  writeScript (tools / "agy") "exit 0"
+  let agy := (tools / "agy").toString
+  let daemonCfg : AppConfig := { appId := 0, privateKeyPath := "" }
+  let granting : AppConfig := { daemonCfg with
+    additionalSandboxPaths := { rw := [tools.toString] } }
+  let withSource (cfg : AppConfig) : AppConfig := { cfg with
+    agentAuthConfigs := #[{ name := "agy", authSources :=
+      #[{ label := "google", kind := .googleSignin "/vault" (some agy) }] }] }
+  let before ← Exec.hardenedWritable
+  freshProcess
+  let fine ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- A task whose own sources run the agy it grants is refused before anything is kept.
+  let refusedTask ← (TaskRunner.admitGrants (withSource granting)).toBaseIO
+  let keptAfterRefusal ← AgyVault.recordedWritable
+  let stillFine ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- One whose sources do not is let through, and its grant kept.
+  let admitted ← (TaskRunner.admitGrants granting).toBaseIO
+  let inProcess ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- After a restart, and in `orchestra usage --refresh`, under the daemon's own configuration.
+  freshProcess
+  let afterRestart ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- Kept once, however often it is granted.
+  AgyVault.recordWritable [tools.toString]
+  let kept ← AgyVault.recordedWritable
+  -- A record that cannot be read refuses rather than forgets.
+  IO.FS.writeFile (← AgyVault.writableRecordPath) "{not json"
+  let unreadable ← (AgyVault.ioOps (some agy)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  TestM.assert (fine matches .ok _) "run before any grant"
+  match refusedTask with
+  | .ok _ => TestM.fail "a task granting the agy its own source runs is admitted"
+  | .error e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  TestM.assert (!keptAfterRefusal.contains tools.toString) "a refused task's grant is not kept"
+  TestM.assert (stillFine matches .ok _) "a refused task changes nothing"
+  TestM.assert (admitted matches .ok _) "a task the daemon's agy is not its own is admitted"
+  for (name, r) in [("in the process", inProcess), ("after a restart", afterRestart),
+                    ("with an unreadable record", unreadable)] do
+    match r with
+    | .ok _ => TestM.fail s!"an agy a past task's grant reaches is run {name}"
+    | .error e => TestM.assert (mentions (toString e) "sandbox") s!"{name}: {e}"
+  for (name, r) in [("in the process", inProcess), ("after a restart", afterRestart)] do
+    if let .error e := r then
+      TestM.assert (mentions (toString e) s!"in {tools}") s!"{name}: {e}"
+  TestM.assertEqual (kept.filter (· == tools.toString)).length 1
+  IO.FS.removeDirAll home
+  IO.FS.removeDirAll tools
+
+@[test]
 def aRefreshThatLeavesItsOutputOpenIsStoppedInTime : Test := do
   let dir ← IO.FS.createTempDir
   -- agy that exits and leaves a child holding its output, and one that hangs with a child that
@@ -246,7 +412,7 @@ def aRefreshThatLeavesItsOutputOpenIsStoppedInTime : Test := do
 @[test]
 def aVaultIsLockedAcrossProcesses : Test := withData do
   let vault ← newVault (vaultToken "ya29.fresh" "2026-12-20T12:55:00Z")
-  let ops : AgyVault.Ops := { now := pure t0, runAgy := fun _ _ => pure (0, "") }
+  let ops : AgyVault.Ops := { now := pure t0, agy := testAgy, runAgy := fun _ _ => pure (0, "") }
   let heldInside ← AgyVault.withLock vault.toString do
     -- Another open of the lock file, as another process would make it, cannot take the lock.
     let other ← IO.FS.Handle.mk (vault / AgyVault.lockRel) .append
@@ -266,6 +432,7 @@ def aForcedIssueRefreshesAFreshToken : Test := withData do
   let calls ← IO.mkRef #[]
   let ops : AgyVault.Ops := {
     now := pure t0
+    agy := testAgy
     runAgy := fakeAgy calls fun _ =>
       pure (1, "token refresh failed: oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"") }
   try

@@ -2,6 +2,7 @@ import Orchestra.Dirs
 import Orchestra.Utils.Time
 import Orchestra.Effects.Clock
 import Orchestra.Exec.Backend
+import Orchestra.Utils.FileRange
 import Lean.Data.Json
 import Std.Sync
 
@@ -175,6 +176,10 @@ structure Ops where
   /-- Run the official agy with `home` as its home and these arguments: its exit code and what it
       wrote. -/
   runAgy : (home : System.FilePath) → Array String → IO (UInt32 × String)
+  /-- The absolute path of the agy `runAgy` runs, as configured (`locateAgy`), checked to name the
+      same file whoever runs it (`writableAgyProblem?`): the one an operator is told to sign in with
+      (`signInCommand`). -/
+  agy : String
 
 /-- `content` written to `path` as a whole or not at all, readable by its owner only. -/
 def writePrivateAtomic (path : System.FilePath) (content : String) : IO Unit := do
@@ -184,19 +189,22 @@ def writePrivateAtomic (path : System.FilePath) (content : String) : IO Unit := 
   IO.FS.writeFile tmp content
   IO.FS.rename tmp path
 
-/-- The command an operator runs to sign in to `vault`, as the daemon's user. -/
-def signInCommand (vault : String) : String :=
-  s!"HOME={vault} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login --no-browser"
+/-- The command an operator runs to sign in to `vault`, as the daemon's user, with the `agy` at
+    `agy` (`resolveAgy`): by its absolute path, never `agy` as `PATH` finds it, since the first
+    `agy` there may be one a sandbox wrote (`~/.elan/bin` comes first in the container image), and
+    it would be run with the vault as its home. -/
+def signInCommand (agy vault : String) : String :=
+  s!"HOME={vault} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true {agy} login --no-browser"
 
 /-- Why a refresh failed, in the operator's terms, from what agy said. -/
-def refreshFailure (vault : String) (exitCode : UInt32) (output : String) : String :=
+def refreshFailure (agy vault : String) (exitCode : UInt32) (output : String) : String :=
   let lower := output.toLower
   let has (s : String) := (lower.splitOn s).length > 1
   let tail := (output.trimAscii.toString.takeEnd 400).toString
   if has "invalid_grant" || has "expired or revoked" || has "not signed in" ||
       has "authentication failed" || has "log back in" || has "sign-in update needed" then
     s!"agy's Google sign-in in {vault} was revoked or has expired; sign in again as the daemon's \
-user: {signInCommand vault} (agy said: {tail})"
+user: {signInCommand agy vault} (agy said: {tail})"
   else
     s!"agy could not refresh the Google sign-in in {vault} (exit {exitCode}): {tail}"
 
@@ -208,15 +216,15 @@ def ensureFresh (ops : Ops) (vault : String) (refreshBelow : Int := refreshBelow
   let path := System.FilePath.mk vault / tokenRel
   unless ← path.pathExists do
     throw (IO.userError s!"agy has no Google sign-in in its vault {vault} ({path} is missing); \
-sign in once as the daemon's user: {signInCommand vault}")
+sign in once as the daemon's user: {signInCommand ops.agy vault}")
   let original ← IO.FS.readFile path
   let tok ← match parseToken original with
     | .ok t => pure t
     | .error e => throw (IO.userError s!"agy's token file {path} cannot be read ({e}); sign in \
-again as the daemon's user: {signInCommand vault}")
+again as the daemon's user: {signInCommand ops.agy vault}")
   unless tok.hasRefreshToken do
     throw (IO.userError s!"agy's token file {path} holds no refresh token, so nothing can renew \
-it; sign in again as the daemon's user: {signInCommand vault}")
+it; sign in again as the daemon's user: {signInCommand ops.agy vault}")
   let now ← ops.now
   if tok.expiry - now ≥ refreshBelow then return (tok, false)
   let expired := (expiredCopy tok.json).compress
@@ -233,7 +241,7 @@ it; sign in again as the daemon's user: {signInCommand vault}")
   -- for a few minutes, and the next check tries the refresh again. A file agy changed — signed
   -- out, or rewrote — is agy's word, and stays.
   if after == expired then writePrivateAtomic path original
-  throw (IO.userError (refreshFailure vault code out))
+  throw (IO.userError (refreshFailure ops.agy vault code out))
 
 /-- One vault is refreshed by one agy at a time: two would race on its file. -/
 initialize vaultLock : Std.Mutex Unit ← Std.Mutex.new ()
@@ -244,10 +252,13 @@ initialize vaultLock : Std.Mutex Unit ← Std.Mutex.new ()
 def lockRel : String := ".orchestra-vault.lock"
 
 /-- `x` holding `vault`'s file lock (`lockRel`), as well as this process's `vaultLock`. A vault
-    that does not exist has nothing to race on: `ensureFresh` says it is missing. -/
+    that is not where one may be (`vaultLocationProblem?`) — missing, or a link to a directory a
+    sandbox is granted — gets no lock file opened or created in it: `x` runs without one, and
+    `check` refuses the vault. -/
 def withLock (vault : String) (x : IO α) : IO α :=
   let locked : IO α := do
     let dir := System.FilePath.mk vault
+    if (← vaultLocationProblem? vault).isSome then return ← x
     unless ← dir.isDir do return ← x
     let h ← IO.FS.Handle.mk (dir / lockRel) .append
     h.lock
@@ -286,11 +297,8 @@ to start a run on ({Time.secsToIso8601 tok.expiry})")
 
 /-- The `agy` the daemon runs in a vault: `configured` (`agy_binary` of the source), or
     `~/.local/bin/agy` in the daemon's own home (`realHome`), where the installer puts it. Never
-    looked up on `PATH`. With every link resolved, and refused when that lies in a directory a
-    sandbox may write (`writable`, `TaskRunner.agentWritableDirs`): an `agy` an agent planted or
-    replaced there would be run with the vault as its home, where the refresh token is. -/
-def resolveAgy (configured : Option String) (realHome : Option String)
-    (writable : List String) : IO String := do
+    looked up on `PATH`. As written, and with every link resolved; not checked (`resolveAgy`). -/
+def locateAgy (configured : Option String) (realHome : Option String) : IO (String × String) := do
   let some path := configured <|> realHome.map fun h =>
       (System.FilePath.mk h / ".local" / "bin" / "agy").toString
     | throw (IO.userError "agy: no HOME to find ~/.local/bin/agy in; set agy_binary on the \
@@ -300,13 +308,101 @@ google_signin source")
   let real ← try IO.FS.realPath path
     catch _ => throw (IO.userError s!"agy: {path} does not exist; install agy there or set \
 agy_binary on the google_signin source to where it is")
+  return (path, real.toString)
+
+/-- Each link met on the way from the absolute `path` to the file it names, one hop at a time:
+    every link in a directory above it and every link a link points to, each as where it sits
+    with the links above it resolved. Whoever can write where one of them sits can point it, and so
+    `path`, at another file. -/
+def linksAlong (path : String) : IO (Array String) := do
+  let parts (p : String) : List String := (p.splitOn "/").filter (· != "")
+  let join (dir c : String) : String := if dir == "/" then "/" ++ c else dir ++ "/" ++ c
+  let up (dir : String) : String :=
+    match (System.FilePath.mk dir).parent with
+    | some d => d.toString
+    | none => "/"
+  let mut pending := parts path
+  let mut dir := "/"
+  let mut links : Array String := #[]
+  while true do
+    let c :: rest := pending | break
+    pending := rest
+    if c == "." then continue
+    if c == ".." then
+      dir := up dir
+      continue
+    let next := join dir c
+    let isLink ← match ← (System.FilePath.mk next).symlinkMetadata.toBaseIO with
+      | .ok md => pure (md.type == .symlink)
+      | .error _ => pure false
+    unless isLink do
+      dir := next
+      continue
+    links := links.push next
+    if links.size > 40 then throw (IO.userError s!"agy: too many links on the way to {path}")
+    let target := (← Utils.FileRange.readLink next).toString
+    if target.startsWith "/" then dir := "/"
+    pending := parts target ++ pending
+  return links
+
+/-- Why the `agy` at `path` (`real`, every link resolved) must not be run with a sign-in, if it
+    must not: it, `path` as written, or a link on the way from one to the other (`linksAlong`) lies
+    in a directory of `writable`, compared with links resolved and as written. That covers a grant
+    of a directory above it too, from where it could be renamed away and replaced, and a link a
+    sandbox could point at another program, such as a shell. -/
+def writableAgyProblem? (path real : String) (writable : List String) : IO (Option String) := do
+  let links ← linksAlong path
+  let places := [real, path] ++ links.toList
   for w in writable do
     let w' ← canonical w
-    if pathWithin real.toString w' then
-      throw (IO.userError s!"agy: refusing to run {path} ({real}) with a Google sign-in: it is in \
+    for place in places do
+      if pathWithin place w' || pathWithin place w then
+        let which := if place == real || place == path then "it is" else s!"the link {place} on \
+the way to it is"
+        return some s!"agy: refusing to run {path} ({real}) with a Google sign-in: {which} in \
 {w}, which a sandbox may write. Install agy where no agent can write, such as ~/.local/bin, or \
-set agy_binary to such a place")
-  return real.toString
+set agy_binary to such a place"
+  return none
+
+/-- Where every directory a run was granted to write is kept (`recordWritable`), beside the
+    vaults: a run may be granted more than the daemon's configuration says, and an `agy` it could
+    have replaced stays unsafe after it ends, after the daemon restarts, and in every other process
+    that runs agy with a sign-in, such as `orchestra usage --refresh` (`ioOps`). -/
+def writableRecordPath : IO System.FilePath := return (← vaultsDir) / "sandbox-writable.json"
+
+/-- The directories `recordWritable` kept; none when nothing was. One that cannot be read is an
+    error, never nothing: what it held must not be forgotten. -/
+def recordedWritable : IO (List String) := do
+  let p ← writableRecordPath
+  unless ← p.pathExists do return []
+  let raw ← IO.FS.readFile p
+  match Json.parse raw >>= FromJson.fromJson? (α := List String) with
+  | .ok dirs => return dirs
+  | .error e => throw (IO.userError s!"agy: {p}, the directories runs were granted to write, \
+cannot be read ({e}), so no agy is run with a Google sign-in")
+
+/-- Add `dirs` to what `recordedWritable` says, written as a whole or not at all, under a file
+    lock beside it so that two runs starting at once both keep theirs. Never taken away again. -/
+def recordWritable (dirs : List String) : IO Unit := do
+  let p ← writableRecordPath
+  if let some d := p.parent then IO.FS.createDirAll d
+  let h ← IO.FS.Handle.mk (p.withFileName ".sandbox-writable.lock") .append
+  h.lock
+  try
+    let known ← recordedWritable
+    let all := dirs.foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) known
+    unless all == known do writePrivateAtomic p (Json.compress (ToJson.toJson all))
+  finally h.unlock
+
+/-- The `agy` the daemon runs in a vault (`locateAgy`), with every link resolved, and refused when
+    that lies in a directory a sandbox may write (`writable`, `TaskRunner.agentWritableDirs`): an
+    `agy` an agent planted or replaced there would be run with the vault as its home, where the
+    refresh token is. -/
+def resolveAgy (configured : Option String) (realHome : Option String)
+    (writable : List String) : IO String := do
+  let (path, real) ← locateAgy configured realHome
+  if let some e ← writableAgyProblem? path real writable then throw (IO.userError e)
+  return real
 
 /-- Run the `agy` at `cmd` (`resolveAgy`) with `home` as its home, for at most `timeoutMs`: a
     refresh that fails can fall through to agy's browser sign-in, which waits a minute for nobody.
@@ -360,14 +456,20 @@ def runAgyIO (cmd : String) (timeoutMs : Nat := 120000) (home : System.FilePath)
       out ++ s!"\nagy did not finish within {timeoutMs / 1000} s and was stopped")
   return (code, out)
 
-/-- `Ops` on this machine, running the `agy` `resolveAgy` finds for `configured`. Refuses before
-    `Exec.hardenPath` has said which directories a sandbox may write, which every command that can
-    reach a vault calls first. -/
+/-- `Ops` on this machine, running the `agy` `locateAgy` finds for `configured`, unless a sandbox
+    may write to it or to a link on the way (`writableAgyProblem?`): any directory the daemon's
+    configuration grants (`Exec.hardenedWritable`) or a run was ever granted (`recordedWritable`).
+    Refuses before `Exec.hardenPath` has said which directories a sandbox may write, which every
+    command that can reach a vault calls first. -/
 def ioOps (configured : Option String := none) : IO Ops := do
   let some writable ← Exec.hardenedWritable
     | throw (IO.userError "agy: the directories a sandbox may write are not known yet \
 (Exec.hardenPath), so no agy is run with a Google sign-in")
-  let cmd ← resolveAgy configured (← IO.getEnv "HOME") writable
-  return { runAgy := runAgyIO cmd }
+  let (path, real) ← locateAgy configured (← IO.getEnv "HOME")
+  if let some e ← writableAgyProblem? path real (writable ++ (← recordedWritable)) then
+    throw (IO.userError e)
+  -- The path as written, which outlasts an update that moves the file it links to; it names the
+  -- same file as long as no sandbox can change a link on the way, which was just checked.
+  return { runAgy := runAgyIO real, agy := path }
 
 end Orchestra.AgyVault

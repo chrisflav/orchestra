@@ -43,3 +43,18 @@ LEAN_EXPORT lean_obj_res lean_orchestra_read_range(b_lean_obj_arg path, uint64_t
     lean_sarray_set_size(arr, got);
     return lean_io_result_mk_ok(arr);
 }
+
+/* lean_orchestra_read_link: what the link at `path` points to, as written in it (`readlink`).
+   Lean has no `readlink`, and following a chain of links one at a time needs it. */
+LEAN_EXPORT lean_obj_res lean_orchestra_read_link(b_lean_obj_arg path, lean_obj_arg world) {
+    (void)world;
+    char buf[4096];
+    ssize_t n = readlink(lean_string_cstr(path), buf, sizeof(buf) - 1);
+    if (n < 0) return io_error_from_errno(lean_string_cstr(path));
+    if ((size_t)n >= sizeof(buf) - 1) {
+        errno = ENAMETOOLONG;
+        return io_error_from_errno(lean_string_cstr(path));
+    }
+    buf[n] = '\0';
+    return lean_io_result_mk_ok(lean_mk_string(buf));
+}
