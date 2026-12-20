@@ -40,7 +40,7 @@ structure PartTotals where
   turns : Option Nat := none
   durationMs : Option Nat := none
   costUsd : Option Lean.Json := none
-deriving Repr, Inhabited
+deriving Inhabited
 
 namespace PartTotals
 
@@ -743,8 +743,9 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
     match r.sessionId with
     | some sid =>
       if r.credentialLapsed && !l.interactiveAgent && k < maxContinuations then
+        let now ← epochSecs
         let early := match cred with
-          | some c => (← epochSecs) < c.usableUntil
+          | some c => now < c.usableUntil
           | none => false
         if early && force then
           throwThe IO.Error (IO.userError "the run's sign-in token stopped working before it \

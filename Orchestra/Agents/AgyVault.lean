@@ -321,8 +321,17 @@ def runAgyIO (cmd : String) (timeoutMs : Nat := 120000) (home : System.FilePath)
     env := #[("HOME", some home.toString), ("AGY_CLI_DISABLE_AUTO_UPDATE", some "true"),
              ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", some "true"),
              ("DBUS_SESSION_BUS_ADDRESS", none), ("GEMINI_API_KEY", none)] }
-  let outTask ← IO.asTask (prio := .dedicated) child.stdout.readToEnd
-  let errTask ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
+  -- Read a line at a time into `buf`, so that what agy said is there even when the reader is
+  -- left behind on a pipe something else still holds open.
+  let reader (h : IO.FS.Handle) (buf : IO.Ref String) : IO Unit := do
+    repeat
+      let line ← h.getLine
+      if line.isEmpty then break
+      buf.modify (· ++ line)
+  let outBuf ← IO.mkRef ""
+  let errBuf ← IO.mkRef ""
+  let outTask ← IO.asTask (prio := .dedicated) (reader child.stdout outBuf)
+  let errTask ← IO.asTask (prio := .dedicated) (reader child.stderr errBuf)
   let exited ← IO.mkRef (none : Option UInt32)
   -- Done when agy has exited and both its pipes are closed.
   let finished : IO Bool := do
@@ -344,13 +353,7 @@ def runAgyIO (cmd : String) (timeoutMs : Nat := 120000) (home : System.FilePath)
     while !(← finished) && grace < 2000 do
       IO.sleep step.toUInt32
       grace := grace + step
-  let text (t : Task (Except IO.Error String)) : IO String := do
-    if ← IO.hasFinished t then
-      match t.get with
-      | .ok s => return s
-      | .error _ => return ""
-    else return ""
-  let out := (← text outTask) ++ (← text errTask)
+  let out := (← outBuf.get) ++ (← errBuf.get)
   let code := (← exited.get).getD 137
   if timedOut then
     return (if code == 0 then 124 else code,
