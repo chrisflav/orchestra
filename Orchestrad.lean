@@ -77,13 +77,10 @@ on this host can read it; set ${Secret.passwordEnvVar} instead"
     | .error _ => none
   if let some c := oidc then
     for w in c.warnings do IO.eprintln s!"warning: {w}"
-  let passwordLogin ← match Dashboard.resolvePasswordLogin (p.hasFlag "no-password-login")
-      (← IO.getEnv Dashboard.passwordLoginEnvVar) with
+  let passwordLogin ← match Dashboard.startupPasswordLogin (p.hasFlag "no-password-login")
+      (← IO.getEnv Dashboard.passwordLoginEnvVar) oidc with
     | .ok b => pure b
     | .error e => IO.eprintln s!"error: {e}"; return none
-  if let .error e := Dashboard.checkPasswordLogin passwordLogin oidc then
-    IO.eprintln s!"error: {e}"
-    return none
   let trustedProxies ← match p.flag? "trusted-proxy" |>.map (·.as! String) with
     | some s => pure (Oidc.parseTrustedProxies s)
     | none => pure (Oidc.parseTrustedProxies ((← IO.getEnv "ORCHESTRA_TRUSTED_PROXIES").getD ""))
