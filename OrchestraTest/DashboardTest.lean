@@ -367,10 +367,11 @@ def startupPasswordLogin_refusesBeforeThePortIsBound : Test := do
     (msg := "--no-password-login with no provider does not start")
   TestM.assert (startupPasswordLogin false (some "false") none matches .error _)
     (msg := "nor does the variable set to false with no provider")
-  match startupPasswordLogin false (some "flase") (some someProvider) with
-  | .error e => TestM.assert (e.startsWith s!"${passwordLoginEnvVar} must be true or false")
-      s!"a misspelt variable does not start, even with a provider, and says why: {e}"
-  | .ok _ => TestM.assert false "a misspelt variable does not start, even with a provider"
+  let misspelt := startupPasswordLogin false (some "flase") (some someProvider)
+  TestM.assert (match misspelt with
+      | .error e => e.startsWith s!"${passwordLoginEnvVar} must be true or false"
+      | .ok _ => false)
+    "a misspelt variable does not start, even with a provider, and says why"
   TestM.assertEqual (startupPasswordLogin true none (some someProvider)).toOption (some false)
     (msg := "with a provider it starts with the form off")
   TestM.assertEqual (startupPasswordLogin false none none).toOption (some true)
@@ -418,21 +419,21 @@ def withoutPasswordLogin_theFormIsRefusedAndTheBearerStillWorks : Test := do
 
 @[test]
 def withoutPasswordLogin_theRefusalDoesNotDependOnTheBody : Test := do
-  Orchestra.withTempData "password-login" do
+  let bodies : List (String × Array String) :=
+    [("the right password", loginArgs password),
+     ("a wrong password", loginArgs "not-the-password"),
+     ("a malformed body", #["-X", "POST", "-H", "Content-Type: application/json",
+        "-d", "{\"password\": "]),
+     ("an empty body", #["-X", "POST", "-H", "Content-Type: application/json", "-d", ""])]
+  let answers ← Orchestra.withTempData "password-login" do
     let (port, stop) ← Dashboard.serve
       { password, port := 0, oidc := some someProvider, passwordLogin := false }
-    let bodies : List (String × Array String) :=
-      [("the right password", loginArgs password),
-       ("a wrong password", loginArgs "not-the-password"),
-       ("a malformed body", #["-X", "POST", "-H", "Content-Type: application/json",
-          "-d", "{\"password\": "]),
-       ("an empty body", #["-X", "POST", "-H", "Content-Type: application/json", "-d", ""])]
-    let answers ← tryFinally (bodies.mapM fun (what, args) => do
+    tryFinally (bodies.mapM fun (what, args) => do
         pure (what, ← curl port args "/api/login")) stop
-    let some (_, (_, expected)) := answers.head? | TestM.assert false "no answers"
-    for (what, (code, body)) in answers do
-      TestM.assertEqual code "403" (msg := s!"{what} is refused with 403")
-      TestM.assertEqual body expected (msg := s!"{what} gets the same error as the right password")
+  let expected := answers.head?.map (·.2.2) |>.getD ""
+  for (what, (code, body)) in answers do
+    TestM.assertEqual code "403" (msg := s!"{what} is refused with 403")
+    TestM.assertEqual body expected (msg := s!"{what} gets the same error as the right password")
 
 @[test]
 def byDefault_thePasswordLogsIn : Test := do
