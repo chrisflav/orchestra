@@ -150,14 +150,12 @@ def redactDatabaseUrl (s : String) : String :=
     -- The user information ends at the last `@`. It is found before the query is split off: a
     -- password may hold an unencoded `?` or `/`, which would otherwise end the authority early.
     -- An `@` inside the query instead hides the host too, which errs on the safe side.
+    -- With no `:` before it there is no password there, and the query is redacted as it stands.
     let ats := rest.splitOn "@"
-    let (userinfo, afterAt) := if ats.length < 2 then (none, rest)
-      else (some ("@".intercalate ats.dropLast), ats.getLast!)
-    let userinfo := userinfo.map fun u => match u.splitOn ":" with
-      | [] | [_] => redactQuery u
-      | user :: _ => s!"{user}:***"
-    let afterAt := redactQuery afterAt
-    s!"{scheme}://{userinfo.map (· ++ "@") |>.getD ""}{afterAt}"
+    let userinfo := "@".intercalate ats.dropLast
+    match userinfo.splitOn ":" with
+    | user :: _ :: _ => s!"{scheme}://{user}:***@{redactQuery ats.getLast!}"
+    | _ => s!"{scheme}://{redactQuery rest}"
   | _ => redactKeywordValue s
 where
   /-- `s` with every query parameter (after its first `?`) whose key names a password as `***`. -/
