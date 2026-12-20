@@ -45,6 +45,8 @@ export interface QueueEntry {
   upstream: string | null;
   fork: string | null;
   prompt: string;
+  /** The prompt's first line that says anything, cut to 100 characters. */
+  promptPreview: string;
   series: string | null;
   backend: string | null;
   model: string | null;

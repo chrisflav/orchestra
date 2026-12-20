@@ -88,7 +88,7 @@ export function Queue() {
               <Row
                 key={e.id}
                 to={`/tasks/${encodeURIComponent(e.id)}`}
-                title={e.prompt}
+                title={e.promptPreview}
                 end={<Status status={e.status} />}
                 meta={[
                   e.label,
