@@ -1851,6 +1851,11 @@ def loadAllConcertRuns [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array C
   let rows ← concertRunRows
   Store.keepConvertible "concert run" (·.id) ConcertRun.ofRow? rows
 
+/-- How many concert runs are running: counted by the database, rather than read whole to be
+    counted, which is what the overview did on every render. -/
+def runningConcertCount [Monad m] [MonadQueueRead m] : m Nat :=
+  concertRunCount (Store.enumColumn ConcertStatus.running)
+
 /-- One page of the concert history, newest first, and how many runs the filter matched.
 
     As `entriesPage`, over `started_at` — which is the column a concert run is ordered by and the

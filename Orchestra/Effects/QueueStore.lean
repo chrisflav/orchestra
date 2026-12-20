@@ -82,6 +82,8 @@ class MonadQueueRead (m : Type → Type) where
   /-- The concert runs started at or after `bound` (as `QueueEntryQuery.since`), newest first,
       after the first `skip`, at most `take` of them, and how many there are in all. -/
   concertRunPage : (bound : String) → (skip take : Nat) → m (Array Store.ConcertRunRow × Nat)
+  /-- How many concert runs are in status `status`. -/
+  concertRunCount : (status : String) → m Nat
   /-- The entry ids recorded as interrupted by a startup sweep and not yet decided, in the order
       recorded. Empty when there is no list. -/
   interruptedEntryIds : m (Array String)
@@ -113,7 +115,8 @@ class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
 
 export MonadQueueRead
   (queueEntryRows countQueueEntries queueEntryPage queueEntryEventRows concertRunRowsWithId
-   concertRunRows concertRunPage interruptedEntryIds queueEventRowsAfter latestQueueEventRows)
+   concertRunRows concertRunPage concertRunCount interruptedEntryIds queueEventRowsAfter
+   latestQueueEventRows)
 export MonadQueueStore
   (saveQueueEntryRow saveConcertRunRow appendInterruptedEntryIds writeInterruptedEntryIds
    clearInterruptedEntryIds)
@@ -287,6 +290,13 @@ private def concertRunRowsIO : IO (Array Store.ConcertRunRow) :=
     order_by_desc c.started_at
     order_by_desc c.id
 
+private def concertRunCountIO (status : String) : IO Nat := do
+  let n ← Store.run <| HasModel.count <| query% do
+    let c ← from Store.ConcertRunRow
+    guard c.status = status
+    select c
+  return n.toNat
+
 private def concertRunPageIO (bound : String) (skip take : Nat) : IO (Array Store.ConcertRunRow × Nat) := do
   let matching : QuerySet Store.ConcertRunRow := query% do
     let c ← from Store.ConcertRunRow
@@ -348,6 +358,7 @@ instance : MonadQueueStore IO where
   concertRunRowsWithId := concertRunRowsWithIdIO
   concertRunRows := concertRunRowsIO
   concertRunPage := concertRunPageIO
+  concertRunCount := concertRunCountIO
   interruptedEntryIds := interruptedEntryIdsIO
   saveQueueEntryRow := saveQueueEntryRowIO
   saveConcertRunRow := saveConcertRunRowIO
@@ -363,6 +374,7 @@ instance (priority := low) (m n) [MonadLift m n] [MonadQueueRead m] : MonadQueue
   concertRunRowsWithId id := liftM (concertRunRowsWithId id : m _)
   concertRunRows := liftM (concertRunRows : m _)
   concertRunPage b s t := liftM (concertRunPage b s t : m _)
+  concertRunCount st := liftM (concertRunCount st : m _)
   interruptedEntryIds := liftM (interruptedEntryIds : m _)
   queueEventRowsAfter a l := liftM (queueEventRowsAfter a l : m _)
   latestQueueEventRows n := liftM (latestQueueEventRows n : m _)

@@ -11,12 +11,20 @@ computation and closes it again.
 **A connection per call, not a shared one.** The daemon runs its workers, the reaper, the
 listeners and the HTTP server on separate threads, and one connection shared between them would
 let their transactions interleave — a `withTransaction` on one thread would wrap whatever another
-thread happened to be doing at the time. This costs more than it did against SQLite, where a
-connection was an open file: a PostgreSQL connection is a TCP handshake and an authentication
-round trip. It is still small against the work on either side of it at this volume — the busiest
-thing here is a listener tick, and there are thirteen of those on intervals measured in minutes.
-If it ever stops being small, the answer is a pooler in front of the server (pgbouncer in
-transaction mode), not a connection shared between threads that must not share one.
+thread happened to be doing at the time. So each `run` holds a connection of its own for as long
+as it runs, and nobody else touches it meanwhile.
+
+**Kept, between calls.** Opening one is a TCP handshake, a SCRAM authentication and the three
+`SET`s below: several milliseconds, against well under one for the query it was opened for. That
+was small while the busiest caller was a listener tick; it stopped being small once the dashboard
+read every listener's state, every resident's inbox and spend, and every source's usage on each
+render of a page, and re-rendered every open page every two seconds. The listeners page alone
+opened fifty connections a render. So a connection a `run` is done with goes back to a small pool
+(`maxIdle`) instead of being closed, and the next `run` takes it — exclusively, as before. Only a
+connection that is still healthy and outside any transaction goes back; anything else is closed.
+A pooled connection is pinged before it is handed out, so one the server dropped while it sat
+idle is replaced rather than failing the caller's first statement. Nothing here leaves session
+state behind beyond the `SET`s every connection is given anyway.
 
 **Where the server is.** `ORCHESTRA_DATABASE_URL`, or `setUrlOverride` for tests. There is no
 default and no fallback: a wrong guess would silently write the records of a live install into
@@ -109,21 +117,100 @@ private def statementTimeoutMs : Nat := 120000
     stopped doing any. -/
 private def idleInTransactionTimeoutMs : Nat := 120000
 
-/-- Open a connection to `u`, give it the timeouts, and run `x`.
+/-- A connection a `run` is done with, kept for the next one: its URL, and when it was put back
+    (`IO.monoMsNow`). -/
+private structure Idle where
+  url : String
+  conn : PostgreSQL.Connection
+  since : Nat
+
+/-- How many idle connections are kept, across every URL: about as many as there are threads
+    that use the store at once — a dashboard with a few pages open has a stream per page, all of
+    them reading on the same two-second tick. Fewer than that and every tick opens the difference
+    afresh (eight here still opened some twenty-five connections a second for five open tabs);
+    more would only hold server backends nobody uses. Shared across URLs because the tests move
+    the store to a fresh schema per case, and a pool per URL would keep a few connections to every
+    one of them. -/
+def maxIdle : Nat := 16
+
+/-- How long a connection may sit idle before it is closed rather than reused, in milliseconds.
+    Well inside any idle timeout a server or a pooler in front of it is likely to impose. -/
+private def maxIdleMs : Nat := 60000
+
+private initialize idlePool : IO.Ref (Array Idle) ← IO.mkRef #[]
+
+/-- Whether `conn` can be handed to another `run`: connected, and not inside a transaction. -/
+private def reusable (conn : PostgreSQL.Connection) : Bool :=
+  conn.raw.connStatus == 0 && conn.transactionStatus == .idle
+
+/-- The most recently returned idle connection to `u` that still answers, if there is one.
+    Connections idle for too long are closed on the way. -/
+private def takeIdle (u : String) : IO (Option PostgreSQL.Connection) := do
+  let now ← IO.monoMsNow
+  let ((stale, found) : Array Idle × Option PostgreSQL.Connection) ←
+    idlePool.modifyGet fun pool =>
+      let (old, fresh) := pool.partition (fun i => i.since + maxIdleMs < now)
+      -- The newest is at the end; it is the one least likely to have been dropped.
+      match (List.range fresh.size).reverse.find? (fun k => fresh[k]?.any (·.url == u)) with
+      | some k => ((old, fresh[k]?.map (·.conn)), fresh.eraseIdxIfInBounds k)
+      | none => ((old, none), fresh)
+  for i in stale do i.conn.close
+  let some conn := found | return none
+  -- A round trip, to find out now rather than in the caller's first statement whether the server
+  -- still has this connection: it may have restarted, or timed the session out, while it sat here.
+  match ← conn.exec "SELECT 1" with
+  | .data _ => if reusable conn then return some conn
+  | _ => pure ()
+  conn.close
+  return none
+
+/-- Hand `conn` back for the next `run`, or close it when it cannot be reused or the pool is
+    full (the connection idle longest makes room). -/
+private def giveBack (u : String) (conn : PostgreSQL.Connection) : IO Unit := do
+  unless reusable conn do
+    conn.close
+    return
+  let now ← IO.monoMsNow
+  let evicted ← idlePool.modifyGet fun pool =>
+    let pool := pool.push { url := u, conn, since := now }
+    if pool.size > maxIdle then (pool[0]?.map (·.conn), pool.eraseIdxIfInBounds 0)
+    else (none, pool)
+  if let some c := evicted then c.close
+
+/-- Close every idle connection. For a test that wants to see connections opened afresh. -/
+def closeIdleConnections : IO Unit := do
+  for i in ← idlePool.modifyGet (·, #[]) do i.conn.close
+
+/-- A connection to `u`: an idle one if there is one, else a new one with the timeouts set. -/
+private def acquire (u : String) : IO (Except PostgreSQL.Exception PostgreSQL.Connection) := do
+  if let some conn ← takeIdle u then return .ok conn
+  let some conn ← PostgreSQL.connect u | return .error .connectionError
+  -- `SET`, not `SET LOCAL`: these are to hold for every statement the connection goes on to
+  -- run, including the ones inside a `withTransaction`, and a `SET LOCAL` outside a
+  -- transaction lasts exactly one statement.
+  for sql in [s!"SET lock_timeout = {lockTimeoutMs}",
+              s!"SET statement_timeout = {statementTimeoutMs}",
+              s!"SET idle_in_transaction_session_timeout = {idleInTransactionTimeoutMs}"] do
+    let _ ← conn.exec sql
+  return .ok conn
+
+/-- Run `x` on a connection to `u` given the timeouts: one kept from an earlier call when there is
+    one (see the module docs), and handed back afterwards when it is fit to be.
 
     The one place a connection is opened. `ensureSchema` uses it too, which is why it is separate
     from `run`: going through `run` from inside the first-call guard would deadlock on the mutex
     that guard holds. -/
 private def withConnection {α : Type} (u : String) (x : PostgreSQL.M α) : IO α := do
-  let result ← PostgreSQL.runDB u do
-    -- `SET`, not `SET LOCAL`: these are to hold for every statement the connection goes on to
-    -- run, including the ones inside a `withTransaction`, and a `SET LOCAL` outside a
-    -- transaction lasts exactly one statement.
-    PostgreSQL.execIgnoring s!"SET lock_timeout = {lockTimeoutMs}"
-    PostgreSQL.execIgnoring s!"SET statement_timeout = {statementTimeoutMs}"
-    PostgreSQL.execIgnoring
-      s!"SET idle_in_transaction_session_timeout = {idleInTransactionTimeoutMs}"
-    x
+  let conn ← match ← acquire u with
+    | .ok conn => pure conn
+    | .error e => throw <| IO.userError (describe e)
+  let result ← try
+      PostgreSQL.M.run { connectionInfo := u, connection := conn } x
+    catch e =>
+      -- An `IO` error from underneath may leave a transaction open; the connection goes.
+      conn.close
+      throw e
+  giveBack u conn
   match result with
   | .ok a => return a
   | .error e => throw <| IO.userError (describe e)

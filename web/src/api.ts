@@ -68,6 +68,8 @@ export interface TaskRecord {
   upstream: string | null;
   fork: string | null;
   prompt: string;
+  /** The prompt's first line that says anything, cut to 100 characters. */
+  promptPreview: string;
   series: string | null;
   backend: string | null;
   model: string | null;
@@ -537,6 +539,8 @@ export interface QueryParams {
   logLimit?: number;
   /** Only on usage history: how many windows to return per series (a kind and a model scope). */
   windows?: number;
+  /** Only on the queue, the tasks and the overview: cut each listed prompt to its head. */
+  brief?: boolean;
 }
 
 export function apiUrl(endpoint: string, query?: QueryParams): string {

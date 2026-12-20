@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import type { Endpoint, PayloadOf } from "../api";
+import { useSearchParams } from "react-router-dom";
+import type { Endpoint, PayloadOf, QueryParams } from "../api";
 import { useLiveData } from "../useLiveData";
 
 export function PageHead({
@@ -84,19 +85,21 @@ export function Facts({ items }: { items: Fact[] }) {
  */
 export function LivePage<E extends Endpoint>({
   endpoint,
+  query,
   title,
   qualifier,
   missing,
   children,
 }: {
   endpoint: E;
+  query?: QueryParams;
   title: string;
   qualifier?: string;
   /** What to say when a detail endpoint resolves to nothing. */
   missing?: { title: string; note: string };
   children: (data: PayloadOf<E>) => ReactNode;
 }) {
-  const { data, error, live } = useLiveData(endpoint);
+  const { data, error, live } = useLiveData(endpoint, query);
 
   if (error !== null) {
     const gone = missing !== undefined && error === "not found";
@@ -131,4 +134,68 @@ export function LivePage<E extends Endpoint>({
       {children(data)}
     </>
   );
+}
+
+/** How many items a page of a long list shows. */
+export const PAGE_SIZE = 50;
+
+/**
+ * Which page of a long list is shown, kept in the URL under `key` so that a reload or the back
+ * button returns to it. Answers the offset to ask the server for, and a setter.
+ *
+ * The server pages; the browser only ever holds one page. A history of a thousand runs is read
+ * and drawn fifty at a time rather than all at once.
+ */
+export function usePageOffset(key = "page"): [number, (offset: number) => void] {
+  const [params, setParams] = useSearchParams();
+  const page = Math.max(0, Number.parseInt(params.get(key) ?? "0", 10) || 0);
+  const setOffset = (offset: number) => {
+    const next = new URLSearchParams(params);
+    const p = Math.floor(offset / PAGE_SIZE);
+    if (p === 0) next.delete(key);
+    else next.set(key, String(p));
+    setParams(next);
+  };
+  return [page * PAGE_SIZE, setOffset];
+}
+
+/** "51–100 of 812" with newer and older buttons, under a list the server pages. */
+export function Pager({
+  offset,
+  shown,
+  total,
+  onChange,
+}: {
+  offset: number;
+  shown: number;
+  total: number;
+  onChange: (offset: number) => void;
+}) {
+  if (offset === 0 && shown >= total) return null;
+  return (
+    <div className="pager">
+      <button
+        className="text-button"
+        disabled={offset === 0}
+        onClick={() => onChange(Math.max(0, offset - PAGE_SIZE))}
+      >
+        ← Newer
+      </button>
+      <span className="pager-range">
+        {shown === 0 ? 0 : offset + 1}–{offset + shown} of {total}
+      </span>
+      <button
+        className="text-button"
+        disabled={offset + shown >= total}
+        onClick={() => onChange(offset + PAGE_SIZE)}
+      >
+        Older →
+      </button>
+    </div>
+  );
+}
+
+/** "50 of 812", or just "812" when the list holds them all. */
+export function shownOf(shown: number, total: number): string {
+  return shown === total ? `${total}` : `${shown} of ${total}`;
 }

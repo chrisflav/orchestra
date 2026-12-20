@@ -337,10 +337,13 @@ export function LogView({
   flow = false,
   collapseTools = false,
   maxBlob = MAX_BLOB,
+  onShowEarlier,
 }: {
   events: LogEvent[];
   total: number;
   truncated: boolean;
+  /** Ask for more of the log than the tail shown; offered while `truncated`. */
+  onShowEarlier?: (() => void) | undefined;
   /** Draw as part of the caller's page — no panel, no scroll box, no pinning. */
   flow?: boolean;
   /** Fold each run of the agent working — thoughts, tool calls, their output — behind a line
@@ -388,6 +391,14 @@ export function LogView({
       {truncated && (
         <div className="caption">
           Showing the last {events.length} of {total} events. The tail follows as the task runs.
+          {onShowEarlier && (
+            <>
+              {" "}
+              <button className="text-button" onClick={onShowEarlier}>
+                Show earlier events
+              </button>
+            </>
+          )}
         </div>
       )}
       <div className={flow ? "log log-flow" : "log"} ref={ref} onScroll={onScroll}>

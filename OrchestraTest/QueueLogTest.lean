@@ -528,4 +528,82 @@ def anotherClientIsRefusedTheLogOverHttpAndSse : Test := do
   TestM.assertEqual codes ["404", "404", "200"]
     (msg := "another client is told there is nothing there, over HTTP and SSE; the owner reads it")
 
+/-- A stream with nothing new to say still writes, every fraction of a second: a comment, which
+    `EventSource` ignores. It is what ends the server's side of a stream whose client has gone —
+    `Std.Http`'s connection loop spins on the closed socket until a write to it fails — so how long
+    a stream stays quiet is how long every closed page costs the server a core. -/
+@[test]
+def aQuietStreamStillWritesEveryFractionOfASecond : Test := do
+  let out ← withTempData do
+    let ((port : UInt16), (stop : IO Unit)) ←
+      Dashboard.serve { password := "operator-password-0123456789", port := 0, clientFor }
+    tryFinally (do
+        let out ← IO.Process.output { cmd := "curl", args := #["-s", "-N", "-m", "1.5",
+          "-H", "Authorization: Bearer operator-password-0123456789",
+          s!"http://127.0.0.1:{port}/sse/v1/overview"] }
+        pure out.stdout) stop
+  let lines := out.splitOn "\n"
+  TestM.assertEqual (lines.filter (·.startsWith "data: ")).length 1
+    (msg := "the payload is sent once, and not again while it has not changed")
+  TestM.assert ((lines.filter (· == ":")).length ≥ 3)
+    s!"and comments keep coming in the meantime: {lines.filter (·.startsWith ":")}"
+
+/-! ## The operator's lines and summary, kept between reads -/
+
+/-- `taskLogLines` is read through a cache, because the dashboard's page of a run reads it on every
+    tick of its stream. What it answers must still be the file as it stands: a line appended
+    since, a cut line once it is whole, and a file written anew from its start. -/
+@[test]
+def theOperatorsLinesFollowTheFile : Test := do
+  let (first, grown, again, rewritten) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    let path := TaskLog.attemptFile dir "t" 0
+    IO.FS.writeFile path (run1[0]! ++ "\n" ++ (run1[1]!.take 10).toString)
+    let first ← TaskLog.taskLogLines none "t"
+    IO.FS.writeFile path (run1[0]! ++ "\n" ++ run1[1]! ++ "\n" ++ run1[2]! ++ "\n")
+    let grown ← TaskLog.taskLogLines none "t"
+    let again ← TaskLog.taskLogLines none "t"
+    IO.FS.writeFile path (run2[0]! ++ "\n")
+    let rewritten ← TaskLog.taskLogLines none "t"
+    return (first, grown, again, rewritten)
+  TestM.assertEqual first [run1[0]!] (msg := "a cut last line is not a line yet")
+  TestM.assertEqual grown [run1[0]!, run1[1]!, run1[2]!]
+    (msg := "what was appended is read, and the cut line once it is whole")
+  TestM.assertEqual again grown (msg := "an unchanged file answers the same")
+  TestM.assertEqual rewritten [run2[0]!] (msg := "a file written anew is read anew, not appended to")
+
+/-- The summary an entry's page shows is kept until the run's log changes, and follows it then:
+    a retry's attempt adds its cost and its pull request, and the latest ending wins. -/
+@[test]
+def theSummaryFollowsTheRunsAttempts : Test := do
+  let (first, second) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    IO.FS.writeFile (TaskLog.attemptFile dir "t" 0) ("\n".intercalate run1.toList ++ "\n")
+    let first ← TaskLog.logSummary none "t"
+    let _ ← TaskLog.logSummary none "t"
+    IO.FS.writeFile (TaskLog.attemptFile dir "t" 1) ("\n".intercalate run2.toList ++ "\n")
+    return (first, ← TaskLog.logSummary none "t")
+  TestM.assertEqual first.endReason (some "error_max_turns") (msg := "the first attempt's ending")
+  TestM.assertEqual first.pullRequests #[] (msg := "and no pull request yet")
+  TestM.assertEqual second.endReason (some "success") (msg := "the retry's ending, once it is there")
+  TestM.assertEqual second.numTurns (some 5)
+  TestM.assertEqual second.pullRequests #["https://github.com/acme/w/pull/7"]
+  let whole := TaskLog.summarizeLog (run1 ++ run2).toList
+  TestM.assertEqual (repr second).pretty (repr whole).pretty
+    (msg := "the kept summary is the one the whole log gives")
+
+/-- Lines that cannot carry a run's ending are not parsed for one, and the words alone do not make
+    a line one: a tool's output that says "result", or a `tool_result` event. -/
+@[test]
+def onlyAResultEventEndsARun : Test := do
+  let sum := TaskLog.summarizeLog [
+    "{\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":2,\"total_cost_usd\":1.0}",
+    "{\"type\":\"tool_result\",\"stdout\":\"the result is in\",\"subtype\":\"nope\"}",
+    "{ \"type\" : \"result\", \"subtype\" : \"error_max_turns\", \"total_cost_usd\" : 0.5 }"]
+  TestM.assertEqual sum.endReason (some "error_max_turns") (msg := "a spaced-out result line counts")
+  TestM.assertEqual sum.numTurns (some 2)
+  TestM.assert (sum.costUsd == some 1.5) s!"both results' costs are added: {sum.costUsd}"
+
 end OrchestraTest.QueueLog
