@@ -225,6 +225,7 @@ def completionHost : QueueNotify.CompletionHost Fake.M where
 /-- The dashboard's host: the logs above, no listener files, no feeds, no secrets. -/
 def hostReads : Dashboard.HostReads Fake.M where
   taskLogLines _ id := taskLogLines id
+  taskLogSummary _ id := return TaskLog.summarizeLog (← taskLogLines id)
   listenerCount := return 0
   residentDay _ := return "2026-12-20"
   residentFeeds _ := return []
