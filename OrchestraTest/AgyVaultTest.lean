@@ -273,18 +273,17 @@ def aTasksGrantsKeepTheDaemonsAgyFromRunning : Test := do
   Exec.widenHardenedWritable [tools.toString]
   TestM.assert (← Exec.hardenedWritable).isNone "still unknown"
   Exec.hardenedWritableRef.set (some ["/nonexistent-orchestra-test"])
-  try
-    discard <| AgyVault.ioOps (some (tools / "agy").toString)
-    -- Granted by a task after the daemon started: refused from then on.
-    Exec.widenHardenedWritable [tools.toString, tools.toString]
-    TestM.assertEqual (← Exec.hardenedWritable)
-      (some ["/nonexistent-orchestra-test", tools.toString])
-    try
-      discard <| AgyVault.ioOps (some (tools / "agy").toString)
-      TestM.fail "an agy a task's grant reaches is not run"
-    catch e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
-  finally
-    Exec.hardenedWritableRef.set before
+  let fine ← (AgyVault.ioOps (some (tools / "agy").toString)).toBaseIO
+  -- Granted by a task after the daemon started: refused from then on.
+  Exec.widenHardenedWritable [tools.toString, tools.toString]
+  let widened ← Exec.hardenedWritable
+  let refused ← (AgyVault.ioOps (some (tools / "agy").toString)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  TestM.assert (fine matches .ok _) "run before the grant"
+  TestM.assertEqual widened (some ["/nonexistent-orchestra-test", tools.toString])
+  match refused with
+  | .ok _ => TestM.fail "an agy a task's grant reaches is not run"
+  | .error e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
   IO.FS.removeDirAll tools
 
 @[test]
