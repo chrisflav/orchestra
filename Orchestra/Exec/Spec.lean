@@ -1,3 +1,5 @@
+import Std.Sync
+
 /-!
 # What a run asks for, said without saying how it is confined
 
@@ -159,6 +161,10 @@ structure RunSpec where
       reached — `agent-0`, `agent-1` — so that a daemon coming back to the task finds the run the
       last one started instead of starting a second. `none` lets the backend pick a fresh one. -/
   runId : Option String := none
+  /-- The task's cancel token: the run is killed if the task is cancelled (`.cancel`) while it runs
+      (`Exec.killOnCancel`), as a script is (`ScriptSpec.cancel`). Watched by `MonadSandbox`'s
+      `startRun` until the run is waited for or released; backends do not read it. -/
+  cancel : Option Std.CancellationToken := none
 deriving Inhabited
 
 namespace PathGrant

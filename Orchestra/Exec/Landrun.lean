@@ -28,6 +28,10 @@ def flagOf : Access → String
 /-- The `landrun` argument vector for `spec`, whose grants are expected to be resolved already
     (see `usable`): grants first, then ports, then environment, then `--` and the command.
 
+    Every variable is passed by name: those `spec.env` sets are given to `landrun` in its own
+    environment (`envOf`), never on its command line, which any process on the machine can read
+    (`/proc/<pid>/cmdline`) and which holds a task's tokens (`GH_TOKEN`, kleis's proxy URL).
+
     Landlock rules are order-independent, so the grouping is for the human reading `--debug`
     output — a run's filesystem in one block instead of interleaved with its ports. -/
 def argv (spec : RunSpec) : Array String := Id.run do
@@ -38,8 +42,8 @@ def argv (spec : RunSpec) : Array String := Id.run do
     args := args.push "--connect-tcp" |>.push (toString p)
   for p in spec.ports.bind do
     args := args.push "--bind-tcp" |>.push (toString p)
-  for (k, v) in spec.env do
-    args := args.push "--env" |>.push s!"{k}={v}"
+  for (k, _) in spec.env do
+    args := args.push "--env" |>.push k
   for name in spec.envPassthrough do
     args := args.push "--env" |>.push name
   args := args.push "--"
@@ -185,13 +189,20 @@ another port in extra_ports."
 to it and cannot create it — the agent may hang on startup. Create it and retry."
   return { resolved with grants := kept, ports }
 
-/-- The command `--debug` prints: what a person would type to reproduce this run by hand. -/
+/-- The environment `landrun` itself is started with: the values `spec.env` sets, which `argv` names
+    and `landrun` passes on to the run. -/
+def envOf (spec : RunSpec) : Array (String × Option String) :=
+  spec.env.map fun (k, v) => (k, some v)
+
+/-- The command `--debug` prints: what a person would type to reproduce this run by hand, but for
+    the values of the variables `spec.env` sets, which are named (`envOf`) and not shown. -/
 def describe (spec : RunSpec) : IO String := do
   -- Quietly: `start` is about to resolve the same grants and say what is missing, and printing
   -- each warning twice under `--debug` is how a person learns to skim them.
   let spec ← usable spec (warn := false)
   let rendered := String.intercalate " " ((argv spec).toList.map shellEscape)
-  return s!"[debug] cd {shellEscape spec.workdir.toString} && landrun {rendered}"
+  let names := String.intercalate " " (spec.env.toList.map fun (k, _) => s!"{k}=…")
+  return s!"[debug] cd {shellEscape spec.workdir.toString} && {names} landrun {rendered}"
 
 /-- Check that `landrun` is on `PATH` and can be executed.
 
@@ -237,16 +248,20 @@ def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : 
   let spec ← usable spec
   if let some e := terminalGrantError? spec (← tiocstiAllowed) then throw (IO.userError e)
   let args := argv spec
+  -- `PATH` by name as well, with the value the daemon started with (`agentPathEnv`).
+  let env := envOf spec ++ (← agentPathEnv spec)
+  -- Looked up on the daemon's own `PATH`, not on the run's that `env` sets (`resolveOnPath`).
+  let landrun ← resolveOnPath "landrun"
   match spec.stdio with
   | .inherit =>
     let child ← IO.Process.spawn {
-      cmd := "landrun", args, cwd := spec.workdir
+      cmd := landrun, args, cwd := spec.workdir, env
       stdin := .inherit, stdout := .inherit, stderr := .inherit
     }
     return Handle.ofInheritChild child
   | .piped =>
     let child ← IO.Process.spawn {
-      cmd := "landrun", args, cwd := spec.workdir
+      cmd := landrun, args, cwd := spec.workdir, env
       stdin := .null, stdout := .piped, stderr := .piped
       setsid := true
     }
@@ -254,7 +269,7 @@ def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : 
     return Handle.ofPipedChild child (group := true)
   | .stream =>
     let child ← IO.Process.spawn {
-      cmd := "landrun", args, cwd := spec.workdir
+      cmd := landrun, args, cwd := spec.workdir, env
       stdin := .piped, stdout := .piped, stderr := .piped
       setsid := true
     }
@@ -273,7 +288,7 @@ def session : Session where
   mcpEndpoint := pure
   describe := describe
   start := fun spec => start spec
-  runScript := hostRunScript
+  runScript := fun spec => hostRunScript spec
   close := pure ()
 
 /-- `session`, for one task: closing it kills every process group its runs were started in
@@ -282,7 +297,8 @@ def session : Session where
 def newSession : IO Session := do
   let groups ← ProcessGroups.new
   return { session with
-    start := fun spec => start spec groups.add
+    start := fun spec => start (groups.tag spec) groups.add
+    runScript := fun spec => hostRunScript spec #[(ProcessGroups.markerVar, groups.marker)]
     close := groups.killAll }
 
 /-- landrun as an execution backend.

@@ -150,6 +150,19 @@ def agentDefOfBackend (backend : Option String) : AgentDef :=
   | some "agy"  => AgentDef.agy
   | _           => AgentDef.claude
 
+/-- Every directory an agent may be granted to write on this machine: each agent backend's writable
+    paths and the configured extra ones (in `$HOME` or absolute), the shared scratch directories and
+    orchestra's data directory, where the checkouts and memories are. What `Exec.hardenPath` keeps
+    off the daemon's own `PATH`. -/
+def agentWritableDirs (appConfig : AppConfig) : IO (List String) := do
+  let home := (← IO.getEnv "HOME").getD "/"
+  let inHome (p : String) : String := (System.FilePath.mk home / p).toString
+  let of (paths : SandboxPaths) : List String :=
+    paths.rw ++ (paths.homeRw ++ paths.homeRwx).map inHome
+  let agents := [AgentDef.claude, AgentDef.pi, AgentDef.vibe, AgentDef.agy]
+  return agents.flatMap (of ·.sandboxPaths) ++ of appConfig.additionalSandboxPaths
+    ++ ["/tmp", "/var/tmp", "/dev/shm", (← Dirs.dataBase).toString]
+
 /-- Whether a queue entry's backend tolerates another task running beside it.
     The one non-agent backend, `triage`, never launches a sandbox at all, so it is
     unconditionally safe rather than falling through to claude's answer. -/
@@ -625,22 +638,36 @@ def openTaskSession {m n : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [
   setKleis (prepared.map (·.minted))
   return (prepared, bundle, session)
 
-/-- What a task's sandbox gets from kleis once `openTaskSession` has opened its session: nothing
-    without a kleis, else `kleisAccess` in it (`enter`), and `setKleis` told the token when it is
-    one of the legacy path, minted now or `kept`. -/
+/-- How a task's sandbox reaches kleis once `openTaskSession` has opened its session: nothing
+    without a kleis, else `kleisAccess` in it (`enter`), with the kleis and the bundle it is
+    reached with. -/
+def taskKleisAccess {m n : Type → Type} [Monad m] [Monad n] [MonadExceptOf IO.Error n]
+    [MonadKleis n] [MonadLiftT m n] (enter : {α : Type} → KleisConfig → n α → m α)
+    (kleis : Option KleisConfig) (bundle : Option System.FilePath)
+    (prepared : Option Kleis.Prepared) (kept : Option Kleis.Minted) (facts : Kleis.TaskFacts)
+    (installFiles : Array Kleis.SetupFile → m (Array Exec.PathGrant)) (say : String → m Unit) :
+    m (Option (KleisConfig × System.FilePath × KleisAccess)) := do
+  match kleis, bundle with
+  | some kc, some bundle =>
+    let access ← enter kc <| kleisAccess prepared kept facts
+      (fun files => liftM (installFiles files)) (fun line => liftM (say line))
+    return some (kc, bundle, access)
+  | _, _ => return none
+
+/-- What a task's sandbox gets from kleis once `openTaskSession` has opened its session
+    (`taskKleisAccess`), and `setKleis` told the token when it is one of the legacy path, minted now
+    or `kept`. -/
 def taskKleisLaunch {m n : Type → Type} [Monad m] [Monad n] [MonadExceptOf IO.Error n]
     [MonadKleis n] [MonadLiftT m n] (enter : {α : Type} → KleisConfig → n α → m α)
     (kleis : Option KleisConfig) (bundle : Option System.FilePath)
     (prepared : Option Kleis.Prepared) (kept : Option Kleis.Minted) (facts : Kleis.TaskFacts)
     (installFiles : Array Kleis.SetupFile → m (Array Exec.PathGrant)) (say : String → m Unit)
     (setKleis : Option Kleis.Minted → m Unit) : m (Option Kleis.Launch) := do
-  match kleis, bundle with
-  | some kc, some bundle =>
-    let access ← enter kc <| kleisAccess prepared kept facts
-      (fun files => liftM (installFiles files)) (fun line => liftM (say line))
-    if let .minted minted := access then setKleis (some minted)
-    return some (access.launch kc bundle)
-  | _, _ => return none
+  let some (kc, bundle, access) ←
+      taskKleisAccess enter kleis bundle prepared kept facts installFiles say
+    | return none
+  if let .minted minted := access then setKleis (some minted)
+  return some (access.launch kc bundle)
 
 /-- How a task's attempt loop ended (`attemptLoop`): all its verdict is made from. -/
 structure LoopOutcome where
@@ -672,20 +699,24 @@ def LoopOutcome.status (r : LoopOutcome) : TaskStore.TaskStatus :=
     `maxAttempts` is spent.
 
     `runAttempt attempt lastValidationOutput sessionId` runs one attempt; `validationOutput` is what
-    the attempt before a picked-up task's first one (`firstAttempt`) said.
+    the attempt before a picked-up task's first one (`firstAttempt`) said. `validate attempt
+    secrets` is handed every credential the attempts so far were given (`LaunchResult.secrets`),
+    to scrub what it records with. `say` is the daemon's standard output.
 
     A cancel (`cancelRequested`) is a verdict only where it stops work: an attempt killed by it, a
     next attempt it keeps from starting, or a validation it cut short. A validation that passed ran
     to its end, so a cancel that lands after it — however soon — finds the task done, and the task
     is completed rather than cancelled. -/
-def attemptLoop (maxAttempts firstAttempt : Nat) (sessionId : Option String)
-    (validationOutput : String) (cancelRequested : IO Bool)
-    (runAttempt : Nat → String → Option String → IO Sandbox.LaunchResult)
-    (validate : Nat → IO (Option (Bool × String)))
+def attemptLoop [Monad m] [MonadLogger m] (maxAttempts firstAttempt : Nat)
+    (sessionId : Option String) (validationOutput : String) (cancelRequested : m Bool)
+    (runAttempt : Nat → String → Option String → m Sandbox.LaunchResult)
+    (validate : Nat → List String → m (Option (Bool × String)))
+    (say : String → m Unit)
     (interactiveAgent : Bool := false)
-    (onUsageLimit : Sandbox.LaunchResult → IO Unit := fun _ => pure ()) : IO LoopOutcome := do
+    (onUsageLimit : Sandbox.LaunchResult → m Unit := fun _ => pure ()) : m LoopOutcome := do
   let mut out : LoopOutcome := { sessionId, lastAttempt := firstAttempt }
   let mut lastValidationOutput := validationOutput
+  let mut secrets : List String := []
   for attempt in List.range maxAttempts do
     -- Attempts a picked-up task had already finished are not replayed: what they decided is
     -- that there was a next attempt, and the output that one needs is passed in.
@@ -693,42 +724,767 @@ def attemptLoop (maxAttempts firstAttempt : Nat) (sessionId : Option String)
     -- Between the steps nothing is running, so a cancel that lands there — between validation and
     -- the next attempt — has nothing to kill, and must still keep the next attempt from starting.
     if ← cancelRequested then
-      IO.println "  Task was cancelled; not starting another attempt."
+      say "  Task was cancelled; not starting another attempt."
       return { out with wasCancelled := true }
     out := { out with lastAttempt := attempt }
     let result ← runAttempt attempt lastValidationOutput out.sessionId
-    IO.println s!"  Agent exited with code {result.exitCode}"
+    secrets := (result.secrets ++ secrets).eraseDups
+    say s!"  Agent exited with code {result.exitCode}"
     out := { out with
       sessionId := result.sessionId.orElse fun _ => out.sessionId
       lastResultSubtype := result.resultSubtype }
     if interactiveAgent then
       return out
     if result.wasCancelled then
-      IO.println "  Agent was cancelled."
+      say "  Agent was cancelled."
       return { out with wasCancelled := true }
     if result.usageLimitHit then
-      IO.println "  Agent hit usage limit."
+      say "  Agent hit usage limit."
       onUsageLimit result
       return { out with usageLimitHit := true }
-    let some (valid, validationOutput) ← validate attempt
-      | IO.println "  No validation script found, skipping validation."
+    let some (valid, validationOutput) ← validate attempt secrets
+      | say "  No validation script found, skipping validation."
         return out
     -- Cancelled while it ran, the script was killed, and what it said is no verdict. One that
     -- passed is: it ran to the end, whenever the cancel came.
     if !valid && (← cancelRequested) then
-      IO.println "  Task was cancelled during validation."
+      say "  Task was cancelled during validation."
       return { out with wasCancelled := true }
     lastValidationOutput := validationOutput
     if !validationOutput.isEmpty then
-      IO.println s!"  Validation output:\n{validationOutput}"
+      say s!"  Validation output:\n{validationOutput}"
     if valid then
-      IO.println "  Validation passed."
+      say "  Validation passed."
       return out
     if attempt + 1 < maxAttempts then
-      IO.println s!"  Validation failed, retrying ({attempt + 1}/{maxAttempts - 1})..."
+      say s!"  Validation failed, retrying ({attempt + 1}/{maxAttempts - 1})..."
     else
-      IO.eprintln s!"  Validation still failing after {maxAttempts - 1} retries"
+      logLine s!"  Validation still failing after {maxAttempts - 1} retries"
   return out
+
+/-- `Kleis.installFiles` in a session of `MonadSandbox`: each setup file written under the run's
+    home, and the grant that reads it. -/
+def installKleisFiles [Monad m] [MonadSandbox m] (session : MonadSandbox.Sandbox m)
+    (files : Array Kleis.SetupFile) : m (Array Exec.PathGrant) :=
+  files.mapM fun f => do
+    putHomeFile session f.path f.mode f.content
+    return { path := f.path, access := Kleis.installFiles.grantAccess f.mode, scope := .home }
+
+/-- What a task's run needs that stays `IO` (`runPrepared`): the daemon's standard output, the
+    MCP server (a listening socket and its threads), the prompt and log files, the reattach lock,
+    the auth source picked against the running queue, the agent's credentials from the
+    configuration and the files of a launch (`Sandbox.AgentHost`). `TaskHooks.io` is the daemon's;
+    a test hands in functions of its own. -/
+structure TaskHooks (m : Type → Type) where
+  say : String → m Unit
+  /-- `defaultPluginDirs`. -/
+  pluginDirs : m (Array String)
+  /-- Where the MCP server listens for this backend's agents (`Exec.mcpBinding`). -/
+  mcpBinding : m (String × Option (UInt16 × UInt16) × Option String)
+  /-- Start the task's MCP server for `state` (on `exactPort` when given, else in `portRange` on
+      `bindHost`): its port, the action that stops it (safe to call more than once) and the output
+      the agent submitted through it so far. -/
+  serveMcp : (state : Server.State) → (bindHost : String) →
+    (portRange : Option (UInt16 × UInt16)) → (exactPort : Option UInt16) →
+    m (UInt16 × m Unit × m (Option Lean.Json))
+  /-- `Exec.enterReattachable`, `Exec.leaveReattachable`. -/
+  enterReattachable : String → m Unit
+  leaveReattachable : String → m Unit
+  /-- A picked-up task is a running task again (`Reattach.started`). -/
+  markStarted : m Unit
+  /-- `selectAuthSource`. -/
+  selectAuthSource : m (Option String)
+  /-- `resolveAuthEnv`, for the agent, its backend's name and the auth source. -/
+  resolveAuthEnv : AgentDef → String → Option String → m (Array (String × Option String))
+  loadSystemPrompt : Option String → m (Option String)
+  loadPrependPrompt : Option String → m (Option String)
+  /-- The debug log (only with `debug`) and the task log of attempt `n`. -/
+  logFiles : (debug : Bool) → (attempt : Nat) → m (Option System.FilePath × Option System.FilePath)
+  /-- What a launch writes on the daemon's side, to these logs. -/
+  agentHost : AgentDef → (debugLogFile logFile : Option System.FilePath) → Sandbox.AgentHost m
+  /-- `TaskLog.writeValidation`. -/
+  writeValidation : (attempt : Nat) → (passed : Bool) → (output : String) →
+    (secrets : List String) → m Unit
+  /-- Whether the task was cancelled (`.cancel` on its token). -/
+  cancelRequested : m Bool
+
+/-- What `runPrepared` is given: a task whose record is made, whose identity is resolved, whose
+    GitHub credentials are minted and whose execution backend is chosen (`runIOTask`). -/
+structure Prepared (i o : ResultType) where
+  appConfig : AppConfig
+  ioTask : IOTask i o
+  input : i.Type
+  idx : Nat
+  debug : Bool
+  taskId : String
+  initialRecord : TaskStore.TaskRecord
+  continuesFrom : Option String := none
+  series : Option String := none
+  cancelToken : Option Std.CancellationToken := none
+  interactive : Bool := true
+  interactiveAgent : Bool := false
+  slotOverride : Option Repo.SlotAssignment := none
+  preresolvedAuth : Option String := none
+  /-- A task a previous daemon left running (`runIOTask`): its record and run state. -/
+  reattach : Option (TaskStore.TaskRecord × RunState.RunState) := none
+  handOverable : Bool := false
+  identity : Option Identity.Identity := none
+  auth : TaskGitHubAuth
+  /-- The conversation the task resumes, the run it belongs to, and whether the continued run is
+      over (`runIOTask`). -/
+  initialResume : Option String := none
+  sessionOwnerId : Option String := none
+  predecessorOver : Bool := false
+  /-- The execution backend's name, and whether it keeps each task's workspace itself
+      (`Backend.persistentWorkspaces`). -/
+  backendName : String
+  persistent : Bool := false
+
+/-- Record where task `taskId` is (`RunState`) before a step starts, for a daemon that has to carry
+    it on after a restart, and enter it into the hand-off (`Exec.enterReattachable`). Only for an
+    environment that can be reopened (`SandboxInfo.snapshot`) and a task that may be handed over
+    (`canHandOver`); a record that cannot be written makes the task one that is not handed over —
+    it drains, as every task used to. -/
+def recordRunStep [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadRunStateStore m]
+    (hooks : TaskHooks m) (info : SandboxInfo) (canHandOver : Bool) (taskId : String)
+    (tok : Option Kleis.Minted) (phase : RunState.Phase) (attempt : Nat) (backend : String)
+    (repoPath : System.FilePath) (port : UInt16) (mcpToken : Option String)
+    (authLabel : Option String) : m Unit := do
+  let some snap := info.snapshot | return
+  unless canHandOver do return
+  try
+    RunState.save taskId {
+      phase, attempt, backend, session := snap
+      repoPath := repoPath.toString, mcpPort := port.toNat, mcpToken
+      kleis := tok.map fun k =>
+        { token := k.token, revocationId := k.revocationId, expires := k.expires }
+      authLabel }
+    hooks.enterReattachable taskId
+  catch e : IO.Error =>
+    logLine s!"  Warning: could not record where task {taskId} is ({e}); it will not be \
+handed to the next daemon"
+    hooks.leaveReattachable taskId
+
+/-- A task's run, from its workspace to its verdict: the workspace prepared (`MonadWorkspace`), the
+    environment opened behind kleis (`openTaskSession`, `MonadSandbox`), the MCP server started, the
+    init hook, the attempt loop (`before.sh`, the agent through `Sandbox.runAgent`, `validation.sh`),
+    `after.sh`, the environment closed and the status written; and however it ends, the server
+    stopped, the environment closed, the kleis token revoked and the task's checkout removed.
+
+    What stays `IO` is in `hooks`; kleis is reached in `n`, entered with `enterKleis` (`withKleis` in
+    `IO`). `runIOTask` is this at `IO`, after the record, the identity, the GitHub token and the
+    backend. -/
+def runPrepared {i o : ResultType} {m n : Type → Type} [Monad m] [MonadExceptOf IO.Error m]
+    [MonadFinally m] [MonadLogger m] [MonadClock m] [MonadTaskStore m] [MonadRunStateStore m]
+    [MonadUsageStore m] [MonadMemoryDirs m] [MonadWorkspace m] [MonadSandbox m]
+    [Monad n] [MonadExceptOf IO.Error n] [MonadKleis n] [MonadSecrets n] [MonadLogger n]
+    [MonadLiftT m n]
+    (enterKleis : {α : Type} → KleisConfig → n α → m α) (hooks : TaskHooks m) (p : Prepared i o) :
+    m ((String × TaskStore.TaskStatus) × Option o.Type × Option Lean.Json) := do
+  let appConfig := p.appConfig
+  let ioTask := p.ioTask
+  let taskId := p.taskId
+  let initialRecord := p.initialRecord
+  let continuesFrom := p.continuesFrom
+  let reattach := p.reattach
+  let say := hooks.say
+  let fetchToken := p.auth.fetchToken
+  let token := p.auth.appToken
+  -- Such a backend gets a checkout per task, made for this task and removed after it, and no slot
+  -- is ever prepared.
+  let taskCheckout := p.persistent
+  let persistent := taskCheckout
+  -- 2. Prepare the workspace: the task slot, or the shared repo clone when running outside the
+  -- queue — and for a repository-independent task, an empty scratch directory in place of either.
+  -- On a backend that keeps workspaces, a checkout of its own for this task instead.
+  -- A checkout names a commit of the task's repository; with none there is nothing to name.
+  if ioTask.checkout.isSome && ioTask.repo.isNone then
+    throwThe IO.Error (.userError "the task asks for a checkout but works on no repository")
+  let checkout := ioTask.checkout
+  -- The same refusal a checkout met when it was queued (`ExecutionConfig.checkoutRefusal?`), for
+  -- one queued some other way — a task file run directly, an entry written before the rule.
+  if let some e := appConfig.execution.checkoutRefusal? checkout ioTask.backend then
+    throwThe IO.Error (.userError s!"refusing to run: {e}")
+  -- Allowed on a backend that runs the repository's scripts on this machine only because the
+  -- operator said so; said again on every such task, because what it accepts is code from
+  -- whoever named the commit running outside the sandbox.
+  if checkout.isSome && appConfig.execution.scriptsRunOnHost then
+    logLine s!"  WARNING: {taskId} is checked out at a commit someone named, and its hooks \
+run in that commit's tree on this machine, outside any sandbox \
+(execution.allow_checkout_hooks_on_host). Whatever the commit's lakefile, package scripts or \
+toolchain file say runs as the daemon's user."
+  -- Where every task's configuration and hooks are read from: the upstream default branch's
+  -- `.orchestra/`, copied by the daemon before any agent runs (`Repo.prepareScripts`, or
+  -- `Repo.prepareCheckout` for a checkout task), never the tree's — which is the agent's to write,
+  -- or for a checkout task the named commit's. A task with no repository has none.
+  let configRoot : Option System.FilePath ← ioTask.repo.mapM (checkoutConfigPath ·.fork taskId)
+  let repoPath ← if let some (_, state) := reattach then do
+      -- The checkout the task was opened on is still on this machine (a task keeps its per-task
+      -- checkout until it ends, and the startup sweep leaves a day's worth alone); it is what the
+      -- repository's configuration and scripts are read from. Gone is a task that cannot be
+      -- carried on here.
+      let path := System.FilePath.mk state.repoPath
+      unless ← workspacePathExists path do
+        throwThe IO.Error (Exec.reattachFailed s!"its checkout {path} is gone")
+      -- Its hooks are read from the configuration copy, and there is nothing else to read them
+      -- from: the tree is the agent's.
+      if let some c := configRoot then
+        unless ← workspacePathExists c do
+          throwThe IO.Error (Exec.reattachFailed s!"its configuration copy {c} is gone")
+      pure path
+    else match ioTask.repo with
+    | some repo =>
+      -- A task that names a commit is never prepared in a slot, nor in the cache clone outside the
+      -- queue: a tree of its own, built from a repository only the daemon touches
+      -- (`Repo.prepareCheckout` says why). The same for every backend and for `orchestra run`.
+      if let some c := checkout then do
+        -- A continuation on a backend that keeps workspaces gets its predecessor's workspace back
+        -- (a task volume, or the task fails: tasks never set `continuationOptional`), tree and all;
+        -- a tree built here would never be used. The source is still fetched — the commit checked
+        -- and the configuration copied — since the hooks are read from that copy either way.
+        let reused := persistent && continuesFrom.isSome
+        let (tree, _) ← prepareCheckout repo.fork repo.upstream taskId c (some fetchToken) (!reused)
+        pure tree
+      else do
+        let path ← if taskCheckout then
+            ensureTaskCheckout repo.fork repo.upstream taskId (some fetchToken)
+          else match p.slotOverride with
+            | some assign => do
+              say s!"Preparing slot {assign.slot} for {repo.fork}..."
+              let path ← ensureSlot repo.fork repo.upstream assign (some fetchToken)
+              say s!"  Slot at {path}"
+              pure path
+            | none => do
+              say s!"Cloning/updating {repo.fork}..."
+              let path ← ensureCloned repo.fork repo.upstream p.interactive (some fetchToken)
+              say s!"  Repo at {path}"
+              pure path
+        -- Now, while no agent is running in the tree: from here on it is the agent's.
+        try discard <| prepareScripts repo.fork repo.upstream taskId path (some fetchToken)
+        catch e : IO.Error => do
+          if taskCheckout then removeTaskDir path
+          throwThe IO.Error e
+        pure path
+    | none =>
+      if taskCheckout then ensureTaskWorkspace taskId
+      else match p.slotOverride with
+        | some assign => do
+          say s!"Preparing workspace slot {assign.slot} (no repository)..."
+          let path ← ensureWorkspace assign
+          say s!"  Workspace at {path}"
+          pure path
+        | none => do
+          say "Preparing the scratch workspace (no repository)..."
+          -- `continuesFrom` rather than nothing: outside the queue there is no slot record to look
+          -- a predecessor's workspace up by, but there is only one workspace, and the task this run
+          -- continues is exactly the occupant its files would be under. Without it every
+          -- `orchestra continue` on a repository-independent task would restore the conversation
+          -- onto a directory that had just been emptied.
+          let path ← ensureAdhocWorkspace (some taskId) continuesFrom
+          say s!"  Workspace at {path}"
+          pure path
+  -- No build output carried in or out of an isolated checkout (`seedDir` below): what a seed holds
+  -- was built from later commits, and what this task built from its commit is no one else's.
+  let isolated := (checkout.map (·.isolate)).getD false
+  -- A task's agent gets a scratch directory of its own instead of `/tmp`, on a backend that runs
+  -- it on this machine: `/tmp` is shared with every other task, every identity and what they leave
+  -- in it. A pod's `/tmp` is the pod's own already.
+  let tmpDir : Option System.FilePath ← match ioTask.repo with
+    | some repo =>
+      if appConfig.execution.scriptsRunOnHost then some <$> ensureCheckoutTmp repo.fork taskId
+      else pure none
+    | none => pure none
+  -- A per-task checkout is this task's alone, and goes when the task does — however it ends, and
+  -- for a picked-up task too. A checkout task's tree, source and configuration copy likewise. A
+  -- continuation of a checkout task gets a fresh tree at the same commit: the conversation is
+  -- resumed, the tree is not (`README.md`, "checking out a commit").
+  let removeTaskCheckout : m Unit := do
+    match checkout, ioTask.repo with
+    | some _, some repo => removeCheckoutDirs repo.fork taskId
+    | _, _ =>
+      if let some c := configRoot then removeTaskDir c
+      if let some t := tmpDir then removeTaskDir t
+      if taskCheckout then removeTaskDir repoPath
+  -- Every step between here and the session that can throw goes through this, so a task that fails
+  -- in setup takes its checkout with it rather than leaving it for the startup sweep.
+  let guardCheckout : ∀ {α : Type}, m α → m α := fun act => do
+    try act catch e : IO.Error => do removeTaskCheckout; throwThe IO.Error e
+  -- 3. Open the environment this task runs in.
+  --
+  -- One session for the whole task, not one per agent launch, because a task is not one command:
+  -- `init.sh`, `before.sh`, the agent, `validation.sh`, the agent again if that failed, and
+  -- `after.sh` all have to happen in one place, on one copy of the workspace. For landrun that is
+  -- this machine and opening it costs nothing; for a backend that runs the agent elsewhere it is
+  -- what makes validation answer a question about the tree the agent actually worked on.
+  --
+  -- Where the MCP server has to listen for this backend's agents, on which ports, and the secret
+  -- they present. Loopback, any port and no secret unless the agent runs off this machine.
+  -- A picked-up task keeps the token its agent already holds: the agent's relay presents it on
+  -- every reconnection (`McpEndpoint.relayScript`), and a fresh one would be refused.
+  let (mcpBind, mcpPorts, mcpToken) ← do
+    let (bind, ports, minted) ← guardCheckout hooks.mcpBinding
+    pure (bind, ports, match reattach with
+      | some (_, state) => state.mcpToken
+      | none => minted)
+  -- The repository's scripts are read from the daemon's copy, which a backend that runs them
+  -- elsewhere has to carry there. Only where the hooks run somewhere else: on this machine they
+  -- read it in place, and the agent has no business seeing it.
+  let scriptGrants : Array Exec.PathGrant :=
+    if appConfig.execution.scriptsRunOnHost then #[] else
+      (configRoot.map fun path =>
+        ({ path := path.toString, access := .rox, from_ := .orchestra } : Exec.PathGrant)).toArray
+  -- What the session is opened with. The grants are the same ones the agent's own launch will be
+  -- built from (`Sandbox.grantsFor`): a backend running the agent elsewhere reads them to know
+  -- what to carry there — the workspace, the plugin directories, the memories — and one running
+  -- it here ignores them and builds its ruleset per launch.
+  let pluginDirs ← guardCheckout hooks.pluginDirs
+  let sharedMemoryDirs ←
+    guardCheckout (resolveMemoryDirs ioTask.memory (ioTask.repo.map (·.upstream)))
+  -- The identity's own memory is not selected by `memory`: that field chooses among the *shared*
+  -- memories, and an identity's is part of the identity rather than one of them (see
+  -- `Orchestra.Identity`). It is appended to the same array so it is mounted, described and
+  -- governed by the same one-file-per-memory convention as the rest.
+  --
+  -- Resolved here rather than beside the system prompt it is named in, because this array is also
+  -- what the session's grants are built from below: a backend that runs the agent elsewhere
+  -- carries these directories there, and one resolved after `openSession` would be a memory the
+  -- agent is told about and cannot read.
+  let identity := p.identity
+  let identityMemoryDir : Option String ← match identity with
+    | none     => pure none
+    | some idn => pure (some (← guardCheckout (ensureMemoryDir (.identity idn.name))).toString)
+  let memoryDirs := sharedMemoryDirs ++ identityMemoryDir.toArray
+  -- Read before the environment is opened, because one of the things it says is which environment
+  -- to open: what a task needs installed is a property of the repository, and the repository is
+  -- where that is written down.
+  let repoConfig ← guardCheckout (RepoConfig.loadRepoConfig configRoot)
+  -- Where build output carried between task chains lives for this repository, on a backend that
+  -- keeps workspaces. See `Exec.SessionSpec.seedDir`.
+  let seedDir ← if persistent && !isolated then
+      guardCheckout (ioTask.repo.mapM (seedPath ·.fork))
+    else pure none
+  -- Resolve allowed tools: prefer explicit `tools` list, fall back to `mode` for backwards compat.
+  -- Here rather than beside the MCP server that serves them, because they are part of what the
+  -- task's kleis token says, and that token is derived before the session is opened (below).
+  let (requestedTools, usingModeFallback) := resolveTools ioTask.mode ioTask.tools
+  -- Only when the fallback actually granted something. `mode` is optional now, so every task
+  -- that writes neither field lands on `fork` — and warning about a deprecated field the task
+  -- never wrote, to say it was read as "grant nothing", is noise on every repository-independent
+  -- run. `pr` is the case that carries meaning and is worth migrating.
+  if usingModeFallback && !requestedTools.isEmpty then
+    logLine s!"  Deprecation warning: the 'mode' field is deprecated. \
+      Use 'tools' instead (e.g. {repr requestedTools}) and optionally 'read_only: true/false'."
+  let allowedTools ← guardCheckout (Server.withoutRepoScopedTools ioTask.repo requestedTools)
+  -- What the task's kleis token says about it: the task facts orchestra states, whichever path
+  -- the token takes. kleis decides which grants read them; orchestra only says what it knows.
+  let facts : Kleis.TaskFacts := {
+    taskId, repo := ioTask.repo, issueNumber := ioTask.issueNumber
+    tools := allowedTools, readOnly := ioTask.readOnly, prLabels := ioTask.prLabels
+    identity := identity.map (·.name), pushPrefix := appConfig.kleis.bind (·.pushPrefix)
+    org := appConfig.defaultOrganization }
+  let kleisFacts : Option Kleis.TaskFacts := appConfig.kleis.map fun _ => facts
+  -- Every level's narrowing, applied together: the task's own (which already carries its listener
+  -- action's and the task that queued it), and its identity's.
+  let kleisNarrow :=
+    (ioTask.kleisNarrow ++ (identity.map (·.kleisNarrow)).getD []).eraseDups
+  let kleisLevels : Kleis.SourceLevels := {
+    taskToken := ioTask.kleisToken, taskSpec := ioTask.kleisSpec
+    identitySpec := identity.bind (·.kleisSpec)
+    identityToken := (identity.bind (·.kleisToken)).isSome
+    roleSpec := ioTask.kleisRoleSpec }
+  let cancelToken := p.cancelToken
+  let sessionSpecFor (kleisBundle : Option System.FilePath) : Exec.SessionSpec := {
+    workdir := repoPath
+    taskId  := if persistent then some taskId else none
+    continuesFrom := if persistent then continuesFrom else none
+    -- Over is read from the predecessor's record (`TaskStore`): a run that landed, or one the
+    -- startup sweep found killed and whose pods `Backend.reclaim` removed, will not start a pod
+    -- now. True for the daemon's restart resumes and for any other continuation of such a run —
+    -- a series follow-up queued before the restart included.
+    predecessorDead := persistent && p.predecessorOver
+    -- When the conversation comes from further back than the predecessor, the workspace may be
+    -- labelled only with that earlier run's id (`SessionSpec.workspaceFallback`).
+    workspaceFallback := if persistent && p.predecessorOver && p.sessionOwnerId != continuesFrom
+      then p.sessionOwnerId else none
+    seedDir
+    cancelled := match cancelToken with
+      | some t => t.isCancelled
+      | none   => pure false
+    grants  := Sandbox.grantsFor (agentDefOfBackend ioTask.backend).sandboxPaths
+                 appConfig.additionalSandboxPaths repoPath ioTask.readOnly pluginDirs memoryDirs
+                 ((tmpDir.map (·.toString)).getD "/tmp")
+                 ++ (kleisBundle.map Kleis.bundleGrant).toArray
+                 ++ scriptGrants
+    label   := taskId
+    -- The upstream, not the fork: what a repository runs in is a property of the repository, and an
+    -- operator writing `execution.options.images` writes down the name the repository is known by.
+    -- The fork is per-bot and appears nowhere a person would think to configure. Keyed the same
+    -- way as `resolveMemoryDirs` just above.
+    repo    := ioTask.repo.map (·.upstream.toString)
+    image   := repoConfig.image
+    -- What kind of work this is, which beats what the repository asked for (`Kubernetes.imageFor`).
+    taskImage := ioTask.executionImage
+    -- And how much of the cluster it takes, in place of `execution.options.resources`.
+    resources := ioTask.resources
+    -- And where in it, in place of `execution.options.node_selector`.
+    nodeSelector := ioTask.nodeSelector
+    -- Past this point the pod is gone and the task cannot be handed to another daemon: see
+    -- `Exec.enterReattachable` below.
+    beforeRelease := Exec.leaveReattachable taskId }
+  -- A picked-up task's environment is opened *again*, from what the last daemon recorded, with the
+  -- same spec it was opened with — which is why the spec is built the same way either way.
+  let openIt (kleisBundle : Option System.FilePath) : m (MonadSandbox.Sandbox m) := do
+    let sessionSpec := sessionSpecFor kleisBundle
+    match reattach with
+    | none => openSandbox sessionSpec
+    | some (_, state) =>
+      try reopenSandbox state.session sessionSpec
+      catch e : IO.Error => throwThe IO.Error (Exec.reattachFailed s!"{e}")
+  -- With a source, the token is derived before the session is opened, and its setup fetched: the
+  -- CA bundle the setup names is one of the paths the session opens with, which a backend running
+  -- the agent elsewhere carries there itself (`Kleis.bundleGrant`). Without one — the legacy path —
+  -- the bundle is kleis's own CA, and the token is minted once the session is up, as it always was.
+  -- A task picked up from a previous daemon keeps the token its agent is already running with
+  -- (`RunState`): a new one would not reach a process started before it.
+  let kept := keptToken (reattach.bind (·.2.kleis))
+  let (kleisPrepared, kleisBundle, session) ← openTaskSession (n := n) enterKleis appConfig.kleis
+    kept kleisLevels kleisNarrow (identity.bind (·.kleisToken)) facts openIt removeTaskCheckout say
+    (fun _ => pure ())
+  let info := sandboxInfo session
+  say s!"  Running in: {info.id}"
+  -- However the task ends from here, including by exception: the MCP server stopped (`shutdown`;
+  -- it holds a listening socket with the PAT's authority behind it and — off loopback — one port
+  -- out of `mcp_ports`, a range sized to the queue's parallelism, and leaking it on a throw leaks
+  -- both for the daemon's lifetime), the environment closed unless it already was (for a backend
+  -- that holds a pod and a copy of the workspace, this is what brings the work back and stops
+  -- paying for it), the kleis token `tok` revoked (a token left live after its task would go on
+  -- being able to do what the task could), and the checkout removed.
+  --
+  -- The shutdown is guarded so that a listener that refuses to come down cannot also cost us the
+  -- session close, which is the half that brings the agent's work back. The close comes before
+  -- the token is revoked, not after: until the pod is gone the task may yet be handed to the next
+  -- daemon (`SessionSpec.beforeRelease`), whose agent goes on using that token.
+  let finish (tok : Option Kleis.Minted) (shutdown : m Unit) (closed : Bool) : m Unit := do
+    try shutdown catch e : IO.Error =>
+      logLine s!"  Warning: could not shut down the MCP server: {e}"
+    try unless closed do closeSandbox session
+    finally
+      -- However the close went, the task is past the point another daemon could pick it up, and
+      -- nothing is left on record for one to try.
+      hooks.leaveReattachable taskId
+      try RunState.delete taskId catch _ : IO.Error => pure ()
+      if let (some kc, some minted) := (appConfig.kleis, tok) then
+        try enterKleis kc (Kleis.revokeWith minted) catch e : IO.Error =>
+          logLine s!"  Warning: could not revoke the task's kleis token: {e}"
+      removeTaskCheckout
+  -- `act`, and `finish` with what is known at this point if it throws.
+  let guarded : ∀ {α : Type}, Option Kleis.Minted → m Unit → m α → m α := fun tok shutdown act => do
+    try act catch e : IO.Error => do finish tok shutdown false; throwThe IO.Error e
+  let token0 := kleisPrepared.map (·.minted)
+  -- A task that continues another one is asking the agent to pick up a conversation it had
+  -- before, and that conversation is a file the agent CLI wrote where it was running. An
+  -- environment that is new each task and takes its home with it does not have it, and running
+  -- anyway would answer a follow-up prompt — "now also handle the timeout case" — with a model
+  -- that has never seen what came before. Better to stop and say which knob keeps it.
+  guarded token0 (pure ()) do
+    if p.initialResume.isSome && !info.carriesAgentState then
+      let what := match p.series with
+        | some name => s!"this task continues series '{name}' ({continuesFrom.getD "?"})"
+        | none      => s!"this task continues {continuesFrom.getD "another task"}"
+      TaskStore.saveTask { initialRecord with status := .failed }
+      throwThe IO.Error (IO.userError s!"{what}, whose conversation the agent left in an environment that no \
+longer exists ({info.id} is new for every task). Enable per-task workspaces for this \
+execution backend — execution.options.task_volumes for kubernetes — or queue the work as a task \
+of its own.")
+  -- 4. Start MCP server (runs in this process, outside the sandbox)
+  -- With kleis the agent reaches the world itself, through the proxy. A derived token's setup
+  -- files go into the session's home now that there is one; the legacy token is minted here.
+  -- A picked-up task goes on with the token it `kept`; it is revoked when the task ends.
+  let (tok, kleisLaunch) ← guarded token0 (pure ()) do
+    let access ← taskKleisAccess (n := n) enterKleis appConfig.kleis kleisBundle kleisPrepared kept
+      facts (installKleisFiles session) say
+    -- The legacy path's token, minted now or `kept`, is the task's to revoke as well.
+    let tok := match access with
+      | some (_, _, .minted minted) => some minted
+      | _ => token0
+    pure (tok, access.map fun (kc, bundle, a) => a.launch kc bundle)
+  -- What a task this one queues carries as its own source: the same, by name or reference.
+  let (inheritedSpec, inheritedToken) :=
+    (kleisPrepared.map (·.choice.inherited)).getD (none, none)
+  let inputJson := some (ResultType.valueToJson i p.input)
+  let serverState : Server.State := {
+    repo := ioTask.repo
+    allowedTools
+    appId := appConfig.appId
+    privateKeyPath := appConfig.privateKeyPath
+    installationId := p.auth.installationId
+    -- Resolved once, here, because the server serves one task and the task one repository. A
+    -- repository-independent task falls back to `github.pat`, which no tool it is granted can
+    -- spend: `withoutRepoScopedTools` above has already withheld every one that takes a PAT.
+    --
+    -- And none at all for a task checked out without an App installation (`serverPat`).
+    pat := p.auth.serverPat (ioTask.repo.map (fun r => appConfig.patFor r.upstream)
+      |>.getD appConfig.pat)
+    inputType := i
+    outputType := o
+    inputJson
+    issueNumber := ioTask.issueNumber
+    taskId := some taskId
+    spawnPolicy  := ioTask.spawnPolicy
+    -- What an omitted field in a `queue_task` call inherits. `allowedTools` rather than the
+    -- task's raw `tools`: it is the list the server actually granted, after the repository-scoped
+    -- ones were withheld from a repository-independent task, so a queued task cannot inherit a
+    -- tool this one was refused.
+    spawnContext := { backend := ioTask.backend
+                    , model   := ioTask.model
+                    , repo    := ioTask.repo.map (·.upstream)
+                    , tools   := allowedTools
+                    , readOnly := ioTask.readOnly
+                    , identity := ioTask.identity
+                    , kleisSpec := inheritedSpec, kleisToken := inheritedToken
+                    , kleisNarrow
+                    -- A follow-up of the same kind of work needs the same tools.
+                    , executionImage := ioTask.executionImage }
+    enqueueTask  := some (enqueueTaskImpl appConfig)
+    prLabels  := ioTask.prLabels
+    defaultOrganization := appConfig.defaultOrganization
+    authToken := mcpToken
+    kleis := appConfig.kleis
+  }
+  -- A picked-up task's server comes back on the port its agent's relay is dialling, which was set
+  -- aside for it at startup (`Server.reservePorts`) so no new task could take it meanwhile.
+  let exactPort := reattach.map fun (_, state) => UInt16.ofNat state.mcpPort
+  let (port, shutdown, outputOf) ← guarded tok (pure ()) do
+    try hooks.serveMcp serverState mcpBind mcpPorts exactPort
+    catch e : IO.Error =>
+      if reattach.isSome then throwThe IO.Error (Exec.reattachFailed s!"{e}") else throwThe IO.Error e
+  -- From here to `after.sh`, and the server stopped: the work.
+  let (outcome, authLabel) ← guarded tok shutdown do
+    say s!"  MCP server on port {port}"
+    -- From here a picked-up task is a running task like any other (`Reattach.started`).
+    if reattach.isSome then hooks.markStarted
+    -- Resolved once, before the first attempt, rather than per attempt: the retries below
+    -- `--resume` the same conversation, and moving that conversation to a different account
+    -- part-way through would hand the agent a session the new account has never seen.
+    -- Marked at the point the choice is made, not here: a caller that resolved for us (the queue
+    -- daemon, under its claim lock) already recorded it, and re-stamping would make two accounts
+    -- look equally recently used when only one of them ran. A picked-up task keeps the account it
+    -- was running on, for the same reason.
+    let authLabel ← match reattach.bind (·.2.authLabel), p.preresolvedAuth with
+      | some l, _ => pure (some l)
+      | none, some l => pure (some l)
+      | none, none => do
+        let label ← hooks.selectAuthSource
+        if let some l := label then Usage.markUsed (ioTask.backend.getD "claude") l
+        pure label
+    -- Where the task is, on record before each step starts (`Orchestra.RunState`), for a daemon
+    -- that has to carry it on after a restart. Only for an environment that can be reopened
+    -- (`Session.snapshot`) and only when the daemon is configured to; a record that cannot be
+    -- written makes the task one that is not handed over — it drains, as every task used to.
+    let canHandOver := info.snapshot.isSome && appConfig.queue.reattachAfterRestart && p.handOverable
+    let recordStep (phase : RunState.Phase) (attempt : Nat) : m Unit :=
+      recordRunStep hooks info canHandOver taskId tok phase attempt p.backendName repoPath port
+        mcpToken authLabel
+    let maxAttempts := repoConfig.validation.maxRetries + 1
+    -- The attempt the loop starts at: the first, or the one a picked-up task had reached.
+    let firstAttempt := match reattach with
+      | some (_, state) => match state.phase with
+        | .init => 0
+        | _ => resumeAttempt state.attempt maxAttempts
+      | none => 0
+    -- 5. Run the init hook, in the session — that is where the agent will work, and where
+    -- `init.sh` installs the toolchain `validation.sh` later needs. The repository's config was read
+    -- before the session was opened, since it says which environment to open. A picked-up task
+    -- that had got past it does not run it again.
+    if reattach.all (·.2.phase == .init) then
+      recordStep .init 0
+      RepoConfig.runInitIfNeeded session repoPath configRoot (runId := some (stepRunId "init"))
+    -- 6. Validation loop: before.sh → agent → validation.sh, retry on failure
+    let baseSystemPrompt ← hooks.loadSystemPrompt ioTask.systemPrompt
+    -- Ordered: what the operator wrote, then who the agent is, then the directories it may write
+    -- to — the identity section says the memory is its own, and the memory section that follows is
+    -- where that directory is actually listed.
+    let promptSections : List String :=
+      [ baseSystemPrompt
+      , identity.map (identitySystemPrompt · identityMemoryDir)
+      , identity.bind identityInstructions
+      , memorySystemPrompt memoryDirs
+      -- A derived token's card says what it reaches, in kleis's words; the legacy token gets
+      -- orchestra's own GitHub section, as before.
+      , match kleisPrepared with
+        | some kp => some (Kleis.cardPrompt kp.card)
+        | none   => kleisFacts.map Kleis.systemPrompt ].filterMap id
+    let systemPrompt :=
+      if promptSections.isEmpty then none else some (String.intercalate "\n\n" promptSections)
+    -- 6b. Load prepend prompt and apply to task prompt
+    let prependPrompt ← hooks.loadPrependPrompt ioTask.prependPrompt
+    let baseTaskPrompt :=
+      match prependPrompt with
+      | none    => ioTask.prompt
+      | some pp => pp ++ "\n\n" ++ ioTask.prompt
+    -- A picked-up task's conversation is the one its record names: a retry that has not started
+    -- yet resumes it.
+    let initialSession : Option String := initialRecord.sessionId.filter fun _ => reattach.isSome
+    -- A task picked up at a retry needs the validation output that retry's prompt quotes. It is in
+    -- the pod, in the run of the attempt before (`validate-<k>`), which this replays.
+    let mut replayedValidationOutput : String := ""
+    if firstAttempt > 0 && (← RepoConfig.hasValidationScript configRoot) then
+      let (_, out) ← RepoConfig.runValidation session repoPath configRoot
+        (runId := some (stepRunId "validate" (some (firstAttempt - 1)))) (cancel := cancelToken)
+      replayedValidationOutput := out
+    let agentDef := agentDefOfBackend ioTask.backend
+    let backendName := ioTask.backend.getD "claude"
+    let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
+    -- The credentials the run was handed (`Redact.runSecrets`), for scrubbing its validation's
+    -- output: the GitHub and MCP tokens and kleis's from the start, the agent's environment once a
+    -- launch has said what it was (`LaunchResult.secrets`), and the configured ones throughout.
+    let baseSecrets := Redact.runSecrets token mcpToken
+      ((kleisLaunch.map (·.env)).getD #[]) ++ Redact.configSecrets appConfig
+    let runAttempt (attempt : Nat) (lastValidationOutput : String) (sessionId : Option String) :
+        m Sandbox.LaunchResult := do
+      recordStep .attempt attempt
+      RepoConfig.runHook session repoPath configRoot "before.sh"
+        (runId := some (stepRunId "before" (some attempt)))
+      let prompt :=
+        if attempt == 0 then baseTaskPrompt
+        else repoConfig.validation.retryPrompt.replace "{{validation_output}}" lastValidationOutput
+      let resume := if attempt == 0 then p.initialResume else sessionId
+      say s!"  Launching agent (attempt {attempt + 1}/{maxAttempts})..."
+      let apiKeyEnv ← hooks.resolveAuthEnv agentDef backendName authLabel
+      let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
+      let (debugLogFile, taskLogFile) ← hooks.logFiles p.debug attempt
+      Sandbox.runAgent (hooks.agentHost agentDef debugLogFile taskLogFile) session
+        { agentDef, repoPath, prompt, serverPort := port, ghToken := token
+          debug := p.debug, pluginDirs, memoryDirs
+          subAgent := ioTask.agent, model := ioTask.model, systemPrompt
+          resume, budget := ioTask.budget.getD 4.0, cancelToken
+          extraEnv := apiKeyEnv ++ (tmpDir.map fun t => ("TMPDIR", some t.toString)).toArray
+          tmpDir := (tmpDir.map (·.toString)).getD "/tmp"
+          readOnly := ioTask.readOnly, extraPorts
+          additionalPaths := appConfig.additionalSandboxPaths
+          interactiveAgent := p.interactiveAgent, goal := ioTask.goal
+          mcpToken, kleis := kleisLaunch
+          thinkingDisplay := backendConfig.bind (·.thinkingDisplay)
+          attribution := appConfig.attribution.render backendName ioTask.model taskId
+            initialRecord.label
+          runId := some (stepRunId "agent" (some attempt)) }
+        (cancelRequested := hooks.cancelRequested)
+        -- Written while the run is still `running`, as soon as the agent names its conversation.
+        -- The save after the loop is the one that normally lands it, but a task whose daemon is
+        -- killed mid-run never reaches that save, and a record with no session id is one that
+        -- `orchestra queue retry` and the daemon's restart resume (`Queue.resumeEntryFor`) can
+        -- only start over from a clean checkout. Status stays `running`: only the end of the run
+        -- knows the verdict, and the startup sweep turns a stranded `running` into `unfinished`.
+        (onSessionId := fun sid =>
+          TaskStore.saveTask { initialRecord with sessionId := some sid, status := .running })
+    let validate (attempt : Nat) (launched : List String) : m (Option (Bool × String)) := do
+      if !(← RepoConfig.hasValidationScript configRoot) then return none
+      say "  Running validation script..."
+      let (passed, output) ← RepoConfig.runValidation session repoPath configRoot
+        (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
+      -- Next to the attempt's log, for whoever follows the run (`TaskLog`): what the validation
+      -- said is otherwise only in the retry prompt and the daemon's console.
+      try hooks.writeValidation attempt passed output (launched ++ baseSecrets).eraseDups
+      catch e : IO.Error => logLine s!"  Warning: could not record the validation result: {e}"
+      return some (passed, output)
+    let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
+      hooks.cancelRequested runAttempt validate say (interactiveAgent := p.interactiveAgent)
+      (onUsageLimit := fun result => do
+        -- Record against the source that actually ran, before anything else can be dispatched to
+        -- it. The reset time comes from the agent's own `rate_limit_event` when it emitted one;
+        -- otherwise `markLimited` falls back to the last poll, then to a default backoff.
+        if let some label := authLabel then
+          Usage.markLimited backendName label ioTask.model "agent reported a usage limit"
+            (resetHint := result.rateLimitReset))
+    -- 7. Run after hook and shut down MCP server
+    recordStep .after outcome.lastAttempt
+    RepoConfig.runHook session repoPath configRoot "after.sh" (runId := some (stepRunId "after"))
+    -- Here as well as in `finish`, so the agent's tool endpoint is gone before the task's
+    -- bookkeeping runs rather than merely by the time the task is over. `shutdown` is safe to
+    -- call twice.
+    shutdown
+    -- 7b. Close the environment before the verdict is written, not after: until the pod is gone
+    -- the task can still be handed to the next daemon (which closes it again, and writes the
+    -- verdict itself), and the verdict is what tells it the task is over.
+    recordStep .closing outcome.lastAttempt
+    pure (outcome, authLabel)
+  -- A close that fails is logged and the task goes on to its verdict, as it did when the close
+  -- was only in the `finally`: the status is written either way.
+  let closed ← try closeSandbox session; pure true
+    catch e : IO.Error =>
+      logLine s!"  Warning: closing the task's environment failed: {e}"
+      pure true
+  try
+    -- 8. Persist final task state. Decided by the loop alone: a cancel that arrives from here on,
+    -- while `after.sh` runs or the environment closes, finds the work already done and changes
+    -- nothing (`LoopOutcome.status`).
+    let finalStatus := outcome.status
+    -- A run that got all the way through is proof the source is usable *for the model it ran*,
+    -- which retires the blocks that covered that model and leaves the rest standing.
+    if finalStatus matches .completed then
+      if let some label := authLabel then
+        Usage.markOk (ioTask.backend.getD "claude") label ioTask.model
+    TaskStore.saveTask { initialRecord with sessionId := outcome.sessionId, status := finalStatus }
+    if let some seriesName := p.series then
+      TaskStore.updateSeriesPointer seriesName taskId
+    say s!"=== Task {p.idx} done ===\n"
+    let outputJson ← outputOf
+    let typedOutput : Option o.Type ← do
+      match outputJson with
+      | none => pure none
+      | some j =>
+        match ResultType.valueFromJson o j with
+        | .ok v    => pure (some v)
+        | .error e =>
+          logLine s!"  Warning: failed to parse task output: {e}"
+          pure none
+    return ((taskId, finalStatus), typedOutput, outputJson)
+  finally
+    finish tok shutdown closed
+
+/-- `TaskHooks` in `IO`, for task `taskId`: standard output, `Server.start`, the `Exec` reattach
+    lock, the prompt files, the logs under the data directory and `cancelToken`. -/
+def TaskHooks.io {i o : ResultType} [MonadLiftT IO m] (appConfig : AppConfig) (ioTask : IOTask i o)
+    (taskId : String) (execBackend : Exec.Backend) (started : Option (IO.Ref Bool))
+    (cancelToken : Option Std.CancellationToken) : TaskHooks m where
+  say line := liftM (IO.println line)
+  pluginDirs := liftM (defaultPluginDirs appConfig)
+  mcpBinding := liftM (Exec.mcpBinding execBackend)
+  serveMcp state bindHost portRange exactPort := liftM (show IO _ from do
+    let outputRef ← IO.mkRef (none : Option Lean.Json)
+    let (port, shutdown) ← try
+        Server.start { state with outputRef := some outputRef } (bindHost := bindHost)
+          (portRange := portRange) (exactPort := exactPort)
+      finally
+        if let some p := exactPort then Server.releasePort p
+    -- Stopped once, however many times it is asked to: at the end of a task that got there, and
+    -- again when the task is over.
+    let pending ← IO.mkRef (some shutdown)
+    let stop : IO Unit := do
+      match ← pending.modifyGet fun s => (s, none) with
+      | some s => s
+      | none   => pure ()
+    return (port, liftM stop, liftM (outputRef.get : IO (Option Lean.Json))))
+  enterReattachable id := liftM (Exec.enterReattachable id)
+  leaveReattachable id := liftM (Exec.leaveReattachable id)
+  markStarted := liftM (show IO Unit from do if let some r := started then r.set true)
+  selectAuthSource := liftM (TaskRunner.selectAuthSource appConfig ioTask)
+  resolveAuthEnv agentDef backendName label := liftM (TaskRunner.resolveAuthEnv appConfig agentDef backendName label)
+  loadSystemPrompt name := liftM (Orchestra.loadSystemPrompt name)
+  loadPrependPrompt name := liftM (Orchestra.loadPrependPrompt name)
+  logFiles debug attempt := liftM (show IO _ from do
+    let suffix := if attempt == 0 then "" else s!".retry{attempt}"
+    let debugLogFile : Option System.FilePath ←
+      if debug then pure (some ((← TaskStore.tasksDir) / s!"{taskId}{suffix}.debug.jsonl"))
+      else pure none
+    let taskLogFile := some ((← Dirs.dataBase) / "logs" / repoLogDir ioTask.repo / s!"{taskId}{suffix}.log")
+    return (debugLogFile, taskLogFile))
+  agentHost agentDef debugLogFile logFile := Sandbox.AgentHost.io agentDef debugLogFile logFile
+  writeValidation attempt passed output secrets :=
+    liftM (TaskLog.writeValidation ioTask.repo taskId attempt passed output secrets)
+  cancelRequested := liftM (show IO Bool from match cancelToken with
+    | some t => return (← t.getCancellationReason) == some .cancel
+    | none   => pure false)
 
 /-- Run a single IOTask: clone repo, start MCP server, run validation loop.
     Returns the task ID, the status the run ended in, and the typed output.
@@ -740,7 +1496,11 @@ def attemptLoop (maxAttempts firstAttempt : Nat) (sessionId : Option String)
     the task had recorded — replaying each step, whose runs it finds already going or already over
     (`stepRunId`). Anything that stops that from happening before the loop starts is thrown as
     `Exec.reattachFailed`, which the daemon answers the way it answers any task a restart
-    interrupted. -/
+    interrupted.
+
+    The record, the identity, the GitHub token and the execution backend are decided here; the
+    rest, from the workspace to the verdict, is `runPrepared` at `IO`, in the backend's
+    `SandboxT`. -/
 def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
     (idx : Nat) (debug : Bool) (input : i.Type)
     (continuesFrom : Option String := none)
@@ -874,11 +1634,10 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   let mint : IO TaskGitHubAuth := withApp appConfig.appId appConfig.privateKeyPath <|
     TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
   let auth ← if reattach.isNone then mint else TaskGitHubAuth.mintRetrying mint
-  let installationId := auth.installationId
   -- What the run is given: the agent, the MCP server. Never the fallback's PAT, which
-  -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared below.
+  -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared
+  -- (`runPrepared`).
   let token := auth.appToken
-  let fetchToken := auth.fetchToken
   -- Deliberately no `GitHub.setupGhAuth` here. That writes the token to
   -- `~/.config/gh/hosts.yml`, which every concurrently running task shares, so under
   -- `--parallel > 1` the last task to authenticate supplies the credentials for all of them.
@@ -911,590 +1670,14 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
       -- the daemon has decided that (`Daemon.run`).
       if reattach.isNone then TaskStore.saveTask { initialRecord with status := .failed }
       throw (IO.userError s!"cannot run the agent: {e}")
-  -- Such a backend gets a checkout per task, made for this task and removed after it, and no slot
-  -- is ever prepared.
-  let taskCheckout := execBackend.persistentWorkspaces
-  let persistent := taskCheckout
-  -- 2. Prepare the workspace: the task slot, or the shared repo clone when running outside the
-  -- queue — and for a repository-independent task, an empty scratch directory in place of either.
-  -- On a backend that keeps workspaces, a checkout of its own for this task instead.
-  -- A checkout names a commit of the task's repository; with none there is nothing to name.
-  if ioTask.checkout.isSome && ioTask.repo.isNone then
-    throw (.userError "the task asks for a checkout but works on no repository")
-  let checkout := ioTask.checkout
-  -- The same refusal a checkout met when it was queued (`ExecutionConfig.checkoutRefusal?`), for
-  -- one queued some other way — a task file run directly, an entry written before the rule.
-  if let some e := appConfig.execution.checkoutRefusal? checkout ioTask.backend then
-    throw (.userError s!"refusing to run: {e}")
-  -- Allowed on a backend that runs the repository's scripts on this machine only because the
-  -- operator said so; said again on every such task, because what it accepts is code from
-  -- whoever named the commit running outside the sandbox.
-  if checkout.isSome && appConfig.execution.scriptsRunOnHost then
-    IO.eprintln s!"  WARNING: {taskId} is checked out at a commit someone named, and its hooks \
-run in that commit's tree on this machine, outside any sandbox \
-(execution.allow_checkout_hooks_on_host). Whatever the commit's lakefile, package scripts or \
-toolchain file say runs as the daemon's user."
-  -- Where every task's configuration and hooks are read from: the upstream default branch's
-  -- `.orchestra/`, copied by the daemon before any agent runs (`Repo.prepareScripts`, or
-  -- `Repo.prepareCheckout` for a checkout task), never the tree's — which is the agent's to write,
-  -- or for a checkout task the named commit's. A task with no repository has none.
-  let configRoot : Option System.FilePath ← ioTask.repo.mapM (Repo.checkoutConfigPath ·.fork taskId)
-  let repoPath ← if let some r := reattach then do
-      -- The checkout the task was opened on is still on this machine (a task keeps its per-task
-      -- checkout until it ends, and the startup sweep leaves a day's worth alone); it is what the
-      -- repository's configuration and scripts are read from. Gone is a task that cannot be
-      -- carried on here.
-      let p := System.FilePath.mk r.state.repoPath
-      unless ← p.pathExists do
-        throw (Exec.reattachFailed s!"its checkout {p} is gone")
-      -- Its hooks are read from the configuration copy, and there is nothing else to read them
-      -- from: the tree is the agent's.
-      if let some c := configRoot then
-        unless ← c.pathExists do
-          throw (Exec.reattachFailed s!"its configuration copy {c} is gone")
-      pure p
-    else match ioTask.repo with
-    | some repo =>
-      -- A task that names a commit is never prepared in a slot, nor in the cache clone outside the
-      -- queue: a tree of its own, built from a repository only the daemon touches
-      -- (`Repo.prepareCheckout` says why). The same for every backend and for `orchestra run`.
-      if let some c := checkout then do
-        -- A continuation on a backend that keeps workspaces gets its predecessor's workspace back
-        -- (a task volume, or the task fails: tasks never set `continuationOptional`), tree and all;
-        -- a tree built here would never be used. The source is still fetched — the commit checked
-        -- and the configuration copied — since the hooks are read from that copy either way.
-        let reused := persistent && continuesFrom.isSome
-        let (tree, _) ← Repo.prepareCheckout repo.fork repo.upstream taskId c
-          (token := some fetchToken)
-          (buildTree := !reused)
-        pure tree
-      else do
-        let p ← if taskCheckout then
-            Repo.ensureTaskCheckout repo.fork repo.upstream taskId (token := some fetchToken)
-          else match slotOverride with
-            | some assign => do
-              IO.println s!"Preparing slot {assign.slot} for {repo.fork}..."
-              let p ← Repo.ensureSlot repo.fork repo.upstream assign (token := some fetchToken)
-              IO.println s!"  Slot at {p}"
-              pure p
-            | none => do
-              IO.println s!"Cloning/updating {repo.fork}..."
-              let p ← Repo.ensureCloned repo.fork repo.upstream interactive
-                (token := some fetchToken)
-              IO.println s!"  Repo at {p}"
-              pure p
-        -- Now, while no agent is running in the tree: from here on it is the agent's.
-        try discard <| Repo.prepareScripts repo.fork repo.upstream taskId p
-              (token := some fetchToken)
-        catch e => do
-          if taskCheckout then Repo.removeTaskDir p
-          throw e
-        pure p
-    | none =>
-      if taskCheckout then Repo.ensureTaskWorkspace taskId
-      else match slotOverride with
-        | some assign => do
-          IO.println s!"Preparing workspace slot {assign.slot} (no repository)..."
-          let p ← Repo.ensureWorkspace assign
-          IO.println s!"  Workspace at {p}"
-          pure p
-        | none => do
-          IO.println "Preparing the scratch workspace (no repository)..."
-          -- `continuesFrom` rather than nothing: outside the queue there is no slot record to look
-          -- a predecessor's workspace up by, but there is only one workspace, and the task this run
-          -- continues is exactly the occupant its files would be under. Without it every
-          -- `orchestra continue` on a repository-independent task would restore the conversation
-          -- onto a directory that had just been emptied.
-          let p ← Repo.ensureAdhocWorkspace (occupant := some taskId) (resumeFrom := continuesFrom)
-          IO.println s!"  Workspace at {p}"
-          pure p
-  -- No build output carried in or out of an isolated checkout (`seedDir` below): what a seed holds
-  -- was built from later commits, and what this task built from its commit is no one else's.
-  let isolated := (checkout.map (·.isolate)).getD false
-  -- An isolated task's agent gets a scratch directory of its own instead of `/tmp`, on a backend
-  -- that runs it on this machine: `/tmp` is shared with every other task and what they leave in
-  -- it. A pod's `/tmp` is the pod's own already.
-  let tmpDir : Option System.FilePath ← match isolated, ioTask.repo with
-    | true, some repo =>
-      if appConfig.execution.scriptsRunOnHost then do
-        let p ← Repo.checkoutTmpPath repo.fork taskId
-        IO.FS.createDirAll p
-        pure (some p)
-      else pure none
-    | _, _ => pure none
-  -- A per-task checkout is this task's alone, and goes when the task does — however it ends, and
-  -- for a picked-up task too. A checkout task's tree, source and configuration copy likewise. A
-  -- continuation of a checkout task gets a fresh tree at the same commit: the conversation is
-  -- resumed, the tree is not (`README.md`, "checking out a commit").
-  let removeTaskCheckout : IO Unit := do
-    match checkout, ioTask.repo with
-    | some _, some repo => Repo.removeCheckoutDirs repo.fork taskId
-    | _, _ =>
-      if let some c := configRoot then Repo.removeTaskDir c
-      if taskCheckout then Repo.removeTaskDir repoPath
-  -- Every step between here and the session that can throw goes through this, so a task that fails
-  -- in setup takes its checkout with it rather than leaving it for the startup sweep.
-  let guardCheckout : ∀ {α : Type}, IO α → IO α := fun act => do
-    try act catch e => do removeTaskCheckout; throw e
-  -- 3. Open the environment this task runs in.
-  --
-  -- One session for the whole task, not one per agent launch, because a task is not one command:
-  -- `init.sh`, `before.sh`, the agent, `validation.sh`, the agent again if that failed, and
-  -- `after.sh` all have to happen in one place, on one copy of the workspace. For landrun that is
-  -- this machine and opening it costs nothing; for a backend that runs the agent elsewhere it is
-  -- what makes validation answer a question about the tree the agent actually worked on.
-  --
-  -- The backend was resolved before the workspace (see there); the session is opened on it here,
-  -- Where the MCP server has to listen for this backend's agents, on which ports, and the secret
-  -- they present. Loopback, any port and no secret unless the agent runs off this machine.
-  -- A picked-up task keeps the token its agent already holds: the agent's relay presents it on
-  -- every reconnection (`McpEndpoint.relayScript`), and a fresh one would be refused.
-  let (mcpBind, mcpPorts, mcpToken) ← do
-    let (bind, ports, minted) ← guardCheckout (Exec.mcpBinding execBackend)
-    pure (bind, ports, match reattach with
-      | some r => r.state.mcpToken
-      | none => minted)
-  -- The repository's scripts are read from the daemon's copy, which a backend that runs them
-  -- elsewhere has to carry there. Only where the hooks run somewhere else: on this machine they
-  -- read it in place, and the agent has no business seeing it.
-  let scriptGrants : Array Exec.PathGrant :=
-    if appConfig.execution.scriptsRunOnHost then #[] else
-      (configRoot.map fun p =>
-        ({ path := p.toString, access := .rox, from_ := .orchestra } : Exec.PathGrant)).toArray
-  -- What the session is opened with. The grants are the same ones the agent's own launch will be
-  -- built from (`Sandbox.grantsFor`): a backend running the agent elsewhere reads them to know
-  -- what to carry there — the workspace, the plugin directories, the memories — and one running
-  -- it here ignores them and builds its ruleset per launch.
-  let pluginDirs ← guardCheckout (defaultPluginDirs appConfig)
-  let sharedMemoryDirs ←
-    guardCheckout (resolveMemoryDirs ioTask.memory (ioTask.repo.map (·.upstream)))
-  -- The identity's own memory is not selected by `memory`: that field chooses among the *shared*
-  -- memories, and an identity's is part of the identity rather than one of them (see
-  -- `Orchestra.Identity`). It is appended to the same array so it is mounted, described and
-  -- governed by the same one-file-per-memory convention as the rest.
-  --
-  -- Resolved here rather than beside the system prompt it is named in, because this array is also
-  -- what the session's grants are built from below: a backend that runs the agent elsewhere
-  -- carries these directories there, and one resolved after `openSession` would be a memory the
-  -- agent is told about and cannot read.
-  let identityMemoryDir : Option String ← match identity with
-    | none     => pure none
-    | some idn => pure (some (← guardCheckout (ensureMemoryDir (.identity idn.name))).toString)
-  let memoryDirs := sharedMemoryDirs ++ identityMemoryDir.toArray
-  -- Read before the environment is opened, because one of the things it says is which environment
-  -- to open: what a task needs installed is a property of the repository, and the repository is
-  -- where that is written down.
-  let repoConfig ← guardCheckout (RepoConfig.loadRepoConfig configRoot)
-  -- Where build output carried between task chains lives for this repository, on a backend that
-  -- keeps workspaces. See `Exec.SessionSpec.seedDir`.
-  let seedDir ← if persistent && !isolated then
-      guardCheckout (ioTask.repo.mapM (Repo.seedPath ·.fork))
-    else pure none
-  -- Resolve allowed tools: prefer explicit `tools` list, fall back to `mode` for backwards compat.
-  -- Here rather than beside the MCP server that serves them, because they are part of what the
-  -- task's kleis token says, and that token is derived before the session is opened (below).
-  let (requestedTools, usingModeFallback) := resolveTools ioTask.mode ioTask.tools
-  -- Only when the fallback actually granted something. `mode` is optional now, so every task
-  -- that writes neither field lands on `fork` — and warning about a deprecated field the task
-  -- never wrote, to say it was read as "grant nothing", is noise on every repository-independent
-  -- run. `pr` is the case that carries meaning and is worth migrating.
-  if usingModeFallback && !requestedTools.isEmpty then
-    IO.eprintln s!"  Deprecation warning: the 'mode' field is deprecated. \
-      Use 'tools' instead (e.g. {repr requestedTools}) and optionally 'read_only: true/false'."
-  let allowedTools ← guardCheckout (Server.withoutRepoScopedTools ioTask.repo requestedTools)
-  -- What the task's kleis token says about it: the task facts orchestra states, whichever path
-  -- the token takes. kleis decides which grants read them; orchestra only says what it knows.
-  let facts : Kleis.TaskFacts := {
-    taskId, repo := ioTask.repo, issueNumber := ioTask.issueNumber
-    tools := allowedTools, readOnly := ioTask.readOnly, prLabels := ioTask.prLabels
-    identity := identity.map (·.name), pushPrefix := appConfig.kleis.bind (·.pushPrefix)
-    org := appConfig.defaultOrganization }
-  let kleisFacts : Option Kleis.TaskFacts := appConfig.kleis.map fun _ => facts
-  -- Every level's narrowing, applied together: the task's own (which already carries its listener
-  -- action's and the task that queued it), and its identity's.
-  let kleisNarrow :=
-    (ioTask.kleisNarrow ++ (identity.map (·.kleisNarrow)).getD []).eraseDups
-  let kleisLevels : Kleis.SourceLevels := {
-    taskToken := ioTask.kleisToken, taskSpec := ioTask.kleisSpec
-    identitySpec := identity.bind (·.kleisSpec)
-    identityToken := (identity.bind (·.kleisToken)).isSome
-    roleSpec := ioTask.kleisRoleSpec }
-  -- The task's kleis token, once it has one, so every way out below can revoke it however the
-  -- task ends. A token left live after its task would go on being able to do what the task could.
-  let kleisRef ← IO.mkRef (none : Option Kleis.Minted)
-  let sessionSpecFor (kleisBundle : Option System.FilePath) : Exec.SessionSpec := {
-    workdir := repoPath
-    taskId  := if persistent then some taskId else none
-    continuesFrom := if persistent then continuesFrom else none
-    -- Over is read from the predecessor's record (`TaskStore`): a run that landed, or one the
-    -- startup sweep found killed and whose pods `Backend.reclaim` removed, will not start a pod
-    -- now. True for the daemon's restart resumes and for any other continuation of such a run —
-    -- a series follow-up queued before the restart included.
-    predecessorDead := persistent && predecessorOver
-    -- When the conversation comes from further back than the predecessor, the workspace may be
-    -- labelled only with that earlier run's id (`SessionSpec.workspaceFallback`).
-    workspaceFallback := if persistent && predecessorOver && sessionOwnerId != continuesFrom
-      then sessionOwnerId else none
-    seedDir
-    cancelled := match cancelToken with
-      | some t => t.isCancelled
-      | none   => pure false
-    grants  := Sandbox.grantsFor (agentDefOfBackend ioTask.backend).sandboxPaths
-                 appConfig.additionalSandboxPaths repoPath ioTask.readOnly pluginDirs memoryDirs
-                 ((tmpDir.map (·.toString)).getD "/tmp")
-                 ++ (kleisBundle.map Kleis.bundleGrant).toArray
-                 ++ scriptGrants
-    label   := taskId
-    -- The upstream, not the fork: what a repository runs in is a property of the repository, and an
-    -- operator writing `execution.options.images` writes down the name the repository is known by.
-    -- The fork is per-bot and appears nowhere a person would think to configure. Keyed the same
-    -- way as `resolveMemoryDirs` just above.
-    repo    := ioTask.repo.map (·.upstream.toString)
-    image   := repoConfig.image
-    -- What kind of work this is, which beats what the repository asked for (`Kubernetes.imageFor`).
-    taskImage := ioTask.executionImage
-    -- And how much of the cluster it takes, in place of `execution.options.resources`.
-    resources := ioTask.resources
-    -- And where in it, in place of `execution.options.node_selector`.
-    nodeSelector := ioTask.nodeSelector
-    -- Past this point the pod is gone and the task cannot be handed to another daemon: see
-    -- `Exec.enterReattachable` below.
-    beforeRelease := Exec.leaveReattachable taskId }
-  -- A picked-up task's environment is opened *again*, from what the last daemon recorded, with the
-  -- same spec it was opened with — which is why the spec is built the same way either way.
-  let openIt (kleisBundle : Option System.FilePath) : IO Exec.Session := do
-    let sessionSpec := sessionSpecFor kleisBundle
-    match reattach with
-    | none => execBackend.openSession sessionSpec
-    | some r =>
-      let some reopen := execBackend.reattach
-        | throw (Exec.reattachFailed s!"the '{execBackend.name}' backend cannot reopen an \
-environment")
-      try reopen r.state.session sessionSpec
-      catch e => throw (Exec.reattachFailed s!"{e}")
-  -- With a source, the token is derived before the session is opened, and its setup fetched: the
-  -- CA bundle the setup names is one of the paths the session opens with, which a backend running
-  -- the agent elsewhere carries there itself (`Kleis.bundleGrant`). Without one — the legacy path —
-  -- the bundle is kleis's own CA, and the token is minted once the session is up, as it always was.
-  -- A task picked up from a previous daemon keeps the token its agent is already running with
-  -- (`RunState`): a new one would not reach a process started before it.
-  let kept := keptToken (reattach.bind (·.state.kleis))
-  let (kleisPrepared, kleisBundle, session) ← openTaskSession (n := KleisT IO)
-    (fun kc x => withKleis kc x) appConfig.kleis kept kleisLevels kleisNarrow
-    (identity.bind (·.kleisToken)) facts openIt removeTaskCheckout IO.println (kleisRef.set ·)
-  IO.println s!"  Running in: {session.id}"
-  -- The MCP server has to come down however the task ends, not only when it ends well. It holds a
-  -- listening socket with the PAT's authority behind it and — off loopback — one port out of
-  -- `mcp_ports`, a range sized to the queue's parallelism. Leaking it on a throw leaks both for
-  -- the daemon's lifetime, and enough failed tasks would leave no port for any later one.
-  let shutdownRef ← IO.mkRef (none : Option (IO Unit))
-  let shutdownOnce : IO Unit := do
-    match ← shutdownRef.modifyGet fun s => (s, none) with
-    | some stop => stop
-    | none      => pure ()
-  -- The environment, closed once: at the end of a task that got there (7b, below), or by the
-  -- `finally` for one that did not.
-  let closedRef ← IO.mkRef false
-  let closeOnce : IO Unit := do
-    unless ← closedRef.modifyGet fun c => (c, true) do session.close
-  try
-    -- A task that continues another one is asking the agent to pick up a conversation it had
-    -- before, and that conversation is a file the agent CLI wrote where it was running. An
-    -- environment that is new each task and takes its home with it does not have it, and running
-    -- anyway would answer a follow-up prompt — "now also handle the timeout case" — with a model
-    -- that has never seen what came before. Better to stop and say which knob keeps it.
-    if initialResume.isSome && !session.carriesAgentState then
-      let what := match series with
-        | some name => s!"this task continues series '{name}' ({continuesFrom.getD "?"})"
-        | none      => s!"this task continues {continuesFrom.getD "another task"}"
-      TaskStore.saveTask { initialRecord with status := .failed }
-      throw (IO.userError s!"{what}, whose conversation the agent left in an environment that no \
-longer exists ({session.id} is new for every task). Enable per-task workspaces for this \
-execution backend — execution.options.task_volumes for kubernetes — or queue the work as a task \
-of its own.")
-    -- 4. Start MCP server (runs in this process, outside the sandbox)
-    -- With kleis the agent reaches the world itself, through the proxy. A derived token's setup
-    -- files go into the session's home now that there is one; the legacy token is minted here.
-    -- A picked-up task goes on with the token it `kept`; it is revoked when the task ends.
-    let kleisLaunch ← taskKleisLaunch (n := KleisT IO) (fun kc x => withKleis kc x)
-      appConfig.kleis kleisBundle kleisPrepared kept facts (Kleis.installFiles session)
-      IO.println (kleisRef.set ·)
-    -- What a task this one queues carries as its own source: the same, by name or reference.
-    let (inheritedSpec, inheritedToken) :=
-      (kleisPrepared.map (·.choice.inherited)).getD (none, none)
-    let inputJson := some (ResultType.valueToJson i input)
-    let outputRef ← IO.mkRef (none : Option Lean.Json)
-    let serverState : Server.State := {
-      repo := ioTask.repo
-      allowedTools
-      appId := appConfig.appId
-      privateKeyPath := appConfig.privateKeyPath
-      installationId
-      -- Resolved once, here, because the server serves one task and the task one repository. A
-      -- repository-independent task falls back to `github.pat`, which no tool it is granted can
-      -- spend: `withoutRepoScopedTools` above has already withheld every one that takes a PAT.
-      --
-      -- And none at all for a task checked out without an App installation (`serverPat`).
-      pat := auth.serverPat (ioTask.repo.map (fun r => appConfig.patFor r.upstream)
-        |>.getD appConfig.pat)
-      inputType := i
-      outputType := o
-      inputJson
-      outputRef := some outputRef
-      issueNumber := ioTask.issueNumber
-      taskId := some taskId
-      spawnPolicy  := ioTask.spawnPolicy
-      -- What an omitted field in a `queue_task` call inherits. `allowedTools` rather than the
-      -- task's raw `tools`: it is the list the server actually granted, after the repository-scoped
-      -- ones were withheld from a repository-independent task, so a queued task cannot inherit a
-      -- tool this one was refused.
-      spawnContext := { backend := ioTask.backend
-                      , model   := ioTask.model
-                      , repo    := ioTask.repo.map (·.upstream)
-                      , tools   := allowedTools
-                      , readOnly := ioTask.readOnly
-                      , identity := ioTask.identity
-                      , kleisSpec := inheritedSpec, kleisToken := inheritedToken
-                      , kleisNarrow
-                      -- A follow-up of the same kind of work needs the same tools.
-                      , executionImage := ioTask.executionImage }
-      enqueueTask  := some (enqueueTaskImpl appConfig)
-      prLabels  := ioTask.prLabels
-      defaultOrganization := appConfig.defaultOrganization
-      authToken := mcpToken
-      kleis := appConfig.kleis
-    }
-    -- A picked-up task's server comes back on the port its agent's relay is dialling, which was set
-    -- aside for it at startup (`Server.reservePorts`) so no new task could take it meanwhile.
-    let exactPort := reattach.map fun r => UInt16.ofNat r.state.mcpPort
-    let (port, shutdown) ← try
-        Server.start serverState (bindHost := mcpBind) (portRange := mcpPorts) (exactPort := exactPort)
-      catch e =>
-        if reattach.isSome then throw (Exec.reattachFailed s!"{e}") else throw e
-      finally
-        if let some p := exactPort then Server.releasePort p
-    shutdownRef.set (some shutdown)
-    IO.println s!"  MCP server on port {port}"
-    -- From here a picked-up task is a running task like any other (`Reattach.started`).
-    if let some r := reattach then r.started.set true
-    -- Resolved once, before the first attempt, rather than per attempt: the retries below
-    -- `--resume` the same conversation, and moving that conversation to a different account
-    -- part-way through would hand the agent a session the new account has never seen.
-    -- Marked at the point the choice is made, not here: a caller that resolved for us (the queue
-    -- daemon, under its claim lock) already recorded it, and re-stamping would make two accounts
-    -- look equally recently used when only one of them ran. A picked-up task keeps the account it
-    -- was running on, for the same reason.
-    let authLabel ← match reattach.bind (·.state.authLabel), preresolvedAuth with
-      | some l, _ => pure (some l)
-      | none, some l => pure (some l)
-      | none, none => do
-        let label ← selectAuthSource appConfig ioTask
-        if let some l := label then Usage.markUsed (ioTask.backend.getD "claude") l
-        pure label
-    -- Where the task is, on record before each step starts (`Orchestra.RunState`), for a daemon
-    -- that has to carry it on after a restart. Only for an environment that can be reopened
-    -- (`Session.snapshot`) and only when the daemon is configured to; a record that cannot be
-    -- written makes the task one that is not handed over — it drains, as every task used to.
-    let canHandOver := session.snapshot.isSome && appConfig.queue.reattachAfterRestart && handOverable
-    let recordStep (phase : RunState.Phase) (attempt : Nat) : IO Unit := do
-      let some snap := session.snapshot | return
-      unless canHandOver do return
-      try
-        RunState.save taskId {
-          phase, attempt, backend := execBackend.name, session := snap
-          repoPath := repoPath.toString, mcpPort := port.toNat, mcpToken
-          kleis := (← kleisRef.get).map fun m =>
-            { token := m.token, revocationId := m.revocationId, expires := m.expires }
-          authLabel }
-        Exec.enterReattachable taskId
-      catch e =>
-        IO.eprintln s!"  Warning: could not record where task {taskId} is ({e}); it will not be \
-handed to the next daemon"
-        Exec.leaveReattachable taskId
-    let maxAttempts := repoConfig.validation.maxRetries + 1
-    -- The attempt the loop starts at: the first, or the one a picked-up task had reached.
-    let firstAttempt := match reattach with
-      | some r => match r.state.phase with
-        | .init => 0
-        | _ => resumeAttempt r.state.attempt maxAttempts
-      | none => 0
-    -- 5. Run the init hook, in the session — that is where the agent will work, and where
-    -- `init.sh` installs the toolchain `validation.sh` later needs. The repository's config was read
-    -- before the session was opened, since it says which environment to open. A picked-up task
-    -- that had got past it does not run it again.
-    if reattach.all (·.state.phase == .init) then
-      recordStep .init 0
-      RepoConfig.runInitIfNeeded session repoPath configRoot (runId := some (stepRunId "init"))
-    -- 6. Validation loop: before.sh → agent → validation.sh, retry on failure
-    let baseSystemPrompt ← loadSystemPrompt ioTask.systemPrompt
-    -- Ordered: what the operator wrote, then who the agent is, then the directories it may write
-    -- to — the identity section says the memory is its own, and the memory section that follows is
-    -- where that directory is actually listed.
-    let promptSections : List String :=
-      [ baseSystemPrompt
-      , identity.map (identitySystemPrompt · identityMemoryDir)
-      , identity.bind identityInstructions
-      , memorySystemPrompt memoryDirs
-      -- A derived token's card says what it reaches, in kleis's words; the legacy token gets
-      -- orchestra's own GitHub section, as before.
-      , match kleisPrepared with
-        | some p => some (Kleis.cardPrompt p.card)
-        | none   => kleisFacts.map Kleis.systemPrompt ].filterMap id
-    let systemPrompt :=
-      if promptSections.isEmpty then none else some (String.intercalate "\n\n" promptSections)
-    -- 6b. Load prepend prompt and apply to task prompt
-    let prependPrompt ← loadPrependPrompt ioTask.prependPrompt
-    let baseTaskPrompt :=
-      match prependPrompt with
-      | none    => ioTask.prompt
-      | some pp => pp ++ "\n\n" ++ ioTask.prompt
-    -- A picked-up task's conversation is the one its record names: a retry that has not started
-    -- yet resumes it.
-    let initialSession : Option String := initialRecord.sessionId.filter fun _ => reattach.isSome
-    -- Asked between the steps of the loop, as well as by the runs themselves (`attemptLoop`).
-    let cancelRequested : IO Bool := match cancelToken with
-      | some t => return (← t.getCancellationReason) == some .cancel
-      | none   => pure false
-    -- A task picked up at a retry needs the validation output that retry's prompt quotes. It is in
-    -- the pod, in the run of the attempt before (`validate-<k>`), which this replays.
-    let mut replayedValidationOutput : String := ""
-    if firstAttempt > 0 && (← RepoConfig.hasValidationScript configRoot) then
-      let (_, out) ← RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some (firstAttempt - 1)))) (cancel := cancelToken)
-      replayedValidationOutput := out
-    let agentDef := agentDefOfBackend ioTask.backend
-    let backendName := ioTask.backend.getD "claude"
-    let backendConfig := appConfig.agentAuthConfigs.find? (fun c => c.name == backendName)
-    -- The credentials the run was handed (`Redact.runSecrets`), for scrubbing its validation's
-    -- output: the GitHub and MCP tokens and kleis's from the start, the agent's environment once a
-    -- launch has said what it was (`onSecrets`), and the configured ones throughout.
-    let runSecrets ← IO.mkRef (Redact.runSecrets token mcpToken
-      ((kleisLaunch.map (·.env)).getD #[]) ++ Redact.configSecrets appConfig)
-    let runAttempt (attempt : Nat) (lastValidationOutput : String) (sessionId : Option String) :
-        IO Sandbox.LaunchResult := do
-      recordStep .attempt attempt
-      RepoConfig.runHook session repoPath configRoot "before.sh"
-        (runId := some (stepRunId "before" (some attempt)))
-      let prompt :=
-        if attempt == 0 then baseTaskPrompt
-        else repoConfig.validation.retryPrompt.replace "{{validation_output}}" lastValidationOutput
-      let resume := if attempt == 0 then initialResume else sessionId
-      IO.println s!"  Launching agent (attempt {attempt + 1}/{maxAttempts})..."
-      let apiKeyEnv ← resolveAuthEnv appConfig agentDef backendName authLabel
-      let extraPorts := backendConfig.map (·.extraPorts) |>.getD #[]
-      let debugLogFile : Option System.FilePath ←
-        if debug then
-          let suffix := if attempt == 0 then "" else s!".retry{attempt}"
-          pure (some ((← TaskStore.tasksDir) / s!"{taskId}{suffix}.debug.jsonl"))
-        else pure none
-      let taskLogFile : Option System.FilePath ← do
-        let suffix := if attempt == 0 then "" else s!".retry{attempt}"
-        pure (some ((← Dirs.dataBase) / "logs" / repoLogDir ioTask.repo / s!"{taskId}{suffix}.log"))
-      Sandbox.launchAgent agentDef repoPath prompt port token
-        (debug := debug) (pluginDirs := pluginDirs) (memoryDirs := memoryDirs)
-        (subAgent := ioTask.agent) (model := ioTask.model) (systemPrompt := systemPrompt)
-        (resume := resume) (budget := ioTask.budget.getD 4.0) (cancelToken := cancelToken)
-        (extraEnv := apiKeyEnv ++ (tmpDir.map fun p => ("TMPDIR", some p.toString)).toArray)
-        (tmpDir := (tmpDir.map (·.toString)).getD "/tmp")
-        (debugLogFile := debugLogFile) (logFile := taskLogFile)
-        (readOnly := ioTask.readOnly) (extraPorts := extraPorts)
-        (additionalPaths := appConfig.additionalSandboxPaths)
-        (interactiveAgent := interactiveAgent) (goal := ioTask.goal) (session := session)
-        (mcpToken := mcpToken) (kleis := kleisLaunch)
-        (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
-        (attribution := appConfig.attribution.render backendName ioTask.model taskId
-          initialRecord.label)
-        (runId := some (stepRunId "agent" (some attempt)))
-        (onSecrets := fun ss => runSecrets.modify fun old => (ss ++ old).eraseDups)
-        -- Written while the run is still `running`, as soon as the agent names its conversation.
-        -- The save after the loop is the one that normally lands it, but a task whose daemon is
-        -- killed mid-run never reaches that save, and a record with no session id is one that
-        -- `orchestra queue retry` and the daemon's restart resume (`Queue.resumeEntryFor`) can
-        -- only start over from a clean checkout. Status stays `running`: only the end of the run
-        -- knows the verdict, and the startup sweep turns a stranded `running` into `unfinished`.
-        (onSessionId := fun sid =>
-          TaskStore.saveTask { initialRecord with sessionId := some sid, status := .running })
-    let validate (attempt : Nat) : IO (Option (Bool × String)) := do
-      if !(← RepoConfig.hasValidationScript configRoot) then return none
-      IO.println "  Running validation script..."
-      let (passed, output) ← RepoConfig.runValidation session repoPath configRoot
-        (runId := some (stepRunId "validate" (some attempt))) (cancel := cancelToken)
-      -- Next to the attempt's log, for whoever follows the run (`TaskLog`): what the validation
-      -- said is otherwise only in the retry prompt and the daemon's console.
-      try TaskLog.writeValidation ioTask.repo taskId attempt passed output (← runSecrets.get)
-      catch e => IO.eprintln s!"  Warning: could not record the validation result: {e}"
-      return some (passed, output)
-
-    let outcome ← attemptLoop maxAttempts firstAttempt initialSession replayedValidationOutput
-      cancelRequested runAttempt validate (interactiveAgent := interactiveAgent)
-      (onUsageLimit := fun result => do
-        -- Record against the source that actually ran, before anything else can be dispatched to
-        -- it. The reset time comes from the agent's own `rate_limit_event` when it emitted one;
-        -- otherwise `markLimited` falls back to the last poll, then to a default backoff.
-        if let some label := authLabel then
-          Usage.markLimited backendName label ioTask.model "agent reported a usage limit"
-            (resetHint := result.rateLimitReset))
-    let sessionId := outcome.sessionId
-    let lastAttempt := outcome.lastAttempt
-    -- 7. Run after hook and shut down MCP server
-    recordStep .after lastAttempt
-    RepoConfig.runHook session repoPath configRoot "after.sh" (runId := some (stepRunId "after"))
-    -- Here as well as in the `finally`, so the agent's tool endpoint is gone before the task's
-    -- bookkeeping runs rather than merely by the time the task is over. `shutdownOnce` is what
-    -- makes saying it twice safe.
-    shutdownOnce
-    -- 7b. Close the environment before the verdict is written, not after: until the pod is gone
-    -- the task can still be handed to the next daemon (which closes it again, and writes the
-    -- verdict itself), and the verdict is what tells it the task is over. `closeOnce` is the same
-    -- close the `finally` would make.
-    recordStep .closing lastAttempt
-    -- A close that fails is logged and the task goes on to its verdict, as it did when the close
-    -- was only in the `finally`: the status is written either way.
-    try closeOnce catch e =>
-      IO.eprintln s!"  Warning: closing the task's environment failed: {e}"
-    -- 8. Persist final task state. Decided by the loop alone: a cancel that arrives from here on,
-    -- while `after.sh` runs or the environment closes, finds the work already done and changes
-    -- nothing (`LoopOutcome.status`).
-    let finalStatus := outcome.status
-    -- A run that got all the way through is proof the source is usable *for the model it ran*,
-    -- which retires the blocks that covered that model and leaves the rest standing.
-    if finalStatus matches .completed then
-      if let some label := authLabel then
-        Usage.markOk (ioTask.backend.getD "claude") label ioTask.model
-    TaskStore.saveTask { initialRecord with sessionId, status := finalStatus }
-    if let some seriesName := series then
-      TaskStore.updateSeriesPointer seriesName taskId
-    IO.println s!"=== Task {idx} done ===\n"
-    let outputJson ← outputRef.get
-    let typedOutput : Option o.Type ← do
-      match outputJson with
-      | none => pure none
-      | some j =>
-        match ResultType.valueFromJson o j with
-        | .ok v    => pure (some v)
-        | .error e =>
-          IO.eprintln s!"  Warning: failed to parse task output: {e}"
-          pure none
-    return ((taskId, finalStatus), typedOutput, outputJson)
-  finally
-    -- Both released however the task ended, including by exception. The shutdown is guarded so
-    -- that a listener that refuses to come down cannot also cost us the session close, which is
-    -- the half that brings the agent's work back.
-    try shutdownOnce catch e =>
-      IO.eprintln s!"  Warning: could not shut down the MCP server: {e}"
-    -- Closed however the task ended, including by exception: for a backend that holds a pod and a
-    -- copy of the workspace, this is what brings the work back and stops paying for it. Before the
-    -- kleis token is revoked, not after: until the pod is gone the task may yet be handed to the
-    -- next daemon (`SessionSpec.beforeRelease`), whose agent goes on using that token.
-    try closeOnce finally
-      -- However the close went, the task is past the point another daemon could pick it up, and
-      -- nothing is left on record for one to try.
-      Exec.leaveReattachable taskId
-      try RunState.delete taskId catch _ => pure ()
-      if let (some kc, some minted) := (appConfig.kleis, ← kleisRef.get) then
-        try Kleis.revoke kc minted catch e =>
-          IO.eprintln s!"  Warning: could not revoke the task's kleis token: {e}"
-      removeTaskCheckout
+  withSandbox execBackend <|
+    runPrepared (m := SandboxT IO) (n := KleisT (SandboxT IO)) (fun kc x => withKleis kc x)
+      (TaskHooks.io appConfig ioTask taskId execBackend (reattach.map (·.started)) cancelToken)
+      { appConfig, ioTask, input, idx, debug, taskId, initialRecord, continuesFrom, series
+        cancelToken, interactive, interactiveAgent, slotOverride, preresolvedAuth
+        reattach := reattach.map fun r => (r.record, r.state), handOverable, identity, auth
+        initialResume, sessionOwnerId, predecessorOver
+        backendName := execBackend.name, persistent := execBackend.persistentWorkspaces }
 
 /-- Run a single task: clone repo, start MCP server, run validation loop.
 

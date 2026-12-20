@@ -731,7 +731,7 @@ def checkoutSourcePath (fork : Repository) (taskId : String) : IO System.FilePat
 def checkoutConfigPath (fork : Repository) (taskId : String) : IO System.FilePath :=
   taskCheckoutPath fork s!"{taskId}.config"
 
-/-- The scratch directory an isolated checkout task gets instead of the shared `/tmp`, on a backend
+/-- The scratch directory a task with a repository gets instead of the shared `/tmp`, on a backend
     that runs the agent on this machine. -/
 def checkoutTmpPath (fork : Repository) (taskId : String) : IO System.FilePath :=
   taskCheckoutPath fork s!"{taskId}.tmp"
