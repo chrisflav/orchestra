@@ -35,6 +35,9 @@ def randomHex (n : Nat) : IO String := do
   let bytes ← IO.FS.withFile "/dev/urandom" .read fun h => h.read n.toUSize
   return String.join (bytes.toList.map toHex)
 
+/-- Read and write for the owner, nothing for anyone else: `0600`. -/
+def ownerOnly : IO.FileRight := { user := { read := true, write := true } }
+
 /-- The secret as configured, without ever inventing one, in priority order:
     1. an explicit `flagPassword` (`--password`),
     2. `$ORCHESTRA_DASHBOARD_PASSWORD`,
@@ -49,6 +52,9 @@ def lookupPassword (flagPassword : Option String := none) : IO (Option String) :
     if !p.trimAscii.isEmpty then return some p.trimAscii.toString
   let path ← secretFile
   if ← path.pathExists then
+    -- A file written before it was created owner-only, or loosened since, is tightened. Best
+    -- effort: a client reading a file it does not own cannot, and need not fail for it.
+    try IO.setAccessRights path ownerOnly catch _ => pure ()
     let p := (← IO.FS.readFile path).trimAscii.toString
     if !p.isEmpty then return some p
   return none
@@ -66,9 +72,7 @@ def resolvePassword (flagPassword : Option String := none) : IO (String × Bool)
   -- Created empty with owner-only permissions *before* the secret goes in, so the value is
   -- never briefly world-readable under a permissive umask.
   IO.FS.writeFile path ""
-  try
-    let _ ← IO.Process.run { cmd := "chmod", args := #["600", path.toString] }
-  catch _ => pure ()
+  IO.setAccessRights path ownerOnly
   IO.FS.writeFile path (p ++ "\n")
   return (p, true)
 

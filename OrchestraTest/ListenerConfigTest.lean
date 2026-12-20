@@ -351,3 +351,41 @@ def aSeriesNamesOnlyNumbersAndRepositories : Test := do
   match actionOf "{\"prompt_template\": \"x\", \"series\": \"{{title}}\"}" with
   | .ok _ => TestM.fail "a series naming an event's title was accepted"
   | .error e => TestM.assert ((e.splitOn "series").length ≥ 2) e
+
+/-! ## Who may trigger a listener -/
+
+@[test]
+def isAuthorized_emptyIsNobodyAndStarIsEveryone : Test := do
+  TestM.assert (!isAuthorized [] "alice") (msg := "an empty list admits nobody")
+  TestM.assert (isAuthorized ["*"] "mallory") (msg := "`*` admits everyone")
+  TestM.assert (isAuthorized ["alice"] "alice")
+  TestM.assert (!isAuthorized ["alice"] "mallory")
+  TestM.assert (!isAuthorized ["alice"] "") (msg := "an item without an author is nobody's")
+
+@[test]
+def isAuthorizedAuthor_admitsThePatOwnerOnlyByName : Test := do
+  TestM.assert (!isAuthorizedAuthor ["*"] (some "Bot") "bot") (msg := "`*` does not admit it")
+  TestM.assert (isAuthorizedAuthor ["*"] (some "bot") "alice")
+  TestM.assert (isAuthorizedAuthor ["bot"] (some "bot") "bot") (msg := "listed by name it is")
+  TestM.assert (isAuthorizedAuthor ["*"] none "bot") (msg := "an unknown PAT owner changes nothing")
+
+private def listenerWith (users : String) : Option ListenerConfig :=
+  let j := s!"\{\"source\": \{\"type\": \"github-comments\",
+      \"repos\": [\{\"upstream\": \"org/repo\", \"fork\": \"my-org/fork\"}],
+      \"trigger\": \"@bot\"{users}},
+    \"action\": \{\"prompt_template\": \"x\"}}"
+  (Json.parse j >>= FromJson.fromJson? (α := ListenerConfig)).toOption
+
+/-- A listener the old reading of `authorized_users` left open to everyone is named, so that the
+    daemon can refuse to start rather than change what it does without a word. -/
+@[test]
+def unauthorizedListeners_namesTheOnesThatWouldAdmitNobody : Test := do
+  let parsed := #[("open-old-way", listenerWith ""),
+                  ("empty", listenerWith ", \"authorized_users\": []"),
+                  ("star", listenerWith ", \"authorized_users\": [\"*\"]"),
+                  ("named", listenerWith ", \"authorized_users\": [\"alice\"]")]
+  let configs := parsed.filterMap fun (n, c) => c.map (n, ·)
+  TestM.assertEqual configs.size 4 (msg := "every test listener parses")
+  TestM.assertEqual (unauthorizedListeners configs []) #["open-old-way", "empty"]
+  TestM.assertEqual (unauthorizedListeners configs ["bob"]) #[]
+    (msg := "the global list covers the listeners that name none")

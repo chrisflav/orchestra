@@ -20,9 +20,10 @@ namespace Orchestra
 
 /-- One memory directory a task can be given. -/
 inductive MemoryDir where
-  /-- The global memory, `<data>/memory`, shared by every task whose `memory` asks for it. -/
+  /-- The global memory, `<data>/memory/_global`, shared by every task whose `memory` asks for
+      it. -/
   | global
-  /-- An upstream repository's memory, `<data>/memory/<owner>-<name>`. -/
+  /-- An upstream repository's memory, `<data>/memory/<owner>/<name>` (lowercased). -/
   | project (upstream : Repository)
   /-- An identity's own memory, `<data>/identities/<name>/memory` (`Orchestra.Identity` says why
       not under `<data>/memory`). -/
@@ -48,9 +49,66 @@ def ensureMemoryDir (name : String) : IO System.FilePath := do
 
 end Identity
 
-/-- The name of an upstream's directory under `<data>/memory`. -/
-def MemoryDir.projectName (upstream : Repository) : String :=
-  s!"{upstream.owner}-{upstream.name}"
+/-! ## The layout under `<data>/memory`
+
+```
+<data>/memory/_global/          -- global memory (`memory: global` or `both`)
+<data>/memory/<owner>/<name>/   -- one upstream repository's memory, both halves lowercased
+<data>/memory/.layout           -- the layout marker, written once the tree is in this shape
+```
+
+No memory directory is inside another, so a task given one reaches only that one. The mapping
+from a repository to its directory is injective: owner and name are separate path components,
+`Repository.validOwner`/`validName` keep both to characters that cannot form a separator or a
+dot-segment, and an owner cannot begin with `_`, so no repository's directory is `_global`.
+Lowercasing follows GitHub, for which `Owner/Repo` and `owner/repo` are one repository.
+
+Before this layout, global memory was `<data>/memory` itself and a repository's was
+`<data>/memory/<owner>-<name>` inside it, which gave every task with global memory every
+repository's, and let `a-b/c` and `a/b-c` share one. `Orchestra.MemoryLayout` moves an old tree
+into this shape at start-up.
+-/
+
+/-- The global memory's directory name under `<data>/memory`. -/
+def MemoryDir.globalName : String := "_global"
+
+/-- The layout marker's file name under `<data>/memory`. -/
+def MemoryDir.layoutMarker : String := ".layout"
+
+/-- The current layout version, the contents of the marker. -/
+def MemoryDir.layoutVersion : String := "2"
+
+/-- Where `dir` is, relative to the data directory. Refuses a repository whose owner or name is
+    not one GitHub allows (a policy's `owner/*`, say), and an identity name that is not a usable
+    configuration name: either would otherwise be a path component naming something else. -/
+def MemoryDir.relPath : MemoryDir → Except String System.FilePath
+  | .global => .ok (System.FilePath.mk "memory" / MemoryDir.globalName)
+  | .project upstream =>
+    if Repository.validOwner upstream.owner && Repository.validName upstream.name then
+      .ok (System.FilePath.mk "memory" / upstream.owner.toLower / upstream.name.toLower)
+    else .error s!"'{upstream}' is not a repository a memory directory can be named after"
+  | .identity name => do
+    Utils.checkConfigName "identity" name
+    return System.FilePath.mk "identities" / name / "memory"
+
+/-- Whether `memBase` (`<data>/memory`) is in the current layout. -/
+def MemoryDir.layoutCurrent (memBase : System.FilePath) : IO Bool := do
+  let marker := memBase / MemoryDir.layoutMarker
+  if !(← marker.pathExists) then return false
+  return (← IO.FS.readFile marker).trim == MemoryDir.layoutVersion
+
+/-- Make sure `memBase` is in the current layout before a directory is created in it: a tree that
+    does not exist yet, or is empty, simply gets the marker. One with content and no marker is an
+    old tree that `Orchestra.MemoryLayout.migrate` has not moved yet; creating directories in it
+    would mix the two layouts, so that is refused. The daemon and `orchestra run` migrate at
+    start-up, before anything gets here. -/
+def MemoryDir.ensureLayout (memBase : System.FilePath) : IO Unit := do
+  if ← MemoryDir.layoutCurrent memBase then return
+  IO.FS.createDirAll memBase
+  unless (← memBase.readDir).isEmpty do
+    throw (.userError s!"{memBase} is in the old memory layout and has not been migrated; \
+start the daemon (or `orchestra run`), which migrates it")
+  Utils.writeFileAtomically (memBase / MemoryDir.layoutMarker) MemoryDir.layoutVersion
 
 /-- Creating the memory directories. -/
 class MonadMemoryDirs (m : Type → Type) where
@@ -64,10 +122,12 @@ instance : MonadMemoryDirs IO where
   ensureMemoryDir
     | .identity name => Identity.ensureMemoryDir name
     | dir => do
-      let memBase := (← Dirs.dataBase) / "memory"
-      let path := match dir with
-        | .project upstream => memBase / MemoryDir.projectName upstream
-        | _ => memBase
+      let rel ← match dir.relPath with
+        | .ok r => pure r
+        | .error e => throw (IO.userError e)
+      let base ← Dirs.dataBase
+      MemoryDir.ensureLayout (base / "memory")
+      let path := base / rel
       IO.FS.createDirAll path
       return path
 

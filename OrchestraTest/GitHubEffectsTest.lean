@@ -173,7 +173,7 @@ def labelIssue_anUnknownLabelIsRefusedBeforeAnythingIsWritten : Test := do
 def comment_goesToTheTasksIssueOnTheUpstream : Test := do
   let (_, err, w) ← call (scope ["comment"]) (.comment (.issue "hello"))
   TestM.assert (!err) "posted"
-  TestM.assert (w.comments == #[.issue upstream 7 "hello"]) s!"one comment: {repr w.comments}"
+  TestM.assert (w.comments == #[.issue upstream 7 (GitHub.markAgentComment "hello")]) s!"one comment: {repr w.comments}"
 
 @[test]
 def comment_aReviewCarriesItsInlineComments : Test := do
@@ -181,7 +181,8 @@ def comment_aReviewCarriesItsInlineComments : Test := do
     { path := "a.lean", line := 3, body := "nit", side := "RIGHT" }
   let (_, err, w) ← call (scope ["comment"]) (.comment (.review "looks good" #[inline]))
   TestM.assert (!err) "posted"
-  TestM.assert (w.comments == #[.review upstream 7 "looks good" [("a.lean", 3, "nit", "RIGHT")]])
+  TestM.assert (w.comments == #[.review upstream 7 (GitHub.markAgentComment "looks good")
+    [("a.lean", 3, GitHub.markAgentComment "nit", "RIGHT")]])
     s!"one review: {repr w.comments}"
 
 @[test]
@@ -189,7 +190,7 @@ def comment_aReplyToAnotherPrsCommentIsRefusedAndNotPosted : Test := do
   let w0 : Fake.World := { reviewCommentPrs := [(500, 7), (501, 8)] }
   let (_, err, w) ← call (scope ["comment"]) (.comment (.replyInline "yes" 500)) w0
   TestM.assert (!err) "a reply on the task's own PR"
-  TestM.assert (w.comments == #[.reply upstream 7 500 "yes"]) s!"posted: {repr w.comments}"
+  TestM.assert (w.comments == #[.reply upstream 7 500 (GitHub.markAgentComment "yes")]) s!"posted: {repr w.comments}"
   let (text, err, w) ← call (scope ["comment"]) (.comment (.replyInline "yes" 501)) w0
   TestM.assert (err && text.contains "does not belong to issue #7") s!"refused: {text}"
   TestM.assert w.comments.isEmpty "nothing posted"
@@ -199,7 +200,7 @@ def comment_aNewInlineCommentNamesItsLine : Test := do
   let (_, err, w) ← call (scope ["comment"])
     (.comment (.newInline { path := "b.lean", line := 9, body := "why?", side := "LEFT" }))
   TestM.assert (!err) "posted"
-  TestM.assert (w.comments == #[.inline upstream 7 "why?" "b.lean" 9 "LEFT"])
+  TestM.assert (w.comments == #[.inline upstream 7 (GitHub.markAgentComment "why?") "b.lean" 9 "LEFT"])
     s!"one inline comment: {repr w.comments}"
 
 @[test]

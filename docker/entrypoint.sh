@@ -92,23 +92,29 @@ else
   # Written to a per-process temporary file and renamed into place, so a reader never sees a
   # half-written config — the dashboard container reads this file while the daemon may be
   # writing it. `mv` within one directory is atomic.
-  # Owner-only: it holds the PAT and the Claude token, and lands in a host bind mount. The
+  #
+  # Created owner-only (it holds the PAT and agent tokens), and the tokens are read by jq from its
+  # environment rather than passed as arguments, where every process could read them. The
   # dashboard reads it as the same user.
   tmp="$CONFIG_FILE.$$.tmp"
-  ( umask 077 && : > "$tmp" )
-  jq -n \
-    --arg pat          "${ORCHESTRA_GITHUB_PAT:-}" \
+  ( umask 077
+    ORCHESTRA_GITHUB_PAT="${ORCHESTRA_GITHUB_PAT:-}" \
+    ORCHESTRA_CLAUDE_TOKEN="${ORCHESTRA_CLAUDE_TOKEN:-}" \
+    ORCHESTRA_ANTHROPIC_API_KEY="${ORCHESTRA_ANTHROPIC_API_KEY:-}" \
+    jq -n \
     --arg app_id       "${ORCHESTRA_GITHUB_APP_ID:-0}" \
     --arg key_path     "${ORCHESTRA_GITHUB_PRIVATE_KEY_PATH:-}" \
-    --arg claude_token "${ORCHESTRA_CLAUDE_TOKEN:-}" \
-    --arg api_key      "${ORCHESTRA_ANTHROPIC_API_KEY:-}" \
-    '{
+    '$ENV.ORCHESTRA_GITHUB_PAT as $pat
+     | $ENV.ORCHESTRA_CLAUDE_TOKEN as $claude_token
+     | $ENV.ORCHESTRA_ANTHROPIC_API_KEY as $api_key
+     | {
        github_app: { app_id: ($app_id | tonumber), private_key_path: $key_path },
        github: { pat: $pat }
      }
      + (if $claude_token == "" then {} else { claude_token: $claude_token } end)
      + (if $api_key == "" then {} else { anthropic_api_key: $api_key } end)' \
-    > "$tmp"
+    > "$tmp" )
+  chmod 600 "$tmp"
   mv "$tmp" "$CONFIG_FILE"
 
   echo "[entrypoint] wrote $CONFIG_FILE"

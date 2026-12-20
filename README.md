@@ -231,6 +231,23 @@ Create `~/.config/orchestra/config.json`:
 }
 ```
 
+`authorized_users` lists the GitHub logins that may trigger a listener, for every listener that
+does not set its own. `["*"]` admits every GitHub user. An empty or missing list admits nobody;
+this used to mean everyone, and the daemon refuses to start while a GitHub listener would be left
+admitting nobody, naming it.
+
+Agents post on GitHub as the account their PAT belongs to. The issue, comment and PR-review
+listeners do not take anything that account wrote as a trigger unless `authorized_users` names it
+explicitly — `["*"]` does not admit it — so text an agent posts, by the `comment` tool or any other
+way its token allows, does not start another task. If the PAT is your own account and you trigger
+listeners yourself, list your login. Comments posted through the `comment` tool also carry an
+invisible marker, and listeners skip anything carrying it whoever wrote it.
+The account excluded is the one the listener's own PAT for the repository belongs to (`gh api
+user`). An agent that reaches GitHub through kleis with a different PAT posts as that token's
+account, which is not excluded; name it out of `authorized_users` by listing logins rather than
+`"*"`. When the listener cannot learn its PAT's login, it logs a warning once and, until it can,
+excludes nobody.
+
 `default_organization` is the organisation under which orchestra may create repositories. It is
 used whenever orchestra resolves the fork for a task that pushes (a task queued over the API, for
 instance, names only its target): a task targets a repository its pull requests must land in, and the agent works on a *fork* it can
@@ -792,7 +809,7 @@ Fields:
 - `budget` — maximum spend in USD (default `4.0`)
 - `read_only` — mount the clone read-only; used by review tasks
 - `memory` — which shared memory directories the agent may persist to: `"none"`, `"global"`,
-  `"project"`, or `"both"` (default)
+  `"project"`, or `"both"` (default). See [memory directories](#memory-directories)
 - `identity` — name of the [identity](#identities) this task is performed under. The task gets
   that identity's own memory. Naming one that is not configured fails the task
 - `priority` — queue priority, higher runs first (default `10`)
@@ -1224,10 +1241,9 @@ manual is a thing you will hear about.
 Each identity gets `$XDG_DATA_HOME/orchestra/identities/<name>/memory/`, mounted read-write into
 the sandbox and named in the agent's system prompt as its own.
 
-It sits outside `<data>/memory/` on purpose. That directory *is* the global memory — a task whose
-`memory` is `global` or `both` is handed the root itself — so an identity's memory kept under it
-would be one every ordinary task could read and rewrite. For the same reason `"memory": "none"`
-does not switch it off: that field chooses among the shared memories, and an identity's own is
+It sits outside `<data>/memory/` on purpose: that tree holds the shared memories, named after
+repositories, and an identity's memory is reachable only by naming the identity. For the same
+reason `"memory": "none"` does not switch it off: that field chooses among the shared memories, and an identity's own is
 part of the identity.
 
 The one-file-per-subject convention of [memory](#task-files) applies here too. Two tasks can run
@@ -1236,6 +1252,33 @@ under one identity at the same time, and neither can see the other's edits.
 Worth knowing: memory directories are also passed to the agent as plugin directories, so a run can
 leave behind a skill that every later run under that identity loads as instructions. That is how
 shared memory has always worked; per-identity memory makes it durable and scoped to one name.
+
+## memory directories
+
+The shared memories live under `$XDG_DATA_HOME/orchestra/memory/`:
+
+```
+memory/_global/          global memory: tasks whose `memory` is "global" or "both"
+memory/<owner>/<name>/   one upstream repository's memory: "project" or "both"
+memory/_unclaimed/       what an upgrade could not attribute (given to no task)
+```
+
+A task is given only the directories its `memory` asks for: its own upstream repository's, and
+global memory. No directory is inside another, so a task cannot reach another repository's memory
+through either. Owner and name are lowercased (GitHub treats `Owner/Repo` and `owner/repo` as one
+repository) and held to GitHub's characters, so two repositories never share a directory.
+
+Global memory is shared on purpose: it is for what spans repositories, and every task given it can
+read and write what the others left there. Give tasks `"project"` (or `"none"`) where that sharing
+is not wanted.
+
+**Upgrading.** Before this layout, global memory was `memory/` itself and each repository's was
+`memory/<owner>-<name>` inside it. The daemon (and `orchestra run`) moves an old tree into the new
+layout at start-up, once: a directory named `<owner>-<name>` for exactly one repository this
+instance has queued or run tasks for becomes that repository's; one that fits several (`a-b/c` and
+`a/b-c`) goes to `memory/_unclaimed/` for the operator to sort out; everything else becomes global
+memory. It prints each move. Until the tree is migrated, a task given memory fails rather than
+writing into a mixed layout.
 
 ## running tasks
 
@@ -1490,7 +1533,11 @@ Fields:
   `"github-labels"`, `"github-label-count"` or `"shell"`
 - `source.repos` — list of `{"upstream": "...", "fork": "..."}` pairs
 - `source.trigger` — only events whose body contains this string are processed
-- `source.authorized_users` — list of GitHub logins that may trigger the listener; empty means allow everyone
+- `source.authorized_users` — list of GitHub logins that may trigger the listener. Left out or
+  empty, the top-level `authorized_users` of `config.json` applies. `["*"]` admits every GitHub
+  user, except the account the PAT belongs to, which must be listed by name to trigger an
+  issue, comment or PR-review listener; an empty list admits nobody, and the daemon refuses to
+  start while a GitHub listener would admit nobody (see [Breaking changes](CHANGELOG.md))
 - `action.prompt_template` — template rendered with event variables (e.g. `{{upstream}}`, `{{fork}}`, `{{issue_number}}`, `{{body}}`, `{{author}}`)
 - `action.upstream` / `action.fork` — the repositories the queued task works on, as templates.
   Left out, they fall back to the `{{upstream}}`/`{{fork}}` variables the event source supplies —
@@ -1688,7 +1735,7 @@ flag on `orchestrad dashboard` / `serve` (and `orchestra dashboard`) or an envir
 
 ```sh
 ORCHESTRA_OIDC_CLIENT_SECRET_FILE=~/.config/orchestra/oidc.secret \
-orchestrad dashboard --site web/dist --secure-cookie \
+orchestrad dashboard --site web/dist --trusted-proxy 127.0.0.1 \
   --public-url https://orchestra.example.com \
   --oidc-issuer https://id.example.com/realms/main --oidc-client-id orchestra \
   --oidc-name Keycloak --oidc-allow 'email:alice@example.com, group:orchestra-admins'
@@ -1702,7 +1749,7 @@ clients, so add `email` only if the client is registered with it:
 ```sh
 pyle client add orchestra --redirect https://orchestra.example.com/api/oidc/callback
 
-orchestrad dashboard --site web/dist --secure-cookie \
+orchestrad dashboard --site web/dist --trusted-proxy 127.0.0.1 \
   --public-url https://orchestra.example.com \
   --oidc-issuer https://id.example.com --oidc-client-id orchestra --oidc-name pyle \
   --oidc-scopes 'openid profile groups' --oidc-allow 'group:orchestra-admins'
@@ -1719,16 +1766,33 @@ provider's token endpoint, over a TLS connection the server makes itself, so per
 Core §3.1.3.7 that connection authenticates it in place of a signature check; its `iss`,
 `aud`/`azp`, `exp` and `nonce` are all checked. Refused logins are logged with the reason, and
 the login page only says which kind of failure it was. Starting a login needs no credential, so
-it is rate-limited per client address (ten a minute; behind a reverse proxy on a loopback or
-private address, the address the proxy puts last in `X-Forwarded-For`), and a provider whose
+it is rate-limited per client address (ten a minute; behind a reverse proxy listed in
+`--trusted-proxy`, the address the proxy puts last in `X-Forwarded-For` — from any other peer the
+header is ignored), and a provider whose
 discovery document cannot be fetched is not asked again for 30 seconds. Every request to the
 provider is made with `curl --proto =https` (`=http` only for a loopback issuer). The full reasoning, including how the
 cookies survive the provider's cross-site redirect while the session cookie stays
 `SameSite=Strict`, is in `Orchestra/Oidc.lean` and `Orchestra/Dashboard.lean`.
 
 The server binds loopback unless `--host` says otherwise — it is plain HTTP behind that
-password, so anything wider wants TLS in front, plus `--secure-cookie` so the session cookie is
-only ever sent over HTTPS. The docker image builds the front-end in a Node stage and runs the
+password, so anything wider wants TLS in front. The session cookie is `Secure`, so it is only ever
+sent over HTTPS; Chromium and Firefox also store a `Secure` cookie on `http://localhost`, which
+keeps the default loopback setup working. Safari does not: over plain HTTP, even on localhost, it
+drops the cookie and the login fails without an error, so use `--insecure-cookie` there.
+`--insecure-cookie` drops `Secure`, for plain HTTP on another address during local development
+only (it replaces `--secure-cookie`, now the default and
+accepted for compatibility).
+
+Behind a reverse proxy, list it in `--trusted-proxy` (or `$ORCHESTRA_TRUSTED_PROXIES`): addresses
+or IPv4 networks such as `172.16.0.0/12`, comma-separated. A peer reported as an IPv4-mapped IPv6
+address (`::ffff:172.17.0.1`) is matched as the IPv4 address it maps. Only a listed peer's `X-Forwarded-For`
+and `X-Forwarded-Proto` are believed; nothing is by default. When a trusted proxy reports HTTPS,
+responses carry `Strict-Transport-Security`. Every response carries a
+`Content-Security-Policy-Report-Only` (same-origin scripts, styles, images and connections, no
+framing), which reports violations in the browser console without blocking anything yet.
+
+Prefer `$ORCHESTRA_DASHBOARD_PASSWORD` to `--password`: a command line is visible to every process
+on the host, and the server warns when the flag is used. The docker image builds the front-end in a Node stage and runs the
 server as [its own container](docker/README.md#dashboard).
 
 The **Auth** page is the one to open when the queue has pending work but nothing is running: it

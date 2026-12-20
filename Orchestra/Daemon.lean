@@ -7,6 +7,7 @@ import Orchestra.Daemon.Step
 import Orchestra.DaemonRequest
 import Orchestra.GitHub
 import Orchestra.Listener
+import Orchestra.MemoryLayout
 import Orchestra.Queue
 import Orchestra.Interactive
 import Orchestra.Resident.Zulip
@@ -487,6 +488,26 @@ def run (cfg : Config) : IO UInt32 := do
       Queue.deletePid
       return 1
   warnUnmatchedPins appConfig
+  -- `authorized_users: []` (or none at all) used to admit every GitHub user; it now admits
+  -- nobody, and `["*"]` is how everyone is said. A listener still written the old way is
+  -- refused here, by name, rather than quietly changing what it does.
+  let unauthorized ← try
+      pure (Listener.unauthorizedListeners (← Listener.loadAllListenerConfigs)
+        appConfig.authorizedUsers)
+    catch _ => pure #[]  -- the listener scan reports a configuration it cannot read
+  unless unauthorized.isEmpty do
+    IO.eprintln s!"Not starting: listener(s) {String.intercalate ", " unauthorized.toList} \
+have an empty authorized_users and config.json sets none. An empty list used to admit every \
+GitHub user and now admits nobody. List the GitHub logins that may trigger them in \
+authorized_users (the listener's or config.json's), or write [\"*\"] to admit everyone. \
+Disabled listeners count too: one enabled later would admit nobody."
+    Queue.deletePid
+    return 1
+  -- Before any task is given a memory directory: an old shared tree is moved into the
+  -- per-repository layout (`MemoryLayout`). A tree that cannot be moved is reported, and every
+  -- task given memory fails on it with the same message until it is.
+  try MemoryLayout.ensure
+  catch e => IO.eprintln s!"Could not move the memory directory into the per-repository layout: {e}"
   -- Tasks the previous daemon handed over when it stopped (`Exec.tryHandOff`), still running in
   -- their pods: decided before the sweep, which would otherwise mark them interrupted, and carried
   -- on below once the daemon is up (`findAdoptions`). Their MCP ports are set aside at once, so
@@ -1084,6 +1105,9 @@ daemon where they can be, finishing the rest before shutting down."
         else if !fresh.isEmpty then
           IO.println s!"Picked up {fresh.size} new listener(s): \
 {String.intercalate ", " (fresh.toList.map (·.1))}"
+        for name in Listener.unauthorizedListeners fresh appConfig.authorizedUsers do
+          IO.eprintln s!"  Listener '{name}': authorized_users is empty here and in config.json, \
+so nobody can trigger it; write [\"*\"] to admit everyone."
         for (name, c) in fresh do
           if c.source.isLongPoll then
             -- A feed: long-polled in a fiber of its own, through kleis with the key of the

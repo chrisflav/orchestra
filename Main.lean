@@ -11,6 +11,7 @@ import Orchestra.DaemonRequest
 import Orchestra.Dirs
 import Orchestra.GitHub
 import Orchestra.Listener
+import Orchestra.MemoryLayout
 import Orchestra.Migrate
 import Orchestra.RemovedProjects
 import Orchestra.Store.Import
@@ -123,6 +124,7 @@ private def runHandler (p : Parsed) : IO UInt32 := do
     IO.eprintln "--continues requires --task when the task file has multiple tasks"
     return (1 : UInt32)
   let series ← inheritSeries continuesFrom series
+  MemoryLayout.ensure
   for i in [:tasks.size] do
     try
       -- CLI flags override the task file values
@@ -363,6 +365,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
       authMode      := carried.authMode
     }
   }
+  MemoryLayout.ensure
   let _ ← TaskRunner.runTask appConfig task 0 debug
     (continuesFrom := some prevId) (series := some seriesName)
   return (0 : UInt32)
@@ -595,10 +598,11 @@ private def serverMissingHelp (bin : String) (e : IO.Error) : IO Unit := do
   IO.eprintln s!"'lake build orchestrad', put it on PATH, or point ${serverBinEnvVar} at it."
 
 /-- Run `orchestrad` in the foreground, wired to this process's streams, and return its status. -/
-private def execServer (args : Array String) : IO UInt32 := do
+private def execServer (args : Array String) (env : Array (String × Option String) := #[]) :
+    IO UInt32 := do
   let bin ← serverBinary
   let child? ← try
-      let child ← IO.Process.spawn { cmd := bin, args, stdin := .inherit, stdout := .inherit,
+      let child ← IO.Process.spawn { cmd := bin, args, env, stdin := .inherit, stdout := .inherit,
                                      stderr := .inherit }
       pure (some child)
     catch e =>
@@ -678,12 +682,17 @@ private def queueStartHandler (p : Parsed) : IO UInt32 := do
 
 private def dashboardHandler (p : Parsed) : IO UInt32 := do
   let args := #["dashboard"]
-    ++ passNatFlag p "port" ++ passFlag p "host" ++ passFlag p "password"
+    ++ passNatFlag p "port" ++ passFlag p "host"
     ++ passFlag p "site" ++ passFlag p "config" ++ passNatFlag p "session-ttl"
-    ++ passSwitch p "secure-cookie"
+    ++ passSwitch p "secure-cookie" ++ passSwitch p "insecure-cookie" ++ passFlag p "trusted-proxy"
     ++ #["oidc-issuer", "oidc-client-id", "oidc-client-secret-file", "public-url", "oidc-scopes",
          "oidc-name", "oidc-allow", "oidc-groups-claim"].flatMap (passFlag p ·)
-  execServer args
+  -- The password goes to `orchestrad` in its environment, which only it can read, rather than on
+  -- its command line, which every process on the host can.
+  let env := match p.flag? "password" with
+    | some f => #[(Secret.passwordEnvVar, some (f.as! String))]
+    | none => #[]
+  execServer args env
 
 private def queueListHandler (p : Parsed) : IO UInt32 := do
   let atMost := p.flag? "limit" |>.map (·.as! Nat) |>.getD 20
@@ -1871,11 +1880,15 @@ private def dashboardCmd : Cmd := `[Cli|
   FLAGS:
     p, port : Nat; "Port to listen on (default: 8080)"
     host : String; "Address to bind (default: 127.0.0.1; use 0.0.0.0 in a container)"
-    password : String; "Password to require (default: $ORCHESTRA_DASHBOARD_PASSWORD or a generated, persisted one)"
+    password : String; "Password to require (default: $ORCHESTRA_DASHBOARD_PASSWORD or a generated, persisted one). Prefer the environment variable: a command line is visible to every process on the host"
     s, site : String; "Serve the front-end built into this directory (web/dist)"
     c, config : String; "Path to config file (read for the auth-sources page)"
     "session-ttl" : Nat; "Session cookie lifetime in seconds (default: 43200)"
-    "secure-cookie"; "Mark the session cookie Secure (only behind a TLS-terminating proxy)"
+    "secure-cookie"; "Mark the session cookie Secure (the default; kept for compatibility)"
+    "insecure-cookie"; "Leave Secure off the session cookie, for plain HTTP on an address other \
+than localhost (local development only)"
+    "trusted-proxy" : String; "Reverse proxies whose X-Forwarded-For/-Proto are believed: \
+addresses or IPv4 networks (a.b.c.d/n), comma-separated (or $ORCHESTRA_TRUSTED_PROXIES)"
     "oidc-issuer" : String; "OpenID Connect issuer URL, to offer a provider login beside the \
 password (or $ORCHESTRA_OIDC_ISSUER)"
     "oidc-client-id" : String; "OIDC client id (or $ORCHESTRA_OIDC_CLIENT_ID)"

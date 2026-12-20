@@ -42,7 +42,7 @@ jobs:
       ORCHESTRA_TEST_DATABASE_URL: postgresql://testuser:secret@localhost:5432/orchestra_test
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # libpq-dev carries the header the PostgreSQL FFI shim compiles against and the `libpq.so`
@@ -50,4 +50,4 @@ jobs:
       # finds where that is. The runner has neither by default.
       - name: Install libpq
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev pkg-config
-      - uses: leanprover/lean-action@v1
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1

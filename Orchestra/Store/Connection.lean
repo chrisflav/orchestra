@@ -117,6 +117,140 @@ private def statementTimeoutMs : Nat := 120000
     stopped doing any. -/
 private def idleInTransactionTimeoutMs : Nat := 120000
 
+/-- `s` with each `%XX` escape decoded, for comparing a parameter's name. Bytes, not UTF-8:
+    a name worth matching is ASCII. -/
+private def percentDecode (s : String) : String := Id.run do
+  let hex (c : Char) : Option Nat :=
+    if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+    else if 'a' ≤ c.toLower && c.toLower ≤ 'f' then some (c.toLower.toNat - 'a'.toNat + 10)
+    else none
+  let cs := s.toList.toArray
+  let mut out := ""
+  let mut i := 0
+  while i < cs.size do
+    if cs[i]! == '%' && i + 2 < cs.size then
+      match hex cs[i+1]!, hex cs[i+2]! with
+      | some a, some b => out := out.push (Char.ofNat (a * 16 + b)); i := i + 3; continue
+      | _, _ => pure ()
+    out := out.push cs[i]!
+    i := i + 1
+  return out
+
+/-- Whether a connection parameter's name may hold a password: it contains `pass` (`password`,
+    `sslpassword`, and `passfile`, which is only a path but costs nothing to hide), however it
+    is cased or percent-encoded. -/
+private def namesPassword (key : String) : Bool :=
+  ((percentDecode key).toLower.splitOn "pass").length > 1
+
+/-- Whether `s` is a URL scheme: a letter, then letters, digits, `+`, `-` or `.`. -/
+private def isScheme (s : String) : Bool :=
+  match s.toList with
+  | c :: cs => c.isAlpha && cs.all fun c => c.isAlphanum || c == '+' || c == '-' || c == '.'
+  | [] => false
+
+/-- What libpq's `isspace` separates keyword/value pairs with: Lean's whitespace plus `\v` and `\f`. -/
+private def isLibpqSpace (c : Char) : Bool :=
+  c.isWhitespace || c == '\x0b' || c == '\x0c'
+
+/-- A database URL or connection string with every password in it replaced by `***`, for a
+    message that may reach a log.
+
+    Conservative by construction rather than by parsing: what may be a password is hidden even
+    where libpq would read it otherwise, and the message loses whatever is hidden with it. A
+    URL that says something odd is not one worth reproducing exactly; a password in a log is.
+
+    - A URL (`scheme://…`): everything from the `://` to the last `@` anywhere in it is `***`,
+      the user name with the password, since an unencoded `@`, `:`, `/` or `?` in either is what
+      a careless URL has; the host and path go with it when the last `@` is in the query. In
+      what is left, the first parameter whose name contains `pass` (`namesPassword`) has its
+      value and everything after it hidden, a name being whatever runs up to its `=` from the
+      last `?`, `&`, `;`, `=` or space — so a value with an unencoded `&` in it is hidden whole.
+      If such a parameter begins before the last `@`, its value may run past it, and the rest is
+      hidden too.
+    - Anything else is the `key=value` form, `host=h password=secret` or
+      `password = 'it\'s quoted'`, even with a `://` in a value: every value whose key contains
+      `pass` becomes `***`, a quoted one up to its closing quote, an unquoted one up to the
+      first unescaped space.
+
+    Pure, so that each of them is tested. -/
+def redactDatabaseUrl (s : String) : String :=
+  let lead := String.ofList (s.toList.takeWhile isLibpqSpace)
+  let body := String.ofList (s.toList.dropWhile isLibpqSpace)
+  match body.splitOn "://" with
+  | scheme :: restParts@(_ :: _) =>
+    if isScheme scheme then s!"{lead}{scheme}://{redactRest ("://".intercalate restParts)}"
+    else redactKeywordValue s
+  | _ => redactKeywordValue s
+where
+  /-- Where the value of the first password-named parameter in `s` begins: just after its `=`. -/
+  passwordValueStart (s : String) : Option Nat := Id.run do
+    let cs := s.toList.toArray
+    let sep (c : Char) := c == '?' || c == '&' || c == ';' || c == '=' || isLibpqSpace c
+    for i in [0:cs.size] do
+      if cs[i]! == '=' then
+        let mut j := i
+        while j > 0 && !sep cs[j-1]! do j := j - 1
+        if namesPassword (String.ofList (cs.extract j i).toList) then return some (i + 1)
+    return none
+  /-- `s` with the value of its first password-named parameter, and all after it, as `***`. -/
+  redactParams (s : String) : String :=
+    match passwordValueStart s with
+    | some i => String.ofList (s.toList.take i) ++ "***"
+    | none => s
+  /-- What follows a URL's `://`. -/
+  redactRest (rest : String) : String :=
+    match rest.splitOn "@" with
+    | ats@(_ :: _ :: _) =>
+      if (passwordValueStart ("@".intercalate ats.dropLast)).isSome then "***@***"
+      else s!"***@{redactParams ats.getLast!}"
+    | _ => redactParams rest
+  /-- The `key=value` form: every value whose key names a password becomes `***`. -/
+  redactKeywordValue (s : String) : String := Id.run do
+    let cs := s.toList.toArray
+    let mut out := ""
+    let mut i := 0
+    while i < cs.size do
+      -- A key: a run of non-space, non-`=` characters.
+      if (isLibpqSpace cs[i]!) then
+        out := out.push cs[i]!; i := i + 1; continue
+      let mut key := ""
+      while i < cs.size && !(isLibpqSpace cs[i]!) && cs[i]! != '=' do
+        key := key.push cs[i]!; i := i + 1
+      out := out ++ key
+      -- Spaces, then `=`, then spaces.
+      let mut j := i
+      while j < cs.size && (isLibpqSpace cs[j]!) do j := j + 1
+      unless j < cs.size && cs[j]! == '=' do continue
+      out := out ++ String.ofList (cs.extract i (j + 1)).toList
+      j := j + 1
+      let mut k := j
+      while k < cs.size && (isLibpqSpace cs[k]!) do k := k + 1
+      out := out ++ String.ofList (cs.extract j k).toList
+      -- The value: quoted, with `\'` and `''` inside, or up to the next unescaped space. A
+      -- backslash escapes the character after it in both, as it does for libpq.
+      let mut value := ""
+      if k < cs.size && cs[k]! == '\'' then
+        value := value.push '\''
+        k := k + 1
+        while k < cs.size do
+          let c := cs[k]!
+          if c == '\\' && k + 1 < cs.size then
+            value := value.push c |>.push cs[k+1]!; k := k + 2; continue
+          value := value.push c
+          k := k + 1
+          if c == '\'' then
+            if k < cs.size && cs[k]! == '\'' then
+              value := value.push '\''; k := k + 1; continue
+            break
+      else
+        while k < cs.size && !(isLibpqSpace cs[k]!) do
+          if cs[k]! == '\\' && k + 1 < cs.size then
+            value := value.push cs[k]! |>.push cs[k+1]!; k := k + 2; continue
+          value := value.push cs[k]!; k := k + 1
+      out := out ++ (if namesPassword key then "***" else value)
+      i := k
+    return out
+
 /-- A connection a `run` is done with, kept for the next one: its URL, and when it was put back
     (`IO.monoMsNow`). -/
 private structure Idle where
@@ -224,19 +358,8 @@ where
     | .decodeError m => s!"a value from the orchestra database could not be read: {m}"
     | .migrationError m => s!"the orchestra database schema could not be brought up to date: {m}"
     | .userError m => m
-  /-- The URL with its password removed, for a message that may reach a log. libpq accepts
-      several spellings; this handles the `scheme://user:password@host` one and leaves anything
-      else alone rather than guessing at it. -/
-  redact (s : String) : String :=
-    match s.splitOn "://" with
-    | [scheme, rest] =>
-      match rest.splitOn "@" with
-      | [userinfo, host] =>
-        match userinfo.splitOn ":" with
-        | [user, _] => s!"{scheme}://{user}:***@{host}"
-        | _ => s
-      | _ => s
-    | _ => s
+  /-- The URL with its passwords removed (`redactDatabaseUrl`). -/
+  redact (s : String) : String := redactDatabaseUrl s
 
 /-- The URLs whose schema this process has already brought up to date. -/
 private initialize initialized : IO.Ref (Std.HashSet String) ← IO.mkRef {}

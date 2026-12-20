@@ -1,0 +1,54 @@
+# Changelog
+
+## Unreleased
+
+### Breaking changes
+
+- **`authorized_users`: an empty list now admits nobody.** It used to admit every GitHub user.
+  Write `["*"]` to admit everyone. This applies to the top-level `authorized_users` in
+  `config.json` and to each listener's `source.authorized_users`; a listener that names none uses
+  the top-level list. The daemon refuses to start while a GitHub listener (issues, comments, PR
+  reviews, labels) would admit nobody, and names each such listener. Fix them by listing the
+  GitHub logins that may trigger them, or with `["*"]`.
+- **The PAT's own account no longer triggers issue, comment or PR-review listeners** unless
+  `authorized_users` names it explicitly; `["*"]` does not admit it. Agents post as that account,
+  so before, anything an agent wrote could start another task. If you use your own account's PAT
+  and trigger listeners yourself, add your login to `authorized_users`.
+- **Memory directory layout.** Global memory moves from `<data>/memory` to
+  `<data>/memory/_global`, and a repository's memory from `<data>/memory/<owner>-<name>` to
+  `<data>/memory/<owner>/<name>` (lowercased). No memory directory is inside another any more, so
+  a task given global memory no longer reaches every repository's. The daemon and
+  `orchestra run` move an existing tree at start-up, once; see the README's *memory directories*
+  for how ambiguous names are handled. **With the Kubernetes backend, let running tasks finish
+  before upgrading:** a task the new daemon adopts across the upgrade keeps its pod's old memory
+  mounts, so what it writes to memory is not copied back.
+- **Repository names are validated.** `owner/name` must use GitHub's characters (owner: letters,
+  digits, `-`, `_`, starting with a letter or digit; name: letters, digits, `.`, `-`, `_`, not `.`
+  or `..`). A policy's `owner/*` is still accepted.
+- **The dashboard's session cookie is `Secure` by default.** Browsers store it over HTTPS, and
+  Chromium and Firefox also on `http://localhost`; Safari does not, so a plain-HTTP login there
+  fails silently. `--insecure-cookie` turns it off for plain HTTP (Safari on localhost, or any
+  other address); `--secure-cookie` is accepted and does nothing.
+- **`X-Forwarded-For` is only believed from `--trusted-proxy` peers** (or
+  `$ORCHESTRA_TRUSTED_PROXIES`). Before, any loopback or private peer was taken for a proxy. A
+  deployment behind a reverse proxy should list it, or logins through it share one rate limit.
+- **Docker: the dashboard container mounts less of `data/`**, and its generated password moves
+  from `data/orchestra/dashboard.secret` to `data/dashboard/orchestra/dashboard.secret`; see
+  `docker/README.md` to keep the old one.
+
+### Other changes
+
+- Comments, reviews and replies an agent posts through the `comment` tool carry an invisible
+  marker, and listeners skip anything carrying it. Text an agent posts some other way (`gh api`
+  with the PAT, say) carries no marker; it is kept out by the rule on the PAT's account above,
+  which does not hold where that account is listed in `authorized_users` by name.
+- `queue_task`'s `max_tasks` holds when one task makes several calls at once.
+- The dashboard sends `Strict-Transport-Security` when a trusted proxy reports HTTPS, and a
+  report-only Content Security Policy with every response.
+- Database URLs in error messages are redacted in every form libpq accepts.
+- `orchestra dashboard --password` passes the password to `orchestrad` in its environment, and
+  `orchestrad` warns when `--password` is used.
+- The generated dashboard secret and the Docker entrypoint's `config.json` are owner-only (`0600`).
+- MCP tool and OIDC log lines escape control characters.
+- GitHub Actions are pinned by commit SHA, and the image workflows publish each image's
+  `tag@sha256:` reference.

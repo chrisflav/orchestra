@@ -5,7 +5,7 @@
       {"upstream": "upstream-org/upstream-repo", "fork": "your-org/upstream-repo"}
     ],
     "labels": ["orchestra"],
-    "authorized_users": []
+    "authorized_users": ["alice", "bob"]
   },
   "action": {
     "upstream": "{{upstream}}",
