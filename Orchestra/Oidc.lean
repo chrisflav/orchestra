@@ -796,28 +796,56 @@ def rateLimitAllow (table : Array RateWindow) (key : String) (now : Int) :
     (true, if live.size > maxRateKeys then live.extract (live.size - maxRateKeys) live.size
            else live)
 
-/-- Whether a dotted IPv4 address (or `::1`) is loopback or private (RFC 1918): where a reverse
-    proxy in front of the dashboard, or Docker's port forwarding, connects from. -/
-def isProxyAddress (addr : String) : Bool :=
-  addr == "::1" ||
+/-- A dotted IPv4 address as a number, or `none`. -/
+private def ipv4ToNat? (addr : String) : Option Nat :=
   match (addr.splitOn ".").mapM String.toNat? with
-  | some [a, b, _, _] => a == 127 || a == 10 || (a == 172 && 16 ≤ b && b ≤ 31) ||
-      (a == 192 && b == 168)
-  | _ => false
+  | some [a, b, c, d] =>
+    if a < 256 && b < 256 && c < 256 && d < 256 then some (((a * 256 + b) * 256 + c) * 256 + d)
+    else none
+  | _ => none
 
-/-- The address a login is counted against: the connection's peer — unless the peer is loopback
-    or private, in which case it is almost certainly a reverse proxy (or Docker's forwarding)
-    speaking for everyone, and one shared count would let a single flood lock every person out.
-    Then the address the proxy itself saw is used: the *last* entry of `X-Forwarded-For`, which
-    is the one the proxy appended. Earlier entries are whatever the client chose to send and are
-    ignored.
+/-- `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, as a dual-stack socket reports an
+    IPv4 peer) written as the IPv4 address it is; anything else unchanged. -/
+def unmapIpv4 (addr : String) : String :=
+  let lower := addr.toLower
+  let prefix_ := "::ffff:"
+  if lower.startsWith prefix_ then
+    let rest := (lower.drop prefix_.length).toString
+    if (ipv4ToNat? rest).isSome then rest else addr
+  else addr
 
-    What this trusts is that a loopback or private peer is a proxy that sets the header. A client
-    on the private network that connects directly can name any address it likes and so escape its
-    own limit; it could equally just open a few more connections from a few more addresses. -/
-def clientKey (peer : Option String) (forwardedFor : Option String) : String :=
+/-- Whether `addr` is matched by the trusted-proxy entry `entry`: the same address, or, for an
+    IPv4 `a.b.c.d/n`, one inside that network. An IPv4-mapped IPv6 address on either side is taken
+    as the IPv4 address it maps (`unmapIpv4`). -/
+def proxyEntryMatches (entry addr : String) : Bool :=
+  let entry := unmapIpv4 entry
+  let addr := unmapIpv4 addr
+  match entry.splitOn "/" with
+  | [net, bits] =>
+    match ipv4ToNat? net, bits.toNat?, ipv4ToNat? addr with
+    | some n, some k, some a =>
+      k ≤ 32 && a / 2 ^ (32 - k) == n / 2 ^ (32 - k)
+    | _, _, _ => false
+  | _ => entry == addr
+
+/-- Parse `--trusted-proxy`: addresses or IPv4 networks (`a.b.c.d/n`), separated by commas or
+    whitespace. -/
+def parseTrustedProxies (s : String) : List String :=
+  ((s.map fun c => if c.isWhitespace then ',' else c).splitOn ",").filter (!·.isEmpty)
+
+/-- The address a login is counted against: the connection's peer — unless the peer is one of the
+    `trusted` proxies (`--trusted-proxy`), which speaks for everyone behind it, so that one shared
+    count would let a single flood lock every person out. Then the address that proxy saw is used:
+    the *last* entry of `X-Forwarded-For`, which is the one the proxy appended. Earlier entries are
+    whatever the client chose to send and are ignored.
+
+    A peer that is not listed has its header ignored, whatever its address: the header is the
+    client's to write, and honouring it from anyone would let every client pick its own key and so
+    escape the limit. Nothing is trusted by default. -/
+def clientKey (peer : Option String) (forwardedFor : Option String)
+    (trusted : List String := []) : String :=
   let peer := peer.getD "unknown"
-  if !isProxyAddress peer then peer
+  if !trusted.any (proxyEntryMatches · peer) then peer
   else
     let last := forwardedFor.bind fun h =>
       ((h.splitOn ",").map (·.trimAscii.toString)).getLast?.filter (!·.isEmpty)

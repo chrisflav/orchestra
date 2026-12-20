@@ -40,7 +40,8 @@ twenty task records out of five thousand takes about 3 ms.
 **Still files** (not records, or not orchestra's to reshape): configuration under `<config>/`
 (config.json, listeners, prompts, skills, identities, secrets), task logs (`<data>/logs`,
 streamed text), clones and workspaces (`<data>/repos`, `<data>/workspaces`), agent memory
-directories (`<data>/memory`, `<data>/identities/<name>/memory`), `dashboard.secret`, and the daemon's pid,
+directories (`<data>/memory/_global`, `<data>/memory/<owner>/<name>`,
+`<data>/identities/<name>/memory`; see the README's *memory directories*), `dashboard.secret`, and the daemon's pid,
 socket and log files under `<data>/queue/`.
 
 ## the database

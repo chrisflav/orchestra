@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Spawn
+import Orchestra.Utils.Files
 
 open Lean (Json FromJson ToJson)
 
@@ -182,6 +183,23 @@ private def content (text : String) (isError : Bool := false) : Json :=
     [ ("content", .arr #[Json.mkObj [("type", "text"), ("text", .str text)]])
     , ("isError", isError) ]
 
+/-- Locks serialising `queue_task` calls per spawning task, striped by the task id's hash.
+
+    The ceiling (`SpawnPolicy.maxTasks`) is a count over the queue followed by an insert
+    (`TaskRunner.enqueueTaskWith`). Two calls from one task at once — an agent may issue tool calls
+    in parallel — would both count before either inserted, and both be let through. Every call of
+    one task comes through this process's MCP server, so a lock here makes the count and the insert
+    one step for it. Striped rather than one lock, so that tasks do not queue behind each other's
+    GitHub lookups. -/
+private initialize spawnLocks : Array Std.BaseMutex ←
+  (List.range 64).toArray.mapM fun _ => Std.BaseMutex.new
+
+/-- Run `act` holding the lock for `taskId` (`spawnLocks`). -/
+def withSpawnLock (taskId : String) (act : IO α) : IO α := do
+  let some lock := spawnLocks[(hash taskId).toNat % spawnLocks.size]? | act
+  lock.lock
+  try act finally lock.unlock
+
 /-- Answer a `queue_task` call that parsed. No permission label: the policy is the switch, and a
     task without one is not offered the tool at all. Reaching here without one means the tool
     was called by name anyway. -/
@@ -198,14 +216,14 @@ def eval (env : Env) (request : Except String SpawnRequest) : IO Json := do
         (isError := true)
   match policy.resolve env.spawnContext request with
   | .error e =>
-    IO.println s!"  [mcp] queue_task: refused — {e}"
+    IO.println s!"  [mcp] queue_task: refused — {Utils.escapeForLog e}"
     return content e (isError := true)
   | .ok resolved =>
-    IO.println s!"  [mcp] queue_task: backend={resolved.backend.getD "(inherited)"} \
+    IO.println s!"  [mcp] queue_task: backend={Utils.escapeForLog (resolved.backend.getD "(inherited)")} \
       repo={resolved.repo.map (·.toString) |>.getD "(none)"}"
-    match ← enqueue resolved taskId with
+    match ← withSpawnLock taskId (enqueue resolved taskId) with
     | .error e =>
-      IO.println s!"  [mcp] queue_task: {e}"
+      IO.println s!"  [mcp] queue_task: {Utils.escapeForLog e}"
       return content e (isError := true)
     | .ok (entryId, label) =>
       IO.println s!"  [mcp] queue_task: queued {label} ({entryId})"

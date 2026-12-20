@@ -878,6 +878,23 @@ existing caller (and `setIssueLabels` in `Orchestra.Effects.GitHubPat`) still fi
 
 export Orchestra.Utils.Labels (LabelChange planLabelChange)
 
+/-- The marker the `comment` tool appends to everything an agent posts through it: an HTML comment,
+    so it does not show on GitHub. Agents post as the PAT's owner, who may be in a listener's
+    `authorized_users`; a listener skips what carries this (`isAgentComment`), so that a comment
+    posted through the tool never triggers another task. Text an agent posts some other way carries
+    no marker; `Listener.isAuthorizedAuthor` keeps that out unless the PAT's account is listed by
+    name. -/
+def agentCommentMarker : String := "<!-- orchestra:agent-comment -->"
+
+/-- `body` with `agentCommentMarker` appended, unless it already carries it. -/
+def markAgentComment (body : String) : String :=
+  if (body.splitOn agentCommentMarker).length > 1 then body
+  else body ++ "\n\n" ++ agentCommentMarker
+
+/-- Whether `body` was posted by an agent through the `comment` tool (`markAgentComment`). -/
+def isAgentComment (body : String) : Bool :=
+  (body.splitOn agentCommentMarker).length > 1
+
 /-- Post a comment on an issue or pull request. -/
 def createIssueComment (pat : String) (upstream : Repository) (issueNumber : Nat) (body : String) : IO String := do
   let env := if pat.isEmpty then #[] else #[("GH_TOKEN", some pat)]

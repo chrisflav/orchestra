@@ -161,10 +161,9 @@ def blankInstructionsContributeNoSection : Test := do
     (msg := "a blank AGENTS.md is no instructions")
 
 /-- The layout decision, pinned because it is the whole of "dedicated" and nothing else would
-    catch it going wrong. Global memory is the memory *root* — `TaskRunner.resolveMemoryDirs`
-    hands `<data>/memory` itself to any task whose `memory` is `global` or `both` — so an
-    identity's memory kept anywhere below it would be readable and writable by every ordinary
-    task on the instance. -/
+    catch it going wrong. `<data>/memory` holds the shared memories — the global one any task
+    whose `memory` is `global` or `both` is given, and every repository's — so an identity's
+    memory is kept outside that tree altogether. -/
 @[test]
 def memoryLivesOutsideTheSharedMemoryRoot : Test := do
   let (memory, sharedRoot, created) ← Orchestra.withTempData "identity-memory" do

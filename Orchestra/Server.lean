@@ -8,6 +8,7 @@ import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.QueueTaskTool
 import Orchestra.Secret
+import Orchestra.Utils.Files
 
 open Lean (Json)
 open Std.Net
@@ -160,7 +161,8 @@ in a minute or two: try the call again then. Nothing else about your task is aff
 
 private def log (msg : String) : IO Unit := do
   let err ← IO.getStderr
-  err.putStrLn s!"[mcp] {msg}"
+  -- Escaped: most of what is logged here is an agent's tool arguments.
+  err.putStrLn s!"[mcp] {Utils.escapeForLog msg}"
   err.flush
 
 -- JSON-RPC helpers
@@ -1095,7 +1097,7 @@ created in; there is no other destination this tool will use)"
       | .issue body =>
         log s!"tool comment: posting to {repo.upstream}#{n}"
         try
-          let result ← postIssueComment repo.upstream n body
+          let result ← postIssueComment repo.upstream n (GitHub.markAgentComment body)
           log "tool comment: ok"
           return toolContent result
         catch e : IO.Error =>
@@ -1105,7 +1107,8 @@ created in; there is no other destination this tool will use)"
         log s!"tool comment: posting review to {repo.upstream}#{n} \
           ({inlineComments.size} inline comments)"
         try
-          let result ← postPrReview repo.upstream n body inlineComments
+          let result ← postPrReview repo.upstream n (GitHub.markAgentComment body)
+            (inlineComments.map fun c => { c with body := GitHub.markAgentComment c.body })
           log "tool comment: ok"
           return toolContent result
         catch e : IO.Error =>
@@ -1118,7 +1121,7 @@ created in; there is no other destination this tool will use)"
           if cidPr ≠ n then
             log s!"tool comment: comment {cid} belongs to PR #{cidPr}, not #{n}"
             return toolContent s!"comment {cid} does not belong to issue #{n}" (isError := true)
-          let result ← replyToReviewComment repo.upstream n cid body
+          let result ← replyToReviewComment repo.upstream n cid (GitHub.markAgentComment body)
           log "tool comment: ok"
           return toolContent result
         catch e : IO.Error =>
@@ -1129,7 +1132,7 @@ created in; there is no other destination this tool will use)"
           {comment.path}:{comment.line} ({comment.side})"
         try
           let result ← postReviewComment repo.upstream n
-            comment.body comment.path comment.line comment.side
+            (GitHub.markAgentComment comment.body) comment.path comment.line comment.side
           log "tool comment: ok"
           return toolContent result
         catch e : IO.Error =>

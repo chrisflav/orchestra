@@ -349,6 +349,8 @@ structure World where
   reactions : Array (Repository × Nat × Bool) := #[]
   /-- When set, every reaction fails with this message and records nothing; reads still answer. -/
   reactionFailure : Option String := none
+  /-- The login every repository's PAT belongs to; `none`, could not tell. -/
+  patOwner : Option String := none
   /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
@@ -1013,17 +1015,15 @@ instance : MonadSecrets M where
 /-! ### The memory directories -/
 
 /-- Where the fake keeps `dir`: the layout of the `IO` instance, relative to the data directory. -/
-def memoryPath : MemoryDir → System.FilePath
-  | .global => "memory"
-  | .project upstream => s!"memory/{MemoryDir.projectName upstream}"
-  | .identity name => s!"identities/{name}/memory"
+def memoryPath (dir : MemoryDir) : Except String System.FilePath := dir.relPath
 
 instance : MonadMemoryDirs M where
   ensureMemoryDir dir := do
-    if let .identity name := dir then
-      if let .error e := Utils.checkConfigName "identity" name then throw (IO.userError e)
+    let path ← match memoryPath dir with
+      | .ok p => pure p
+      | .error e => throw (IO.userError e)
     modify fun w => { w with memoryDirs := w.memoryDirs.push dir }
-    return memoryPath dir
+    return path
 
 /-! ### Identities and API clients -/
 
@@ -1052,6 +1052,7 @@ instance : MonadGitHubPoll M where
     gitHubRequest
     if let some msg := (← get).reactionFailure then throw (IO.userError msg)
     modify fun w => { w with reactions := w.reactions.push (repo, commentId, inline) }
+  patLogin _ := return (← get).patOwner
 
 
 /-! ### The queue daemon's socket -/

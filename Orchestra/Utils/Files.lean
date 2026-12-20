@@ -63,4 +63,20 @@ def ensureConfigName (what name : String) : IO Unit :=
   | .ok _    => pure ()
   | .error e => throw (.userError e)
 
+/-- `s` made safe to write into a log line: every control character (C0, DEL, C1) and the Unicode
+    line and paragraph separators written as an escape (`\n`, `\r`, `\t`, `\u{1b}`). For strings someone else chose — an
+    agent's tool arguments, a client's request, a provider's answer — so that one cannot start a
+    log line of its own, or reach the terminal of whoever reads the log. -/
+def escapeForLog (s : String) : String :=
+  s.foldl (init := "") fun acc c =>
+    match c with
+    | '\n' => acc ++ "\\n"
+    | '\r' => acc ++ "\\r"
+    | '\t' => acc ++ "\\t"
+    | c =>
+      let n := c.toNat
+      if n < 0x20 || (0x7f ≤ n && n < 0xa0) || n == 0x2028 || n == 0x2029 then
+        acc ++ "\\u{" ++ String.ofList (Nat.toDigits 16 n) ++ "}"
+      else acc.push c
+
 end Orchestra.Utils

@@ -34,7 +34,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # buildx, for the cache backend below — the classic builder has no `--cache-to`.
       #
@@ -42,7 +42,7 @@ jobs:
       # GitHub's runners share their addresses' Docker Hub quota, and on 2026-10-09 every attempt
       # for half an hour was refused with 429 before a single layer was fetched. The mirror serves
       # the same digests; buildkit falls back to Docker Hub for anything it does not carry.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           buildkitd-config-inline: |
             [registry."docker.io"]
@@ -52,7 +52,7 @@ jobs:
       # GITHUB_TOKEN anyway, so attempting a login there would fail rather than degrade.
       - name: Log in to ghcr.io
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -60,7 +60,7 @@ jobs:
 
       - name: Derive tags and labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -77,7 +77,7 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           # The repository root, matching `build.context: ..` in docker/docker-compose.yaml —
           # the Dockerfile's COPYs are all relative to it, and .dockerignore keeps .lake and the
@@ -94,19 +94,31 @@ jobs:
 
       # The deployment pins a revision by hand (see the NixOS module), so put the line to
       # paste somewhere it can be copied from instead of reconstructed.
+      #
+      # Every tag above can be pushed again and then names a different image; the digest cannot.
+      # So the summary gives the reference in the form a deployment should pin, `tag@sha256:…`:
+      # the tag for the reader, the digest for the registry, which pulls by the digest alone.
+      # Passed through the environment rather than spliced into the script.
       - name: Summarise
         if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REV: ${{ github.sha }}
         run: |
+          image="${IMAGE,,}"
           {
             echo "### Published"
             echo
             echo '```'
-            echo "digest: ${{ steps.build.outputs.digest }}"
+            echo "digest: ${DIGEST}"
+            echo "${image}@${DIGEST}"
+            echo "${image}:${REV}@${DIGEST}"
             echo '```'
             echo
             echo "To deploy, set in \`orchestra.nix\`:"
             echo
             echo '```nix'
-            echo '  rev = "${{ github.sha }}";'
+            echo "  rev = \"${REV}\";"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

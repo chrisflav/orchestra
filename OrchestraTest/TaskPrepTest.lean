@@ -115,12 +115,12 @@ def resolveMemoryDirs_givesWhatTheModeAsksForInOrder : Test := do
     let (d, w) ← runFake (resolveMemoryDirs mode up)
     return (d, w.memoryDirs.size)
   TestM.assertEqual (← dirs .none (some upstream)) (some #[], 0) (msg := "none creates nothing")
-  TestM.assertEqual (← dirs .global (some upstream)) (some #["memory"], 1)
-  TestM.assertEqual (← dirs .project (some upstream)) (some #["memory/chrisflav-orchestra"], 1)
-  TestM.assertEqual (← dirs .both (some upstream)) (some #["memory", "memory/chrisflav-orchestra"], 2)
+  TestM.assertEqual (← dirs .global (some upstream)) (some #["memory/_global"], 1)
+  TestM.assertEqual (← dirs .project (some upstream)) (some #["memory/chrisflav/orchestra"], 1)
+  TestM.assertEqual (← dirs .both (some upstream)) (some #["memory/_global", "memory/chrisflav/orchestra"], 2)
   -- A repository-independent task has no project to name a directory after.
   TestM.assertEqual (← dirs .project none) (some #[], 0)
-  TestM.assertEqual (← dirs .both none) (some #["memory"], 1)
+  TestM.assertEqual (← dirs .both none) (some #["memory/_global"], 1)
 
 @[test]
 def ensureMemoryDir_anIdentitysIsItsOwnAndAnUnusableNameIsRefused : Test := do
@@ -311,7 +311,7 @@ def prepare_aDerivedTokensTaskIsLaunchedWithItsSetup : Test := do
     { installations := [("chrisflav-agents", 7)], kleisAnswers := [derived "tk" "r1", setup] }
   let some (token, memory, launch) := r | return
   TestM.assertEqual token "ghs-fake-7-1"
-  TestM.assertEqual memory #["memory/chrisflav-orchestra", "identities/ada/memory"]
+  TestM.assertEqual memory #["memory/chrisflav/orchestra", "identities/ada/memory"]
   TestM.assert (((envOf launch "HTTPS_PROXY").getD "").startsWith "http://orchestra:tk@")
     s!"the proxy carries the derived token: {envOf launch "HTTPS_PROXY"}"
   TestM.assertEqual (envOf launch "SSL_CERT_FILE") (some "kleis/ca-bundle-setup.pem")
