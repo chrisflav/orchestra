@@ -40,9 +40,12 @@
 
 - Kubernetes task pods' seccomp profile is configurable: `execution.options.seccomp_profile`
   (`RuntimeDefault`, the default; `Unconfined`; or `Localhost:<path>`), with per-image and
-  per-repository overrides under `seccomp_profiles`. `docker/seccomp/user-namespaces.json` is a
-  ready-made `Localhost` profile — the default one plus what a non-setuid `bwrap` needs to create
-  an unprivileged user namespace — and `docs/kubernetes.md` says how to install it on a node.
+  per-repository overrides under `seccomp_profiles`. An image's override applies only to an image
+  the operator's configuration chose (a pin or the default image), never to one a task or a
+  repository's `.orchestra/config.json` named. `docker/seccomp/user-namespaces.json` is a
+  ready-made `Localhost` profile — the default one (moby/profiles at `9ee3204f0d0c`) plus what a
+  non-setuid `bwrap` needs to create an unprivileged user namespace, set its hostname and remount
+  — and `docs/kubernetes.md` says how to install it on a node.
   Privilege escalation stays forbidden and every capability stays dropped whatever the profile.
 - The dashboard's password login can be switched off with `--no-password-login` or
   `ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false`, leaving the OpenID Connect provider the only way a

@@ -200,6 +200,28 @@ def SeccompProfile.toJson : SeccompProfile → Json
   | .unconfined     => Json.mkObj [("type", .str "Unconfined")]
   | .localhost p    => Json.mkObj [("type", .str "Localhost"), ("localhostProfile", .str p)]
 
+/-- Why `k` cannot be a key of `seccomp_profiles.images`, if it cannot. A key is an image
+    reference matched exactly, so it needs the tag or digest every image `imageFor` returns
+    carries, or a prefix ending in `/`; `ghcr.io/acme/tool` is neither and would match nothing. -/
+def seccompImageKeyError? (k : String) : Option String :=
+  if let some e := imageRefError? k then some e
+  else if k.endsWith "/" then none
+  else
+    let last := (k.splitOn "/").getLast!
+    if last.contains ':' || last.contains '@' then none
+    else some s!"'{k}' is neither an image with a tag or digest ('{k}:<tag>', '{k}@sha256:…'), \
+matched exactly, nor a prefix ending in '/' ('{k}/'), so it would match no image"
+
+/-- Why `k` cannot be a key of `seccomp_profiles.repositories`, if it cannot: it has to be a
+    repository's `owner/name`. -/
+def seccompRepoKeyError? (k : String) : Option String :=
+  let ok (c : Char) := c.isAlphanum || c == '-' || c == '_' || c == '.'
+  match k.splitOn "/" with
+  | [o, n] =>
+    if !o.isEmpty && !n.isEmpty && o.all ok && n.all ok then none
+    else some s!"'{k}' is not a repository's owner/name"
+  | _ => some s!"'{k}' is not a repository's owner/name (e.g. 'acme/widgets')"
+
 /-- What this backend needs from `execution.options`.
 
     `mcp_host` is the only one without a default — nothing can guess where a pod reaches this
@@ -357,11 +379,13 @@ structure Config where
   /-- The agent container's seccomp profile when no override applies (`seccomp_profile`).
       `RuntimeDefault` unless configured; see `SeccompProfile` and `seccompFor`. -/
   seccompProfile : SeccompProfile := .runtimeDefault
-  /-- Profiles per image (`seccomp_profiles.images`): keyed by an image reference matched exactly,
-      or by a prefix ending in `/` matching every image under it, as `allowed_task_images` is. -/
+  /-- Profiles per image (`seccomp_profiles.images`): keyed by an image reference with a tag or
+      digest, matched exactly and with regard to case, or by a prefix ending in `/` matching every
+      image under it, as `allowed_task_images` is. Applies only to an image the operator's
+      configuration chose (`seccompFor`). -/
   imageSeccompProfiles : Array (String × SeccompProfile) := #[]
   /-- Profiles per repository (`seccomp_profiles.repositories`), keyed by `owner/name` and matched
-      without regard to case, as `images` is. -/
+      without regard to case, as the repository pins under `images` are (`Config.pinFor`). -/
   repoSeccompProfiles : Array (String × SeccompProfile) := #[]
 deriving Inhabited
 
@@ -545,12 +569,17 @@ Unconfined or Localhost:<path>), not {other.compress}"
   let seccompProfile ← match j.getObjVal? "seccomp_profile" with
     | .error _ | .ok .null => pure .runtimeDefault
     | .ok v => seccomp "seccomp_profile" v
+  -- A key that can never match would be an override that silently applies to nothing.
+  let keyError (key k : String) : Option String :=
+    if key == "images" then seccompImageKeyError? k else seccompRepoKeyError? k
   let seccompMap (key : String) (sub : Json) : Except String (Array (String × SeccompProfile)) :=
     match sub.getObjVal? key with
     | .error _ | .ok .null => pure #[]
     | .ok (.obj kvs) => kvs.toArray.mapM fun (k, v) => do
         if k.isEmpty then
           throw s!"kubernetes: execution.options.seccomp_profiles.{key} has an empty key"
+        if let some e := keyError key k then
+          throw s!"kubernetes: execution.options.seccomp_profiles.{key}: {e}"
         pure (k, ← seccomp s!"seccomp_profiles.{key}.{k}" v)
     | .ok other => throw s!"kubernetes: execution.options.seccomp_profiles.{key} must be an \
 object, not {other.compress}"
@@ -623,6 +652,43 @@ def taskImageAllowed (cfg : Config) (image : String) : Bool :=
   cfg.allowedTaskImages.isEmpty ||
     cfg.allowedTaskImages.any fun a => a == image || (a.endsWith "/" && image.startsWith a)
 
+/-- The image a task runs in (`imageFor`, which explains the order), and whether it came from the
+    operator's configuration — a pin, absolute or ordinary, or the configured default — rather than
+    from the task (`taskImage`) or the repository's `.orchestra/config.json`. `seccompFor` applies
+    an image's profile only in the first case, so that naming an image is not a way to choose a
+    profile. -/
+def imageChoice (cfg : Config) (spec : SessionSpec) : Except String (String × Bool) :=
+  let pin := spec.repo.bind (cfg.pinFor ·)
+  match pin with
+  | some p =>
+    if p.absolute then .ok (p.image, true) else fromTask (some p.image)
+  | none => fromTask none
+where
+  fromTask (pinned : Option String) : Except String (String × Bool) :=
+    match spec.taskImage with
+    | some image =>
+      match imageRefError? image with
+      | some e => .error s!"the task asks to run in an unusable image: {e}"
+      | none =>
+        if taskImageAllowed cfg image then .ok (image, false)
+        else .error s!"the task asks to run in '{image}', which is not one of the task images \
+this daemon allows ({String.intercalate ", " cfg.allowedTaskImages.toList}); widen \
+execution.options.allowed_task_images, or name an image it lists"
+    | none =>
+      match pinned with
+      | some p => .ok (p, true)
+      | none =>
+        match (if cfg.allowRepoImage then spec.image else none) with
+        | none          => .ok (cfg.image, true)
+        | some declared =>
+          if !validImageRef declared then
+            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not a usable image reference"
+          else if cfg.allowedImagePrefixes.isEmpty
+                  || cfg.allowedImagePrefixes.any (fun p => declared.startsWith p) then
+            .ok (declared, false)
+          else
+            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not under any of the image prefixes this daemon allows a repository to name ({String.intercalate ", " cfg.allowedImagePrefixes.toList}). Pin the repository under execution.options.images instead, or widen allowed_image_prefixes."
+
 /-- The image a task runs in, or why the one it asked for cannot be used.
 
     Five answers, in this order:
@@ -655,36 +721,7 @@ def taskImageAllowed (cfg : Config) (image : String) : Bool :=
     and a row of the queue table are read leniently (`FromJson QueueEntry`, `QueueEntry.ofRow?`),
     since orchestra wrote them — and what is returned here goes into the pod manifest verbatim. -/
 def imageFor (cfg : Config) (spec : SessionSpec) : Except String String :=
-  let pin := spec.repo.bind (cfg.pinFor ·)
-  match pin with
-  | some p =>
-    if p.absolute then .ok p.image else fromTask (some p.image)
-  | none => fromTask none
-where
-  fromTask (pinned : Option String) : Except String String :=
-    match spec.taskImage with
-    | some image =>
-      match imageRefError? image with
-      | some e => .error s!"the task asks to run in an unusable image: {e}"
-      | none =>
-        if taskImageAllowed cfg image then .ok image
-        else .error s!"the task asks to run in '{image}', which is not one of the task images \
-this daemon allows ({String.intercalate ", " cfg.allowedTaskImages.toList}); widen \
-execution.options.allowed_task_images, or name an image it lists"
-    | none =>
-      match pinned with
-      | some p => .ok p
-      | none =>
-        match (if cfg.allowRepoImage then spec.image else none) with
-        | none          => .ok cfg.image
-        | some declared =>
-          if !validImageRef declared then
-            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not a usable image reference"
-          else if cfg.allowedImagePrefixes.isEmpty
-                  || cfg.allowedImagePrefixes.any (fun p => declared.startsWith p) then
-            .ok declared
-          else
-            .error s!"the repository's .orchestra/config.json asks to run in '{declared}', which is not under any of the image prefixes this daemon allows a repository to name ({String.intercalate ", " cfg.allowedImagePrefixes.toList}). Pin the repository under execution.options.images instead, or widen allowed_image_prefixes."
+  (·.1) <$> imageChoice cfg spec
 
 /-! ## The pod
 
@@ -813,14 +850,23 @@ def nodeSelectorFor (cfg : Config) (spec : SessionSpec) : Option Json :=
     1. **The repository's** (`seccomp_profiles.repositories`), matched without regard to case.
     2. **The image's** (`seccomp_profiles.images`): an exact reference, else the longest prefix
        ending in `/` that matches. The tool that needs a user namespace usually comes with the
-       image — a reviewer's image running `bwrap` — whatever repository it is pointed at.
+       image — a reviewer's image running `bwrap` — whatever repository it is pointed at. Only an
+       image the operator's configuration chose counts (`imageChoice`): a pin or the default
+       image. An image a task (`taskImage`) or a repository's `.orchestra/config.json` named gets
+       no image entry, even one that matches, since otherwise naming an image would be a way to
+       pick a profile.
     3. **`seccomp_profile`**, `RuntimeDefault` unless configured.
 
-    Nothing a task or a repository writes can choose one; only the operator's configuration. -/
+    So only the operator's configuration chooses a profile, and only it decides who gets one:
+    nothing a task or a repository writes can move a task from one profile to another. -/
 def seccompFor (cfg : Config) (spec : SessionSpec) (image : String) : SeccompProfile :=
   let byRepo := spec.repo.bind fun r =>
     cfg.repoSeccompProfiles.find? (·.1.toLower == r.toLower) |>.map (·.2)
-  let byImage := match cfg.imageSeccompProfiles.find? (·.1 == image) with
+  let operatorImage := match imageChoice cfg spec with
+    | .ok (chosen, fromOperator) => fromOperator && chosen == image
+    | .error _ => false
+  let byImage := if !operatorImage then none else
+    match cfg.imageSeccompProfiles.find? (·.1 == image) with
     | some (_, p) => some p
     | none =>
       let prefixes := cfg.imageSeccompProfiles.filter fun (k, _) =>

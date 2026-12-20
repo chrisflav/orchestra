@@ -154,10 +154,17 @@ two such tools.
 `allowPrivilegeEscalation: false` and the dropped capabilities stay whatever the profile is.
 
 It can be narrowed to the images or repositories that need it, under `seccomp_profiles`. An image
-key is a reference matched exactly, or a prefix ending in `/` matching every image under it (the
-longest one wins); a repository key is `owner/name`, matched without regard to case. A
-repository's entry beats an image's, and either beats `seccomp_profile`. Only this configuration
-chooses a profile — nothing a repository or a task writes can.
+key is a reference with a tag or digest, matched exactly, or a prefix ending in `/` matching every
+image under it (the longest one wins); a repository key is `owner/name`, matched without regard to
+case. A repository's entry beats an image's, and either beats `seccomp_profile`.
+
+An image entry applies only to an image *this configuration* chose for the task: a pin under
+`images` (absolute or not) or the default `image`. A task that runs in an image it asked for
+itself — a task's `execution_image`, or a repository's `.orchestra/config.json` — gets no image
+entry, even when the image matches one; it gets its repository's entry or `seccomp_profile`. So
+only this configuration decides which tasks run under which profile, and nothing a repository or
+a task writes can move a task to another one. To give a loosened profile to a task image, key it
+by the repository (or pin the repository to that image) instead.
 
 ```json
 "execution": {
@@ -167,14 +174,19 @@ chooses a profile — nothing a repository or a task writes can.
     "seccomp_profiles": {
       "images": { "ghcr.io/chrisflav/diff-reviewer/": "Localhost:orchestra/user-namespaces.json" },
       "repositories": { "acme/sandboxed-builds": "Localhost:orchestra/user-namespaces.json" }
-    }
+    },
+    "images": { "acme/reviews": "ghcr.io/chrisflav/diff-reviewer/agent:1.4" }
   }
 }
 ```
 
-A value that is none of the three, or a `Localhost` path that is absolute or climbs out with `..`,
-stops the daemon at start-up with the reason, rather than failing every pod the API server is
-asked for.
+Here `acme/reviews` is pinned to the reviewer's image, so its tasks get the image's entry;
+`acme/sandboxed-builds` gets the profile whatever image it runs in.
+
+A value that is none of the three, a `Localhost` path that is absolute or climbs out with `..`, an
+image key with neither a tag or digest nor a trailing `/` (it would match no image), or a
+repository key that is not `owner/name` stops the daemon at start-up with the reason, rather than
+failing every pod the API server is asked for, or silently applying to nothing.
 
 **The profile this repository ships**, `docker/seccomp/user-namespaces.json`, is the default
 profile resolved for a container with no capabilities on amd64 and arm64, plus exactly what a
@@ -183,19 +195,26 @@ non-setuid `bwrap` needs:
 - `clone` and `unshare` when the flags include `CLONE_NEWUSER`. The default already allows `clone`
   without namespace flags; without `CAP_SYS_ADMIN` the kernel accepts the other namespace flags
   only together with a new user namespace, so these rules open nothing else.
-- `mount`, `umount2` and `pivot_root`, to build the sandbox's root in its new mount namespace. The
-  kernel allows them only with `CAP_SYS_ADMIN` over that mount namespace, which a capability-less
-  container has only inside a user namespace it made itself.
+- `mount`, `umount2`, `pivot_root` and `mount_setattr`, to build the sandbox's root in its new
+  mount namespace. The kernel allows them only with `CAP_SYS_ADMIN` over that mount namespace,
+  which a capability-less container has only inside a user namespace it made itself.
+  `mount_setattr` is what a `bwrap` built with `-Dassume_kernel` 5.12 or later makes bind mounts
+  read-only with; one built without that option falls back to `mount` when it is missing.
+- `sethostname` and `setdomainname`, for `bwrap --hostname`. Same reasoning: the kernel allows them
+  only with `CAP_SYS_ADMIN` over the UTS namespace, which the task has only in one it made inside
+  its own user namespace.
 - `clone3` stays `ENOSYS`, as in the default: its flags are behind a pointer the filter cannot
   read, and glibc and musl fall back to `clone`, whose flags it can.
-- `mount_setattr` is `ENOSYS` too, so a newer `bwrap` falls back to remounting with `mount`.
 - `setns` is not added. `bwrap` uses it only for `--userns`, `--userns2` and `--pidns`, which pass
   in a namespace made elsewhere.
 
 What it does widen is the kernel surface a task can reach — user namespaces are where many
 container escapes have started — so give it to the images that need it rather than to everything.
-The file is generated from Docker's template (`moby/profiles`, `seccomp/default.json`) by
-`docker/seccomp/generate.py`, which explains why the template cannot be installed as it is: its
+The file is generated from Docker's template (`moby/profiles`, `seccomp/default.json`, vendored
+as `docker/seccomp/moby-default.json` at commit `9ee3204f0d0c` of 2026-11-10) by
+`docker/seccomp/generate.py`, and the test suite checks the committed file is exactly what the
+script makes of it. The script's docstring says how to move to a newer upstream, and why the
+template cannot be installed as it is: its
 `includes` and `excludes` are resolved by Docker and containerd for their built-in profile, but a
 `Localhost` file is handed to the runtime as written, where those keys mean nothing and every
 capability-gated rule would apply.
@@ -1238,7 +1257,7 @@ the cluster was actually asked for.
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `seccomp_profile` | `RuntimeDefault` | the agent container's seccomp profile: `RuntimeDefault`, `Unconfined` or `Localhost:<path under /var/lib/kubelet/seccomp>` ([user namespaces](#a-seccomp-profile-that-allows-user-namespaces)) |
-| `seccomp_profiles` | `{}` | per-image (`images`, exact or prefix ending in `/`) and per-repository (`repositories`, `owner/name`) overrides of `seccomp_profile`; a repository's beats an image's |
+| `seccomp_profiles` | `{}` | per-image (`images`, exact with a tag or digest, or a prefix ending in `/`; only for an image this configuration chose) and per-repository (`repositories`, `owner/name`) overrides of `seccomp_profile`; a repository's beats an image's |
 | `instance` | `default` | value of the `orchestra.dev/instance` label on every pod, for selecting one daemon's pods by hand; informational — the startup cleanup decides by the daemon's own database, not by this. 1–63 of letters, digits, `.`, `_`, `-` |
 
 ## keeping the MCP server to one namespace
