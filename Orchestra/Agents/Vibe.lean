@@ -136,7 +136,7 @@ def vibe : AgentDef where
                 ".gitconfig", ".config/git"]
     homeRwx := [".elan", ".cache"]
   }
-  setupMcp mcp model systemPrompt := do
+  setupMcp _agentHome mcp model systemPrompt := do
     let ts ← uniqueToken
     let vibeHome := s!"/tmp/agent-vibe-{ts}"
     let vibeHomePath := System.FilePath.mk vibeHome

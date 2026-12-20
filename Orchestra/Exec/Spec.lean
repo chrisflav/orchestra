@@ -81,6 +81,11 @@ structure PathGrant where
       typically reports that it cannot write its configuration and then hangs. Backends warn for
       the second kind and stay quiet about the first. -/
   required : Bool := false
+  /-- Where the content is on this machine, when that is not `path` resolved against this
+      machine's `$HOME`: a file orchestra wrote for one run alone, carried to `path` in the run's
+      own home (`Session.provide`). `none` for everything else. A backend that runs the agent here
+      does not carry anything, and never sees such a grant (`AgentDef.setupMcp`). -/
+  hostPath : Option String := none
 deriving Repr, BEq, Inhabited
 
 /-- The ports a run may use. Everything not named here is denied. -/
