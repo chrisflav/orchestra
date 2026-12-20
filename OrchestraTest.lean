@@ -1,6 +1,8 @@
 import OrchestraTest.TestM
 import OrchestraTest.GitHubFormatTest
 import OrchestraTest.ListenerConfigTest
+import OrchestraTest.MemoryLayoutTest
+import OrchestraTest.HardeningTest
 import OrchestraTest.ListenerRateLimitTest
 import OrchestraTest.ServerParseTest
 import OrchestraTest.UnixSocketTest

@@ -162,6 +162,58 @@ private structure LineCache where
   progress : Progress
   lines : Array String
 
+/-- Values kept by key under a budget of bytes: each entry says how many bytes it holds, one that
+    holds more than `fileMax` on its own is not kept at all, and once the entries together hold more
+    than `budget`, whole entries go, the least recently used first. -/
+structure ByteBoundedCache (α : Type) where
+  /-- The value, the bytes it holds, and when it was last put or read (`clock`). -/
+  entries : Std.HashMap String (α × Nat × Nat) := {}
+  /-- The bytes all entries hold together. -/
+  bytes : Nat := 0
+  clock : Nat := 0
+  budget : Nat
+  fileMax : Nat
+
+namespace ByteBoundedCache
+
+variable {α : Type}
+
+instance : Nonempty (ByteBoundedCache α) := ⟨{ budget := 0, fileMax := 0 }⟩
+
+def find? (c : ByteBoundedCache α) (key : String) : Option α := c.entries[key]?.map (·.1)
+
+/-- Mark `key` as just used, so that it is evicted after everything else. -/
+def touch (c : ByteBoundedCache α) (key : String) : ByteBoundedCache α :=
+  match c.entries[key]? with
+  | none => c
+  | some (v, n, _) => { c with entries := c.entries.insert key (v, n, c.clock), clock := c.clock + 1 }
+
+def erase (c : ByteBoundedCache α) (key : String) : ByteBoundedCache α :=
+  match c.entries[key]? with
+  | none => c
+  | some (_, n, _) => { c with entries := c.entries.erase key, bytes := c.bytes - n }
+
+/-- The key used least recently. -/
+private def oldest? (c : ByteBoundedCache α) : Option String :=
+  (c.entries.fold (init := none) fun acc k (_, _, used) =>
+    match acc with
+    | some (_, u) => if used < u then some (k, used) else acc
+    | none => some (k, used)).map (·.1)
+
+/-- Keep `v`, holding `n` bytes, under `key` in place of what was there; then evict the least
+    recently used entries until the rest fit the budget. -/
+def put (c : ByteBoundedCache α) (key : String) (v : α) (n : Nat) : ByteBoundedCache α := Id.run do
+  let c := c.erase key
+  if n > c.fileMax then return c
+  let entries := c.entries.insert key (v, n, c.clock)
+  let mut c := { c with entries, bytes := c.bytes + n, clock := c.clock + 1 }
+  while c.bytes > c.budget do
+    let some k := c.oldest? | break
+    c := c.erase k
+  return c
+
+end ByteBoundedCache
+
 /-- A whole run as last loaded: the size and time of each of its files, and the items. -/
 private structure RunCache where
   stamp : Array (Option (UInt64 × IO.FS.SystemTime))
@@ -172,8 +224,19 @@ private structure RunCache where
     when the cache is full and is cleared. -/
 def maxCachedLogs : Nat := 64
 
+/-- How many bytes of lines `taskLogLines` keeps between reads, over all files together. These
+    are a log's whole text: a few long runs are tens of megabytes each. -/
+def maxLineCacheBytes : Nat := 32 * 1024 * 1024
+
+/-- A file longer than this is not kept by `taskLogLines` at all, so that one run cannot push out
+    every other: it is read whole each time it has changed. -/
+def maxCachedLineFileBytes : Nat := 8 * 1024 * 1024
+
 private initialize fileCache : IO.Ref (Std.HashMap String FileCache) ← IO.mkRef {}
-private initialize lineCache : IO.Ref (Std.HashMap String LineCache) ← IO.mkRef {}
+private initialize lineCache : IO.Ref (ByteBoundedCache LineCache) ←
+  IO.mkRef { budget := maxLineCacheBytes, fileMax := maxCachedLineFileBytes }
+/-- How many complete lines each file holds, as far as it has been read (`taskLogTail`). -/
+private initialize countCache : IO.Ref (Std.HashMap String (Progress × Nat)) ← IO.mkRef {}
 private initialize runCache : IO.Ref (Std.HashMap String RunCache) ← IO.mkRef {}
 
 private def headBytes : Nat := 64
@@ -187,13 +250,31 @@ private def stampOf (path : System.FilePath) : IO (Option (UInt64 × IO.FS.Syste
 private def sameBytes (a b : ByteArray) : Bool :=
   a.size == b.size && (List.range a.size).all fun i => a.get! i == b.get! i
 
+/-- The lines of `bytes`, which end in a newline, that say anything. -/
+private def linesOf (bytes : ByteArray) : Array String :=
+  let chunk := String.fromUTF8? bytes |>.getD ""
+  ((chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)).toArray
+
+/-- How many lines `linesOf bytes` answers, without making them. -/
+private def countLinesOf (bytes : ByteArray) : Nat := Id.run do
+  let mut n := 0
+  let mut blank := true
+  for b in bytes do
+    if b == 10 then
+      unless blank do n := n + 1
+      blank := true
+    else if !(b == 32 || b == 9 || b == 13) then
+      blank := false
+  return if blank then n else n + 1
+
 /-- Read the complete lines of the file at `path` (whose size and time are `stamp`) that `prev`
     has not seen: only what was appended, when the file has merely grown since `prev`, and the whole
     file otherwise. Answers how far the file has now been read, whether the lines continue the ones
-    `prev` saw (`false`: start again from these), and the lines. The last line is left out while
-    it has no newline after it: it is still being written. -/
+    `prev` saw (`false`: start again from these), and the lines' bytes, up to and including the
+    last newline. The last line is left out while it has no newline after it: it is still being
+    written. -/
 private def readAppended (path : System.FilePath) (stamp : UInt64 × IO.FS.SystemTime)
-    (prev : Option Progress) : IO (Progress × Bool × Array String) := do
+    (prev : Option Progress) : IO (Progress × Bool × ByteArray) := do
   let (size, mtime) := stamp
   let fileSize := size.toNat
   let head ← Utils.FileRange.read path 0 (min headBytes fileSize)
@@ -215,10 +296,8 @@ private def readAppended (path : System.FilePath) (stamp : UInt64 × IO.FS.Syste
       lastNl := some j
       break
   let (lines, consumed) := match lastNl with
-    | none => (#[], from_)
-    | some nl =>
-      let chunk := String.fromUTF8? (bytes.extract 0 (nl + 1)) |>.getD ""
-      (((chunk.splitOn "\n").filter (!·.trimAscii.isEmpty)).toArray, from_ + nl + 1)
+    | none => (ByteArray.empty, from_)
+    | some nl => (bytes.extract 0 (nl + 1), from_ + nl + 1)
   let newHead := if keptHead.size == min headBytes consumed then keptHead
     else head.extract 0 (min headBytes consumed)
   return ({ size, mtime, head := newHead, consumed }, continues, lines)
@@ -235,23 +314,65 @@ private def readEvents (path : System.FilePath) (secrets : List String) (key : U
   let cached := (← fileCache.get)[path.toString]?.filter (·.secretsKey == key)
   if let some c := cached then
     if c.progress.size == stamp.1 && c.progress.mtime == stamp.2 then return c.events
-  let (progress, continues, lines) ← readAppended path stamp (cached.map (·.progress))
+  let (progress, continues, bytes) ← readAppended path stamp (cached.map (·.progress))
   let prior := if continues then (cached.map (·.events)).getD #[] else #[]
-  let events := prior ++ lines.map (parseLine secrets)
+  let events := prior ++ (linesOf bytes).map (parseLine secrets)
   remember fileCache path.toString { progress, events, secretsKey := key }
   return events
 
 /-- The complete lines of the file at `path`, as written; reading only what was appended since
-    the last call, and nothing while the file has not changed. -/
+    the last call, and nothing while the file has not changed. Within the cache's bounds
+    (`maxLineCacheBytes`, `maxCachedLineFileBytes`): past them, the file is read whole. -/
 private def readLines (path : System.FilePath) : IO (Array String) := do
   let some stamp ← stampOf path | return #[]
-  let cached := (← lineCache.get)[path.toString]?
+  let cached := (← lineCache.get).find? path.toString
   if let some c := cached then
-    if c.progress.size == stamp.1 && c.progress.mtime == stamp.2 then return c.lines
-  let (progress, continues, lines) ← readAppended path stamp (cached.map (·.progress))
+    if c.progress.size == stamp.1 && c.progress.mtime == stamp.2 then
+      lineCache.modify (·.touch path.toString)
+      return c.lines
+  let (progress, continues, bytes) ← readAppended path stamp (cached.map (·.progress))
+  let lines := linesOf bytes
   let lines := if continues then ((cached.map (·.lines)).getD #[]) ++ lines else lines
-  remember lineCache path.toString { progress, lines }
+  lineCache.modify (·.put path.toString { progress, lines } progress.consumed)
   return lines
+
+/-- Whether `taskLogLines` keeps the lines of the file at `path` at the moment. -/
+def linesKept (path : System.FilePath) : IO Bool :=
+  return ((← lineCache.get).find? path.toString).isSome
+
+/-- How far the file at `path` has been read, and how many complete lines that holds; counting
+    only what was appended since the last call. -/
+private def countLines (path : System.FilePath) (stamp : UInt64 × IO.FS.SystemTime) :
+    IO (Progress × Nat) := do
+  let cached := (← countCache.get)[path.toString]?
+  if let some (p, n) := cached then
+    if p.size == stamp.1 && p.mtime == stamp.2 then return (p, n)
+  let (progress, continues, bytes) ← readAppended path stamp (cached.map (·.1))
+  let prior := if continues then (cached.map (·.2)).getD 0 else 0
+  let n := prior + countLinesOf bytes
+  remember countCache path.toString (progress, n)
+  return (progress, n)
+
+/-- The last `n` lines of the file at `path` before byte `upTo`, which ends a line: read from the
+    end, in a window that grows until it holds them. -/
+private def tailLines (path : System.FilePath) (upTo n : Nat) : IO (Array String) := do
+  if n == 0 then return #[]
+  let mut window := 65536
+  repeat
+    let from_ := upTo - min window upTo
+    let bytes ← Utils.FileRange.read path from_ (upTo - from_)
+    -- Unless the window starts the file, its first line is the end of one cut in two.
+    let mut start := if from_ == 0 then some 0 else none
+    let mut i := 0
+    while start.isNone && i < bytes.size do
+      if bytes.get! i == 10 then start := some (i + 1)
+      i := i + 1
+    let lines := match start with
+      | some i => linesOf (bytes.extract i bytes.size)
+      | none => #[]
+    if lines.size ≥ n || from_ == 0 then return lines.extract (lines.size - min n lines.size) lines.size
+    window := window * 4
+  return #[]
 
 /-- Each attempt's lines, in order, up to the first attempt that has no file.
 
@@ -265,6 +386,29 @@ def attemptLines (repo : Option RepoPair) (id : String) : IO (Array (Array Strin
     if !(← path.pathExists) then break
     out := out.push (← readLines path)
   return out
+
+/-- The last `atMost` lines of the run's whole agent trace (`taskLogLines`), and how many lines it
+    has. Reads only that tail of the files, and of the rest only what was appended since the last
+    call, to count it: a long run's log is megabytes, and the dashboard's page of a run shows the
+    last few of its lines on every tick of its stream. Unredacted, like `taskLogLines`. -/
+def taskLogTail (repo : Option RepoPair) (id : String) (atMost : Nat) :
+    IO (Array String × Nat) := do
+  let dir ← logDir repo
+  let mut files : Array (System.FilePath × Nat × Nat) := #[]
+  for attempt in [0:maxAttempts] do
+    let path := attemptFile dir id attempt
+    let some stamp ← stampOf path | break
+    let (progress, count) ← countLines path stamp
+    files := files.push (path, progress.consumed, count)
+  let total := files.foldl (fun acc (_, _, n) => acc + n) 0
+  let mut tail : Array String := #[]
+  let mut want := atMost
+  for (path, upTo, count) in files.reverse do
+    if want == 0 then break
+    let lines ← tailLines path upTo (min want count)
+    tail := lines ++ tail
+    want := want - lines.size
+  return (tail, total)
 
 /-- Every attempt's lines, concatenated: the run's whole agent trace. Unredacted — for the
     operator's own routes and for summaries; a client is served `load`. -/

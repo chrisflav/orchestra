@@ -6,7 +6,7 @@
     ],
     "labels": ["needs-work", "help-wanted"],
     "kind": "all",
-    "authorized_users": []
+    "authorized_users": ["*"]
   },
   "action": {
     "upstream": "{{upstream}}",

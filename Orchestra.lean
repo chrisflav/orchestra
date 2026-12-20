@@ -15,6 +15,7 @@ import Orchestra.Fork
 import Orchestra.Identity
 import Orchestra.Kleis
 import Orchestra.Listener
+import Orchestra.MemoryLayout
 import Orchestra.Queue
 import Orchestra.DaemonRequest
 import Orchestra.Utils.FileRange

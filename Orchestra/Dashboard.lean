@@ -719,8 +719,8 @@ private def readSecrets (configPath : Option System.FilePath) : IO (List String)
 
 /-- What the dashboard's reads take from the host rather than from a store. -/
 structure HostReads (m : Type → Type) where
-  /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
-  taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- The last `atMost` log lines of run `id` and how many it has (`TaskLog.taskLogTail`). -/
+  taskLogTail : (repo : Option RepoPair) → (id : String) → (atMost : Nat) → m (Array String × Nat)
   /-- What run `id`'s log says it spent and how it ended (`TaskLog.logSummary`): `summarizeLog` of
       `taskLogLines`, which the host keeps rather than working out again on every read. -/
   taskLogSummary : (repo : Option RepoPair) → (id : String) → m TaskLog.LogSummary
@@ -742,7 +742,7 @@ structure HostReads (m : Type → Type) where
 def hostReads (configPath : Option System.FilePath) : HostReads IO where
   secrets := readSecrets configPath
   completions := QueueNotify.host
-  taskLogLines := TaskLog.taskLogLines
+  taskLogTail := TaskLog.taskLogTail
   taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
@@ -1253,9 +1253,7 @@ private def tasksApi [Monad m] [MonadLogger m] [MonadTaskRead m] (p : Page) : m 
 
 private def loadTaskLog [Monad m] (h : HostReads m) (repo : Option RepoPair) (id : String)
     (atMost : Nat) : m (Array Json × Nat) := do
-  let lines ← h.taskLogLines repo id
-  let total := lines.length
-  let kept := if total ≤ atMost then lines else lines.drop (total - atMost)
+  let (kept, total) ← h.taskLogTail repo id atMost
   let mut out : Array Json := #[]
   for line in kept do
     match Json.parse line with
@@ -2621,10 +2619,15 @@ structure ServeConfig where
   configPath : Option System.FilePath := none
   /-- How long a session cookie stays valid, in seconds. -/
   sessionTtlSeconds : Nat := 43200
-  /-- Add `Secure` to the session cookie. Off by default because the default deployment is
-      plain HTTP on loopback, where `Secure` would stop the cookie being stored at all; turn
-      it on whenever a TLS-terminating proxy sits in front. -/
-  secureCookie : Bool := false
+  /-- Add `Secure` to the session cookie. On by default: browsers store a `Secure` cookie over
+      HTTPS and on `http://localhost`, which covers a TLS-terminating proxy in front and the
+      default loopback deployment. `--insecure-cookie` turns it off, for plain HTTP on any other
+      address during local development. -/
+  secureCookie : Bool := true
+  /-- The reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed
+      (`--trusted-proxy`): addresses, or IPv4 networks as `a.b.c.d/n` (`Oidc.proxyEntryMatches`).
+      Empty — the default — believes no one, and the connection's peer is the client. -/
+  trustedProxies : List String := []
   /-- An OpenID Connect provider browsers may log in through (`Orchestra.Oidc`), in addition to
       the password. `none` — the default — leaves the password the only way in. -/
   oidc : Option Oidc.Config := none
@@ -2771,7 +2774,7 @@ private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
     : Async (Response Body.Any) := do
   let some rt := st.oidc | return ← notFoundJsonResp
   let now ← Usage.nowEpoch
-  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
+  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for") st.cfg.trustedProxies
   -- Not logged: a flood would otherwise write one line per request.
   unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
   let prov ← (try
@@ -2806,7 +2809,7 @@ started the login"
     return ← fail "expired"
   -- The provider declined: the person cancelled, or it refused them itself.
   if let some err := q.get "error" then
-    IO.eprintln s!"dashboard: OIDC provider answered '{err}'"
+    IO.eprintln s!"dashboard: OIDC provider answered '{Utils.escapeForLog err}'"
     return ← fail "denied"
   let some code := q.get "code" | return ← fail "failed"
   let outcome ← (try
@@ -2815,13 +2818,14 @@ started the login"
     catch e => pure (Except.error (toString e)))
   match outcome with
   | .error e =>
-    IO.eprintln s!"dashboard: OIDC login failed: {e}"
+    IO.eprintln s!"dashboard: OIDC login failed: {Utils.escapeForLog e}"
     fail "failed"
   | .ok id =>
     unless rt.cfg.allow.admits id do
-      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: {id.describe}"
+      IO.eprintln s!"dashboard: OIDC login refused, not on the allowlist: \
+{Utils.escapeForLog id.describe}"
       return ← fail "forbidden"
-    IO.println s!"dashboard: OIDC login: {id.describe}"
+    IO.println s!"dashboard: OIDC login: {Utils.escapeForLog id.describe}"
     let sid ← issueSession st
     redirectResp "/" [cookieHeader st sid st.cfg.sessionTtlSeconds, clearFlow]
 
@@ -3238,11 +3242,9 @@ Frames are JSON with a `type`:
 The completions stream is the same over `QueueNotify.feed`: a frame whenever one of the caller's
 entries ends, its `id:` the cursor to resume from. -/
 
-/-- How often an entry's log is looked at for new items, and keep-alive after this many quiet
-    ticks: five seconds, inside the server's ten-second idle limit (see `transcriptKeepAliveTicks`).
-    The wait between ticks writes a comment every `pulseMs` as well (`pause`). -/
+/-- How often an entry's log is looked at for new items. The wait between ticks writes a comment
+    every `pulseMs` (`pause`), which is also the stream's keep-alive. -/
 private def queueLogIntervalMs : Nat := 1000
-private def queueLogKeepAliveTicks : Nat := 5
 
 /-- One tick of a log follower at `cursor`, having sent `historySent` history entries: the frame to
     send, if anything changed, the new cursor, and whether the stream is over (the `end` frame is
@@ -3272,15 +3274,8 @@ def queueLogStep (e : Queue.QueueEntry) (history : Array Queue.QueueEvent)
       ("more", .bool more)]), newCursor, false)
   else (none, newCursor, false)
 
-/-- The keep-alive comment, every `every` quiet ticks; answers the idle count after this one. -/
-private def keepAlive (out : Body.Stream) (idleTicks every : Nat) : Async Nat := do
-  if idleTicks + 1 ≥ every then
-    out.send (Chunk.ofByteArray ": keep-alive\n\n".toUTF8)
-    return 0
-  return idleTicks + 1
-
 private partial def queueLogLoop (configPath : Option System.FilePath) (out : Body.Stream)
-    (id : String) (view : LogView) (limit : Nat) (cursor historySent idleTicks : Nat) :
+    (id : String) (view : LogView) (limit : Nat) (cursor historySent : Nat) :
     Async Unit := do
   let outcome ← try
       match ← Queue.findEntry id with
@@ -3295,10 +3290,9 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
   -- The entry is gone; nothing improves by waiting.
   | .ok none => return
   | .error _ =>
-    -- A torn read; the next tick gets it whole. Counted towards the keep-alive all the same.
-    let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
+    -- A torn read; the next tick gets it whole.
     pause out queueLogIntervalMs
-    queueLogLoop configPath out id view limit cursor historySent idleTicks
+    queueLogLoop configPath out id view limit cursor historySent
   | .ok (some (e, history, items)) =>
     let (frame, newCursor, over) := queueLogStep e history items view cursor historySent limit
     match frame with
@@ -3308,11 +3302,10 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
       -- A full page means more behind it: no sleep, as for the transcript.
       unless (f.getObjValAs? Bool "more").toOption == some true do
         pause out queueLogIntervalMs
-      queueLogLoop configPath out id view limit newCursor history.size 0
+      queueLogLoop configPath out id view limit newCursor history.size
     | none =>
-      let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
       pause out queueLogIntervalMs
-      queueLogLoop configPath out id view limit newCursor historySent idleTicks
+      queueLogLoop configPath out id view limit newCursor historySent
 
 /-- The log stream of entry `queue/{id}/log`, or `none` when `kind` does not name one. A `404` or
     `400` before the `200`, as for the transcript. A reconnect (`Last-Event-ID`, or `?since=`)
@@ -3340,31 +3333,29 @@ private def queueLogResponse (configPath : Option System.FilePath) (kind : Strin
       else (items.back?.map (·.seq)).getD 0
     return some <| ← eventStream client fun out => do
       if resuming then
-        queueLogLoop configPath out id view limit since 0 0
+        queueLogLoop configPath out id view limit since 0
       else
         out.send (Chunk.ofByteArray (sseFrameWithId cursor first.compress).toUTF8)
-        queueLogLoop configPath out id view limit cursor history.size 0
+        queueLogLoop configPath out id view limit cursor history.size
 
-/-- How often the completions stream looks, and keep-alive after this many quiet ticks (eight
-    seconds). -/
+/-- How often the completions stream looks. The wait writes a comment every `pulseMs` (`pause`),
+    which is also the stream's keep-alive. -/
 private def completionsIntervalMs : Nat := 2000
-private def completionsKeepAliveTicks : Nat := 4
 
 private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
-    (client : Option ApiClient.ApiClient) (cursor idleTicks : Nat) : Async Unit := do
+    (client : Option ApiClient.ApiClient) (cursor : Nat) : Async Unit := do
   let outcome ← try
       Except.ok <$> QueueNotify.feed (m := IO) QueueNotify.host client cursor 50 (← readSecrets configPath)
     catch err => pure (Except.error (toString err))
-  let (cursor, idleTicks) ← match outcome with
+  let cursor ← match outcome with
     | .ok (cs, next) =>
-      if cs.isEmpty then pure (next, ← keepAlive out idleTicks completionsKeepAliveTicks)
-      else
+      unless cs.isEmpty do
         out.send (Chunk.ofByteArray (sseFrameWithId next (Json.mkObj [
           ("items", Json.arr (cs.map (·.toJson))), ("cursor", ToJson.toJson next)]).compress).toUTF8)
-        pure (next, 0)
-    | .error _ => pure (cursor, ← keepAlive out idleTicks completionsKeepAliveTicks)
+      pure next
+    | .error _ => pure cursor
   pause out completionsIntervalMs
-  completionsLoop configPath out client cursor idleTicks
+  completionsLoop configPath out client cursor
 
 /-- The completions stream, or `none` when `kind` is not `queue/completions`. -/
 private def completionsResponse (configPath : Option System.FilePath) (kind : String) (q : Query)
@@ -3382,7 +3373,7 @@ got '{raw}'" .badRequest)
   return some <| ← eventStream client fun out => do
     -- A comment first, so the client sees the stream open before the first completion.
     out.send (Chunk.ofByteArray ": following completions\n\n".toUTF8)
-    completionsLoop configPath out client after 0
+    completionsLoop configPath out client after
 
 /-! ## Route dispatch -/
 
@@ -3639,8 +3630,36 @@ a resident's client its resident's watches" .forbidden
 private structure Dashboard where
   st : ServeState
 
+/-- The Content Security Policy the dashboard's pages are checked against. Sent report-only for
+    now: violations show in the browser console and nothing is blocked, so a part of the front-end
+    the policy does not yet allow for keeps working while it is found. -/
+def contentSecurityPolicy : String :=
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; \
+base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+/-- Headers every response gets besides `secured`'s, given whether the request reached us over
+    HTTPS. `Strict-Transport-Security` only then — and only while cookies are `Secure`, since
+    `--insecure-cookie` says the dashboard is meant to be reached over plain HTTP. -/
+def transportHeaders (secureCookie overHttps : Bool) : List (String × String) :=
+  [("Content-Security-Policy-Report-Only", contentSecurityPolicy)] ++
+  (if secureCookie && overHttps then [("Strict-Transport-Security", "max-age=31536000")] else [])
+
+/-- Whether `req` reached the dashboard over HTTPS: the dashboard speaks plain HTTP itself, so
+    only a trusted proxy's `X-Forwarded-Proto: https` says so. -/
+private def overHttps (cfg : ServeConfig) (req : Request Body.Stream) : Bool :=
+  match peerAddress req with
+  | some p =>
+    cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) &&
+      ((reqHeader req "x-forwarded-proto").map (·.trimAscii.toString.toLower) == some "https")
+  | none => false
+
 private instance : Handler Dashboard where
-  onRequest d req := route d.st req
+  onRequest d req := do
+    let resp ← route d.st req
+    let extra := transportHeaders d.st.cfg.secureCookie (overHttps d.st.cfg req)
+    return { resp with line := { resp.line with
+      headers := extra.foldl (fun h (k, v) => h.insert! k v) resp.line.headers } }
   -- A dropped connection is the normal way a dashboard tab goes away, and a socket error
   -- carries nothing an operator can act on. Silence beats a log line per closed tab.
   onFailure _ _ := pure ()

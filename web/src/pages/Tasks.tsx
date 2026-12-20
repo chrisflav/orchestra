@@ -27,7 +27,7 @@ export function Tasks() {
                 <Row
                   key={t.id}
                   to={`/tasks/${encodeURIComponent(t.id)}`}
-                  title={t.prompt}
+                  title={t.promptPreview}
                   end={<Status status={t.status} />}
                   meta={[
                     t.label,
@@ -61,7 +61,10 @@ const LOG_MAX = 10000;
 
 export function TaskDetail() {
   const { id = "" } = useParams();
-  const [logLimit, setLogLimit] = useState(LOG_TAIL);
+  // Kept with the task it was widened for: another task's page starts again from the tail.
+  const [widened, setWidened] = useState({ id, logLimit: LOG_TAIL });
+  const logLimit = widened.id === id ? widened.logLimit : LOG_TAIL;
+  const setLogLimit = (n: number) => setWidened({ id, logLimit: n });
   return (
     <LivePage
       endpoint={`tasks/${id}`}
