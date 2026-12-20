@@ -377,7 +377,10 @@ What orchestra does, as built:
 - **The agy that refreshes** is `~/.local/bin/agy` of the daemon's home, or the source's
   `agy_binary`. It is never looked up on `PATH`. It is refused when its real path lies in a directory
   a sandbox may write (`TaskRunner.agentWritableDirs`), since it runs with the vault as its home.
-  `orchestra usage --refresh` checks the same.
+  `orchestra usage --refresh` checks the same. A task whose own configuration file grants write
+  access to the `agy` one of its `google_signin` sources runs, or to a directory above it, is
+  refused before it starts. Any other task's grants count as writable from then on, so an `agy`
+  they reach is refused afterwards as well.
 - **Refreshing.** Before each run, and every 30 minutes, the daemon reads the vault's token file.
   When the access token has less than 50 minutes left, it moves `expiry` into the past and runs
   `HOME=<vault> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage`,
@@ -387,7 +390,9 @@ What orchestra does, as built:
   `orchestra usage --refresh` from refreshing at once. Then it reads the file again. If agy did not
   refresh the token, orchestra puts the file back as it was and reports what agy said. An
   `invalid_grant` is reported as a revoked or expired sign-in, together with the command that signs
-  in again.
+  in again. That command names agy by its absolute real path, never as a bare `agy`: the first
+  `agy` on `PATH` may be one a sandbox wrote (`~/.elan/bin` comes first in the container image),
+  and it would run with the vault as its home. A vault in the wrong place gets no lock file.
 - **The run's file** is built from an allowlist of fields: `access_token`, `token_type`,
   `expiry`, `auth_method` and `id_token_email`. It is mode `0600`, in the run's own directory under
   `agy/runs` in orchestra's data directory (mode `0700`). Under landrun it is at
@@ -415,8 +420,13 @@ What orchestra does, as built:
 ```
 VAULT=~/.local/share/orchestra/agy/vault
 mkdir -p $VAULT && chmod 700 $VAULT
-HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login --no-browser
+AGY=$(realpath ~/.local/bin/agy)
+HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$AGY" login --no-browser
 ```
+
+Use the `agy` the daemon runs (`~/.local/bin/agy`, or the source's `agy_binary`) by its absolute
+path, not a bare `agy` from `PATH`, which may be one a sandbox wrote. orchestra's messages print
+the command with that path filled in.
 
 Then remove any sign-in from the daemon's own `~/.gemini/antigravity-cli` (`agy logout`):
 orchestra refuses to start a `google_signin` run beside one, because every agy sandbox can read

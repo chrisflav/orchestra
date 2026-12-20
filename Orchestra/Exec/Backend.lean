@@ -72,6 +72,13 @@ def hardenPath (writable : List String) : IO Unit := do
     must not be inside (`AgyVault.resolveAgy`). -/
 def hardenedWritable : IO (Option (List String)) := hardenedWritableRef.get
 
+/-- Add `dirs` to what `hardenedWritable` says a run may be granted to write, for a run whose
+    configuration grants more than the daemon's (`TaskRunner.runIOTask`). Never taken away again:
+    what such a run wrote there stays after it. Nothing before `hardenPath`. -/
+def widenHardenedWritable (dirs : List String) : IO Unit :=
+  hardenedWritableRef.modify (·.map fun w =>
+    dirs.foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) w)
+
 /-- The entries of this process's `PATH` that a run granted `writable` could write to, once
     `hardenPath` has made it the daemon's own; none before. `hardenPath` runs once, at the start,
     for the configuration read then: a queue entry under a configuration file of its own may grant
