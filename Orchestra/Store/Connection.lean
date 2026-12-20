@@ -136,59 +136,70 @@ private def percentDecode (s : String) : String := Id.run do
     i := i + 1
   return out
 
-/-- Whether a connection parameter's name is one that holds a password (`password`,
-    `sslpassword`), however it is cased or percent-encoded. -/
+/-- Whether a connection parameter's name may hold a password: it contains `pass` (`password`,
+    `sslpassword`, and `passfile`, which is only a path but costs nothing to hide), however it
+    is cased or percent-encoded. -/
 private def namesPassword (key : String) : Bool :=
-  ((percentDecode key).trimAscii.toString.toLower.splitOn "password").length > 1
+  ((percentDecode key).toLower.splitOn "pass").length > 1
+
+/-- Whether `s` is a URL scheme: a letter, then letters, digits, `+`, `-` or `.`. -/
+private def isScheme (s : String) : Bool :=
+  match s.toList with
+  | c :: cs => c.isAlpha && cs.all fun c => c.isAlphanum || c == '+' || c == '-' || c == '.'
+  | [] => false
 
 /-- A database URL or connection string with every password in it replaced by `***`, for a
-    message that may reach a log. libpq takes several spellings, and each is covered:
+    message that may reach a log.
 
-    - the user information of a URL, `postgresql://user:password@host` — the password percent-
-      encoded or not, and up to the last `@`, since an unencoded `@`, `?` or `/` in it is
-      what a careless URL has;
-    - a URL's query parameters, `?password=…` or `&sslpassword=…`, the name possibly encoded;
-    - the `key=value` form, `host=h password=secret` or `password = 'it''s quoted'`.
+    Conservative by construction rather than by parsing: what may be a password is hidden even
+    where libpq would read it otherwise, and the message loses whatever is hidden with it. A
+    URL that says something odd is not one worth reproducing exactly; a password in a log is.
+
+    - A URL (`scheme://…`): everything from the `://` to the last `@` anywhere in it is `***`,
+      the user name with the password, since an unencoded `@`, `:`, `/` or `?` in either is what
+      a careless URL has; the host and path go with it when the last `@` is in the query. In
+      what is left, the first parameter whose name contains `pass` (`namesPassword`) has its
+      value and everything after it hidden, a name being whatever runs up to its `=` from the
+      last `?`, `&`, `;`, `=` or space — so a value with an unencoded `&` in it is hidden whole.
+      If such a parameter begins before the last `@`, its value may run past it, and the rest is
+      hidden too.
+    - Anything else is the `key=value` form, `host=h password=secret` or
+      `password = 'it\'s quoted'`, even with a `://` in a value: every value whose key contains
+      `pass` becomes `***`, a quoted one up to its closing quote, an unquoted one up to the
+      first unescaped space.
 
     Pure, so that each of them is tested. -/
 def redactDatabaseUrl (s : String) : String :=
-  match s.splitOn "://" with
+  let lead := String.ofList (s.toList.takeWhile Char.isWhitespace)
+  let body := String.ofList (s.toList.dropWhile Char.isWhitespace)
+  match body.splitOn "://" with
   | scheme :: restParts@(_ :: _) =>
-    let rest := "://".intercalate restParts
-    -- The authority runs up to the first `/`, `?` or `#`; the user information ends at the
-    -- last `@` inside it, so that an `@` in a query value is not taken for one.
-    let authority := (rest.toList.takeWhile fun c => c != '/' && c != '?' && c != '#')
-    let authority := String.ofList authority
-    if (authority.splitOn "@").length > 1 then
-      let ats := authority.splitOn "@"
-      let after := String.ofList (rest.toList.drop authority.length)
-      withUserinfo scheme ("@".intercalate ats.dropLast) (ats.getLast! ++ after)
-    else if (rest.splitOn "@").length > 1 && (authority.splitOn ":").length > 1 then
-      -- No `@` in the authority, but one later and a `:` before the first `/`, `?` or `#`:
-      -- either a password with an unencoded `/`, `?` or `#` in it (`user:a/b@host`), or a port
-      -- with an `@` in the query (`host:5432/x?a=b@c`). The two cannot be told apart, so both
-      -- are redacted: everything up to the last `@` as user information, and every
-      -- password-named parameter after it, wherever a `?` or `&` begins one. The second reading
-      -- loses the host from the message; it gives away nothing.
-      let ats := rest.splitOn "@"
-      withUserinfo scheme ("@".intercalate ats.dropLast) ats.getLast!
-    else s!"{scheme}://{redactParams rest}"
+    if isScheme scheme then s!"{lead}{scheme}://{redactRest ("://".intercalate restParts)}"
+    else redactKeywordValue s
   | _ => redactKeywordValue s
 where
-  /-- `scheme://userinfo@tail`, with the password in `userinfo` and those in `tail` as `***`. -/
-  withUserinfo (scheme userinfo tail : String) : String :=
-    match userinfo.splitOn ":" with
-    | user :: _ :: _ => s!"{scheme}://{user}:***@{redactParams tail}"
-    | _ => s!"{scheme}://{userinfo}@{redactParams tail}"
-  /-- `s` with every `key=value` parameter whose key names a password as `***`, where a
-      parameter begins after any `?` or `&`. A `?` inside a query value is taken as beginning
-      one too, which errs on the safe side. -/
+  /-- Where the value of the first password-named parameter in `s` begins: just after its `=`. -/
+  passwordValueStart (s : String) : Option Nat := Id.run do
+    let cs := s.toList.toArray
+    let sep (c : Char) := c == '?' || c == '&' || c == ';' || c == '=' || c.isWhitespace
+    for i in [0:cs.size] do
+      if cs[i]! == '=' then
+        let mut j := i
+        while j > 0 && !sep cs[j-1]! do j := j - 1
+        if namesPassword (String.ofList (cs.extract j i).toList) then return some (i + 1)
+    return none
+  /-- `s` with the value of its first password-named parameter, and all after it, as `***`. -/
   redactParams (s : String) : String :=
-    "&".intercalate <| (s.splitOn "&").map fun piece =>
-      "?".intercalate <| (piece.splitOn "?").map fun kv =>
-        match kv.splitOn "=" with
-        | k :: _ :: _ => if namesPassword k then s!"{k}=***" else kv
-        | _ => kv
+    match passwordValueStart s with
+    | some i => String.ofList (s.toList.take i) ++ "***"
+    | none => s
+  /-- What follows a URL's `://`. -/
+  redactRest (rest : String) : String :=
+    match rest.splitOn "@" with
+    | ats@(_ :: _ :: _) =>
+      if (passwordValueStart ("@".intercalate ats.dropLast)).isSome then "***@***"
+      else s!"***@{redactParams ats.getLast!}"
+    | _ => redactParams rest
   /-- The `key=value` form: every value whose key names a password becomes `***`. -/
   redactKeywordValue (s : String) : String := Id.run do
     let cs := s.toList.toArray
@@ -211,7 +222,8 @@ where
       let mut k := j
       while k < cs.size && cs[k]!.isWhitespace do k := k + 1
       out := out ++ String.ofList (cs.extract j k).toList
-      -- The value: quoted, with `\'` and `''` inside, or up to the next space.
+      -- The value: quoted, with `\'` and `''` inside, or up to the next unescaped space. A
+      -- backslash escapes the character after it in both, as it does for libpq.
       let mut value := ""
       if k < cs.size && cs[k]! == '\'' then
         value := value.push '\''
@@ -228,6 +240,8 @@ where
             break
       else
         while k < cs.size && !cs[k]!.isWhitespace do
+          if cs[k]! == '\\' && k + 1 < cs.size then
+            value := value.push cs[k]! |>.push cs[k+1]!; k := k + 2; continue
           value := value.push cs[k]!; k := k + 1
       out := out ++ (if namesPassword key then "***" else value)
       i := k

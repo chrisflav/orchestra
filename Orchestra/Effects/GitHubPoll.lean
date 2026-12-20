@@ -97,17 +97,42 @@ initialize tokenLoginFailures : IO.Ref (List (String × Nat)) ← IO.mkRef []
 initialize tokenLoginWarned : IO.Ref (List String) ← IO.mkRef []
 
 /-- How long a failed `GET /user` is remembered before it is asked again, in milliseconds. -/
-private def tokenLoginRetryMs : Nat := 10 * 60 * 1000
+def tokenLoginRetryMs : Nat := 10 * 60 * 1000
 
-/-- The login `ghToken` (`gh`'s own credentials when empty) belongs to, or `none` when `gh` cannot
-    tell. A login once learnt is remembered; a failure for `tokenLoginRetryMs`, and the first one
-    for a token is logged: until the login is known, that account is not told apart from any
-    other author. -/
-private def tokenLogin (ghToken : String) : IO (Option String) := do
-  if let some l := (← tokenLogins.get).lookup ghToken then return some l
-  let now ← IO.monoMsNow
-  if let some t := (← tokenLoginFailures.get).lookup ghToken then
+/-- The memory behind `tokenLogin`: the logins learnt, when (`IO.monoMsNow`) `GET /user` last
+    failed for each token, and the tokens a failure has been reported for. -/
+structure TokenLoginCache where
+  logins   : IO.Ref (List (String × String))
+  failures : IO.Ref (List (String × Nat))
+  warned   : IO.Ref (List String)
+
+/-- `tokenLogin` with its memory, its clock, the `GET /user` itself and the warning passed in, so
+    that a test can drive it. A login once learnt is remembered; a failure for `tokenLoginRetryMs`,
+    and the first one for a token is reported with `warn`: until the login is known, that account
+    is not told apart from any other author. -/
+def tokenLoginWith (cache : TokenLoginCache) (now : IO Nat) (fetch : String → IO (Option String))
+    (warn : String → IO Unit) (ghToken : String) : IO (Option String) := do
+  if let some l := (← cache.logins.get).lookup ghToken then return some l
+  let now ← now
+  if let some t := (← cache.failures.get).lookup ghToken then
     if now < t + tokenLoginRetryMs then return none
+  match ← fetch ghToken with
+  | some login =>
+    cache.failures.modify (·.filter (·.1 != ghToken))
+    cache.logins.modify ((ghToken, login) :: ·)
+    return some login
+  | none =>
+    cache.failures.modify fun fs => (ghToken, now) :: fs.filter (·.1 != ghToken)
+    unless (← cache.warned.get).contains ghToken do
+      cache.warned.modify (ghToken :: ·)
+      warn "[listener] warning: could not learn which account a PAT belongs to \
+        (`gh api user` failed); until it can, a listener with authorized_users = \"*\" takes \
+        that account's comments as triggers too. Asking again every ten minutes."
+    return none
+
+/-- `GET /user` with `ghToken` (`gh`'s own credentials when empty): the login, or `none` when `gh`
+    cannot tell. -/
+private def fetchTokenLogin (ghToken : String) : IO (Option String) := do
   let env : Array (String × Option String) :=
     if ghToken.isEmpty then #[] else #[("GH_TOKEN", some ghToken)]
   let out? ← try
@@ -115,17 +140,14 @@ private def tokenLogin (ghToken : String) : IO (Option String) := do
                                    stdin := .null }
     catch _ => pure none
   let login := out?.map (·.stdout.trimAscii.toString) |>.getD ""
-  if out?.all (·.exitCode != 0) || login.isEmpty then
-    tokenLoginFailures.modify fun fs => (ghToken, now) :: fs.filter (·.1 != ghToken)
-    unless (← tokenLoginWarned.get).contains ghToken do
-      tokenLoginWarned.modify (ghToken :: ·)
-      IO.eprintln "[listener] warning: could not learn which account a PAT belongs to \
-        (`gh api user` failed); until it can, a listener with authorized_users = \"*\" takes \
-        that account's comments as triggers too. Asking again every ten minutes."
-    return none
-  tokenLoginFailures.modify (·.filter (·.1 != ghToken))
-  tokenLogins.modify ((ghToken, login) :: ·)
+  if out?.all (·.exitCode != 0) || login.isEmpty then return none
   return some login
+
+/-- The login `ghToken` (`gh`'s own credentials when empty) belongs to, or `none` when `gh` cannot
+    tell (`tokenLoginWith`). -/
+private def tokenLogin (ghToken : String) : IO (Option String) :=
+  tokenLoginWith { logins := tokenLogins, failures := tokenLoginFailures, warned := tokenLoginWarned }
+    IO.monoMsNow fetchTokenLogin IO.eprintln ghToken
 
 /-- The `gh` commands behind `MonadGitHubPoll`, each taking the token to run with. -/
 structure PollCommands (m : Type → Type) where
