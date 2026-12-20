@@ -1486,6 +1486,146 @@ def TaskHooks.io {i o : ResultType} [MonadLiftT IO m] (appConfig : AppConfig) (i
     | some t => return (← t.getCancellationReason) == some .cancel
     | none   => pure false)
 
+/-- What `startTask` settled for a run: its id and record, the conversation it resumes, who it
+    runs as and its GitHub credentials. -/
+structure Started where
+  taskId : String
+  initialRecord : TaskStore.TaskRecord
+  /-- The conversation the task resumes, the run it belongs to, and whether the continued run is
+      over. -/
+  initialResume : Option String := none
+  sessionOwnerId : Option String := none
+  predecessorOver : Bool := false
+  identity : Option Identity.Identity := none
+  auth : TaskGitHubAuth
+
+/-- A task's start, before anything is prepared for it: its record made (or, for a task a previous
+    daemon left running, `reattach`, its record taken up again) and announced (`onStart`), the
+    conversation it continues looked up, its identity resolved and its GitHub token minted from
+    the App (`TaskGitHubAuth.mint`; tried four times for a picked-up task). What it says goes to
+    `say`, the daemon's standard output.
+
+    Generic: `runIOTask` runs it in `AppT IO`, and a test against a fake App and stores. -/
+def startTask {i o : ResultType} [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
+    [MonadIdGen m] [MonadLogger m] [MonadTaskStore m] [MonadIdentityStore m] [MonadGitHubApp m]
+    [MonadApiClientStore m] [MonadSecrets m] (appConfig : AppConfig) (ioTask : IOTask i o)
+    (continuesFrom series : Option String) (reattach : Option TaskStore.TaskRecord)
+    (onStart : String → m Unit) (say : String → m Unit) : m Started := do
+  -- Record this run in the task store
+  -- TODO: unify queue entry IDs and task IDs. Currently the queue entry gets
+  -- one ID at enqueue time and the task gets a second ID here at run time. The fix is to
+  -- pre-assign the task ID on the queue entry and pass it in instead of
+  -- generating a new one, making `entry.taskId : Option String` redundant.
+  -- A picked-up task is the run it was: same id, same record, already `running` — and the session
+  -- id its agent announced, which the retries below resume.
+  let (taskId, initialRecord) ← match reattach with
+    | some r => pure (r.id, { r with status := .running })
+    | none => do
+      let taskId ← freshId
+      -- What `TaskStore.currentIso8601` answers, read from the clock rather than from `date`.
+      let createdAt := Time.secsToIso8601 (← epochSecs)
+      let initialRecord : TaskStore.TaskRecord := {
+        id := taskId, createdAt
+        repo := ioTask.repo, mode := ioTask.mode
+        prompt := ioTask.prompt, goal := ioTask.goal, continuesFrom, series
+        backend := ioTask.backend, model := ioTask.model, agent := ioTask.agent
+        systemPrompt := ioTask.systemPrompt, budget := ioTask.budget
+        priority := ioTask.priority
+        identity  := ioTask.identity
+        kleisToken    := ioTask.kleisToken
+        kleisSpec     := ioTask.kleisSpec
+        kleisRoleSpec := ioTask.kleisRoleSpec
+        kleisNarrow   := ioTask.kleisNarrow
+      }
+      TaskStore.saveTask initialRecord
+      -- Read back for the number the store gave it (`Orchestra.RecordNumber`), which is what the
+      -- run is named by from here on: in the daemon's log and on the pull requests it opens.
+      pure (taskId, (← TaskStore.loadTask taskId).getD initialRecord)
+  if reattach.isSome then
+    say s!"  Picking up task {initialRecord.label} where the previous daemon left it"
+  onStart taskId
+  -- Resolve initial resume session from the continued task: its own session, or — for a restart
+  -- resume killed before its agent named one — the conversation that resume was itself picking up
+  -- (`Queue.sessionOwner`), together with the run that conversation belongs to. And whether the
+  -- continued run is over (its record no longer `running`), which lets the backend take its
+  -- workspace without waiting out a grace meant for a run still starting (`predecessorDead`).
+  let (initialResume, sessionOwnerId, predecessorOver) :
+      Option String × Option String × Bool ← match continuesFrom with
+    | none => pure (none, none, false)
+    | some prevId =>
+      match ← TaskStore.loadTask prevId with
+      | none =>
+        logLine s!"  Warning: task '{prevId}' not found, ignoring --continues"
+        pure (none, none, false)
+      | some prev =>
+        let owner ← Queue.sessionOwner prevId
+        pure (owner.map (·.2), owner.map (·.1), prev.status != .running)
+  -- Diagnostic block: surface the context the agent is starting with so the
+  -- daemon log shows series/resume info without having to grep
+  -- the per-task .log file. Kept compact: prompt is dumped verbatim, but the
+  -- prepend-prompt is shown by name only (its body is loaded later).
+  say s!"  Task ID: {taskId}"
+  match continuesFrom, initialResume with
+  | some prevId, some sid =>
+      say s!"  Resuming task {prevId} (session {sid})"
+  | some prevId, none =>
+      say s!"  Resuming task {prevId} (no session id recorded)"
+  | none,        _    => pure ()
+  match series with
+  | some s => say s!"  Series:  {s}"
+  | none   => pure ()
+  match ioTask.prependPrompt with
+  | some name => say s!"  Prepend prompt: {name}"
+  | none      => pure ()
+  match ioTask.goal with
+  | some g => say s!"  Goal:    {g}"
+  | none   => pure ()
+  -- Resolved here, before a token is minted or a clone slot prepared, because a task naming an
+  -- identity that is not configured has to fail rather than fall through to running as the
+  -- instance — with none of the memory the run was for
+  -- (`Orchestra.Identity`). Failing early also keeps a misconfigured task from spending a slot.
+  let identity : Option Identity.Identity ← match ioTask.identity with
+    | none      => pure none
+    | some name => some <$> Identity.requireIdentity name
+  if let some idn := identity then
+    say s!"  Identity: {idn.name}"
+  say "  Prompt:"
+  for line in ioTask.prompt.splitOn "\n" do
+    say s!"    {line}"
+  -- 1. Create GitHub App token.
+  --
+  -- Which installation depends on what the task has to reach. One with a repository looks up the
+  -- installation on its fork's owner; one without has no owner to look up, so it falls back to
+  -- the configured `installation_id` and then to `default_organization` — the org orchestra
+  -- already works in. A repository-independent task with neither runs with no GitHub credentials
+  -- at all rather than refusing to start: its work may be entirely on the issue tracker, and
+  -- failing over a token it would never use is the wrong trade.
+  say "  Creating GitHub App token..."
+  -- A picked-up task tries a few times: its agent is already working in a pod, and a GitHub
+  -- hiccup at this moment would otherwise send it back to be resumed from scratch.
+  --
+  -- A task with a repository whose owner has no installation is refused, unless it only reads: then
+  -- it is checked out with the PAT, or anonymously, and runs with no token (`TaskGitHubAuth`).
+  let mint : m TaskGitHubAuth :=
+    TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
+  let auth ← if reattach.isNone then mint else TaskGitHubAuth.mintRetrying mint
+  -- What the run is given: the agent, the MCP server. Never the fallback's PAT, which
+  -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared
+  -- (`runPrepared`).
+  let token := auth.appToken
+  -- Deliberately no `GitHub.setupGhAuth` here. That writes the token to
+  -- `~/.config/gh/hosts.yml`, which every concurrently running task shares, so under
+  -- `--parallel > 1` the last task to authenticate supplies the credentials for all of them.
+  -- The token is threaded explicitly instead: into `git`/`gh` through `Repo`, and into the
+  -- sandbox through `Sandbox.launchAgent`'s `GH_TOKEN`.
+  if let some note := auth.fallback then
+    say s!"  {note}"
+  else if token.isEmpty then
+    say "  No GitHub App installation for this task; running without a token"
+  else
+    say "  Token ready"
+  return { taskId, initialRecord, initialResume, sessionOwnerId, predecessorOver, identity, auth }
+
 /-- Run a single IOTask: clone repo, start MCP server, run validation loop.
     Returns the task ID, the status the run ended in, and the typed output.
 
@@ -1536,119 +1676,20 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   -- anything is recorded, so a refused run leaves nothing behind.
   if let some e := ioTask.backend.bind removedBackendError? then
     throw (IO.userError e)
+  -- `appConfig` is the entry's own when it names a configuration file, read after the daemon
+  -- hardened its `PATH` against the configuration it started with (`Exec.hardenPath`). A grant
+  -- that reaches a directory still on that `PATH` would let this task's agent put a `git` there
+  -- that the daemon then runs with its tokens; refused, before anything is recorded.
+  match ← Exec.pathWritableBy (← agentWritableDirs appConfig) with
+  | [] => pure ()
+  | dirs => throw (IO.userError s!"this task's configuration lets agents write to \
+{", ".intercalate dirs}, which the daemon's own PATH holds; add it to the daemon's own \
+additional_sandbox_paths so that it is dropped from PATH when the daemon starts")
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
-  -- Record this run in the task store
-  -- TODO: unify queue entry IDs and task IDs. Currently the queue entry gets
-  -- one ID at enqueue time and the task gets a second ID here at run time. The fix is to
-  -- pre-assign the task ID on the queue entry and pass it in instead of
-  -- generating a new one, making `entry.taskId : Option String` redundant.
-  -- A picked-up task is the run it was: same id, same record, already `running` — and the session
-  -- id its agent announced, which the retries below resume.
-  let (taskId, initialRecord) ← match reattach with
-    | some r => pure (r.record.id, { r.record with status := .running })
-    | none => do
-      let taskId ← TaskStore.generateId
-      let createdAt ← TaskStore.currentIso8601
-      let initialRecord : TaskStore.TaskRecord := {
-        id := taskId, createdAt
-        repo := ioTask.repo, mode := ioTask.mode
-        prompt := ioTask.prompt, goal := ioTask.goal, continuesFrom, series
-        backend := ioTask.backend, model := ioTask.model, agent := ioTask.agent
-        systemPrompt := ioTask.systemPrompt, budget := ioTask.budget
-        priority := ioTask.priority
-        identity  := ioTask.identity
-        kleisToken    := ioTask.kleisToken
-        kleisSpec     := ioTask.kleisSpec
-        kleisRoleSpec := ioTask.kleisRoleSpec
-        kleisNarrow   := ioTask.kleisNarrow
-      }
-      TaskStore.saveTask initialRecord
-      -- Read back for the number the store gave it (`Orchestra.RecordNumber`), which is what the
-      -- run is named by from here on: in the daemon's log and on the pull requests it opens.
-      pure (taskId, (← TaskStore.loadTask taskId).getD initialRecord)
-  if reattach.isSome then
-    IO.println s!"  Picking up task {initialRecord.label} where the previous daemon left it"
-  onStart taskId
-  -- Resolve initial resume session from the continued task: its own session, or — for a restart
-  -- resume killed before its agent named one — the conversation that resume was itself picking up
-  -- (`Queue.sessionOwner`), together with the run that conversation belongs to. And whether the
-  -- continued run is over (its record no longer `running`), which lets the backend take its
-  -- workspace without waiting out a grace meant for a run still starting (`predecessorDead`).
-  let (initialResume, sessionOwnerId, predecessorOver) :
-      Option String × Option String × Bool ← match continuesFrom with
-    | none => pure (none, none, false)
-    | some prevId =>
-      match ← TaskStore.loadTask prevId with
-      | none =>
-        IO.eprintln s!"  Warning: task '{prevId}' not found, ignoring --continues"
-        pure (none, none, false)
-      | some prev =>
-        let owner ← Queue.sessionOwner prevId
-        pure (owner.map (·.2), owner.map (·.1), prev.status != .running)
-  -- Diagnostic block: surface the context the agent is starting with so the
-  -- daemon log shows series/resume info without having to grep
-  -- the per-task .log file. Kept compact: prompt is dumped verbatim, but the
-  -- prepend-prompt is shown by name only (its body is loaded later).
-  IO.println s!"  Task ID: {taskId}"
-  match continuesFrom, initialResume with
-  | some prevId, some sid =>
-      IO.println s!"  Resuming task {prevId} (session {sid})"
-  | some prevId, none =>
-      IO.println s!"  Resuming task {prevId} (no session id recorded)"
-  | none,        _    => pure ()
-  match series with
-  | some s => IO.println s!"  Series:  {s}"
-  | none   => pure ()
-  match ioTask.prependPrompt with
-  | some name => IO.println s!"  Prepend prompt: {name}"
-  | none      => pure ()
-  match ioTask.goal with
-  | some g => IO.println s!"  Goal:    {g}"
-  | none   => pure ()
-  -- Resolved here, before a token is minted or a clone slot prepared, because a task naming an
-  -- identity that is not configured has to fail rather than fall through to running as the
-  -- instance — with none of the memory the run was for
-  -- (`Orchestra.Identity`). Failing early also keeps a misconfigured task from spending a slot.
-  let identity : Option Identity.Identity ← match ioTask.identity with
-    | none      => pure none
-    | some name => some <$> Identity.requireIdentity name
-  if let some idn := identity then
-    IO.println s!"  Identity: {idn.name}"
-  IO.println "  Prompt:"
-  for line in ioTask.prompt.splitOn "\n" do
-    IO.println s!"    {line}"
-  -- 1. Create GitHub App token.
-  --
-  -- Which installation depends on what the task has to reach. One with a repository looks up the
-  -- installation on its fork's owner; one without has no owner to look up, so it falls back to
-  -- the configured `installation_id` and then to `default_organization` — the org orchestra
-  -- already works in. A repository-independent task with neither runs with no GitHub credentials
-  -- at all rather than refusing to start: its work may be entirely on the issue tracker, and
-  -- failing over a token it would never use is the wrong trade.
-  IO.println "  Creating GitHub App token..."
-  -- A picked-up task tries a few times: its agent is already working in a pod, and a GitHub
-  -- hiccup at this moment would otherwise send it back to be resumed from scratch.
-  --
-  -- A task with a repository whose owner has no installation is refused, unless it only reads: then
-  -- it is checked out with the PAT, or anonymously, and runs with no token (`TaskGitHubAuth`).
-  let mint : IO TaskGitHubAuth := withApp appConfig.appId appConfig.privateKeyPath <|
-    TaskGitHubAuth.mint appConfig ioTask.repo ioTask.readOnly ioTask.backend ioTask.apiClient
-  let auth ← if reattach.isNone then mint else TaskGitHubAuth.mintRetrying mint
-  -- What the run is given: the agent, the MCP server. Never the fallback's PAT, which
-  -- is `fetchToken` and goes only to the daemon's own git while the workspace is prepared
-  -- (`runPrepared`).
-  let token := auth.appToken
-  -- Deliberately no `GitHub.setupGhAuth` here. That writes the token to
-  -- `~/.config/gh/hosts.yml`, which every concurrently running task shares, so under
-  -- `--parallel > 1` the last task to authenticate supplies the credentials for all of them.
-  -- The token is threaded explicitly instead: into `git`/`gh` through `Repo`, and into the
-  -- sandbox through `Sandbox.launchAgent`'s `GH_TOKEN`.
-  if let some note := auth.fallback then
-    IO.println s!"  {note}"
-  else if token.isEmpty then
-    IO.println "  No GitHub App installation for this task; running without a token"
-  else
-    IO.println "  Token ready"
+  let { taskId, initialRecord, initialResume, sessionOwnerId, predecessorOver, identity, auth } ←
+    withApp appConfig.appId appConfig.privateKeyPath <|
+      startTask appConfig ioTask continuesFrom series (reattach.map (·.record))
+        (fun id => liftM (onStart id)) (fun line => liftM (IO.println line))
   -- Triage: add/remove labels on an issue or PR. Purely a GitHub API call, so it runs before
   -- any repository work — it needs no checkout, and provisioning a clone slot for it would
   -- mean a full `git clone` plus fetch to change a label.

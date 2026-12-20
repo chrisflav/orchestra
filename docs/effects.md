@@ -1297,7 +1297,7 @@ files around it (§4.3, §9).
   answers each turn written to it (`AgentStep.turn`); an agent can ignore `SIGTERM`
   (`AgentStep.ignoreTerm`) or cancel its task (`AgentStep.cancel`); `gitFetch` follows its refspecs
   and sets `FETCH_HEAD` to what it fetched first, the remote's `HEAD` for a URL with none.
-- **Tests.** `RunLoopTest` (9): an agent that works, whose session id is announced, whose events are
+- **Tests.** `RunLoopTest` (8): an agent that works, whose session id is announced, whose events are
   logged without its token and whose run is released; a usage limit on stderr and in an error
   result that exits 0; a cancel that kills the run it watches; a hung streaming agent killed after
   its whole grace and one that stops on `SIGTERM` left alone; an attempt loop that ends unfinished

@@ -509,18 +509,7 @@ def run (cfg : Config) : IO UInt32 := do
         catch _ => pure ()
   -- Startup cleanup. The entries swept here are recorded (`Queue.interruptedFile`): they are the
   -- tasks this restart interrupted, which `Queue.resumeInterrupted` below may pick up again.
-  let _ ← Queue.markStaleRunningAsUnfinished (keep := adoptions.map (·.1.id))
-  Queue.cancelStaleConcertEntries
-  for (id, why) in ← Queue.failRemovedBackendEntries do
-    IO.eprintln s!"Failed queue entry {id}: {why}"
-  Queue.cancelStaleRunningConcerts
-  -- After the entry sweeps, not before: the sweep is what makes the entries of the last
-  -- daemon's in-flight tasks non-`running`, and non-`running` is what this reads as proof that
-  -- the record beside them is stale. It repairs the historical backlog in the same pass, since
-  -- an entry that stopped being `running` several daemons ago says exactly the same thing.
-  let repairedRecords ← Queue.reconcileStaleTaskRecords
-  if repairedRecords > 0 then
-    IO.println s!"Marked {repairedRecords} stranded task record(s) unfinished."
+  sweepAtStart (adoptions.map (·.1.id)) (fun line => IO.println line)
   -- Which PAT a repository resolves to is otherwise invisible until a call fails, and it fails as
   -- a 404 — GitHub's answer for a private repository the token cannot see is the same as its
   -- answer for one that does not exist. Printed once at startup so the mapping is on the record
@@ -687,18 +676,7 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
   -- workers start so they are claimed in the usual order, with nothing special about them
   -- beyond the prompt. Read from what the sweep recorded (`Queue.interruptedFile`), so a daemon
   -- that died between its sweep and here leaves the list to this one.
-  if appConfig.queue.resumeAfterRestart && !slotsHoldTrees then
-    -- Never at the cost of the start: a resume that cannot be decided leaves its entry
-    -- `unfinished`, which is where it was without this.
-    try
-      let resumed ← Queue.resumeInterrupted IO.println appConfig.execution (← Usage.nowEpoch)
-      if resumed > 0 then
-        IO.println s!"Queued {resumed} continuation(s) of tasks the restart interrupted."
-    catch e => IO.eprintln s!"Could not resume the tasks the restart interrupted: {e}"
-  else
-    -- Nothing will be resumed under this configuration, so the list is not kept for a later
-    -- start that might: by then those runs are not the restart's to pick up.
-    try Queue.clearInterrupted catch _ => pure ()
+  resumeAtStart appConfig slotsHoldTrees (fun line => IO.println line)
   -- Socket server: receives control requests (add_task, add_concert, cancel, shutdown).
   let socketPath ← Queue.socketFile
   try Utils.UnixSocket.Server.unlink socketPath catch _ => pure ()
@@ -839,11 +817,6 @@ daemon where they can be, finishing the rest before shutting down."
       if !TaskRunner.backendIsParallelSafe entry.backend then exclusiveActive.set false
     finally
       claimMutex.unlock
-  -- Helper: run one queue entry to completion and update its status.
-  -- Also signals the ConcertManager if the entry belongs to a concert.
-  -- slot: index of the per-repo task slot reserved for this entry by `claimNextEntry`.
-  -- The slot directory is prepared (created if absent, otherwise reset to a clean default
-  -- branch) inside the try below. The slot is released by `runEntry`, which wraps this.
   -- Helper: run one queue entry to completion and update its status (`Daemon.runSlot`, the
   -- per-slot step), and signal the ConcertManager if the entry belongs to a concert.
   -- slot: index of the per-repo task slot reserved for this entry by `claimNextEntry`.

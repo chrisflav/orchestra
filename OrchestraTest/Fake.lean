@@ -1,4 +1,5 @@
 import Orchestra.Effects
+import Orchestra.Server
 
 /-!
 # A fake world for code written against the capability classes
@@ -220,7 +221,27 @@ inductive AgentStep where
   /-- The task is cancelled while the agent works (`Fake.World.cancelled`): a run started with a
       cancel to watch (`RunSpec.cancel`) is killed there, and nothing after it happens. -/
   | cancel
+  /-- Call a tool of the task's MCP server (`World.mcpServer`) with these arguments (a JSON
+      object, as text): the GitHub tools as the server serves them (`Server.evalGitHubToolCall`),
+      and `submit_task_output`. The call and its answer are recorded in `mcpCalls`. -/
+  | mcp (tool : String) (args : String)
+  /-- The daemon dies here. Once the run's output has been read up to this point, `World.diedAt`
+      keeps the world as it is then — what the stores, the disk and GitHub hold — and reading on
+      throws. Nothing the daemon would have done afterwards happened (`Fake.afterDeath`). -/
+  | daemonDies
 deriving BEq, Repr
+
+/-- `AgentStep.mcp` with its arguments as JSON. -/
+def AgentStep.tool (name : String) (args : Json) : AgentStep := .mcp name args.compress
+
+/-- The line a run says where its daemon dies (`AgentStep.daemonDies`). -/
+def daemonDiesLine : String := "(fake: the daemon dies here)"
+
+/-- What the fake MCP server of the task running now serves: what the real one would be given
+    (`Server.State.gitHubScope`, and whether GitHub is reached through kleis). -/
+structure FakeMcp where
+  scope : Server.GitHubToolScope
+  throughKleis : Bool := false
 
 /-- An agent that hits a subscription's usage limit: what Claude Code prints, and exit 1. -/
 def AgentStep.usageLimit (reset : String := "1700000000") : Array AgentStep :=
@@ -446,6 +467,20 @@ structure World where
   scriptResults : List (String × Exec.ScriptResult) := []
   /-- Every script run, oldest first: the session, the script's path and its working directory. -/
   scriptsRun : Array (Nat × String × String) := #[]
+  /-- What a repository script answers the next times it runs, by file name, used up in order
+      before `scriptResults` is asked (a validation that fails once, then passes). -/
+  scriptQueue : List (String × Exec.ScriptResult) := []
+  /-- The MCP server of the task running now (`AgentStep.mcp`), set by the test's `serveMcp`. -/
+  mcpServer : Option FakeMcp := none
+  /-- Every tool an agent called, oldest first: its name, its arguments and the answer. -/
+  mcpCalls : Array (String × Json × Json) := #[]
+  /-- What an agent last submitted with `submit_task_output`. -/
+  mcpOutput : Option Json := none
+  /-- The lines each task's run wrote to its log (`TaskLog`), oldest first, by task id: what a
+      test's `AgentHost` keeps. -/
+  runLogs : Array (String × String) := #[]
+  /-- Where the daemon died (`AgentStep.daemonDies`): the world at that moment. -/
+  diedAt : Option World := none
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -1059,7 +1094,13 @@ private def spawnFake (spec : ProcessSpec) : M Nat := do
 private def nextFake (i : Nat) : M (Option (ProcessStream × String)) := do
   let p ← processAt i
   match p.pending with
-  | l :: rest => setProcess i ({ · with pending := rest }); return some l
+  | (_, l) :: rest =>
+    if l == daemonDiesLine then
+      setProcess i ({ · with pending := [] })
+      modify fun w => { w with diedAt := some { w with diedAt := none } }
+      throw (IO.userError "fake: the daemon died")
+    setProcess i ({ · with pending := rest })
+    return p.pending.head?
   | [] =>
     if p.running then
       throw (IO.userError s!"fake process {i} ({p.spec.cmd}) hangs: reading it would block forever")
@@ -1490,6 +1531,23 @@ private structure ActedOut where
   /-- What it answers each turn written to its input with (`AgentStep.turn`). -/
   turns : List (Array (ProcessStream × String)) := []
 
+/-- A tool call of the agent's (`AgentStep.mcp`), answered as the task's MCP server would. -/
+private def callMcp (tool argsText : String) : M Unit := do
+  let args := (Json.parse argsText).toOption.getD (Json.mkObj [])
+  let answer ← match (← get).mcpServer with
+    | none => pure (Json.str "fake: no MCP server is running")
+    | some srv =>
+      let call := Server.parseToolCall tool args
+      match ← Server.evalGitHubToolCall srv.scope srv.throughKleis call with
+      | some a => pure a
+      | none =>
+        match call with
+        | .submitTaskOutput v =>
+          modify fun w => { w with mcpOutput := some v }
+          pure (Json.str "output recorded")
+        | _ => pure (Json.str s!"fake: {tool} is not served here")
+  modify fun w => { w with mcpCalls := w.mcpCalls.push (tool, args, answer) }
+
 /-- Do `steps` in `workdir`, for a run that is killed on a cancel when `watched`. -/
 private def actOut (workdir : System.FilePath) (steps : List AgentStep) (watched : Bool) :
     M ActedOut := do
@@ -1514,6 +1572,9 @@ private def actOut (workdir : System.FilePath) (steps : List AgentStep) (watched
     | .cancel =>
       modify fun w => { w with cancelled := true }
       if watched then return { output := out, killed := true, turns := turns.toList }
+    | .mcp tool args => callMcp tool args
+    | .daemonDies =>
+      return { output := out.push (.stdout, daemonDiesLine), hangs := true, turns := turns.toList }
   return { output := out, turns := turns.toList }
 
 /-- Whether the task was cancelled: `World.cancelled`. What a generic run asks where `IO` asks the
@@ -1551,7 +1612,12 @@ instance : MonadSandbox M where
     discard <| sandboxAt s.1
     modify fun w => { w with scriptsRun := w.scriptsRun.push (s.1, spec.path, spec.workdir.toString) }
     let name := (System.FilePath.mk spec.path).fileName.getD spec.path
-    return ((← get).scriptResults.lookup name).getD { exitCode := 0 }
+    let w ← get
+    if let some k := w.scriptQueue.findIdx? (·.1 == name) then
+      if let some (_, r) := w.scriptQueue[k]? then
+        set { w with scriptQueue := w.scriptQueue.eraseIdx k }
+        return r
+    return (w.scriptResults.lookup name).getD { exitCode := 0 }
   provideFiles s grants := do
     discard <| sandboxAt s.1
     setSandbox s.1 fun b => { b with provided := b.provided ++ grants.map (·.path) }

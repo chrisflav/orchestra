@@ -38,7 +38,8 @@ It ships as two binaries. `orchestrad` is the backend — the queue daemon and t
 
 ## what it does
 
-- **Sandboxed runs.** Every agent runs under landrun: write access to its own clone and `/tmp`,
+- **Sandboxed runs.** Every agent runs under landrun: write access to its own clone and a scratch
+  directory (`TMPDIR`; the shared `/tmp` only for a task without a repository),
   read+execute on the toolchain, outbound TCP to HTTPS and the MCP port, nothing else. A task can
   mount its clone read-only, which is what review tasks use. What a task may do is described apart
   from how that is enforced, so another execution model — a container, a cluster — is a backend
@@ -890,6 +891,12 @@ kleis narrowing, `memory: "none"`. On `landrun`, as every task with a repository
 gets a scratch directory of its own as `TMPDIR` instead of the shared `/tmp`, so it cannot read what
 other tasks leave there; on `local`, which confines nothing, `isolate` is refused.
 
+That scratch directory is the only temporary directory such a task may write: a tool that
+hard-codes `/tmp` fails there. So can one that puts a Unix socket under `TMPDIR` (`gpg-agent`,
+`ssh-agent`, `tmux`, some test harnesses): the directory is
+`<data>/repos/<owner>/<fork>-tasks/<id>.tmp`, and a socket's path may be at most 108 bytes long. A
+shorter data directory (`XDG_DATA_HOME`) is what makes room.
+
 A task file, a queue entry, `queue_task` and an API client's request may carry a checkout; a retry,
 a restart resume and the continuations built from a task record carry it on. On `kubernetes` with
 task volumes a continuation gets its predecessor's workspace back, tree and edits included, and no
@@ -1002,7 +1009,11 @@ operator's own GitHub login, and an agent's `gh` authenticates with the `GH_TOKE
 
 **The daemon's own programs are not the agents'.** At its start the daemon drops from its own `PATH`
 every directory an agent may write (`~/.elan`, `~/.cache`, `/tmp`, the data directory, …), so the
-`git`, `gh`, `kubectl` and `landrun` it runs with its credentials are never one an agent put there.
+`git`, `gh`, `kubectl` and `landrun` it runs with its credentials are never one an agent put there;
+`orchestra run` and `orchestra resume` do the same. A queue entry whose own configuration file
+(`config_path`) grants agents a directory that is still on that `PATH` through
+`additional_sandbox_paths` is refused rather than run: name the directory in the daemon's own
+configuration as well, so it is dropped at the start.
 Agents and the repository's scripts are still given the `PATH` the daemon started with. Nor is a
 run's environment on `landrun`'s command line, which every process on the machine can read: the
 values travel in `landrun`'s own environment, by name.

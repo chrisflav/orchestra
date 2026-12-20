@@ -1138,6 +1138,25 @@ created in; there is no other destination this tool will use)"
   | _ =>
     return toolContent "not a GitHub tool" (isError := true)
 
+/-- A call of one of the tools that act on GitHub (`ToolCall.gitHubToolName?`), answered: refused
+    when the task reaches GitHub through kleis (`throughKleis`), else `evalGitHubTool`. `none` for
+    any other call, which `evalToolCall` serves itself.
+
+    Generic, as `evalGitHubTool` is: a test runs a task's tool calls through it in a fake world. -/
+def evalGitHubToolCall {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
+    [MonadGitHubPat m] [MonadGitHubApp m] (scope : GitHubToolScope) (throughKleis : Bool)
+    (call : ToolCall) : m (Option Json) := do
+  -- With kleis these are done through the proxy, on the task's own token and under the grants
+  -- configured there. Served here they would be a second way to do the same things on the PAT,
+  -- past those grants.
+  if let (true, some tool) := (throughKleis, call.gitHubToolName?) then
+    logLine s!"[mcp] tool {tool}: denied (GitHub is reached through kleis)"
+    return some <| toolContent s!"{tool} is not offered here: this task reaches GitHub through a \
+proxy, with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isError := true)
+  if call.isGitHubTool then
+    return some (← evalGitHubTool scope call)
+  return none
+
 /-- Evaluate a parsed tool call against the server's state.
 
     Not private: the permission gates live here and in `evalGitHubTool`, and a call the task was
@@ -1145,16 +1164,9 @@ created in; there is no other destination this tool will use)"
     without a network. `tools/list` already hides an ungranted tool, but an agent naming it
     anyway must be turned away rather than served. -/
 def evalToolCall (state : State) (call : ToolCall) : IO Json := do
-  -- With kleis these are done through the proxy, on the task's own token and under the grants
-  -- configured there. Served here they would be a second way to do the same things on the PAT,
-  -- past those grants.
-  if let (some _, some tool) := (state.kleis, call.gitHubToolName?) then
-    log s!"tool {tool}: denied (GitHub is reached through kleis)"
-    return toolContent s!"{tool} is not offered here: this task reaches GitHub through a proxy, \
-with `gh api` and `git` themselves. See the orchestra-pull-requests skill." (isError := true)
-  if call.isGitHubTool then
-    return ← withApp state.appId state.privateKeyPath <| withPat state.pat <|
-      evalGitHubTool state.gitHubScope call
+  if let some answer ← withApp state.appId state.privateKeyPath <| withPat state.pat <|
+      evalGitHubToolCall state.gitHubScope state.kleis.isSome call then
+    return answer
   match call with
   | .health =>
     log "tool health"

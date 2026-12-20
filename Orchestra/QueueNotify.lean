@@ -111,8 +111,8 @@ def residentOfStamp (spawnedBy : String) : Option String := do
 /-- The resident to tell that `e` ended, if it was one's: queued through a client whose file
     names a resident, or by a resident itself with `queue_task`. `client` looks a client up by
     name. -/
-def residentFor (client : String → IO (Option ApiClient.ApiClient)) (e : QueueEntry) :
-    IO (Option String) := do
+def residentFor [Monad m] (client : String → m (Option ApiClient.ApiClient)) (e : QueueEntry) :
+    m (Option String) := do
   if let some name := e.apiClient then
     return (← client name).bind (·.resident)
   return e.spawnedBy.bind residentOfStamp
@@ -280,15 +280,20 @@ def inboxItem (c : Completion) : String × Json :=
 def wantsNotice (e : QueueEntry) : Bool := e.notify != some false
 
 /-- One pass for the residents: every completion after `cursor` of an entry a resident queued, and
-    that did not opt out, goes into that resident's inbox. Advances `cursor` over everything it
-    read. Answers a line per delivery for the daemon's log. -/
-def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
-    (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient) :
-    IO (Array String) := do
+    that did not opt out, goes into that resident's inbox. Answers a line per delivery for the
+    daemon's log, and the cursor past everything it read, which is also handed to `saveCursor` as it
+    goes, so a restart takes up from there. `client` looks an API client up by name.
+
+    Generic: `sweep` is this in `IO`, and a test runs it against a fake queue and inbox. -/
+def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
+    [MonadResidentStore m] (h : CompletionHost m) (cursor : Nat) (secrets : List String)
+    (client : String → m (Option ApiClient.ApiClient)) (saveCursor : Nat → m Unit) :
+    m (Array String × Nat) := do
   let mut log : Array String := #[]
   let mut clients : List (String × Option ApiClient.ApiClient) := []
+  let mut cursor := cursor
   repeat
-    let changes ← changesAfter (← cursor.get)
+    let changes ← changesAfter cursor
     for ev in changes do
       if finalStatuses.contains ev.status then
         if let some e ← Queue.findEntry ev.entryId then
@@ -297,13 +302,13 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
             if let some n := e.apiClient then
               unless (clients.lookup n).isSome do clients := (n, ← client n) :: clients
             let cache := clients
-            let lookup (n : String) : IO (Option ApiClient.ApiClient) := do
+            let lookup (n : String) : m (Option ApiClient.ApiClient) := do
               match cache.lookup n with
               | some c => return c
               | none => client n
 
             if let some resident ← residentFor lookup e then
-              let c ← completionCached host ev e secrets
+              let c ← completionCached h ev e secrets
               let (eventId, payload) := inboxItem c
               -- Not trusted: the notice is orchestra's, but it quotes the run's prompt and the
               -- end of its agent's answer, and either may carry text written to look like an
@@ -313,10 +318,19 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
                 log := log.push s!"entry {e.id} ended {ev.status}; told resident {resident} \
 (inbox item {item})"
               | none => pure ()
-      cursor.set ev.cursor
+      cursor := ev.cursor
     -- Kept as it goes, so a restart takes up from here (`startCursor`).
-    unless changes.isEmpty do saveCursor (← cursor.get)
+    unless changes.isEmpty do saveCursor cursor
     if changes.size < scanPage then break
+  return (log, cursor)
+
+/-- `sweepWith` in `IO`, from and onto `cursor`: the run logs on disk, the client files, and the
+    cursor saved in the database (`saveCursor`). -/
+def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
+    (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient) :
+    IO (Array String) := do
+  let (log, next) ← sweepWith host (← cursor.get) secrets client (fun c => saveCursor c)
+  cursor.set next
   return log
 
 /-- How many completions one call of `feed` builds from their logs; the rest wait for the next. -/
