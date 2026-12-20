@@ -44,7 +44,7 @@ private def completionHost : QueueNotify.CompletionHost Fake.M where
 /-- The host as a test sees it: one log line per run, three listener files, a fixed budget day,
     and feed `feed-a` connected. -/
 private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads Fake.M where
-  taskLogLines _ id := return [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
+  taskLogTail _ id _ := return (#[s!"\{\"type\":\"system\",\"run\":\"{id}\"}"], 1)
   taskLogSummary _ id := return TaskLog.summarizeLog [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
   listenerCount := return 3
   residentDay _ := return "2026-07-24"

@@ -719,8 +719,8 @@ private def readSecrets (configPath : Option System.FilePath) : IO (List String)
 
 /-- What the dashboard's reads take from the host rather than from a store. -/
 structure HostReads (m : Type → Type) where
-  /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
-  taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- The last `atMost` log lines of run `id` and how many it has (`TaskLog.taskLogTail`). -/
+  taskLogTail : (repo : Option RepoPair) → (id : String) → (atMost : Nat) → m (Array String × Nat)
   /-- What run `id`'s log says it spent and how it ended (`TaskLog.logSummary`): `summarizeLog` of
       `taskLogLines`, which the host keeps rather than working out again on every read. -/
   taskLogSummary : (repo : Option RepoPair) → (id : String) → m TaskLog.LogSummary
@@ -742,7 +742,7 @@ structure HostReads (m : Type → Type) where
 def hostReads (configPath : Option System.FilePath) : HostReads IO where
   secrets := readSecrets configPath
   completions := QueueNotify.host
-  taskLogLines := TaskLog.taskLogLines
+  taskLogTail := TaskLog.taskLogTail
   taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
@@ -1253,9 +1253,7 @@ private def tasksApi [Monad m] [MonadLogger m] [MonadTaskRead m] (p : Page) : m 
 
 private def loadTaskLog [Monad m] (h : HostReads m) (repo : Option RepoPair) (id : String)
     (atMost : Nat) : m (Array Json × Nat) := do
-  let lines ← h.taskLogLines repo id
-  let total := lines.length
-  let kept := if total ≤ atMost then lines else lines.drop (total - atMost)
+  let (kept, total) ← h.taskLogTail repo id atMost
   let mut out : Array Json := #[]
   for line in kept do
     match Json.parse line with
@@ -3238,11 +3236,9 @@ Frames are JSON with a `type`:
 The completions stream is the same over `QueueNotify.feed`: a frame whenever one of the caller's
 entries ends, its `id:` the cursor to resume from. -/
 
-/-- How often an entry's log is looked at for new items, and keep-alive after this many quiet
-    ticks: five seconds, inside the server's ten-second idle limit (see `transcriptKeepAliveTicks`).
-    The wait between ticks writes a comment every `pulseMs` as well (`pause`). -/
+/-- How often an entry's log is looked at for new items. The wait between ticks writes a comment
+    every `pulseMs` (`pause`), which is also the stream's keep-alive. -/
 private def queueLogIntervalMs : Nat := 1000
-private def queueLogKeepAliveTicks : Nat := 5
 
 /-- One tick of a log follower at `cursor`, having sent `historySent` history entries: the frame to
     send, if anything changed, the new cursor, and whether the stream is over (the `end` frame is
@@ -3272,15 +3268,8 @@ def queueLogStep (e : Queue.QueueEntry) (history : Array Queue.QueueEvent)
       ("more", .bool more)]), newCursor, false)
   else (none, newCursor, false)
 
-/-- The keep-alive comment, every `every` quiet ticks; answers the idle count after this one. -/
-private def keepAlive (out : Body.Stream) (idleTicks every : Nat) : Async Nat := do
-  if idleTicks + 1 ≥ every then
-    out.send (Chunk.ofByteArray ": keep-alive\n\n".toUTF8)
-    return 0
-  return idleTicks + 1
-
 private partial def queueLogLoop (configPath : Option System.FilePath) (out : Body.Stream)
-    (id : String) (view : LogView) (limit : Nat) (cursor historySent idleTicks : Nat) :
+    (id : String) (view : LogView) (limit : Nat) (cursor historySent : Nat) :
     Async Unit := do
   let outcome ← try
       match ← Queue.findEntry id with
@@ -3295,10 +3284,9 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
   -- The entry is gone; nothing improves by waiting.
   | .ok none => return
   | .error _ =>
-    -- A torn read; the next tick gets it whole. Counted towards the keep-alive all the same.
-    let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
+    -- A torn read; the next tick gets it whole.
     pause out queueLogIntervalMs
-    queueLogLoop configPath out id view limit cursor historySent idleTicks
+    queueLogLoop configPath out id view limit cursor historySent
   | .ok (some (e, history, items)) =>
     let (frame, newCursor, over) := queueLogStep e history items view cursor historySent limit
     match frame with
@@ -3308,11 +3296,10 @@ private partial def queueLogLoop (configPath : Option System.FilePath) (out : Bo
       -- A full page means more behind it: no sleep, as for the transcript.
       unless (f.getObjValAs? Bool "more").toOption == some true do
         pause out queueLogIntervalMs
-      queueLogLoop configPath out id view limit newCursor history.size 0
+      queueLogLoop configPath out id view limit newCursor history.size
     | none =>
-      let idleTicks ← keepAlive out idleTicks queueLogKeepAliveTicks
       pause out queueLogIntervalMs
-      queueLogLoop configPath out id view limit newCursor historySent idleTicks
+      queueLogLoop configPath out id view limit newCursor historySent
 
 /-- The log stream of entry `queue/{id}/log`, or `none` when `kind` does not name one. A `404` or
     `400` before the `200`, as for the transcript. A reconnect (`Last-Event-ID`, or `?since=`)
@@ -3340,31 +3327,29 @@ private def queueLogResponse (configPath : Option System.FilePath) (kind : Strin
       else (items.back?.map (·.seq)).getD 0
     return some <| ← eventStream client fun out => do
       if resuming then
-        queueLogLoop configPath out id view limit since 0 0
+        queueLogLoop configPath out id view limit since 0
       else
         out.send (Chunk.ofByteArray (sseFrameWithId cursor first.compress).toUTF8)
-        queueLogLoop configPath out id view limit cursor history.size 0
+        queueLogLoop configPath out id view limit cursor history.size
 
-/-- How often the completions stream looks, and keep-alive after this many quiet ticks (eight
-    seconds). -/
+/-- How often the completions stream looks. The wait writes a comment every `pulseMs` (`pause`),
+    which is also the stream's keep-alive. -/
 private def completionsIntervalMs : Nat := 2000
-private def completionsKeepAliveTicks : Nat := 4
 
 private partial def completionsLoop (configPath : Option System.FilePath) (out : Body.Stream)
-    (client : Option ApiClient.ApiClient) (cursor idleTicks : Nat) : Async Unit := do
+    (client : Option ApiClient.ApiClient) (cursor : Nat) : Async Unit := do
   let outcome ← try
       Except.ok <$> QueueNotify.feed (m := IO) QueueNotify.host client cursor 50 (← readSecrets configPath)
     catch err => pure (Except.error (toString err))
-  let (cursor, idleTicks) ← match outcome with
+  let cursor ← match outcome with
     | .ok (cs, next) =>
-      if cs.isEmpty then pure (next, ← keepAlive out idleTicks completionsKeepAliveTicks)
-      else
+      unless cs.isEmpty do
         out.send (Chunk.ofByteArray (sseFrameWithId next (Json.mkObj [
           ("items", Json.arr (cs.map (·.toJson))), ("cursor", ToJson.toJson next)]).compress).toUTF8)
-        pure (next, 0)
-    | .error _ => pure (cursor, ← keepAlive out idleTicks completionsKeepAliveTicks)
+      pure next
+    | .error _ => pure cursor
   pause out completionsIntervalMs
-  completionsLoop configPath out client cursor idleTicks
+  completionsLoop configPath out client cursor
 
 /-- The completions stream, or `none` when `kind` is not `queue/completions`. -/
 private def completionsResponse (configPath : Option System.FilePath) (kind : String) (q : Query)
@@ -3382,7 +3367,7 @@ got '{raw}'" .badRequest)
   return some <| ← eventStream client fun out => do
     -- A comment first, so the client sees the stream open before the first completion.
     out.send (Chunk.ofByteArray ": following completions\n\n".toUTF8)
-    completionsLoop configPath out client after 0
+    completionsLoop configPath out client after
 
 /-! ## Route dispatch -/
 

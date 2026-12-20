@@ -34,7 +34,7 @@ private def runFake (x : Fake.M α) (w : Fake.World) : TestM (Option α × Fake.
     return (none, w')
 
 private def host : HostReads Fake.M where
-  taskLogLines _ _ := return []
+  taskLogTail _ _ _ := return (#[], 0)
   taskLogSummary _ _ := return {}
   listenerCount := return 0
   residentDay _ := return "2026-07-24"

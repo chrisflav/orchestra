@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 import { useSearchParams } from "react-router-dom";
 import type { Endpoint, PayloadOf, QueryParams } from "../api";
 import { useLiveData } from "../useLiveData";
@@ -146,17 +146,28 @@ export const PAGE_SIZE = 50;
  * The server pages; the browser only ever holds one page. A history of a thousand runs is read
  * and drawn fifty at a time rather than all at once.
  */
-export function usePageOffset(key = "page"): [number, (offset: number) => void] {
+export function usePageOffset(
+  key = "page",
+): [number, (offset: number, options?: { replace?: boolean }) => void] {
   const [params, setParams] = useSearchParams();
   const page = Math.max(0, Number.parseInt(params.get(key) ?? "0", 10) || 0);
-  const setOffset = (offset: number) => {
+  const setOffset = (offset: number, options?: { replace?: boolean }) => {
     const next = new URLSearchParams(params);
     const p = Math.floor(offset / PAGE_SIZE);
     if (p === 0) next.delete(key);
     else next.set(key, String(p));
-    setParams(next);
+    setParams(next, options);
   };
   return [page * PAGE_SIZE, setOffset];
+}
+
+/**
+ * The offset of the page `offset` should be on for a list of `total` items: `offset` itself while
+ * it is inside the list, and the last page's once the list has shrunk to end before it.
+ */
+export function clampOffset(offset: number, total: number): number {
+  if (offset < total || offset === 0) return offset;
+  return total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE;
 }
 
 /** "51–100 of 812" with newer and older buttons, under a list the server pages. */
@@ -169,8 +180,15 @@ export function Pager({
   offset: number;
   shown: number;
   total: number;
-  onChange: (offset: number) => void;
+  onChange: (offset: number, options?: { replace?: boolean }) => void;
 }) {
+  // A page the list no longer reaches (it shrank since the URL was made) moves to the last page
+  // there is, in place of the URL, so that "back" does not lead to it again.
+  const clamped = clampOffset(offset, total);
+  useEffect(() => {
+    if (clamped !== offset) onChange(clamped, { replace: true });
+  }, [clamped, offset, onChange]);
+  if (clamped !== offset) return null;
   if (offset === 0 && shown >= total) return null;
   return (
     <div className="pager">
