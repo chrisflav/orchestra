@@ -252,4 +252,46 @@ row): {error}"
   else
     say s!"  Queue entry {entry.label} put back to pending: {error}"
 
+/-- What a starting daemon does about the one before it, before any worker exists (`Daemon.run`):
+    every entry still `running` is marked unfinished and recorded as interrupted, for
+    `resumeAtStart` (`Queue.markStaleRunningAsUnfinished`), except those in `keep`, the tasks being
+    picked up (`Daemon.findAdoptions`); a concert's entries and runs that cannot go on are
+    cancelled; an entry waiting on a backend orchestra no longer has is failed; and the task records
+    left `running` beside entries that are not are closed (`Queue.reconcileStaleTaskRecords`). -/
+def sweepAtStart [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadQueueStore m]
+    [MonadTaskStore m] (keep : Array String) (say : String → m Unit) : m Unit := do
+  let _ ← Queue.markStaleRunningAsUnfinished (keep := keep)
+  Queue.cancelStaleConcertEntries
+  for (id, why) in ← Queue.failRemovedBackendEntries do
+    logLine s!"Failed queue entry {id}: {why}"
+  Queue.cancelStaleRunningConcerts
+  -- After the entry sweeps, not before: the sweep is what makes the entries of the last
+  -- daemon's in-flight tasks non-`running`, and non-`running` is what this reads as proof that
+  -- the record beside them is stale. It repairs the historical backlog in the same pass, since
+  -- an entry that stopped being `running` several daemons ago says exactly the same thing.
+  let repairedRecords ← Queue.reconcileStaleTaskRecords
+  if repairedRecords > 0 then
+    say s!"Marked {repairedRecords} stranded task record(s) unfinished."
+
+/-- The tasks the restart interrupted (`sweepAtStart`), picked up again where they stopped
+    (`Queue.resumeInterrupted`): only with `queue.resume_after_restart` on and a backend that keeps
+    workspaces (`slotsHoldTrees` off), where the conversation and the tree it is about outlive the
+    run. Elsewhere a slot may have been reset under them, the entries stay `unfinished` for
+    `orchestra queue retry`, and the list is cleared. -/
+def resumeAtStart [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadConfig m]
+    [MonadIdGen m] [MonadLogger m] [MonadQueueStore m] [MonadTaskRead m]
+    (appConfig : AppConfig) (slotsHoldTrees : Bool) (say : String → m Unit) : m Unit := do
+  if appConfig.queue.resumeAfterRestart && !slotsHoldTrees then
+    -- Never at the cost of the start: a resume that cannot be decided leaves its entry
+    -- `unfinished`, which is where it was without this.
+    try
+      let resumed ← Queue.resumeInterrupted say appConfig.execution (← Usage.nowEpoch)
+      if resumed > 0 then
+        say s!"Queued {resumed} continuation(s) of tasks the restart interrupted."
+    catch e : IO.Error => logLine s!"Could not resume the tasks the restart interrupted: {e}"
+  else
+    -- Nothing will be resumed under this configuration, so the list is not kept for a later
+    -- start that might: by then those runs are not the restart's to pick up.
+    try Queue.clearInterrupted catch _ : IO.Error => pure ()
+
 end Orchestra.Daemon

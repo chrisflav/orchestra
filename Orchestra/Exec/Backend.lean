@@ -34,11 +34,17 @@ initialize startPathRef : IO.Ref (Option String) ← IO.mkRef none
     `writable` (what an agent is granted to write), and the empty and relative ones, which name
     whatever directory a program happens to be started in. -/
 def hardenedPath (path : String) (writable : List String) : String :=
-  let inside (e w : String) : Bool :=
+  ":".intercalate ((path.splitOn ":").filter fun e =>
+    e.startsWith "/" && !writable.any (pathInside e ·))
+where
+  pathInside (e w : String) : Bool :=
     let w := if w.endsWith "/" then (w.dropEnd 1).toString else w
     e == w || e.startsWith (w ++ "/")
-  ":".intercalate ((path.splitOn ":").filter fun e =>
-    e.startsWith "/" && !writable.any (inside e ·))
+
+/-- The absolute entries of `path` inside a directory of `writable`: those `hardenedPath` drops
+    for being writable. -/
+def writablePathEntries (path : String) (writable : List String) : List String :=
+  (path.splitOn ":").filter fun e => e.startsWith "/" && writable.any (hardenedPath.pathInside e ·)
 
 /-- Make the programs the daemon runs itself — `git`, `gh`, `kubectl`, `landrun`, `kill`, `env` —
     resolve only through directories no agent can write: this process's `PATH` becomes
@@ -56,6 +62,15 @@ def hardenPath (writable : List String) : IO Unit := do
   let some path := start | return
   startPathRef.set (some path)
   Utils.Signals.setEnv "PATH" (hardenedPath path writable)
+
+/-- The entries of this process's `PATH` that a run granted `writable` could write to, once
+    `hardenPath` has made it the daemon's own; none before. `hardenPath` runs once, at the start,
+    for the configuration read then: a queue entry under a configuration file of its own may grant
+    more, and is refused while its grants reach the daemon's `PATH` (`TaskRunner.runIOTask`). -/
+def pathWritableBy (writable : List String) : IO (List String) := do
+  if (← startPathRef.get).isNone then return []
+  let some path ← IO.getEnv "PATH" | return []
+  return writablePathEntries path writable
 
 /-- `cmd` resolved on this process's own `PATH`, to an absolute path; `cmd` itself when it has a
     slash or is not found. For a program the daemon starts with an environment of its own: a program

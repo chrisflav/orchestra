@@ -554,8 +554,13 @@ def runAgent [Monad m] [MonadExceptOf IO.Error m] [MonadFinally m] [MonadLogger 
         let wasCancelled ← cancelRequested
         let sessionId ← host.extractSessionId mcpContext
         return ({ exitCode, sessionId, usageLimitHit := false, wasCancelled } : LaunchResult)
-      superviseRun host l run spec mcpContext cancelRequested onSessionId
-        onSecrets
+      tryCatchThe IO.Error
+        (superviseRun host l run spec mcpContext cancelRequested onSessionId onSecrets)
+        fun e => do
+          -- Its output could not be read: killed rather than left working, unwatched, until the
+          -- session closes.
+          try killRun run catch _ : IO.Error => pure ()
+          throwThe IO.Error e
     finally
       releaseRun run
   finally

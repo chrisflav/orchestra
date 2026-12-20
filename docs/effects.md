@@ -17,14 +17,16 @@ the test overrides of the configuration's records, the stores' `IO` instances as
 and the closing summary (phase 7b, #271). Phase 8 then puts the process, git, workspace and sandbox
 layer behind classes too, so that a task can be tested end to end: the classes, their `IO`
 instances and the fake world first (phase 8a, #277), then the code that drives a run on top of them
-(phase 8b).
+(phase 8b, #281), then end-to-end tests of the daemon in the fake world, with a small language for
+writing them (phase 8c, #283).
 Verification and `Lawful` classes are out of scope here; §10 says where they would attach.
 
 **Status.** Phases 1 to 7b are merged, and #88 was closed by 7b; §11 sums up what they left in
-`IO`, and §6.13 gives their cost. Phase 8 (§5.16, §5.17, §7) goes on from there: 8a added the
-classes for processes, git, the workspace and the sandbox; 8b makes the task runner, the
+`IO`, and §6.13 gives their cost. Phase 8 (§5.16 to §5.18, §7) goes on from there: 8a added the
+classes for processes, git, the workspace and the sandbox; 8b made the task runner, the
 interactive sessions' agent and the daemon's per-slot step generic over them; 8c adds end-to-end
-tests of a task in the fake world. §9 says what stays `IO` after phase 8.
+tests of the daemon in the fake world (`OrchestraTest.Scenario`, §5.18, which also says how to
+write one). Phase 8 is done with 8c; §9 says what stays `IO` after it.
 
 **Contents**
 
@@ -32,7 +34,7 @@ tests of a task in the fake world. §9 says what stays `IO` after phase 8.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox, the run loops](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes-the-clean-up-processes-and-the-sandbox-the-run-loops)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox, the run loops, scenarios](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis-identities-task-preparation-the-daemons-decisions-sessions-and-residents-the-dashboards-reads-and-writes-the-clean-up-processes-and-the-sandbox-the-run-loops-scenarios)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -361,7 +363,7 @@ reason that is not a missing class:
 - `Listener.listenersConfigDirOverride` and `Skill.skillsDirOverride` redirect the listener and
   skill files, which stay `IO` (§9) and whose tests are about the files.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox, the run loops
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis, identities, task preparation, the daemon's decisions, sessions and residents, the dashboard's reads and writes, the clean-up, processes and the sandbox, the run loops, scenarios
 
 ### 5.1 Why `Usage`
 
@@ -1297,7 +1299,7 @@ files around it (§4.3, §9).
   answers each turn written to it (`AgentStep.turn`); an agent can ignore `SIGTERM`
   (`AgentStep.ignoreTerm`) or cancel its task (`AgentStep.cancel`); `gitFetch` follows its refspecs
   and sets `FETCH_HEAD` to what it fetched first, the remote's `HEAD` for a URL with none.
-- **Tests.** `RunLoopTest` (9): an agent that works, whose session id is announced, whose events are
+- **Tests.** `RunLoopTest` (8): an agent that works, whose session id is announced, whose events are
   logged without its token and whose run is released; a usage limit on stderr and in an error
   result that exits 0; a cancel that kills the run it watches; a hung streaming agent killed after
   its whole grace and one that stops on `SIGTERM` left alone; an attempt loop that ends unfinished
@@ -1305,6 +1307,94 @@ files around it (§4.3, §9).
   validated, its server stopped, its checkout removed and its record completed; a session that
   cannot open taking the checkout with it; and the per-slot step's outcomes: done, put back, failed,
   cancelled.
+
+### 5.18 Phase 8c: the daemon end to end
+
+Phases 8a and 8b made the code that drives a run generic. This phase runs the daemon's own code on
+it, from a submission to the notice that the work ended, in the fake world: no database, no
+network, no waiting, and no copy of the daemon's logic in the tests.
+
+- **What became generic for it.** A few pieces the scenarios need were still written in `IO`
+  around their decisions, and are moved out unchanged (§3.5): a task's start, from its record to
+  its GitHub token (`TaskRunner.startTask`, which `runIOTask` now calls in `AppT IO` before the
+  triage and the backend, the parts that stay `IO`); the start-up sweep and the restart resume
+  (`Daemon.sweepAtStart`, `Daemon.resumeAtStart`, out of `Daemon.run`; `Queue.failRemovedBackendEntries`
+  is generic with them); the residents' completion sweep (`QueueNotify.sweepWith`, of which `sweep`
+  is the `IO` wrapper keeping its cursor in a reference); a Zulip message handed to a resident's
+  inbox (`Resident.Zulip.deliverWith`); and the GitHub tools with the kleis gate in front of them
+  (`Server.evalGitHubToolCall`, which `evalToolCall` calls). Two of `IO`'s answers change shape:
+  a task's id is `freshId` and its creation time is read from the clock, as `enqueueTaskWith`
+  already did, rather than from `uniqueToken` and `date` directly; both are what the `IO`
+  instances answer anyway.
+- **The scheduler** (`OrchestraTest/Scenario.lean`). One worker: a step claims the next entry
+  (`Daemon.decideClaim`, `Daemon.recordClaim`) and runs it to its end (`Daemon.runSlot`, whose
+  task runner is `startTask` then `runPrepared` in the fake sandbox, given what `startTask`
+  settled through `Started.prepared`, as `runIOTask` is) before the next step claims
+  again, so there is no slot table and no interleaving. What the skeleton hands the generic code is
+  answered from the world: `taskHooks` serves the task's MCP server as `World.mcpServer` with what
+  `runPrepared` decided it gets (`Server.State.gitHubScope`, whether GitHub is behind kleis), keeps
+  the run's events in `World.runLogs`, which is where the task's log (`TaskLog.collect`), the
+  completions and the dashboard read them; `slotHooks` answers a cancel from `World.cancelled`. The
+  daemon's in-memory state between steps (`Scenario.Daemon`: the claim's notes, the completions'
+  cursor, whether it is dead) is the scenario's state, over `Fake.M`.
+- **The language.** A scenario is a `Scenario.M` action: `submit` an entry (the socket's
+  `add_task`), `step` or `runUntilIdle`, `world` to change anything the world holds (CI finishing
+  is a `prViews` answer, a fork GitHub made is a remote), `advance` the clock, `retry` an entry as
+  `orchestra queue retry` does, `restart` the daemon (its memory gone, then `sweepAtStart` and
+  `resumeAtStart`), `notifyResidents`, `dashboard` to read what `renderStoreApi` answers, and
+  `fake` for any generic function at `Fake.M` (`enqueueTaskWith` for a spawn, `deliverWith` for a
+  Zulip message, `Resident.ready` for an inbox). `runOk` runs it on a world and a daemon, and the
+  checks read the world afterwards: `statuses`, `statusOf`, `entryIn`, `taskIn`, `said`, `logged`,
+  and the fake's own records (`prsOpened`, `merges`, `gitPushes`, `mcpCalls`, `processes`, …).
+- **The fake world.** An agent can call its task's MCP tools (`AgentStep.mcp`, `AgentStep.tool`):
+  the GitHub tools as the server serves them, and `submit_task_output`; each call and its answer is
+  in `mcpCalls`. The daemon can die mid-run (`AgentStep.daemonDies`): once the run's output has
+  been read to that point the world is kept as it was (`World.diedAt`) and the scheduler puts it
+  back after the step, so nothing the daemon would have done afterwards — closing the
+  environment, writing the outcome — happened, and its entry is left `running` for the next start
+  to find. A script can answer differently each time it runs (`World.scriptQueue`).
+- **Tests.** `ScenarioTest` (10): a task from its submission to its pull request (the agent's
+  branch pushed to the fork, `create_pr` from it on the upstream, validation passed, the session
+  on the record), the merge refused while CI runs and made once it passed, the resident whose
+  client queued it told, untrusted, and the dashboard's entry and its log naming the pull request;
+  a usage limit on source `a` that leaves the entry `unfinished` and its retry claimed on `b`, in
+  the same conversation; a cancel mid-run that kills the agent and ends the entry `cancelled` with
+  nothing pushed; the daemon dying mid-run, its entry `running` until the restart's sweep, and the
+  continuation the restart queues resuming the agent's conversation; a pull request refused when
+  `create_pr` is not among the task's tools, and when the task reaches GitHub through kleis (its
+  token derived and revoked); a repository the App cannot push to, forked into the default
+  organisation when the task is queued, and the task's push landing on the fork; a resident's
+  inbox, where a `notify_senders` message and orchestra's own notice are untrusted and a stranger
+  is dropped; a hung streaming agent that ignores `SIGTERM`, killed after its grace; a
+  validation that fails once, its output shown and the second attempt asked to fix it; and a
+  task whose scratch directory cannot be made, which fails and takes its checkout and
+  configuration copy with it.
+- **Not covered.** The hand-off of a task still running in its pod to the next daemon
+  (`Daemon.findAdoptions`, `abandonAdoption`) stays `IO` and is `ReattachTest`'s, on the `local`
+  backend; so are a concert's steps (`ConcertManager`), several workers interleaving (the claim's
+  lock and slot table, §4.3), the cancel notes the socket leaves, and triage tasks, which are a
+  GitHub call `runIOTask` makes in `IO`.
+- **8b's review.** The daemon's `PATH` was hardened at its start only; `orchestra run` and
+  `orchestra resume` now do the same. That hardening is for the configuration read at the start: a
+  queue entry under a configuration file of its own whose `additional_sandbox_paths` reach a
+  directory still on that `PATH` is refused (`Exec.pathWritableBy`, `writablePathEntries`), rather
+  than the environment being changed while workers run. A run whose output cannot be read is
+  killed before the error is thrown. The README says that a repository task on `landrun` has no
+  `/tmp`, and why a Unix socket under its `TMPDIR` may not fit.
+
+**How to write a scenario.** Start from `Scenario.gitHub` (the upstream and its fork, the App
+installed on the fork's owner, the clock at `t0`) with the files the upstream holds, and give it
+one `AgentStep` script per run the scenario will start, in order. Write the scenario as a
+`Scenario.M` block: submit entries (`Scenario.entry` is one on that repository, with the tools you
+name), run the daemon, change the world where something outside orchestra happens, and return
+whatever you want to check that is not in the world. Run it with `runOk`, with a `Scenario.Daemon`
+carrying the configuration (and `slotsHoldTrees := false` for a backend that keeps workspaces,
+where a restart resumes). Check what an operator or a user would see: entry states, what GitHub
+was asked, what the daemon said, the inbox, the dashboard. When a scenario needs something the
+fake cannot express, add it to the fake in the same deliberately dumb way (a scripted answer, a
+recorded call), not a branch in the scenario; when it needs code that is still `IO`, move the
+decision out of it first, as this phase did, so the scenario runs the daemon's code and not a
+copy.
 
 ## 6. Cost: build time and specialisation
 
@@ -1732,13 +1822,13 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **7a** (done, #270) | the dashboard's writes (queue, sessions, residents), with an API client's gate (`clientAdmits`); an entry's log and the completions, with `QueueNotify.feed` | `MonadDaemonClient`; `MonadQueueRead` grows the event table's reads | who may write what, the refusals made before the daemon is asked and what its answers become, against a fake daemon; which ends a client is told of (§5.14) |
 | **7b** (done, #271) | the clean-up: the overrides of the configuration's records, the stores' `IO` instances as named functions, `@[nospecialize]` weighed, the closing summary; 7a's review: `cancelForClient`'s own ownership check | none; `MonadIdentityStore` and `MonadApiClientStore` gain instances on a directory given as a value (`IdentityDirT`, `ClientsDirT`) | the identities, clients and secrets of the tests that used the overrides, in the fake world or a directory of their own; a withdraw lost to a claim, a resident's message, resume and reset, a session's turn and interrupt (§5.15) |
 | **8a** (#277) | processes, git, the workspace and the sandbox: classes, `IO` instances, the fake world; `Repo.runGit` and `runGh` through `MonadProcess` | `MonadProcess`, `MonadGit`, `MonadWorkspace`, `MonadSandbox` (in `SandboxT`) | the classes' contracts against scripted processes, a fake disk and GitHub, and a scripted agent; the `IO` instances on `sh`, a temporary repository and the `local` backend (§5.16) |
-| **8b** (done) | `TaskRunner` (the workspace, the session, the attempt loop, the agent's launch), `Interactive`'s streaming agent and the daemon's per-slot step generic over the 8a classes; the threads that remain stay the skeleton (§4.3); 8a's review: the process layer's pid guard, read errors and input under the timeout, the fake's streams and fetches | none; `MonadSandbox` grows `releaseRun`, `MonadWorkspace` `readWorkspaceFile` and `writeWorkspaceFile` | a run's steps against fakes: the order of the workspace, session and agent, what is cleaned up when one fails, validation retries, a usage limit mid-run, a cancel, a hung agent killed (§5.17) |
-| **8c** | end-to-end tests in `Fake.M`, and a small language for writing their scenarios | none planned | a task from its submission to its claim, preparation, the agent's run and push, the pull request, CI, the merge and the notification, without a database, a network or waiting |
+| **8b** (done, #281) | `TaskRunner` (the workspace, the session, the attempt loop, the agent's launch), `Interactive`'s streaming agent and the daemon's per-slot step generic over the 8a classes; the threads that remain stay the skeleton (§4.3); 8a's review: the process layer's pid guard, read errors and input under the timeout, the fake's streams and fetches | none; `MonadSandbox` grows `releaseRun`, `MonadWorkspace` `readWorkspaceFile` and `writeWorkspaceFile` | a run's steps against fakes: the order of the workspace, session and agent, what is cleaned up when one fails, validation retries, a usage limit mid-run, a cancel, a hung agent killed (§5.17) |
+| **8c** (done, #283) | end-to-end tests in `Fake.M`, and a small language for writing their scenarios; a task's start, the start-up sweep and resume, the residents' notices, a Zulip delivery and the GitHub tools' gate moved out of `IO` for them; 8b's review: `PATH` for `orchestra run`, an entry's own configuration's grants | none | a task from its submission to its claim, preparation, the agent's run and push, the pull request, CI, the merge and the notification; a usage limit, a cancel, a restart, refusals, forks, a resident's inbox, a hung agent, a failed validation; without a database, a network or waiting (§5.18) |
 
 Phase 8 came after #88 was closed: end-to-end tests of a task in the fake world need the code that
 drives a run to be generic, and that code calls the process, git and sandbox layer §9 had kept in
 `IO`. It is three PRs, so that the classes are reviewed before the code that moves onto them: 8a
-(§5.16), 8b and 8c.
+(§5.16), 8b (§5.17) and 8c (§5.18).
 
 Phase 7 was planned as one phase: the rest of the dashboard's handlers, then the clean-up. It is
 two PRs, to keep each reviewable. 7a did the handlers (§5.14). In `Dashboard`, what is `IO` after
@@ -1855,6 +1945,9 @@ What it costs and what it does not settle:
 12. **Generic code reads a process's or a run's output one line at a time** (`nextOutput`,
     `runOutput`) and waits with `tryWaitProcess` and `sleepMs`, never on a thread of its own (rule
     8). Draining both streams at once is the `IO` instance's job, and it does it.
+13. **A change to what the daemon does with a task gets a scenario** (§5.18): what an operator or a
+    user would see — the entry's state, what GitHub was asked, what was said, who was told — from
+    a submission run through the daemon's own code in `OrchestraTest.Scenario`.
 
 ## 9. What stays in `IO` on purpose
 
@@ -1862,8 +1955,10 @@ Until phase 8 this section kept the whole process and sandbox layer in `IO`: "a 
 would test the fake". That is still why no fake here imitates `kubectl`, `landrun` or git's own
 behaviour. But the code that drives a run calls that layer, and an end-to-end test of a task needs
 that code generic, so phase 8 gives the layer classes (§5.16) whose fakes are deliberately dumb:
-a script per command, a map of files, an agent that is a list of steps. What stays `IO` after
-phase 8 is what implements those classes, and what has no decision in it to test:
+a script per command, a map of files, an agent that is a list of steps. With phase 8 done, the
+daemon's path from a submission to a notification runs generic code end to end, and the scenarios
+of §5.18 run it in the fake world. What stays `IO` is what implements those classes, and what has
+no decision in it to test:
 
 - **Entry points**: `Main.lean`, `Orchestrad.lean`, `MigrateSqlite.lean`, `TestDriver.lean`. These
   choose `m := IO`, and enter `SandboxT` with the backend `Exec.resolve` chose.
@@ -1885,10 +1980,22 @@ phase 8 is what implements those classes, and what has no decision in it to test
   behind `TaskHooks.serveMcp`), the reattach lock, the prompt and log files, the agent backend's
   MCP configuration files (`AgentDef.setupMcp`), and the streaming session's lock and stderr tail.
   The decisions around them are `runPrepared`'s, `runAgent`'s and `runSlot`'s.
+- **What is around a run's generic code, and only there**: in `runIOTask`, the refusal of an
+  entry whose configuration grants agents a directory on the daemon's `PATH` (it reads the
+  process's environment), the triage backend (one GitHub call with the PAT, no agent), and the
+  execution backend's resolution (`Exec.resolve`, which checks for `landrun` or `kubectl`); in
+  `Daemon.run`, `PATH`'s hardening (`Exec.hardenPath`, a `setenv` before any thread), the hand-off
+  to and from the next daemon (`findAdoptions`, `abandonAdoption`, `Exec.reclaim`, the touch of the
+  adopted checkouts), and the residents' sweep's cursor in a reference with its completions'
+  cache (`QueueNotify.sweep`). Their decisions are generic or pure (`startTask`, `runPrepared`,
+  `sweepWith`, `fallsBackToResume`, `writablePathEntries`); the hand-off is tested on the `local`
+  backend (`ReattachTest`).
 - **Socket and event loops**: `Server`'s accept loop, `Dashboard`'s HTTP server, the daemon's
   worker pool, its claim and slot table, and signal handling (the per-slot step is generic,
   `Daemon.runSlot`); the interactive session manager's table, locks and reaper (its agent's
-  start, event loop and stop are generic, §5.17). Their **handlers** become generic: the dashboard's reads in
+  start, event loop and stop are generic, §5.17); a resident's Zulip feed's long poll
+  (`Resident.Zulip.runFeed`; what a message becomes is `deliverWith`'s, §5.18); a concert's fibers
+  (`ConcertManager`). Their **handlers** become generic: the dashboard's reads in
   phase 6c, its writes and its log and completion routes in phase 7a (§5.14). In the dashboard
   that leaves `IO` for the route itself (`route`, `clientAdmits`' answer applied), the lock a
   client's queueing runs under (`clientQueueLock`, handed to `renderStoreWrite` as `underLock`),

@@ -1809,7 +1809,8 @@ def cancelStaleConcertEntries [Monad m] [MonadLogger m] [MonadQueueStore m] : m 
     backend was removed; nothing can queue one now, since every reader of a backend name refuses
     it. Left alone it would run on claude, where an unknown backend name falls. Returns each
     entry failed, with why. -/
-def failRemovedBackendEntries : IO (Array (String × String)) := do
+def failRemovedBackendEntries [Monad m] [MonadLogger m] [MonadQueueStore m] :
+    m (Array (String × String)) := do
   let mut failed := #[]
   for entry in ← loadAllEntries do
     if entry.status == .pending || entry.status == .unfinished then

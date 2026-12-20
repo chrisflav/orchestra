@@ -328,19 +328,29 @@ def stopAll (kc? : Option KleisConfig) : IO Unit := do
 
 /-! ## Delivering -/
 
-/-- Hand one message to the inbox if the feed admits it. Answers whether it was a new item. -/
-def deliver (h : Handle) (bot : Bot) (watches : List WatchKey)
-    (emails : Std.HashMap Nat String) (m : ZulipMessage) : IO Bool := do
+/-- Hand one message to `resident`'s inbox if its feed `feed` (run by `listener`) admits it, trusted
+    or not as `classify` says, and say so on `say`. Answers whether it was a new item.
+
+    Generic: `deliver` is this in `IO` for a running feed, and a test hands it messages directly. -/
+def deliverWith [Monad n] [MonadResidentStore n] (say : String → n Unit)
+    (listener resident : String) (feed : ZulipFeed) (bot : Bot) (watches : List WatchKey)
+    (emails : Std.HashMap Nat String) (m : ZulipMessage) : n Bool := do
   let m := { m with sender := { m.sender with deliveryEmail := emails.get? m.sender.id } }
-  let some (reason, trusted) := classify h.feed bot watches m | return false
-  let payload := payloadOf h.feed.site bot reason m
-  match ← Resident.insert h.resident (zulipSource h.feed.site h.feed.name) (toString m.id) trusted
+  let some (reason, trusted) := classify feed bot watches m | return false
+  let payload := payloadOf feed.site bot reason m
+  match ← Resident.insert resident (zulipSource feed.site feed.name) (toString m.id) trusted
       payload with
   | some item =>
-    IO.println s!"  Feed '{h.listener}': message {m.id} ({reason.toString}) → resident \
-{h.resident}'s inbox (item {item})"
+    say s!"  Feed '{listener}': message {m.id} ({reason.toString}) → resident \
+{resident}'s inbox (item {item})"
     return true
   | none => return false
+
+/-- Hand one message to the inbox if the feed admits it (`deliverWith`). Answers whether it was a
+    new item. -/
+def deliver (h : Handle) (bot : Bot) (watches : List WatchKey)
+    (emails : Std.HashMap Nat String) (m : ZulipMessage) : IO Bool :=
+  deliverWith (fun line => IO.println line) h.listener h.resident h.feed bot watches emails m
 
 /-- Catch up from `checkpoint` to `upTo`, one narrow at a time. -/
 def catchUp (h : Handle) (c : Conn) (bot : Bot) (emails : Std.HashMap Nat String)

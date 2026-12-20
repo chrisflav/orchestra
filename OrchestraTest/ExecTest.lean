@@ -567,6 +567,18 @@ def theDaemonsPathKeepsNothingAnAgentCanWrite : Test := do
   TestM.assertEqual (hardenedPath "/home/o/.elanx/bin" ["/home/o/.elan"]) "/home/o/.elanx/bin"
     (msg := "a sibling with a longer name is not inside")
 
+/-- A queue entry's own configuration may grant agents more than the daemon's did when it
+    hardened its `PATH`: what of that `PATH` the extra grants reach is what refuses the entry. -/
+@[test]
+def whatAnEntrysGrantsReachOnTheDaemonsPathIsNamed : Test := do
+  let path := "/usr/local/bin:/home/o/.local/bin:/usr/bin"
+  TestM.assertEqual (writablePathEntries path ["/home/o/.local", "/srv/scratch"])
+    ["/home/o/.local/bin"]
+  TestM.assertEqual (writablePathEntries path ["/home/o/.cache", "/home/o/.localx"]) []
+    (msg := "grants elsewhere, or beside an entry, reach nothing")
+  TestM.assertEqual (writablePathEntries "bin::/usr/bin" ["/"]) ["/usr/bin"]
+    (msg := "relative and empty entries are not the daemon's to begin with")
+
 /-- A run of a session that leaves its process group (`setsid`) is still killed when the session
     closes: it carries the session's mark. -/
 @[test]
@@ -605,7 +617,9 @@ def runProcessTimesOutAProgramThatNeverReadsItsInput : Test := do
   TestM.assert out.timedOut "it timed out"
   TestM.assert (ms < 10000) s!"rather than blocking on the write ({ms} ms)"
 
-/-- A spawned process that has been waited for is not signalled again: its pid may be another's. -/
+/-- A spawned process that has been waited for keeps its exit code, and signalling it then is
+    harmless. That no signal is sent at all — its pid may be another's by then — cannot be seen
+    from here: a signal to a reaped pid that nobody has reused is harmless too. -/
 @[test]
 def aReapedProcessIsNotKilled : Test := do
   let p ← Process.spawnIO { cmd := "true", stdin := .null }
