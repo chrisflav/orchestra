@@ -1048,4 +1048,248 @@ def aResidentsPodHasNoDeadline : Test := do
   TestM.assert (AgentDef.containsCI manifest.compress "activeDeadlineSeconds")
     "a task's pod still has one"
 
+/-! ## Seccomp
+
+The agent's container runs under the runtime's default seccomp profile unless the operator names
+another, because the default refuses user namespaces to a process without capabilities and a
+non-setuid `bwrap` needs one. Whatever the profile, privilege escalation stays forbidden and every
+capability stays dropped. -/
+
+private def securityContextOf (m : Json) : Option Json :=
+  match m.getObjVal? "spec" |>.toOption |>.bind (·.getObjVal? "containers" |>.toOption) with
+  | some (.arr cs) => cs[0]?.bind (·.getObjVal? "securityContext" |>.toOption)
+  | _              => none
+
+private def seccompOf (m : Json) : Option Json :=
+  securityContextOf m |>.bind (·.getObjVal? "seccompProfile" |>.toOption)
+
+private def manifestWith (cfg : Config) (spec : SessionSpec := sampleSession) : Json :=
+  podManifest cfg spec "orchestra-abc123" (imageOf cfg spec) staged
+
+private def userns : String := "Localhost:orchestra/user-namespaces.json"
+
+private def runtimeDefaultJson : Json := Json.mkObj [("type", .str "RuntimeDefault")]
+
+private def usernsJson : Json :=
+  Json.mkObj [("type", .str "Localhost"), ("localhostProfile", .str "orchestra/user-namespaces.json")]
+
+/-- The two settings that hold whatever the profile is. -/
+private def assertStillLockedDown (m : Json) (what : String) : Test := do
+  let sc := securityContextOf m
+  TestM.assertEqual (sc.bind (·.getObjValAs? Bool "allowPrivilegeEscalation" |>.toOption))
+    (some false) (msg := s!"{what}: privilege escalation stays forbidden")
+  TestM.assertEqual
+    (sc.bind (·.getObjVal? "capabilities" |>.toOption) |>.map (·.compress))
+    (some (Json.mkObj [("drop", .arr #[.str "ALL"])]).compress)
+    (msg := s!"{what}: every capability stays dropped")
+
+@[test]
+def seccomp_theDefaultIsTheRuntimesProfile : Test := do
+  TestM.assertEqual ((config).seccompProfile) .runtimeDefault (msg := "unset means RuntimeDefault")
+  TestM.assertEqual (seccompOf manifest |>.map (·.compress)) (some runtimeDefaultJson.compress)
+    (msg := "and the pod asks for exactly that, as before the option existed")
+  assertStillLockedDown manifest "the default"
+
+@[test]
+def seccomp_eachValueReachesThePod : Test := do
+  let cases : List (String × Json) := [
+    ("RuntimeDefault", runtimeDefaultJson),
+    ("Unconfined", Json.mkObj [("type", .str "Unconfined")]),
+    (userns, usernsJson)]
+  for (v, want) in cases do
+    match Config.fromJson (options [("seccomp_profile", .str v)]) with
+    | .error e => TestM.fail s!"'{v}' was refused: {e}"
+    | .ok cfg =>
+      TestM.assertEqual (cfg.seccompProfile.render) v (msg := s!"'{v}' reads back as written")
+      let m := manifestWith cfg
+      TestM.assertEqual (seccompOf m |>.map (·.compress)) (some want.compress)
+        (msg := s!"'{v}' is the pod's seccompProfile")
+      assertStillLockedDown m v
+
+@[test]
+def seccomp_anInvalidValueIsRefusedAtLoad : Test := do
+  let bad : List (Json × String) := [
+    (.str "runtimedefault", "RuntimeDefault"),
+    (.str "Localhost", "RuntimeDefault"),
+    (.str "Localhost:", "needs a path"),
+    (.str "Localhost:/var/lib/kubelet/seccomp/p.json", "absolute"),
+    (.str "Localhost:../etc/p.json", ".."),
+    (.str "Localhost:a//p.json", "plain path"),
+    (.str "Localhost:my profile.json", "characters"),
+    (.num 1, "must be a string")]
+  for (v, says) in bad do
+    match Config.fromJson (options [("seccomp_profile", v)]) with
+    | .ok _    => TestM.fail s!"seccomp_profile {v.compress} was accepted"
+    | .error e =>
+      TestM.assert (AgentDef.containsCI e "seccomp_profile") s!"{v.compress}: the error names the key"
+      TestM.assert (AgentDef.containsCI e says) s!"{v.compress}: and says why ({e})"
+
+/-- `cfg` with `image` as its default image, so that `image` is the operator's choice. -/
+private def withDefaultImage (cfg : Config) (image : String) : Config := { cfg with image }
+
+@[test]
+def seccomp_anOverrideCanBeNarrowedToAnImageOrARepository : Test := do
+  let cfg := config [("seccomp_profiles", Json.mkObj [
+    ("images", Json.mkObj [
+      ("ghcr.io/acme/", .str "Unconfined"),
+      ("ghcr.io/acme/widgets-ci/", .str userns),
+      ("ghcr.io/example/agent:1", .str userns)]),
+    ("repositories", Json.mkObj [("Acme/Widgets", .str "RuntimeDefault")])])]
+  -- An image named exactly.
+  TestM.assertEqual (seccompFor cfg sampleSession "ghcr.io/example/agent:1")
+    (.localhost "orchestra/user-namespaces.json") (msg := "an exact image entry applies")
+  TestM.assertEqual (seccompOf (manifestWith cfg) |>.map (·.compress)) (some usernsJson.compress)
+    (msg := "and reaches the pod of a task running that image")
+  let other := withDefaultImage cfg "ghcr.io/example/agent:2"
+  TestM.assertEqual (seccompFor other sampleSession "ghcr.io/example/agent:2") .runtimeDefault
+    (msg := "a different tag is a different image")
+  -- The longest matching prefix wins.
+  let ci := withDefaultImage cfg "ghcr.io/acme/widgets-ci/x:2"
+  TestM.assertEqual (seccompFor ci sampleSession "ghcr.io/acme/widgets-ci/x:2")
+    (.localhost "orchestra/user-namespaces.json") (msg := "the longest prefix wins")
+  let acme := withDefaultImage cfg "ghcr.io/acme/other:1"
+  TestM.assertEqual (seccompFor acme sampleSession "ghcr.io/acme/other:1") .unconfined
+    (msg := "a shorter prefix covers the rest")
+  -- A repository's entry beats an image's, matched without regard to case.
+  let repoTask : SessionSpec := { sampleSession with repo := some "acme/widgets" }
+  TestM.assertEqual (seccompFor ci repoTask "ghcr.io/acme/widgets-ci/x:2") .runtimeDefault
+    (msg := "the repository's entry beats the image's")
+  TestM.assertEqual (seccompFor acme { sampleSession with repo := some "acme/other" }
+      "ghcr.io/acme/other:1") .unconfined (msg := "and applies only to that repository")
+  -- Neither: the global setting.
+  let global := config [("seccomp_profile", .str "Unconfined"),
+    ("seccomp_profiles", Json.mkObj [("repositories", Json.mkObj [("acme/widgets", .str userns)])])]
+  TestM.assertEqual (seccompFor global sampleSession "ghcr.io/example/agent:1") .unconfined
+    (msg := "with no matching entry, seccomp_profile applies")
+  let m := manifestWith global repoTask
+  TestM.assertEqual (seccompOf m |>.map (·.compress)) (some usernsJson.compress)
+    (msg := "a repository's entry reaches its pod")
+  assertStillLockedDown m "a per-repository override"
+
+@[test]
+def seccomp_anImageEntryAppliesOnlyToAnImageTheOperatorChose : Test := do
+  let reviewer := "ghcr.io/chrisflav/diff-reviewer/agent:1.4"
+  let cfg := config [
+    ("seccomp_profiles", Json.mkObj [
+      ("images", Json.mkObj [("ghcr.io/chrisflav/diff-reviewer/", .str userns)])]),
+    ("images", Json.mkObj [
+      ("acme/reviews", .str reviewer),
+      ("acme/locked", Json.mkObj [("image", .str reviewer), ("absolute", .bool true)])])]
+  let spec (repo : String) (image taskImage : Option String := none) : SessionSpec :=
+    { sampleSession with repo := some repo, image, taskImage }
+  let profileOf (s : SessionSpec) : Option SeccompProfile :=
+    match imageFor cfg s with
+    | .ok i    => some (seccompFor cfg s i)
+    | .error _ => none
+  let loosened : Option SeccompProfile := some (.localhost "orchestra/user-namespaces.json")
+  -- Chosen by the operator: a pin, absolute or not, and the default image.
+  TestM.assertEqual (profileOf (spec "acme/reviews")) loosened
+    (msg := "a repository pinned to the image gets the image's entry")
+  TestM.assertEqual (profileOf (spec "acme/locked" (taskImage := some reviewer))) loosened
+    (msg := "so does one pinned absolutely, whatever its task asks for")
+  TestM.assertEqual (profileOf (spec "acme/widgets" (image := some reviewer))) (some .runtimeDefault)
+    (msg := "a repository's .orchestra/config.json naming the image does not get it")
+  TestM.assertEqual (profileOf (spec "acme/widgets" (taskImage := some reviewer))) (some .runtimeDefault)
+    (msg := "nor does a task naming the image")
+  TestM.assertEqual (profileOf (spec "acme/reviews" (taskImage := some reviewer)))
+    (some .runtimeDefault)
+    (msg := "nor a task naming it on a pinned repository: the task's image is the task's choice")
+  let byDefault := withDefaultImage cfg reviewer
+  TestM.assertEqual (seccompFor byDefault (spec "acme/widgets") reviewer) loosened.get!
+    (msg := "the default image is the operator's choice")
+  TestM.assertEqual (seccompFor byDefault (spec "acme/widgets" (image := some reviewer)) reviewer)
+    .runtimeDefault
+    (msg := "but the same image named by the repository is not, even when it is the default")
+  -- And the pod is what `seccompFor` says.
+  let asked := spec "acme/widgets" (taskImage := some reviewer)
+  TestM.assertEqual (seccompOf (manifestWith cfg asked) |>.map (·.compress))
+    (some runtimeDefaultJson.compress) (msg := "a task naming the image runs under the default")
+  TestM.assertEqual (seccompOf (manifestWith cfg (spec "acme/reviews")) |>.map (·.compress))
+    (some usernsJson.compress) (msg := "a pinned repository's pod gets the image's profile")
+  -- A repository entry still applies to a task in an image it asked for.
+  let byRepo := config [("seccomp_profiles", Json.mkObj [
+    ("repositories", Json.mkObj [("acme/widgets", .str userns)])])]
+  TestM.assertEqual (seccompFor byRepo asked reviewer) loosened.get!
+    (msg := "a repository's entry does not depend on where the image came from")
+
+@[test]
+def seccomp_invalidOverridesAreRefusedAtLoad : Test := do
+  let bad : List (Json × String) := [
+    (.str "Unconfined", "must be an object"),
+    (Json.mkObj [("image", Json.mkObj [])], "only 'images' and 'repositories'"),
+    (Json.mkObj [("images", .arr #[])], "must be an object"),
+    (Json.mkObj [("images", Json.mkObj [("ghcr.io/x/", .str "Localhost:/abs.json")])],
+      "seccomp_profiles.images.ghcr.io/x/"),
+    (Json.mkObj [("repositories", Json.mkObj [("acme/widgets", .str "unconfined")])],
+      "seccomp_profiles.repositories.acme/widgets"),
+    (Json.mkObj [("repositories", Json.mkObj [("", .str "Unconfined")])], "empty key"),
+    (Json.mkObj [("images", Json.mkObj [("ghcr.io/x/y", .str userns)])], "tag or digest"),
+    (Json.mkObj [("images", Json.mkObj [("ghcr.io/x/my image:1", .str userns)])],
+      "not an image reference"),
+    (Json.mkObj [("repositories", Json.mkObj [("widgets", .str userns)])], "owner/name"),
+    (Json.mkObj [("repositories", Json.mkObj [("acme/widgets/x", .str userns)])], "owner/name"),
+    (Json.mkObj [("repositories", Json.mkObj [("acme/", .str userns)])], "owner/name"),
+    (Json.mkObj [("repositories", Json.mkObj [("acme/wid gets", .str userns)])], "owner/name")]
+  for (v, says) in bad do
+    match Config.fromJson (options [("seccomp_profiles", v)]) with
+    | .ok _    => TestM.fail s!"seccomp_profiles {v.compress} was accepted"
+    | .error e => TestM.assert (AgentDef.containsCI e says) s!"{v.compress}: {e}"
+  let good := Json.mkObj [
+    ("images", Json.mkObj [("ghcr.io/x/y:1", .str userns), ("ghcr.io/x/z@sha256:0123", .str userns),
+      ("registry.example:5000/team/", .str userns)]),
+    ("repositories", Json.mkObj [("Acme-Corp/widgets.js", .str userns), ("a_b/c-d", .str userns)])]
+  match Config.fromJson (options [("seccomp_profiles", good)]) with
+  | .ok c    =>
+    TestM.assertEqual c.imageSeccompProfiles.size 3 (msg := "tags, digests and prefixes are read")
+    TestM.assertEqual c.repoSeccompProfiles.size 2 (msg := "owner/name keys are read")
+  | .error e => TestM.fail s!"well-formed keys were refused: {e}"
+
+/-- The committed profile is what `generate.py` makes of the vendored upstream file, so a hand edit
+    or a forgotten regeneration fails here. Needs `python3`; without it, only that the file parses
+    and carries the additions is checked. -/
+@[test]
+def seccomp_theShippedProfileIsGeneratedFromThePinnedUpstream : Test := do
+  let committed ← IO.FS.readFile "docker/seccomp/user-namespaces.json"
+  match Json.parse committed with
+  | .error e => TestM.fail s!"docker/seccomp/user-namespaces.json is not JSON: {e}"
+  | .ok j =>
+    let names : List String := match j.getObjVal? "syscalls" with
+      | .ok (.arr rules) => rules.toList.flatMap fun r =>
+          if (r.getObjValAs? String "action" |>.toOption) == some "SCMP_ACT_ALLOW" then
+            match r.getObjVal? "names" with
+            | .ok (.arr ns) => ns.toList.filterMap (·.getStr?.toOption)
+            | _ => []
+          else []
+      | _ => []
+    for n in ["clone", "unshare", "mount", "umount2", "pivot_root", "mount_setattr", "sethostname",
+        "setdomainname"] do
+      TestM.assert (names.contains n) s!"the profile allows {n}"
+    TestM.assert (!names.contains "setns") "the profile does not allow setns"
+    TestM.assert (!names.contains "clone3") "clone3 is not allowed (it stays ENOSYS)"
+    TestM.assert (AgentDef.containsCI committed "9ee3204f0d0c")
+      "the profile names the upstream commit it was generated from"
+  let probe ← IO.Process.output { cmd := "sh", args := #["-c", "command -v python3"] }
+  if probe.exitCode != 0 then
+    TestM.skip "no python3 here"; return
+  let out ← IO.Process.output
+    { cmd := "python3", args := #["-I", "docker/seccomp/generate.py"] }
+  TestM.assertEqual out.exitCode 0 (msg := s!"generate.py ran: {out.stderr}")
+  TestM.assert (out.stdout == committed)
+    "docker/seccomp/user-namespaces.json is byte-identical to generate.py's output; regenerate it"
+
+@[test]
+def seccomp_theInitContainerKeepsTheDefault : Test := do
+  -- The root `chmod` on a task volume needs no namespace, so a loosened profile is not its.
+  let cfg := { tvConfig with seccompProfile := .unconfined }
+  let m := podManifest cfg sampleSession "orchestra-abc123" (imageOf cfg sampleSession) staged
+    (workspaceClaim := some "orchestra-ws-1")
+  let init := match m.getObjVal? "spec" |>.toOption |>.bind (·.getObjVal? "initContainers" |>.toOption) with
+    | some (.arr cs) => cs[0]?
+    | _ => none
+  TestM.assertEqual (init.bind (·.getObjVal? "securityContext" |>.toOption)
+      |>.bind (·.getObjVal? "seccompProfile" |>.toOption) |>.map (·.compress))
+    (some runtimeDefaultJson.compress) (msg := "the init container runs under RuntimeDefault")
+  TestM.assertEqual (seccompOf m |>.map (·.compress))
+    (some (Json.mkObj [("type", .str "Unconfined")]).compress) (msg := "the agent's container does not")
+
 end OrchestraTest.Kubernetes
