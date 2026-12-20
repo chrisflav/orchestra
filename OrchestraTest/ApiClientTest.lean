@@ -179,6 +179,10 @@ def aClientsQueuePolicyHonoursExclusions : Test := do
       | .error e =>
         TestM.assert (mentions e "its queue_policy allows chrisflav/* except \
 chrisflav/nixos-config, chrisflav/orchestra-config") e
+    match requestOf "{\"prompt\": \"review\", \"upstream\": \"chrisflav/nixos-config.git\"}" with
+    | .error e => TestM.fail s!"the request should parse: {e}"
+    | .ok r => if let .ok _ := c.resolve r then
+      TestM.fail "an excluded repository should be refused with a trailing .git too"
   match clientOf "{\"token\": \"{{review_token}}\", \"queue_policy\": {\"repos\": [\"!x\"]}}" with
   | .ok _ => TestM.fail "a malformed exclusion should be refused when the file is read"
   | .error e => TestM.assert (mentions e "'!x'") e

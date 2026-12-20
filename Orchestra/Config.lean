@@ -89,6 +89,15 @@ def Repository.normalized (r : Repository) : Repository :=
   { owner := r.owner.toLower
   , name := if name.endsWith ".git" then (name.dropEnd 4).toString else name }
 
+/-- `r` with a trailing `.git` dropped from its name, and its case kept. The name a repository is
+    stored and used under once a policy admitted it: `.git` is a clone URL's suffix, not part of
+    the name, and left on it would miss a `github.pats` entry or image pin written without it, or
+    create a fork under a second name. The case is kept because GitHub ignores it — every lookup
+    that matters compares without it (`Repository.normalized`, `matchRepoPattern?`) — and it is
+    how the repository is shown back to whoever named it. -/
+def Repository.withoutGitSuffix (r : Repository) : Repository :=
+  if r.name.toLower.endsWith ".git" then { r with name := (r.name.dropEnd 4).toString } else r
+
 /-- Whether a policy's `repos` entry matches `want`: the same repository, or, for an entry
     `owner/*`, any repository of that owner. A whole organisation is how an owner that keeps
     adding repositories is granted without a list to keep in step. Compared as GitHub compares

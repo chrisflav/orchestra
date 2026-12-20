@@ -326,6 +326,21 @@ def exclusionsIgnoreCaseAndATrailingDotGit : Test := do
   | .ok p => TestM.assert (admitted p "acme" "widgets") "an inclusion written with .git"
 
 @[test]
+def anAdmittedRepositoryIsQueuedWithoutDotGit : Test := do
+  -- Matching ignores `.git`; what is queued must not carry it either, or a `github.pats` entry
+  -- or image pin written without it would miss. The case is kept as it was asked for.
+  match policyOf ["acme/*"] with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p =>
+    for (name, want) in [("widgets.git", "widgets"), ("Widgets.GIT", "Widgets"),
+                         ("widgets", "widgets")] do
+      match p.resolve {} { prompt := "ship it", repo := some { owner := "Acme", name } } with
+      | .error e => TestM.fail s!"Acme/{name} should be admitted: {e}"
+      | .ok r =>
+        TestM.assert (r.repo == some { owner := "Acme", name := want })
+          s!"Acme/{name} is queued as Acme/{want}, not {r.repo.map (·.toString)}"
+
+@[test]
 def aWildcardExclusionTakesTheWholeOwner : Test := do
   match policyOf ["acme/widgets", "chrisflav/orchestra", "!Acme/*"] with
   | .error e => TestM.fail s!"should parse: {e}"
@@ -350,7 +365,8 @@ def aRefusalStatesTheExclusions : Test := do
 @[test]
 def malformedRepositoryEntriesAreRefusedWhenRead : Test := do
   for bad in ["chrisflav", "!", "!chrisflav", "a/b/c", "/repo", "owner/", "!/x", "*/repo",
-              "!!acme/x", "acme/ x", "acme/.git", "acme/..", "acme/!x"] do
+              "!!acme/x", "acme/ x", "acme/.git", "acme/..", "acme/!x",
+              "acme/*x", "!acme/*/"] do
     match policyOf [bad] with
     | .ok _ => TestM.fail s!"'{bad}' should be refused"
     | .error e => TestM.assert (mentions e s!"'{bad}'") s!"the error names the entry: {e}"
