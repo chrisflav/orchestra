@@ -273,7 +273,7 @@ def accountsATaskNamesItselfStayOrdered : Test := do
 
 @[test]
 def anOwnerWildcardAdmitsEveryRepositoryOfThatOwner : Test := do
-  let p : SpawnPolicy := { repos := [{ owner := "lana-agents", name := "*" }] }
+  let p : SpawnPolicy := { repos := [({ owner := "lana-agents", name := "*" } : Repository)] }
   for name in ["formal-schemes", "a-repository-added-later"] do
     match p.resolve {} { prompt := "ship it", repo := some { owner := "lana-agents", name } } with
     | .error e => TestM.fail s!"lana-agents/{name} should be admitted by lana-agents/*: {e}"
@@ -285,6 +285,96 @@ def anOwnerWildcardAdmitsEveryRepositoryOfThatOwner : Test := do
   match (FromJson.fromJson? (Json.mkObj [("repos", Json.arr #["lana-agents/*"])])
       : Except String SpawnPolicy) with
   | .error e => TestM.fail s!"lana-agents/* should parse: {e}"
-  | .ok q => TestM.assert (q.repos.any (·.covers { owner := "lana-agents", name := "oka" })) "covers"
+  | .ok q =>
+    TestM.assert (RepoPattern.admits q.repos { owner := "lana-agents", name := "oka" }) "covers"
+
+/-! ## Exclusions -/
+
+private def policyOf (repos : List String) : Except String SpawnPolicy :=
+  FromJson.fromJson? (Json.mkObj [("repos", Json.arr (repos.toArray.map Json.str))])
+
+private def admitted (p : SpawnPolicy) (owner name : String) : Bool :=
+  (p.resolve {} { prompt := "ship it", repo := some { owner, name } }).toOption.isSome
+
+/-- Every repository of an owner but the ones named: what a client that should never touch
+    the operator's own configuration repositories is given, without listing the rest by name. -/
+private def allButConfig : List String :=
+  ["chrisflav/*", "!chrisflav/nixos-config", "!chrisflav/orchestra-config"]
+
+@[test]
+def anExclusionWinsOverAnInclusionWhereverItStands : Test := do
+  for repos in [allButConfig, allButConfig.reverse,
+                ["!chrisflav/nixos-config", "chrisflav/nixos-config", "chrisflav/*"]] do
+    match policyOf repos with
+    | .error e => TestM.fail s!"{repos} should parse: {e}"
+    | .ok p =>
+      TestM.assert (!admitted p "chrisflav" "nixos-config") s!"{repos}: excluded"
+      TestM.assert (admitted p "chrisflav" "orchestra") s!"{repos}: the rest of the owner"
+      TestM.assert (!admitted p "acme" "nixos-config") s!"{repos}: another owner is not included"
+
+@[test]
+def exclusionsIgnoreCaseAndATrailingDotGit : Test := do
+  match policyOf allButConfig with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p =>
+    for (owner, name) in [("ChrisFlav", "NixOS-Config"), ("chrisflav", "nixos-config.git"),
+                          ("CHRISFLAV", "Orchestra-Config.GIT")] do
+      TestM.assert (!admitted p owner name) s!"{owner}/{name} is one of the excluded"
+    TestM.assert (admitted p "ChrisFlav" "Orchestra") "inclusions ignore case too"
+  match policyOf ["Acme/Widgets.git"] with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p => TestM.assert (admitted p "acme" "widgets") "an inclusion written with .git"
+
+@[test]
+def anAdmittedRepositoryIsQueuedWithoutDotGit : Test := do
+  -- Matching ignores `.git`; what is queued must not carry it either, or a `github.pats` entry
+  -- or image pin written without it would miss. The case is kept as it was asked for.
+  match policyOf ["acme/*"] with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p =>
+    for (name, want) in [("widgets.git", "widgets"), ("Widgets.GIT", "Widgets"),
+                         ("widgets", "widgets")] do
+      match p.resolve {} { prompt := "ship it", repo := some { owner := "Acme", name } } with
+      | .error e => TestM.fail s!"Acme/{name} should be admitted: {e}"
+      | .ok r =>
+        TestM.assert (r.repo == some { owner := "Acme", name := want })
+          s!"Acme/{name} is queued as Acme/{want}, not {r.repo.map (·.toString)}"
+
+@[test]
+def aWildcardExclusionTakesTheWholeOwner : Test := do
+  match policyOf ["acme/widgets", "chrisflav/orchestra", "!Acme/*"] with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p =>
+    TestM.assert (!admitted p "acme" "widgets") "listed by name, but its owner is excluded"
+    TestM.assert (admitted p "chrisflav" "orchestra") "another owner is untouched"
+
+@[test]
+def aRefusalStatesTheExclusions : Test := do
+  match policyOf allButConfig with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p =>
+    match p.resolve {} { prompt := "ship it", repo := some { owner := "chrisflav", name := "nixos-config" } } with
+    | .ok _ => TestM.fail "an excluded repository should be refused"
+    | .error e =>
+      TestM.assert (mentions e "chrisflav/* except chrisflav/nixos-config, chrisflav/orchestra-config")
+        s!"names what is allowed and what is carved out of it: {e}"
+    -- And it is written back as it was read.
+    TestM.assertEqual ((ToJson.toJson p).getObjValD "repos").compress
+      "[\"chrisflav/*\",\"!chrisflav/nixos-config\",\"!chrisflav/orchestra-config\"]"
+
+@[test]
+def malformedRepositoryEntriesAreRefusedWhenRead : Test := do
+  for bad in ["chrisflav", "!", "!chrisflav", "a/b/c", "/repo", "owner/", "!/x", "*/repo",
+              "!!acme/x", "acme/ x", "acme/.git", "acme/..", "acme/!x",
+              "acme/*x", "!acme/*/"] do
+    match policyOf [bad] with
+    | .ok _ => TestM.fail s!"'{bad}' should be refused"
+    | .error e => TestM.assert (mentions e s!"'{bad}'") s!"the error names the entry: {e}"
+  -- Only exclusions admits nothing, which is neither what an empty list means nor what was meant.
+  match policyOf ["!chrisflav/nixos-config"] with
+  | .error e => TestM.fail s!"should parse: {e}"
+  | .ok p => match p.validate [] with
+    | .ok _ => TestM.fail "a list of only exclusions should be refused"
+    | .error e => TestM.assert (mentions e "only exclusions") e
 
 end OrchestraTest.SpawnPlacement

@@ -102,7 +102,7 @@ private def fullEntry : Queue.QueueEntry := {
   triageRemoveLabels := ["stale"]
   listenerName       := some "labels"
   spawnPolicy        := some { backends := ["claude"], models := ["opus"], tools := ["comment"]
-                               repos := [{ owner := "acme", name := "widgets" }]
+                               repos := [{ repo := { owner := "acme", name := "widgets" } }]
                                maxTasks := 3, maxBudget := some 2.5
                                priority := 4, readOnly := some false }
   spawnedBy          := some "t-parent"
