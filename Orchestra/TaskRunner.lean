@@ -420,7 +420,7 @@ def TaskGitHubAuth.writes (readOnly : Bool) (backend : Option String) : Bool :=
 def TaskGitHubAuth.patVouchedFor (cfg : AppConfig) (upstream : Repository)
     (client : Option ApiClient.ApiClient) : Bool :=
   (cfg.patSourceFor upstream).isSome ||
-    client.any fun c => c.policy.repos.any (·.covers upstream) || c.defaults.repo == some upstream
+    client.any fun c => RepoPattern.admits c.policy.repos upstream || c.defaults.repo == some upstream
 
 /-- Decide a task's GitHub credentials from what was found: `installation`, the App's installation
     for it with a token minted from it, if there is one; `repoOwner`, the owner the installation
