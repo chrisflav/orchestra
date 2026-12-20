@@ -410,19 +410,18 @@ private def sourceRepos : Listener.SourceConfig → List Listener.RepoEntry
   | .githubLabels (repos := r) .. => r
   | _ => []
 
-/-- The keys of `kcfg`'s `images` that no repository in `known` names, where an `owner/*` entry of
-    a policy's `repos` names every repository of that owner (`Repository.covers`): a pin for
-    `lana-agents/oka` is matched by a policy that admits `lana-agents/*`, since that is a
-    repository the policy lets work run against. Without its wildcard, which is no repository's
-    name, it would be reported as matching nothing. Without regard to case, as
-    `Kubernetes.Config.unmatchedPins` is. -/
-def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String) : List String :=
-  let lowered (s : String) : Option Repository := (Repository.parse s.toLower).toOption
-  let wildcards := known.filterMap lowered |>.filter (·.name == "*")
+/-- The keys of `kcfg`'s `images` that no repository in `known` names and no policy's `repos` list
+    in `policies` admits (`RepoPattern.admits`): a pin for `lana-agents/oka` is matched by a policy
+    that admits `lana-agents/*`, since that is a repository the policy lets work run against, and a
+    pin for `lana-agents/secrets` is not when the same policy excludes it. Without its wildcard,
+    which is no repository's name, the first would be reported as matching nothing. Without regard
+    to case, as `Kubernetes.Config.unmatchedPins` is. -/
+def unmatchedPinsCovering (kcfg : Exec.Kubernetes.Config) (known : List String)
+    (policies : List (List RepoPattern)) : List String :=
   kcfg.unmatchedPins known |>.filter fun pin =>
-    match lowered pin with
-    | some r => !wildcards.any (·.covers r)
-    | none => true
+    match Repository.parse pin with
+    | .ok r => !policies.any (RepoPattern.admits · r)
+    | .error _ => true
 
 /-- Say once, at startup, which `execution.options.images` keys name no repository orchestra has
     been told about anywhere — a listener's sources and action, or a listener's
@@ -437,14 +436,15 @@ def warnUnmatchedPins (appConfig : AppConfig) : IO Unit := do
     let .ok kcfg := Exec.Kubernetes.Config.fromJson appConfig.execution.options | return
     if kcfg.repoImages.isEmpty then return
     let mut known : Array String := #[]
+    let mut policies : Array (List RepoPattern) := #[]
     for (_, l) in ← Listener.loadAllListenerConfigs do
       known := known ++ ((sourceRepos l.source).map (·.upstream.toString)).toArray
       if !l.action.upstream.isEmpty && (l.action.upstream.splitOn "{{").length == 1 then
         known := known.push l.action.upstream
-      known := known ++ ((l.action.spawnPolicy.map (·.repos)).getD []).toArray.map (·.toString)
+      if let some sp := l.action.spawnPolicy then policies := policies.push sp.repos
     for c in ← ApiClient.loadAllClients do
-      known := known ++ c.policy.repos.toArray.map (·.toString)
-    let unmatched := unmatchedPinsCovering kcfg known.toList
+      policies := policies.push c.policy.repos
+    let unmatched := unmatchedPinsCovering kcfg known.toList policies.toList
     unless unmatched.isEmpty do
       IO.eprintln s!"Warning: execution.options.images pins {String.intercalate ", " unmatched}, \
 which no listener, API client or spawn policy names (matching ignores case). A misspelt key pins nothing."

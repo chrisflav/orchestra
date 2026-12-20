@@ -1899,7 +1899,10 @@ something that only queues work should hold. A client is a file, `<config>/clien
   only from `queue_policy.images`.
 - `queue_policy` — a [`spawn_policy`](docs/queue-task.md), with the rules the `queue_task` tool is
   held to: the client's own fields play the spawning task, and the policy says what a request may
-  name instead. `max_tasks` is refused here: a client has no run to count over.
+  name instead. `max_tasks` is refused here: a client has no run to count over. Its `repos` may
+  exclude as well as include: `["chrisflav/*", "!chrisflav/nixos-config",
+  "!chrisflav/orchestra-config"]` is every repository of `chrisflav` but those two, including ones
+  created later; an exclusion wins regardless of order ([`repos`](docs/queue-task.md)).
 - `max_active` — how many of the client's entries may be pending or running at once (default
   `10`); past it a request is a `429`.
 - `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
