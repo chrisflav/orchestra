@@ -299,7 +299,7 @@ private def isLink (p : System.FilePath) : IO Bool := do
 
 @[test]
 def twoAgyRunsReadMcpConfigsOfTheirOwn : Test := do
-  let mine := "// mine\n{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}\n"
+  let mine := "{\"mcpServers\":{\"sqlite\":{\"command\":\"sqlite-mcp\"}}}\n"
   let home ← userHome mine
   let (ctx1, env1, files1) ← AgentDef.agySetupMcp home none
     { host := "127.0.0.1", port := 1111, token := some "token-one" }

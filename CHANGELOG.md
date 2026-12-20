@@ -38,6 +38,18 @@
 
 ### Other changes
 
+- **agy tasks run in parallel.** Each agy run gets a home of its own: `HOME` points at a directory
+  orchestra makes for the run, with every entry of your home linked in. The exception is
+  `~/.gemini/config/mcp_config.json`, where the run has its own copy of yours with orchestra's
+  `agent` server added. orchestra no longer edits your `mcp_config.json`, and agy runs within
+  `parallel` and `parallel_per_repo` like the other backends instead of holding the daemon alone.
+  Conversations stay in `~/.gemini/antigravity-cli`, so `--conversation` resumes them as before.
+  Under the kubernetes backend the run's file is written into the pod's home instead of the
+  daemon's. A `mcp_config.json.orchestra-backup` or `.orchestra-absent` left by an older daemon
+  that was killed during a run is cleaned up at the next agy run. `pi` still runs exclusively: its
+  MCP adapter reads `~/.pi/agent/mcp.json`, which lies inside `~/.pi`, a directory pi also writes
+  its sign-in and lock files to. A home of its own with links in it does not fit that.
+
 - The dashboard's password login can be switched off with `--no-password-login` or
   `ORCHESTRA_DASHBOARD_PASSWORD_LOGIN=false`, leaving the OpenID Connect provider the only way a
   browser logs in: the login page shows only the provider's button and `POST /api/login` answers

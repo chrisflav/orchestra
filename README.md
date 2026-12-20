@@ -148,14 +148,28 @@ grants that directory read-only, with write access only where a run stores its o
 `conversation_summaries.db`. The rest stays read-only because your own, unsandboxed `agy` trusts it.
 `bin` comes first on the `PATH` of every command agy runs, and `builtin` holds the skills it reads.
 Those directories only exist after agy's first start, so run it once before the first task. The `conversation_id` of a run is its session id, so a follow-up resumes
-it with `--conversation`. MCP servers come from `~/.gemini/config/mcp_config.json` and nowhere else.
-For each run orchestra adds its own server there as `agent`, beside any you configured, and puts
-the file back when the run ends. That shared file is why `agy`, like `pi`, always
-runs exclusively in the queue, never beside another task. orchestra also sets
-`AGY_CLI_DISABLE_AUTO_UPDATE=true`, so the binary does not replace itself under a running daemon.
-orchestra keeps your `mcp_config.json` beside it as `mcp_config.json.orchestra-backup`
-(or `.orchestra-absent` when you had none) until it is back. So a run the daemon never finished,
-because it was killed or crashed, is undone at the start of the next agy run.
+it with `--conversation`. MCP servers come from `~/.gemini/config/mcp_config.json` and nowhere else:
+agy has no flag, variable or setting that names another file. So each run gets a home of its own,
+a directory orchestra makes for the run and points `HOME` at. Every entry of your home is a
+symbolic link there, so agy and the commands it runs find your sign-in, settings, conversations,
+git configuration and toolchains where they always are. The sandbox still decides what may be
+read or written, on the paths the links lead to, exactly as before. The one exception is
+`.gemini/config/mcp_config.json`: that is the run's own copy of yours, with orchestra's server
+added as `agent`. orchestra reads your file and never writes it. Two agy runs never see each
+other's server, so agy tasks run in parallel like any other backend's, within `parallel` and
+`parallel_per_repo`. Conversations are still stored in your
+`~/.gemini/antigravity-cli/conversations`, so `--conversation` resumes one from any later run.
+orchestra removes the run's home when the run ends, without following its links. The entries are
+linked when the run starts, so something new you create in your home during a run is not in it.
+Under the [kubernetes execution backend](docs/kubernetes.md) the pod's home already belongs to the
+task: orchestra writes the run's `mcp_config.json` into the pod's home and nothing into its own.
+orchestra also sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so the binary does not replace itself under
+a running daemon.
+
+Earlier versions edited your `mcp_config.json` for each run and kept the original beside it as
+`mcp_config.json.orchestra-backup` (or `.orchestra-absent` when you had none). If such a daemon
+was killed in the middle of a run, the next agy run puts your file back. That cleanup will be
+removed in a later release.
 
 **Terminals.** agy runs every command on a pseudo-terminal, so the sandbox has to grant write
 access to `/dev/ptmx` and `/dev/pts`. No other backend gets this. Landlock cannot grant less:
@@ -398,10 +412,12 @@ front rather than charged to whichever task lands there first.
 the same cap, in one pool they share with each other and with nothing else — their workspaces cost
 a directory each rather than a checkout, and there is nothing to prepare up front.
 
-Two backends always run exclusively regardless of these settings: `pi`
-and `agy` keep per-run state at a fixed path under `$HOME`, so a second
-concurrent run would read the first one's MCP configuration. They start only
-while the daemon is otherwise idle.
+One backend always runs exclusively regardless of these settings: `pi` keeps
+its MCP configuration at a fixed path under `$HOME` (`~/.pi/agent/mcp.json`),
+so a second concurrent run would read the first one's. A `pi` task starts only
+while the daemon is otherwise idle. `agy` gives each run its MCP configuration
+in a home of its own (see [the agy backend](#the-agy-backend)) and runs in
+parallel.
 
 ### files and directories
 
