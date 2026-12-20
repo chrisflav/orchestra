@@ -73,7 +73,19 @@ the same backend, model, repository and image, and the tools it already holds, a
   would go stale on the vendor's schedule rather than the operator's. A model the backend does
   not know fails when the task runs, the same way it does when a task file names one.
 - **`repos`** — upstream repositories, as `owner/name`, or `owner/*` for every repository of
-  that owner, including ones created later. The fork is never named here; it is
+  that owner, including ones created later. An entry with a leading `!` — `!owner/name` or
+  `!owner/*` — excludes what it matches, and an exclusion wins over every inclusion wherever in
+  the list either stands, so every repository of an owner but a few is
+
+  ```json
+  "repos": ["chrisflav/*", "!chrisflav/nixos-config", "!chrisflav/orchestra-config"]
+  ```
+
+  and a repository the owner creates later is admitted without a config change. Owner and name
+  match without regard to case, as GitHub does, and a trailing `.git` is ignored. A refusal names
+  what is allowed and what is carved out of it (`chrisflav/* except chrisflav/nixos-config,
+  chrisflav/orchestra-config`). An entry that is not one of those four shapes is refused when the
+  config is read, as is a list of nothing but exclusions, which would admit no repository. The fork is never named here; it is
   resolved when the task is queued by the same rule every other dispatch path uses (the target
   itself when the GitHub App can push to it, a fork in `default_organization` otherwise), and it
   is resolved even when the repository was inherited rather than named, so one rule decides where

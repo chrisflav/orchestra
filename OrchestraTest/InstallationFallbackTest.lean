@@ -249,7 +249,7 @@ private def cfgWith (entries : Array GitHubAuth := #[]) : AppConfig :=
 private def client (repos : List Repository) (default : Option Repository := none) :
     ApiClient.ApiClient :=
   { name := "diff-reviewer", token := "t", defaults := { repo := default, readOnly := true }
-    policy := { repos } }
+    policy := { repos := repos.map fun r => { repo := r } } }
 
 @[test]
 def thePatIsSpentOnlyOnARepositoryTheOperatorNamed : Test := do
@@ -268,6 +268,24 @@ def thePatIsSpentOnlyOnARepositoryTheOperatorNamed : Test := do
     "and the client's default repository"
   TestM.assert (!TaskGitHubAuth.patVouchedFor (cfgWith) repo (some (client [mathlib])))
     "a client that names other repositories does not"
+
+@[test]
+def anExcludedRepositoryIsNotVouchedForByTheWildcardAroundIt : Test := do
+  -- A task queued before the operator carved `acme/secrets` out is checked when it runs, against
+  -- the client file as it is then: the exclusion must hold there too.
+  let acme : List RepoPattern :=
+    [{ repo := { owner := "acme", name := "*" } },
+     { repo := { owner := "acme", name := "secrets" }, exclude := true }]
+  let c : ApiClient.ApiClient :=
+    { name := "diff-reviewer", token := "t", defaults := { readOnly := true }
+      policy := { repos := acme } }
+  TestM.assert (TaskGitHubAuth.patVouchedFor (cfgWith) { owner := "acme", name := "widgets" } (some c))
+    "the wildcard vouches for acme/widgets"
+  TestM.assert (!TaskGitHubAuth.patVouchedFor (cfgWith) { owner := "acme", name := "secrets" } (some c))
+    "but not for the excluded acme/secrets"
+  TestM.assert
+    (!TaskGitHubAuth.patVouchedFor (cfgWith) { owner := "ACME", name := "Secrets.git" } (some c))
+    "nor for it spelt in another case or with .git"
 
 @[test]
 def anUnvouchedRepositoryIsFetchedAnonymously : Test := do

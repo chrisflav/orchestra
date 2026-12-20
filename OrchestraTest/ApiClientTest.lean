@@ -163,6 +163,31 @@ def aRepositoryOutsideThePolicyIsRefused : Test := do
     | .error e => TestM.assert (mentions e "client 'reviews'") e
 
 @[test]
+def aClientsQueuePolicyHonoursExclusions : Test := do
+  let file := "{\"token\": \"{{review_token}}\", \"queue_policy\": {\"repos\":
+    [\"chrisflav/*\", \"!chrisflav/nixos-config\", \"!chrisflav/orchestra-config\"]}}"
+  match clientOf file with
+  | .error e => TestM.fail s!"the client should parse: {e}"
+  | .ok c =>
+    match requestOf "{\"prompt\": \"review\", \"upstream\": \"chrisflav/orchestra\"}" with
+    | .error e => TestM.fail s!"the request should parse: {e}"
+    | .ok r => if let .error e := c.resolve r then TestM.fail s!"should be allowed: {e}"
+    match requestOf "{\"prompt\": \"review\", \"upstream\": \"ChrisFlav/NixOS-Config\"}" with
+    | .error e => TestM.fail s!"the request should parse: {e}"
+    | .ok r => match c.resolve r with
+      | .ok _ => TestM.fail "an excluded repository should be refused"
+      | .error e =>
+        TestM.assert (mentions e "its queue_policy allows chrisflav/* except \
+chrisflav/nixos-config, chrisflav/orchestra-config") e
+    match requestOf "{\"prompt\": \"review\", \"upstream\": \"chrisflav/nixos-config.git\"}" with
+    | .error e => TestM.fail s!"the request should parse: {e}"
+    | .ok r => if let .ok _ := c.resolve r then
+      TestM.fail "an excluded repository should be refused with a trailing .git too"
+  match clientOf "{\"token\": \"{{review_token}}\", \"queue_policy\": {\"repos\": [\"!x\"]}}" with
+  | .ok _ => TestM.fail "a malformed exclusion should be refused when the file is read"
+  | .error e => TestM.assert (mentions e "'!x'") e
+
+@[test]
 def aBudgetOverTheCeilingIsRefused : Test := do
   match requestOf "{\"prompt\": \"review\", \"upstream\": \"acme/widgets\", \"budget\": 50}" with
   | .error e => TestM.fail s!"the request should parse: {e}"

@@ -82,11 +82,102 @@ instance : ToString Repository where
 instance : ToJson Repository where
   toJson r := Json.str r.toString
 
-/-- Whether a policy's `repos` entry admits `want`: the same repository, or, for an entry
+/-- `r` as GitHub compares it: owner and name without regard to case, and a trailing `.git` on
+    the name dropped, since `acme/Widgets.git` and `acme/widgets` are one repository there. -/
+def Repository.normalized (r : Repository) : Repository :=
+  let name := r.name.toLower
+  { owner := r.owner.toLower
+  , name := if name.endsWith ".git" then (name.dropEnd 4).toString else name }
+
+/-- `r` with a trailing `.git` dropped from its name, and its case kept. The name a repository is
+    stored and used under once a policy admitted it: `.git` is a clone URL's suffix, not part of
+    the name, and left on it would miss a `github.pats` entry or image pin written without it, or
+    create a fork under a second name. The case is kept because GitHub ignores it — every lookup
+    that matters compares without it (`Repository.normalized`, `matchRepoPattern?`) — and it is
+    how the repository is shown back to whoever named it. -/
+def Repository.withoutGitSuffix (r : Repository) : Repository :=
+  if r.name.toLower.endsWith ".git" then { r with name := (r.name.dropEnd 4).toString } else r
+
+/-- Whether a policy's `repos` entry matches `want`: the same repository, or, for an entry
     `owner/*`, any repository of that owner. A whole organisation is how an owner that keeps
-    adding repositories is granted without a list to keep in step. -/
+    adding repositories is granted without a list to keep in step. Compared as GitHub compares
+    (`Repository.normalized`). -/
 def Repository.covers (entry want : Repository) : Bool :=
-  entry == want || (entry.name == "*" && entry.owner == want.owner)
+  let e := entry.normalized
+  let w := want.normalized
+  e == w || (e.name == "*" && e.owner == w.owner)
+
+/-- One entry of a policy's `repos`: `owner/name` or `owner/*` admits the repositories it covers
+    (`Repository.covers`), and the same with a leading `!` excludes them.
+
+    An exclusion wins over every inclusion, wherever in the list either stands. That is what makes
+    `["acme/*", "!acme/secrets"]` mean "every repository of acme but one": the order of a JSON list
+    is not something an operator should have to get right for an exclusion to hold. -/
+structure RepoPattern where
+  repo    : Repository
+  exclude : Bool := false
+deriving BEq, Repr, Inhabited
+
+instance : Coe Repository RepoPattern where
+  coe r := { repo := r }
+
+/-- Why `s` is not a GitHub owner or repository name, or `none` when it may be one. Letters,
+    digits, `-`, `_` and `.`; GitHub's own rules are narrower, but this is enough to refuse a
+    typo — a space, a stray `/` or `!`, an empty half — when the file is read rather than
+    leaving an entry in place that matches nothing. -/
+private def repoSegmentError? (what s : String) : Option String :=
+  if s.isEmpty then some s!"the {what} is empty"
+  else if s == "." || s == ".." then some s!"'{s}' is not a {what}"
+  else if s.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') then none
+  else some s!"'{s}' is not a {what} (letters, digits, '-', '_' and '.' only)"
+
+/-- Parse a `repos` entry: `owner/name`, `owner/*`, or either with a leading `!`. Strict, since
+    an entry read loosely is an inclusion or an exclusion that silently matches nothing. -/
+def RepoPattern.parse (s : String) : Except String RepoPattern := do
+  let bad (why : String) : Except String RepoPattern :=
+    .error s!"invalid repository entry '{s}': {why}; expected 'owner/repo', 'owner/*', \
+'!owner/repo' or '!owner/*'"
+  let (exclude, body) := if s.startsWith "!" then (true, (s.drop 1).toString) else (false, s)
+  match body.splitOn "/" with
+  | [owner, name] =>
+    if let some e := repoSegmentError? "owner" owner then return ← bad e
+    if name == "*" then return { repo := { owner, name }, exclude }
+    let bare := if name.toLower.endsWith ".git" then (name.dropEnd 4).toString else name
+    if let some e := repoSegmentError? "repository name" bare then return ← bad e
+    return { repo := { owner, name }, exclude }
+  | _ => bad "it is not two names separated by one '/'"
+
+/-- The entry as it is written: `owner/repo`, with a leading `!` for an exclusion. -/
+def RepoPattern.toString (p : RepoPattern) : String :=
+  (if p.exclude then "!" else "") ++ p.repo.toString
+
+instance : ToString RepoPattern where
+  toString := RepoPattern.toString
+
+instance : ToJson RepoPattern where
+  toJson p := Json.str p.toString
+
+instance : FromJson RepoPattern where
+  fromJson? j := do RepoPattern.parse (← FromJson.fromJson? (α := String) j)
+
+/-- Whether `p` is an inclusion that covers `want`. An exclusion covers nothing here: alone, an
+    entry cannot say whether a repository is admitted — `RepoPattern.admits` over the whole list
+    does — but this is enough to ask whether any entry names it as one work may run against. -/
+def RepoPattern.covers (p : RepoPattern) (want : Repository) : Bool :=
+  !p.exclude && p.repo.covers want
+
+/-- Whether the `repos` list `ps` admits `want`: some inclusion covers it and no exclusion does. -/
+def RepoPattern.admits (ps : List RepoPattern) (want : Repository) : Bool :=
+  ps.any (·.covers want) &&
+    !ps.any (fun p => p.exclude && p.repo.covers want)
+
+/-- What a `repos` list admits, as a refusal states it: the inclusions, then what is carved out of
+    them — `acme/* except acme/secrets`. -/
+def RepoPattern.describe (ps : List RepoPattern) : String :=
+  let incl := ps.filter (!·.exclude) |>.map (·.repo.toString)
+  let excl := ps.filter (·.exclude) |>.map (·.repo.toString)
+  let base := if incl.isEmpty then "no repository" else ", ".intercalate incl
+  if excl.isEmpty then base else s!"{base} except {", ".intercalate excl}"
 
 instance : FromJson Repository where
   fromJson? j := do
@@ -385,11 +476,13 @@ structure SpawnPolicy where
   tools         : List String := []
   /-- Repositories a queued task may run against, as `owner/name` upstreams. Empty: only the
       spawning task's own repository (and nothing at all, for a repository-independent one).
+      An entry `!owner/name` or `!owner/*` excludes what it covers, over any inclusion
+      (`RepoPattern`).
 
       The fork is never named here. It is resolved when the task is queued, by the same rule
       every other dispatch path uses (`GitHub.resolveFork`): the target itself when the App can
       push to it, a fork in the default organisation otherwise. -/
-  repos         : List Repository := []
+  repos         : List RepoPattern := []
   /-- How many tasks one task may queue over its whole run. Counted over the queue rather than
       in memory, so a daemon restart mid-run cannot reset it.
 
@@ -490,7 +583,7 @@ instance : FromJson SpawnPolicy where
     let authSources ← listOr "auth_sources"
     let repos ← match j.getObjVal? "repos" with
       | .error _ => pure []
-      | .ok v    => (FromJson.fromJson? v : Except String (List Repository))
+      | .ok v    => (FromJson.fromJson? v : Except String (List RepoPattern))
     let maxTasks      := j.getObjValAs? Nat   "max_tasks"       |>.toOption |>.getD 1
     if (j.getObjVal? "allow_pre_claim").toOption.isSome then
       throw (projectsRemoved "'allow_pre_claim' from the spawn policy")
@@ -533,6 +626,11 @@ the tools a queued task may be granted are {String.intercalate ", " knownTools}"
   for ref in p.images do
     if let some e := Exec.imageRefError? ref then
       .error s!"spawn_policy 'images': {e}"
+  -- Exclusions only carve out of inclusions; a list of nothing else admits no repository, which
+  -- is not what an empty list means ("only the spawning task's own") and not what was meant.
+  if !p.repos.isEmpty && p.repos.all (·.exclude) then
+    .error s!"spawn_policy 'repos' lists only exclusions ({", ".intercalate (p.repos.map (·.toString))}), \
+which admits no repository; add what they are carved out of, such as 'owner/*'"
   if p.maxTasks == 0 then
     .error "spawn_policy 'max_tasks' is 0, which refuses every call; drop the whole \
 'spawn_policy' block to take the tool away instead"
