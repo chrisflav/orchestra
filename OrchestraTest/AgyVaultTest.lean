@@ -264,7 +264,7 @@ def aTaskGrantingItsAgyIsRefused : Test := do
   IO.FS.removeDirAll tools
 
 @[test]
-def aTasksGrantsKeepTheDaemonsAgyFromRunning : Test := do
+def aTasksGrantsKeepTheDaemonsAgyFromRunning : Test := withData do
   let tools ← IO.FS.createTempDir
   writeScript (tools / "agy") "exit 0"
   let before ← Exec.hardenedWritable
@@ -284,6 +284,108 @@ def aTasksGrantsKeepTheDaemonsAgyFromRunning : Test := do
   match refused with
   | .ok _ => TestM.fail "an agy a task's grant reaches is not run"
   | .error e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  IO.FS.removeDirAll tools
+
+@[test]
+def aLinkASandboxCouldRepointIsRefused : Test := do
+  let home ← IO.FS.createTempDir
+  let writable ← IO.FS.createTempDir
+  let safe ← IO.FS.createTempDir
+  writeScript (safe / "agy") "exit 0"
+  let real := (← IO.FS.realPath (safe / "agy")).toString
+  -- The link itself in a granted directory, pointing at an agy no sandbox can write: an agent
+  -- could point it at a shell instead.
+  ln (safe / "agy") (writable / "agy")
+  for (configured, place) in [((writable / "agy").toString, "it is"),
+                              -- ~/.local/bin/agy -> <granted>/agy -> the real one.
+                              ((home / ".local/bin/agy").toString, "the link")] do
+    IO.FS.createDirAll (home / ".local/bin")
+    ln (writable / "agy") (home / ".local/bin/agy")
+    try
+      discard <| AgyVault.resolveAgy (some configured) (some home.toString) [writable.toString]
+      TestM.fail s!"a link a sandbox could repoint is not followed to run agy: {configured}"
+    catch e =>
+      TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+      TestM.assert (mentions (toString e) place) (toString e)
+  -- A directory on the way that is a link in a granted directory counts as well.
+  IO.FS.removeFile (home / ".local/bin/agy")
+  IO.FS.createDirAll (safe / "bin")
+  writeScript (safe / "bin/agy") "exit 0"
+  ln (safe / "bin") (writable / "bin")
+  ln (writable / "bin") (home / "tools")
+  try
+    discard <| AgyVault.resolveAgy (some (home / "tools/agy").toString) none [writable.toString]
+    TestM.fail "a linked directory a sandbox could repoint is not followed to run agy"
+  catch e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  -- Links none of which a sandbox can change are fine, and the path as configured is what an
+  -- operator is told to sign in with.
+  IO.FS.removeFile (home / "tools")
+  ln (safe / "agy") (home / ".local/bin/agy")
+  TestM.assertEqual (← AgyVault.resolveAgy none (some home.toString) [writable.toString]) real
+  let before ← Exec.hardenedWritable
+  Exec.hardenedWritableRef.set (some [writable.toString])
+  let ops ← withData do (AgyVault.ioOps (some (home / ".local/bin/agy").toString)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  match ops with
+  | .ok ops => TestM.assertEqual ops.agy (home / ".local/bin/agy").toString
+  | .error e => TestM.fail s!"a safe chain of links is refused: {e}"
+  for d in [home, writable, safe] do IO.FS.removeDirAll d
+
+/-- Stand-in for a process that has just started, such as the daemon after a restart or
+    `orchestra usage --refresh`: what `Exec.hardenPath` records for a configuration of its own that
+    grants nothing near the test's agy (`agentWritableDirs` would say `/tmp`, where it is). -/
+private def freshProcess : IO Unit :=
+  Exec.hardenedWritableRef.set (some ["/nonexistent-orchestra-test"])
+
+@[test]
+def aGrantIsRememberedAcrossProcesses : Test := withData do
+  let home ← IO.FS.createTempDir
+  let tools ← IO.FS.createTempDir
+  writeScript (tools / "agy") "exit 0"
+  let agy := (tools / "agy").toString
+  let daemonCfg : AppConfig := { appId := 0, privateKeyPath := "" }
+  let granting : AppConfig := { daemonCfg with
+    additionalSandboxPaths := { rw := [tools.toString] } }
+  let withSource (cfg : AppConfig) : AppConfig := { cfg with
+    agentAuthConfigs := #[{ name := "agy", authSources :=
+      #[{ label := "google", kind := .googleSignin "/vault" (some agy) }] }] }
+  let before ← Exec.hardenedWritable
+  freshProcess
+  let fine ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- A task whose own sources run the agy it grants is refused before anything is kept.
+  let refusedTask ← (TaskRunner.admitGrants (withSource granting)).toBaseIO
+  let keptAfterRefusal ← AgyVault.recordedWritable
+  let stillFine ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- One whose sources do not is let through, and its grant kept.
+  let admitted ← (TaskRunner.admitGrants granting).toBaseIO
+  let inProcess ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- After a restart, and in `orchestra usage --refresh`, under the daemon's own configuration.
+  freshProcess
+  let afterRestart ← (AgyVault.ioOps (some agy)).toBaseIO
+  -- Kept once, however often it is granted.
+  AgyVault.recordWritable [tools.toString]
+  let kept ← AgyVault.recordedWritable
+  -- A record that cannot be read refuses rather than forgets.
+  IO.FS.writeFile (← AgyVault.writableRecordPath) "{not json"
+  let unreadable ← (AgyVault.ioOps (some agy)).toBaseIO
+  Exec.hardenedWritableRef.set before
+  TestM.assert (fine matches .ok _) "run before any grant"
+  match refusedTask with
+  | .ok _ => TestM.fail "a task granting the agy its own source runs is admitted"
+  | .error e => TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+  TestM.assert (!keptAfterRefusal.contains tools.toString) "a refused task's grant is not kept"
+  TestM.assert (stillFine matches .ok _) "a refused task changes nothing"
+  TestM.assert (admitted matches .ok _) "a task the daemon's agy is not its own is admitted"
+  for (name, r) in [("in the process", inProcess), ("after a restart", afterRestart),
+                    ("with an unreadable record", unreadable)] do
+    match r with
+    | .ok _ => TestM.fail s!"an agy a past task's grant reaches is run {name}"
+    | .error e => TestM.assert (mentions (toString e) "sandbox") s!"{name}: {e}"
+  for (name, r) in [("in the process", inProcess), ("after a restart", afterRestart)] do
+    if let .error e := r then
+      TestM.assert (mentions (toString e) s!"in {tools}") s!"{name}: {e}"
+  TestM.assertEqual (kept.filter (· == tools.toString)).length 1
+  IO.FS.removeDirAll home
   IO.FS.removeDirAll tools
 
 @[test]

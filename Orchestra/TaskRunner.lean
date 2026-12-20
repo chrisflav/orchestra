@@ -167,7 +167,7 @@ def agentWritableDirs (appConfig : AppConfig) : IO (List String) := do
     (`writable`, its `agentWritableDirs`) to an `agy` one of its `google_signin` sources runs with
     the sign-in, or to a directory above one (`AgyVault.writableAgyProblem?`). An `agy` that is not
     there is not checked: it is refused when it is to be run. The daemon's own sources' `agy` is
-    kept from running by `Exec.widenHardenedWritable`, which `runIOTask` calls next. -/
+    kept from running by `AgyVault.recordWritable`, which `admitGrants` calls next. -/
 def agyGrantProblem? (appConfig : AppConfig) (writable : List String) (realHome : Option String) :
     IO (Option String) := do
   let binaries := appConfig.agentAuthConfigs.toList.flatMap fun a =>
@@ -181,6 +181,29 @@ def agyGrantProblem? (appConfig : AppConfig) (writable : List String) (realHome 
       return some s!"this task's configuration lets agents write where its agy runs with a \
 Google sign-in: {e}"
   return none
+
+/-- What `runIOTask` does first with a task's configuration, before anything about the task is
+    recorded: refuse it when it grants agents write access to what the daemon runs with a secret,
+    and otherwise keep its grants from being run with one from then on. -/
+def admitGrants (appConfig : AppConfig) : IO Unit := do
+  -- `appConfig` is the entry's own when it names a configuration file, read after the daemon
+  -- hardened its `PATH` against the configuration it started with (`Exec.hardenPath`). A grant
+  -- that reaches a directory still on that `PATH` would let this task's agent put a `git` there
+  -- that the daemon then runs with its tokens; refused, before anything is recorded.
+  let writable ← agentWritableDirs appConfig
+  match ← Exec.pathWritableBy writable with
+  | [] => pure ()
+  | dirs => throw (IO.userError s!"this task's configuration lets agents write to \
+{", ".intercalate dirs}, which the daemon's own PATH holds; add it to the daemon's own \
+additional_sandbox_paths so that it is dropped from PATH when the daemon starts")
+  -- Its grants are the daemon's from here on as far as agy is concerned: an `agy` there could be
+  -- replaced, and is never run with a Google sign-in again (`AgyVault.ioOps`), by this process or
+  -- any other, after a restart too (`AgyVault.recordWritable`). One its own `google_signin`
+  -- sources run is refused now, before anything is recorded.
+  if let some e ← agyGrantProblem? appConfig writable (← IO.getEnv "HOME") then
+    throw (IO.userError e)
+  AgyVault.recordWritable writable
+  Exec.widenHardenedWritable writable
 
 /-- Whether a queue entry's backend tolerates another task running beside it.
     The one non-agent backend, `triage`, never launches a sandbox at all, so it is
@@ -1740,22 +1763,7 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   -- anything is recorded, so a refused run leaves nothing behind.
   if let some e := ioTask.backend.bind removedBackendError? then
     throw (IO.userError e)
-  -- `appConfig` is the entry's own when it names a configuration file, read after the daemon
-  -- hardened its `PATH` against the configuration it started with (`Exec.hardenPath`). A grant
-  -- that reaches a directory still on that `PATH` would let this task's agent put a `git` there
-  -- that the daemon then runs with its tokens; refused, before anything is recorded.
-  let writable ← agentWritableDirs appConfig
-  match ← Exec.pathWritableBy writable with
-  | [] => pure ()
-  | dirs => throw (IO.userError s!"this task's configuration lets agents write to \
-{", ".intercalate dirs}, which the daemon's own PATH holds; add it to the daemon's own \
-additional_sandbox_paths so that it is dropped from PATH when the daemon starts")
-  -- Its grants are the daemon's from here on as far as agy is concerned: an `agy` there could be
-  -- replaced, and is never run with a Google sign-in again (`AgyVault.ioOps`). One its own
-  -- `google_signin` sources run is refused now, before anything is recorded.
-  if let some e ← agyGrantProblem? appConfig writable (← IO.getEnv "HOME") then
-    throw (IO.userError e)
-  Exec.widenHardenedWritable writable
+  admitGrants appConfig
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
   let started ← withApp appConfig.appId appConfig.privateKeyPath <|
       startTask appConfig ioTask continuesFrom series (reattach.map (·.record))

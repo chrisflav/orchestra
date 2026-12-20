@@ -146,8 +146,7 @@ sign-in out of every sandbox:
   ```
   VAULT=~/.local/share/orchestra/agy/vault
   mkdir -p $VAULT && chmod 700 $VAULT
-  AGY=$(realpath ~/.local/bin/agy)
-  HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$AGY" login --no-browser
+  HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true ~/.local/bin/agy login --no-browser
   ```
 
   Run the `agy` the daemon runs by its absolute path, never a bare `agy` from `PATH`: the first one
@@ -166,9 +165,11 @@ sign-in out of every sandbox:
 
   The daemon runs `~/.local/bin/agy` of its own home in the vault, where agy's installer puts it,
   and never an `agy` found on `PATH`. If agy is elsewhere, set `"agy_binary": "/abs/path/agy"` on
-  the source. orchestra refuses to run an agy whose real path (links resolved) lies in a
-  directory a sandbox may write, such as `~/.elan` or `~/.cache`. A task whose own configuration
-  file grants write access to that `agy` or a directory above it is refused.
+  the source. orchestra refuses to run an agy that lies in a directory a sandbox may write, such as
+  `~/.elan` or `~/.cache`, as written or with links resolved, or when a link on the way to it does.
+  A task whose own configuration file grants write access to that `agy` or a directory above it is
+  refused. Every other task's grants are kept in `agy/sandbox-writable.json` in orchestra's data
+  directory, and count as writable from then on, after a restart and in `orchestra usage` too.
 
 - Only the official, unmodified `agy` refreshes the token, in the vault (`HOME=<vault> agy usage`),
   before a run when the token is more than ten minutes old and every 30 minutes while the daemon

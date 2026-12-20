@@ -2,6 +2,7 @@ import Orchestra.Dirs
 import Orchestra.Utils.Time
 import Orchestra.Effects.Clock
 import Orchestra.Exec.Backend
+import Orchestra.Utils.FileRange
 import Lean.Data.Json
 import Std.Sync
 
@@ -175,8 +176,9 @@ structure Ops where
   /-- Run the official agy with `home` as its home and these arguments: its exit code and what it
       wrote. -/
   runAgy : (home : System.FilePath) → Array String → IO (UInt32 × String)
-  /-- The absolute, canonical path of the agy `runAgy` runs (`resolveAgy`): the one an operator is
-      told to sign in with (`signInCommand`). -/
+  /-- The absolute path of the agy `runAgy` runs, as configured (`locateAgy`), checked to name the
+      same file whoever runs it (`writableAgyProblem?`): the one an operator is told to sign in with
+      (`signInCommand`). -/
   agy : String
 
 /-- `content` written to `path` as a whole or not at all, readable by its owner only. -/
@@ -308,16 +310,89 @@ google_signin source")
 agy_binary on the google_signin source to where it is")
   return (path, real.toString)
 
+/-- Each link met on the way from the absolute `path` to the file it names, one hop at a time:
+    every link in a directory above it and every link a link points to, each as where it sits
+    with the links above it resolved. Whoever can write where one of them sits can point it, and so
+    `path`, at another file. -/
+def linksAlong (path : String) : IO (Array String) := do
+  let parts (p : String) : List String := (p.splitOn "/").filter (· != "")
+  let join (dir c : String) : String := if dir == "/" then "/" ++ c else dir ++ "/" ++ c
+  let up (dir : String) : String :=
+    match (System.FilePath.mk dir).parent with
+    | some d => d.toString
+    | none => "/"
+  let mut pending := parts path
+  let mut dir := "/"
+  let mut links : Array String := #[]
+  while true do
+    let c :: rest := pending | break
+    pending := rest
+    if c == "." then continue
+    if c == ".." then
+      dir := up dir
+      continue
+    let next := join dir c
+    let isLink ← match ← (System.FilePath.mk next).symlinkMetadata.toBaseIO with
+      | .ok md => pure (md.type == .symlink)
+      | .error _ => pure false
+    unless isLink do
+      dir := next
+      continue
+    links := links.push next
+    if links.size > 40 then throw (IO.userError s!"agy: too many links on the way to {path}")
+    let target := (← Utils.FileRange.readLink next).toString
+    if target.startsWith "/" then dir := "/"
+    pending := parts target ++ pending
+  return links
+
 /-- Why the `agy` at `path` (`real`, every link resolved) must not be run with a sign-in, if it
-    must not: it lies in a directory of `writable`, compared with links resolved. That covers a
-    grant of a directory above it too, from where it could be renamed away and replaced. -/
+    must not: it, `path` as written, or a link on the way from one to the other (`linksAlong`) lies
+    in a directory of `writable`, compared with links resolved and as written. That covers a grant
+    of a directory above it too, from where it could be renamed away and replaced, and a link a
+    sandbox could point at another program, such as a shell. -/
 def writableAgyProblem? (path real : String) (writable : List String) : IO (Option String) := do
+  let links ← linksAlong path
+  let places := [real, path] ++ links.toList
   for w in writable do
-    if pathWithin real (← canonical w) then
-      return some s!"agy: refusing to run {path} ({real}) with a Google sign-in: it is in \
+    let w' ← canonical w
+    for place in places do
+      if pathWithin place w' || pathWithin place w then
+        let which := if place == real || place == path then "it is" else s!"the link {place} on \
+the way to it is"
+        return some s!"agy: refusing to run {path} ({real}) with a Google sign-in: {which} in \
 {w}, which a sandbox may write. Install agy where no agent can write, such as ~/.local/bin, or \
 set agy_binary to such a place"
   return none
+
+/-- Where every directory a run was granted to write is kept (`recordWritable`), beside the
+    vaults: a run may be granted more than the daemon's configuration says, and an `agy` it could
+    have replaced stays unsafe after it ends, after the daemon restarts, and in every other process
+    that runs agy with a sign-in, such as `orchestra usage --refresh` (`ioOps`). -/
+def writableRecordPath : IO System.FilePath := return (← vaultsDir) / "sandbox-writable.json"
+
+/-- The directories `recordWritable` kept; none when nothing was. One that cannot be read is an
+    error, never nothing: what it held must not be forgotten. -/
+def recordedWritable : IO (List String) := do
+  let p ← writableRecordPath
+  unless ← p.pathExists do return []
+  let raw ← IO.FS.readFile p
+  match Json.parse raw >>= FromJson.fromJson? (α := List String) with
+  | .ok dirs => return dirs
+  | .error e => throw (IO.userError s!"agy: {p}, the directories runs were granted to write, \
+cannot be read ({e}), so no agy is run with a Google sign-in")
+
+/-- Add `dirs` to what `recordedWritable` says, written as a whole or not at all, under a file
+    lock beside it so that two runs starting at once both keep theirs. Never taken away again. -/
+def recordWritable (dirs : List String) : IO Unit := do
+  let p ← writableRecordPath
+  if let some d := p.parent then IO.FS.createDirAll d
+  let h ← IO.FS.Handle.mk (p.withFileName ".sandbox-writable.lock") .append
+  h.lock
+  try
+    let known ← recordedWritable
+    let all := dirs.foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) known
+    unless all == known do writePrivateAtomic p (Json.compress (ToJson.toJson all))
+  finally h.unlock
 
 /-- The `agy` the daemon runs in a vault (`locateAgy`), with every link resolved, and refused when
     that lies in a directory a sandbox may write (`writable`, `TaskRunner.agentWritableDirs`): an
@@ -381,14 +456,20 @@ def runAgyIO (cmd : String) (timeoutMs : Nat := 120000) (home : System.FilePath)
       out ++ s!"\nagy did not finish within {timeoutMs / 1000} s and was stopped")
   return (code, out)
 
-/-- `Ops` on this machine, running the `agy` `resolveAgy` finds for `configured`. Refuses before
-    `Exec.hardenPath` has said which directories a sandbox may write, which every command that can
-    reach a vault calls first. -/
+/-- `Ops` on this machine, running the `agy` `locateAgy` finds for `configured`, unless a sandbox
+    may write to it or to a link on the way (`writableAgyProblem?`): any directory the daemon's
+    configuration grants (`Exec.hardenedWritable`) or a run was ever granted (`recordedWritable`).
+    Refuses before `Exec.hardenPath` has said which directories a sandbox may write, which every
+    command that can reach a vault calls first. -/
 def ioOps (configured : Option String := none) : IO Ops := do
   let some writable ← Exec.hardenedWritable
     | throw (IO.userError "agy: the directories a sandbox may write are not known yet \
 (Exec.hardenPath), so no agy is run with a Google sign-in")
-  let cmd ← resolveAgy configured (← IO.getEnv "HOME") writable
-  return { runAgy := runAgyIO cmd, agy := cmd }
+  let (path, real) ← locateAgy configured (← IO.getEnv "HOME")
+  if let some e ← writableAgyProblem? path real (writable ++ (← recordedWritable)) then
+    throw (IO.userError e)
+  -- The path as written, which outlasts an update that moves the file it links to; it names the
+  -- same file as long as no sandbox can change a link on the way, which was just checked.
+  return { runAgy := runAgyIO real, agy := path }
 
 end Orchestra.AgyVault

@@ -375,12 +375,16 @@ What orchestra does, as built:
   `~/.local/share/orchestra/agy/vault`, but not in `agy/runs`. Links are resolved before the check.
   landrun refuses every grant that reaches orchestra's data directory.
 - **The agy that refreshes** is `~/.local/bin/agy` of the daemon's home, or the source's
-  `agy_binary`. It is never looked up on `PATH`. It is refused when its real path lies in a directory
-  a sandbox may write (`TaskRunner.agentWritableDirs`), since it runs with the vault as its home.
+  `agy_binary`. It is never looked up on `PATH`. It is refused when it lies in a directory a sandbox
+  may write (`TaskRunner.agentWritableDirs`), as written or with links resolved, or when any link
+  on the way to it does (a sandbox could point that link at a shell), since it runs with the vault
+  as its home.
   `orchestra usage --refresh` checks the same. A task whose own configuration file grants write
   access to the `agy` one of its `google_signin` sources runs, or to a directory above it, is
   refused before it starts. Any other task's grants count as writable from then on, so an `agy`
-  they reach is refused afterwards as well.
+  they reach is refused afterwards as well: they are kept in `agy/sandbox-writable.json` in
+  orchestra's data directory (written whole, under a lock), which every process that runs agy with
+  a sign-in reads, the daemon after a restart and `orchestra usage --refresh` included.
 - **Refreshing.** Before each run, and every 30 minutes, the daemon reads the vault's token file.
   When the access token has less than 50 minutes left, it moves `expiry` into the past and runs
   `HOME=<vault> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage`,
@@ -390,7 +394,8 @@ What orchestra does, as built:
   `orchestra usage --refresh` from refreshing at once. Then it reads the file again. If agy did not
   refresh the token, orchestra puts the file back as it was and reports what agy said. An
   `invalid_grant` is reported as a revoked or expired sign-in, together with the command that signs
-  in again. That command names agy by its absolute real path, never as a bare `agy`: the first
+  in again. That command names agy by its absolute path as configured (links unresolved, so it
+  outlasts an update, and checked as above), never as a bare `agy`: the first
   `agy` on `PATH` may be one a sandbox wrote (`~/.elan/bin` comes first in the container image),
   and it would run with the vault as its home. A vault in the wrong place gets no lock file.
 - **The run's file** is built from an allowlist of fields: `access_token`, `token_type`,
@@ -420,8 +425,7 @@ What orchestra does, as built:
 ```
 VAULT=~/.local/share/orchestra/agy/vault
 mkdir -p $VAULT && chmod 700 $VAULT
-AGY=$(realpath ~/.local/bin/agy)
-HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$AGY" login --no-browser
+HOME=$VAULT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true ~/.local/bin/agy login --no-browser
 ```
 
 Use the `agy` the daemon runs (`~/.local/bin/agy`, or the source's `agy_binary`) by its absolute
