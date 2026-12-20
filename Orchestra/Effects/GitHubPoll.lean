@@ -89,18 +89,41 @@ private def reactToComment (repo : String) (commentId : Nat) (ghToken : String)
 /-- The login each token answered `GET /user` with, so that it is asked once per process. -/
 initialize tokenLogins : IO.Ref (List (String × String)) ← IO.mkRef []
 
+/-- When (`IO.monoMsNow`) `GET /user` last failed for each token, so that a failure is not asked
+    again on every poll of every repository. -/
+initialize tokenLoginFailures : IO.Ref (List (String × Nat)) ← IO.mkRef []
+
+/-- The tokens a failed `GET /user` has been reported for, so that it is reported once. -/
+initialize tokenLoginWarned : IO.Ref (List String) ← IO.mkRef []
+
+/-- How long a failed `GET /user` is remembered before it is asked again, in milliseconds. -/
+private def tokenLoginRetryMs : Nat := 10 * 60 * 1000
+
 /-- The login `ghToken` (`gh`'s own credentials when empty) belongs to, or `none` when `gh` cannot
-    tell. A login once learnt is remembered; a failure is asked again next time. -/
+    tell. A login once learnt is remembered; a failure for `tokenLoginRetryMs`, and the first one
+    for a token is logged: until the login is known, that account is not told apart from any
+    other author. -/
 private def tokenLogin (ghToken : String) : IO (Option String) := do
   if let some l := (← tokenLogins.get).lookup ghToken then return some l
+  let now ← IO.monoMsNow
+  if let some t := (← tokenLoginFailures.get).lookup ghToken then
+    if now < t + tokenLoginRetryMs then return none
   let env : Array (String × Option String) :=
     if ghToken.isEmpty then #[] else #[("GH_TOKEN", some ghToken)]
-  let out ← try
-      IO.Process.output { cmd := "gh", args := #["api", "user", "-q", ".login"], env,
-                          stdin := .null }
-    catch _ => return none
-  let login := out.stdout.trimAscii.toString
-  if out.exitCode != 0 || login.isEmpty then return none
+  let out? ← try
+      some <$> IO.Process.output { cmd := "gh", args := #["api", "user", "-q", ".login"], env,
+                                   stdin := .null }
+    catch _ => pure none
+  let login := out?.map (·.stdout.trimAscii.toString) |>.getD ""
+  if out?.all (·.exitCode != 0) || login.isEmpty then
+    tokenLoginFailures.modify fun fs => (ghToken, now) :: fs.filter (·.1 != ghToken)
+    unless (← tokenLoginWarned.get).contains ghToken do
+      tokenLoginWarned.modify (ghToken :: ·)
+      IO.eprintln "[listener] warning: could not learn which account a PAT belongs to \
+        (`gh api user` failed); until it can, a listener with authorized_users = \"*\" takes \
+        that account's comments as triggers too. Asking again every ten minutes."
+    return none
+  tokenLoginFailures.modify (·.filter (·.1 != ghToken))
   tokenLogins.modify ((ghToken, login) :: ·)
   return some login
 

@@ -242,6 +242,11 @@ explicitly — `["*"]` does not admit it — so text an agent posts, by the `com
 way its token allows, does not start another task. If the PAT is your own account and you trigger
 listeners yourself, list your login. Comments posted through the `comment` tool also carry an
 invisible marker, and listeners skip anything carrying it whoever wrote it.
+The account excluded is the one the listener's own PAT for the repository belongs to (`gh api
+user`). An agent that reaches GitHub through kleis with a different PAT posts as that token's
+account, which is not excluded; name it out of `authorized_users` by listing logins rather than
+`"*"`. When the listener cannot learn its PAT's login, it logs a warning once and, until it can,
+excludes nobody.
 
 `default_organization` is the organisation under which orchestra may create repositories. It is
 used whenever orchestra resolves the fork for a task that pushes (a task queued over the API, for
