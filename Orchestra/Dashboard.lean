@@ -719,8 +719,8 @@ private def readSecrets (configPath : Option System.FilePath) : IO (List String)
 
 /-- What the dashboard's reads take from the host rather than from a store. -/
 structure HostReads (m : Type → Type) where
-  /-- Every attempt's log lines of run `id` (`TaskLog.taskLogLines`). -/
-  taskLogLines : (repo : Option RepoPair) → (id : String) → m (List String)
+  /-- The last `atMost` log lines of run `id` and how many it has (`TaskLog.taskLogTail`). -/
+  taskLogTail : (repo : Option RepoPair) → (id : String) → (atMost : Nat) → m (Array String × Nat)
   /-- What run `id`'s log says it spent and how it ended (`TaskLog.logSummary`): `summarizeLog` of
       `taskLogLines`, which the host keeps rather than working out again on every read. -/
   taskLogSummary : (repo : Option RepoPair) → (id : String) → m TaskLog.LogSummary
@@ -742,7 +742,7 @@ structure HostReads (m : Type → Type) where
 def hostReads (configPath : Option System.FilePath) : HostReads IO where
   secrets := readSecrets configPath
   completions := QueueNotify.host
-  taskLogLines := TaskLog.taskLogLines
+  taskLogTail := TaskLog.taskLogTail
   taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
@@ -1253,9 +1253,7 @@ private def tasksApi [Monad m] [MonadLogger m] [MonadTaskRead m] (p : Page) : m 
 
 private def loadTaskLog [Monad m] (h : HostReads m) (repo : Option RepoPair) (id : String)
     (atMost : Nat) : m (Array Json × Nat) := do
-  let lines ← h.taskLogLines repo id
-  let total := lines.length
-  let kept := if total ≤ atMost then lines else lines.drop (total - atMost)
+  let (kept, total) ← h.taskLogTail repo id atMost
   let mut out : Array Json := #[]
   for line in kept do
     match Json.parse line with

@@ -573,6 +573,95 @@ def theOperatorsLinesFollowTheFile : Test := do
   TestM.assertEqual again grown (msg := "an unchanged file answers the same")
   TestM.assertEqual rewritten [run2[0]!] (msg := "a file written anew is read anew, not appended to")
 
+/-- The lines `taskLogLines` keeps are bounded by the bytes they hold, not by how many files they
+    come from: a few long runs could otherwise pin hundreds of megabytes. Over the budget, whole
+    entries go, the least recently used first; an entry over the per-file bound is not kept. -/
+@[test]
+def theLinesKeptAreBoundedByBytes : Test := do
+  let c : TaskLog.ByteBoundedCache String := { budget := 100, fileMax := 40 }
+  let c := (c.put "a" "a" 30).put "b" "b" 30 |>.put "c" "c" 30
+  TestM.assertEqual c.bytes 90
+  -- `a` is read again, so `b` is now the one used least recently.
+  let c := (c.touch "a").put "d" "d" 30
+  TestM.assertEqual c.bytes 90 (msg := "one entry made room for the new one")
+  TestM.assertEqual [c.find? "a", c.find? "b", c.find? "c", c.find? "d"]
+    [some "a", none, some "c", some "d"] (msg := "and it was the one used least recently")
+  let c := c.put "e" "e" 50
+  TestM.assertEqual (c.find? "e") none (msg := "an entry over the per-file bound is not kept")
+  TestM.assertEqual c.bytes 90 (msg := "and takes nothing out to make room")
+  let c := c.put "c" "c'" 70
+  TestM.assertEqual c.bytes 100 (msg := "an entry put again counts its new size, not both")
+  TestM.assertEqual [c.find? "a", c.find? "c", c.find? "d"] [none, some "c'", some "d"]
+  let c := c.put "d" "d'" 50
+  TestM.assertEqual c.bytes 100 (msg := "a grown entry evicts others")
+  TestM.assertEqual [c.find? "c", c.find? "d"] [none, none]
+    (msg := "an entry over the per-file bound is dropped, not left at its old size")
+  TestM.assertEqual c.entries.size 0
+
+/-- A log longer than `maxCachedLineFileBytes` is read, but not kept. -/
+@[test]
+def aLongLogIsReadButNotKept : Test := do
+  let (short, long, keptShort, keptLong) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    IO.FS.writeFile (TaskLog.attemptFile dir "s" 0) (run1[0]! ++ "\n")
+    let line := "{\"type\":\"assistant\",\"text\":\"" ++ "".pushn 'x' 1000 ++ "\"}"
+    let lines := TaskLog.maxCachedLineFileBytes / line.length + 1
+    let h ← IO.FS.Handle.mk (TaskLog.attemptFile dir "l" 0) .write
+    for _ in [0:lines] do h.putStr (line ++ "\n")
+    h.flush
+    let short ← TaskLog.taskLogLines none "s"
+    let long ← TaskLog.taskLogLines none "l"
+    return (short, long.length, ← TaskLog.linesKept (TaskLog.attemptFile dir "s" 0),
+      ← TaskLog.linesKept (TaskLog.attemptFile dir "l" 0))
+  TestM.assertEqual short [run1[0]!]
+  TestM.assert (long * 1000 > TaskLog.maxCachedLineFileBytes) s!"every line of the long log: {long}"
+  TestM.assert keptShort "a short log is kept"
+  TestM.assert (!keptLong) "a long one is not"
+
+/-- The dashboard's page of a run shows its last lines: read from the end of the files, across
+    attempts, and with how many lines there are in all. -/
+@[test]
+def theTailOfARunIsReadFromItsEnd : Test := do
+  let (first, across, grown, rewritten, none_) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    let path0 := TaskLog.attemptFile dir "t" 0
+    IO.FS.writeFile path0 ("\n".intercalate run1.toList ++ "\n\n  \n" ++ (run2[0]!.take 10).toString)
+    let first ← TaskLog.taskLogTail none "t" 2
+    IO.FS.writeFile (TaskLog.attemptFile dir "t" 1) (run2[0]! ++ "\n")
+    let across ← TaskLog.taskLogTail none "t" 2
+    let h ← IO.FS.Handle.mk (TaskLog.attemptFile dir "t" 1) .append
+    h.putStr (run2[1]! ++ "\n")
+    h.flush
+    let grown ← TaskLog.taskLogTail none "t" 100
+    IO.FS.writeFile path0 (run1[0]! ++ "\n")
+    let rewritten ← TaskLog.taskLogTail none "t" 100
+    return (first, across, grown, rewritten, ← TaskLog.taskLogTail none "t" 0)
+  let n := run1.size
+  TestM.assertEqual first (#[run1[n - 2]!, run1[n - 1]!], n)
+    (msg := "the last lines that say anything, and a cut last line is not one yet")
+  TestM.assertEqual across (#[run1[n - 1]!, run2[0]!], n + 1) (msg := "across attempts, in order")
+  TestM.assertEqual grown (run1 ++ #[run2[0]!, run2[1]!], n + 2)
+    (msg := "what was appended counts, and a tail longer than the log is all of it")
+  TestM.assertEqual rewritten (#[run1[0]!, run2[0]!, run2[1]!], 3)
+    (msg := "a file written anew is counted anew")
+  TestM.assertEqual none_ (#[], 3) (msg := "no lines asked for, the count all the same")
+
+/-- The tail of a log longer than the window it is first read in. -/
+@[test]
+def aLongTailIsReadWhole : Test := do
+  let line (i : Nat) := s!"\{\"type\":\"assistant\",\"n\":{i},\"text\":\"" ++ "".pushn 'y' 300 ++ "\"}"
+  let (tail, total) ← withTempData do
+    let dir ← TaskLog.logDir none
+    IO.FS.createDirAll dir
+    IO.FS.writeFile (TaskLog.attemptFile dir "t" 0)
+      (String.join ((List.range 2000).map fun i => line i ++ "\n"))
+    TaskLog.taskLogTail none "t" 1500
+  TestM.assert (tail.toList == ((List.range 2000).drop 500).map line)
+    "the last 1500 lines, whole and in order"
+  TestM.assertEqual total 2000
+
 /-- The summary an entry's page shows is kept until the run's log changes, and follows it then:
     a retry's attempt adds its cost and its pull request, and the latest ending wins. -/
 @[test]
