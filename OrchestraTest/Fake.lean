@@ -95,6 +95,143 @@ inductive KleisCall where
   | get (path token : String)
 deriving BEq
 
+/-! ### Processes, git, the workspace and the sandbox: what the world holds -/
+
+/-- What a scripted process does once started. -/
+structure ScriptedProcess where
+  /-- What it writes, in order, on which stream. -/
+  output : Array (ProcessStream × String) := #[]
+  exitCode : UInt32 := 0
+  /-- It never exits on its own: waiting for it, or reading past its output, would block forever,
+      so the fake throws there instead; it ends only when it is killed or terminated. -/
+  hangs : Bool := false
+  /-- What it writes in answer to each text written to its standard input. -/
+  replies : String → Array (ProcessStream × String) := fun _ => #[]
+
+/-- Which spawns a script answers. -/
+structure ProcessRule where
+  accepts : ProcessSpec → Bool
+  script : ScriptedProcess
+  /-- Used up by the first spawn it answers. -/
+  once : Bool := false
+
+/-- A rule for `cmd` with arguments that start with `args`. -/
+def ProcessRule.command (cmd : String) (script : ScriptedProcess) (args : Array String := #[])
+    (once : Bool := false) : ProcessRule :=
+  { accepts := fun s => s.cmd == cmd && s.args.extract 0 args.size == args, script, once }
+
+/-- One process started, and where it stands. Runs in a sandbox are processes too. -/
+structure FakeProcess where
+  spec : ProcessSpec
+  script : ScriptedProcess
+  /-- What it has written that nobody has read yet. -/
+  pending : List (ProcessStream × String)
+  /-- Everything written to its standard input, oldest first. -/
+  stdinWritten : Array String := #[]
+  stdinClosed : Bool := false
+  /-- The signal it was stopped with: 15 by `terminate`, 9 by `kill`. -/
+  signal : Option Nat := none
+
+namespace FakeProcess
+
+/-- Whether it is still running. -/
+def running (p : FakeProcess) : Bool := p.script.hangs && p.signal.isNone
+
+/-- Its exit code, once it has one: `128 + signal` when it was stopped. -/
+def exitCode (p : FakeProcess) : UInt32 :=
+  match p.signal with
+  | some s => UInt32.ofNat (128 + s)
+  | none => p.script.exitCode
+
+end FakeProcess
+
+/-- One commit of the fake git, in any repository: they share one object store, as a fork and its
+    upstream share commits. -/
+structure GitCommit where
+  id : String
+  parent : Option String
+  message : String
+  /-- The whole tree it holds: path, content. -/
+  files : List (String × String)
+deriving BEq, Repr, Inhabited
+
+/-- A directory on the fake disk, which may be a git repository. -/
+structure FakeDir where
+  /-- The files in it, by path relative to it: the working tree. -/
+  files : List (String × String) := []
+  /-- Whether it is a repository; the fields below are its state when it is. -/
+  git : Bool := false
+  head : Option String := none
+  /-- The branch `HEAD` is on; `none` when detached. -/
+  branch : Option String := none
+  /-- Its branches, and the remote branches fetched as `<remote>/<branch>`. -/
+  branches : List (String × String) := []
+  config : List (String × String) := []
+deriving BEq, Repr
+
+/-- A repository on the fake GitHub. -/
+structure GitRemote where
+  url : String
+  defaultBranch : String := "main"
+  branches : List (String × String) := []
+deriving BEq, Repr
+
+/-- One push to a remote. -/
+structure GitPush where
+  dir : String
+  url : String
+  branch : String
+  commit : String
+  token : Option String
+  force : Bool
+deriving BEq, Repr
+
+/-- One step of a scripted agent, done in its working directory when the run starts. -/
+inductive AgentStep where
+  /-- Write a file (relative to the working directory). -/
+  | write (path content : String)
+  /-- Delete a file. -/
+  | remove (path : String)
+  /-- Create a branch at `HEAD` and switch to it. -/
+  | branch (name : String)
+  /-- Commit everything. -/
+  | commit (message : String)
+  /-- Push a branch. A refused push is said on stderr, as git says it, and the agent goes on. -/
+  | push (branch : String) (remote : String := "origin") (force : Bool := false)
+  /-- A line on stdout. -/
+  | say (line : String)
+  /-- A line on stderr. -/
+  | sayErr (line : String)
+  /-- Stop doing anything, and never exit. -/
+  | hang
+  /-- Exit with this code; nothing after it happens. -/
+  | exit (code : UInt32)
+deriving BEq, Repr
+
+/-- An agent that hits a subscription's usage limit: what Claude Code prints, and exit 1. -/
+def AgentStep.usageLimit (reset : String := "1700000000") : Array AgentStep :=
+  #[.sayErr s!"Claude AI usage limit reached|{reset}", .exit 1]
+
+/-- One session the fake sandbox opened. -/
+structure FakeSandbox where
+  label : String
+  workdir : String
+  info : SandboxInfo
+  /-- The paths carried into it, oldest first. -/
+  provided : Array String := #[]
+  /-- The files written under its home: path, mode, content. -/
+  homeFiles : Array (String × String × String) := #[]
+  syncs : Nat := 0
+  closed : Bool := false
+  /-- Opened again from a snapshot (`reopenSandbox`) rather than new. -/
+  reopened : Bool := false
+
+/-- A run in the fake sandbox: a fake process, and what it is called. -/
+structure FakeRun where
+  process : Nat
+  label : String
+  replayBytes : Nat := 0
+
 /-- Everything the effects can see or change. -/
 structure World where
   /-- The wall clock, in epoch seconds. -/
@@ -252,6 +389,44 @@ structure World where
       claim that took the daemon's lock first. Each is `running` in the queue store by the time the
       answer comes. -/
   daemonClaims : List String := []
+  /-- Which spawns get which script; the first rule that matches. A spawn none matches throws, as
+      a program that is not installed does. -/
+  processRules : List ProcessRule := []
+  /-- Every process started, oldest first, a sandbox's runs included; a process is its index. -/
+  processes : Array FakeProcess := #[]
+  /-- The directories on the fake disk, by path. -/
+  dirs : List (String × FakeDir) := []
+  /-- The repositories on the fake GitHub. -/
+  gitRemotes : List GitRemote := []
+  /-- Every commit made, oldest first. -/
+  gitCommits : Array GitCommit := #[]
+  /-- Every push a remote took, oldest first. -/
+  gitPushes : Array GitPush := #[]
+  /-- When set, every clone, fetch and push fails with this message and changes nothing. -/
+  gitFailure : Option String := none
+  /-- Who each pooled slot was last prepared for: `<fork>/<slot>`, or `workspace/<slot>`. -/
+  slotOccupants : List (String × String) := []
+  /-- Every workspace operation, oldest first, as a line: `ensureSlot owner/name 0`. -/
+  workspaceCalls : Array String := #[]
+  /-- Every directory removed, oldest first. -/
+  removedDirs : Array String := #[]
+  /-- The backend's name. -/
+  sandboxBackendName : String := "fake"
+  /-- What the sessions it opens say about themselves; `id` is the session's label. -/
+  sandboxTraits : SandboxInfo := { id := "" }
+  /-- When set, opening a session fails with this message and opens nothing (an `Exec.noRoom`
+      message for a full cluster). -/
+  sandboxFailure : Option String := none
+  /-- Every session opened, oldest first. -/
+  sandboxes : Array FakeSandbox := #[]
+  /-- The agents the sandbox runs, one per run started, in order. A run with none left throws. -/
+  agentScripts : List (Array AgentStep) := []
+  /-- Every run started, oldest first: the session and the spec's command and arguments. -/
+  runsStarted : Array (Nat × String × Array String) := #[]
+  /-- What a repository script answers, by its file name (`validation.sh`); exit 0 otherwise. -/
+  scriptResults : List (String × Exec.ScriptResult) := []
+  /-- Every script run, oldest first: the session, the script's path and its working directory. -/
+  scriptsRun : Array (Nat × String × String) := #[]
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -838,5 +1013,468 @@ instance : MonadDaemonClient M where
     | a :: rest =>
       modify fun w => { w with daemonAnswers := rest }
       return a
+
+/-! ### Processes -/
+
+private def processAt (i : Nat) : M FakeProcess := do
+  let some p := (← get).processes[i]? | throw (IO.userError s!"fake process {i}: no such process")
+  return p
+
+private def setProcess (i : Nat) (f : FakeProcess → FakeProcess) : M Unit :=
+  modify fun w => { w with processes := w.processes.modify i f }
+
+/-- Start a process with `script`, and its index. -/
+private def startProcess (spec : ProcessSpec) (script : ScriptedProcess) : M Nat :=
+  modifyGet fun w =>
+    (w.processes.size,
+     { w with processes := w.processes.push { spec, script, pending := script.output.toList } })
+
+private def spawnFake (spec : ProcessSpec) : M Nat := do
+  let w ← get
+  let some k := w.processRules.findIdx? (·.accepts spec)
+    | throw (IO.userError s!"fake: no process scripted for {spec.cmd} {spec.args}")
+  let some rule := w.processRules[k]? | throw (IO.userError "fake: no process rule")
+  if rule.once then modify fun w => { w with processRules := w.processRules.eraseIdx k }
+  startProcess spec rule.script
+
+private def nextFake (i : Nat) : M (Option (ProcessStream × String)) := do
+  let p ← processAt i
+  match p.pending with
+  | l :: rest => setProcess i ({ · with pending := rest }); return some l
+  | [] =>
+    if p.running then
+      throw (IO.userError s!"fake process {i} ({p.spec.cmd}) hangs: reading it would block forever")
+    return none
+
+private def writeFake (i : Nat) (text : String) : M Unit := do
+  let p ← processAt i
+  unless p.spec.stdin == .piped && !p.stdinClosed do
+    throw (IO.userError s!"fake process {i} ({p.spec.cmd}): its standard input is not open")
+  setProcess i fun p => { p with
+    stdinWritten := p.stdinWritten.push text, pending := p.pending ++ (p.script.replies text).toList }
+
+private def waitFake (i : Nat) : M UInt32 := do
+  let p ← processAt i
+  if p.running then
+    throw (IO.userError s!"fake process {i} ({p.spec.cmd}) hangs: waiting for it would block forever")
+  return p.exitCode
+
+private def tryWaitFake (i : Nat) : M (Option UInt32) := do
+  let p ← processAt i
+  return if p.running then none else some p.exitCode
+
+/-- Stop process `i` with `signal`, unless it has stopped already. -/
+private def signalFake (i : Nat) (signal : Nat) : M Unit := do
+  let p ← processAt i
+  if p.running then setProcess i ({ · with signal := some signal })
+
+instance : MonadProcess M where
+  Proc := Nat
+  spawnProcess := spawnFake
+  nextOutput := nextFake
+  writeStdin := writeFake
+  closeStdin i := setProcess i ({ · with stdinClosed := true })
+  waitProcess := waitFake
+  tryWaitProcess := tryWaitFake
+  terminateProcess i := signalFake i 15
+  killProcess i := signalFake i 9
+  runProcess spec input timeoutMs := do
+    let i ← spawnFake spec
+    if spec.stdin == .piped then writeFake i input
+    setProcess i ({ · with stdinClosed := true })
+    let p ← processAt i
+    let timedOut := p.running
+    if timedOut then
+      let some ms := timeoutMs
+        | throw (IO.userError s!"fake process {i} ({spec.cmd}) hangs and has no timeout")
+      modify fun w => { w with epoch := w.epoch + Int.ofNat (ms / 1000) }
+      signalFake i 15
+    let p ← processAt i
+    setProcess i ({ · with pending := [] })
+    let text (s : ProcessStream) := String.join
+      (p.pending.filterMap fun (s', l) => if s' == s then some (l ++ "\n") else none)
+    return { exitCode := p.exitCode, stdout := text .stdout, stderr := text .stderr, timedOut }
+
+/-! ### Git -/
+
+/-- The URL the fake GitHub knows `repo` by: `Repo`'s. -/
+def urlOf (repo : Repository) : String := s!"https://github.com/{repo}.git"
+
+/-- `w` with a repository at `url` whose default branch holds one commit of `files`. -/
+def withRemote (url : String) (files : List (String × String)) (w : World)
+    (defaultBranch : String := "main") : World :=
+  let id := s!"{String.ofList (List.replicate (40 - (toString (w.gitCommits.size + 1)).length) '0')}\
+{w.gitCommits.size + 1}"
+  { w with
+    gitCommits := w.gitCommits.push { id, parent := none, message := "initial", files }
+    gitRemotes := w.gitRemotes ++ [{ url, defaultBranch, branches := [(defaultBranch, id)] }] }
+
+/-- The commit called `id`. -/
+def commitOf (w : World) (id : String) : Option GitCommit := w.gitCommits.find? (·.id == id)
+
+/-- The branch `branch` of the remote at `url`, if both exist. -/
+def remoteBranch (w : World) (url branch : String) : Option String :=
+  (w.gitRemotes.find? (·.url == url)).bind (·.branches.lookup branch)
+
+private def gitRemote : M Unit := do
+  if let some msg := (← get).gitFailure then throw (IO.userError msg)
+
+private def dirKey (p : System.FilePath) : String := p.toString
+
+private def dirAt? (p : System.FilePath) : M (Option FakeDir) :=
+  return (← get).dirs.lookup (dirKey p)
+
+private def repoAt (p : System.FilePath) : M FakeDir := do
+  let some d ← dirAt? p | throw (IO.userError s!"fake git: {p} does not exist")
+  unless d.git do throw (IO.userError s!"fake git: {p} is not a git repository")
+  return d
+
+private def setDir (p : System.FilePath) (d : FakeDir) : M Unit :=
+  modify fun w => { w with dirs := (dirKey p, d) :: w.dirs.filter (·.1 != dirKey p) }
+
+private def remoteOf (url : String) : M GitRemote := do
+  let some r := (← get).gitRemotes.find? (·.url == url)
+    | throw (IO.userError s!"fatal: repository '{url}' not found")
+  return r
+
+/-- The URL `remote` means in `d`: itself when it looks like one, else the remote's configured. -/
+private def urlIn (d : FakeDir) (remote : String) : M String := do
+  if remote.contains '/' || remote.contains ':' then return remote
+  let some url := d.config.lookup s!"remote.{remote}.url"
+    | throw (IO.userError s!"fatal: '{remote}' does not appear to be a git repository")
+  return url
+
+private def treeOf (id : Option String) : M (List (String × String)) := do
+  let some id := id | return []
+  return ((commitOf (← get) id).map (·.files)).getD []
+
+private def resolve (d : FakeDir) (rev : String) : M (Option String) := do
+  let rev := if rev.startsWith "refs/heads/" then (rev.drop 11).toString else rev
+  if rev == "HEAD" then return d.head
+  if let some c := d.branches.lookup rev then return some c
+  return if (commitOf (← get) rev).isSome then some rev else none
+
+/-- Write `content` at `path` in the directory `dir`, as a person or an agent editing it would. -/
+def writeFile (dir : System.FilePath) (path content : String) : M Unit := do
+  let some d ← dirAt? dir | throw (IO.userError s!"fake: {dir} does not exist")
+  setDir dir { d with files := d.files.filter (·.1 != path) ++ [(path, content)] }
+
+/-- Delete `path` in the directory `dir`. -/
+def removeFile (dir : System.FilePath) (path : String) : M Unit := do
+  let some d ← dirAt? dir | throw (IO.userError s!"fake: {dir} does not exist")
+  setDir dir { d with files := d.files.filter (·.1 != path) }
+
+/-- `d` switched to commit `id`, keeping the files `HEAD` does not track. -/
+private def switchTo (d : FakeDir) (id : String) (branch : Option String) : M FakeDir := do
+  let old ← treeOf d.head
+  let new ← treeOf (some id)
+  let untracked := d.files.filter fun (p, _) => (old.lookup p).isNone && (new.lookup p).isNone
+  return { d with head := some id, branch, files := new ++ untracked }
+
+private def statusOf (d : FakeDir) : M (Array String) := do
+  let tree ← treeOf d.head
+  let changed := tree.filterMap fun (p, c) =>
+    match d.files.lookup p with
+    | none => some s!" D {p}"
+    | some c' => if c == c' then none else some s!" M {p}"
+  let added := d.files.filterMap fun (p, _) => if (tree.lookup p).isNone then some s!"?? {p}" else none
+  return (changed ++ added).toArray.qsort (·.drop 3 < ·.drop 3)
+
+/-- A fresh repository at `dest`, cloned from `url`. -/
+private def cloneFake (url : String) (dest : System.FilePath) : M Unit := do
+  gitRemote
+  if (← dirAt? dest).isSome then throw (IO.userError s!"fatal: destination path '{dest}' already exists")
+  let r ← remoteOf url
+  let some head := r.branches.lookup r.defaultBranch
+    | throw (IO.userError s!"fake git: {url} has no {r.defaultBranch}")
+  setDir dest {
+    git := true, head := some head, branch := some r.defaultBranch, files := ← treeOf (some head)
+    branches := (r.defaultBranch, head) :: r.branches.map fun (b, c) => (s!"origin/{b}", c)
+    config := [("remote.origin.url", url)] }
+
+private def newCommitId : M String := do
+  let n := toString ((← get).gitCommits.size + 1)
+  return String.ofList (List.replicate (40 - n.length) '0') ++ n
+
+/-- Whether `ancestor` is `id` or one of its parents. -/
+private partial def descends (w : World) (id ancestor : String) : Bool :=
+  id == ancestor || match (commitOf w id).bind (·.parent) with
+    | some p => descends w p ancestor
+    | none => false
+
+instance : MonadGit M where
+  gitClone url dest _ := cloneFake url dest
+  gitFetch dir remote _ _ := do
+    gitRemote
+    let d ← repoAt dir
+    let url ← urlIn d remote
+    let r ← remoteOf url
+    let name := if url == remote then "FETCH_HEAD" else remote
+    let fetched := r.branches.map fun (b, c) => (s!"{name}/{b}", c)
+    setDir dir { d with
+      branches := d.branches.filter (fun (b, _) => (fetched.lookup b).isNone) ++ fetched }
+  gitRevParse dir rev := do resolve (← repoAt dir) rev
+  gitCurrentBranch dir := return (← repoAt dir).branch
+  gitCheckout dir rev := do
+    let d ← repoAt dir
+    if let some c := d.branches.lookup rev then setDir dir (← switchTo d c (some rev))
+    else if let some c := d.branches.lookup s!"origin/{rev}" then
+      setDir dir (← switchTo { d with branches := d.branches ++ [(rev, c)] } c (some rev))
+    else if let some c ← resolve d rev then setDir dir (← switchTo d c none)
+    else throw (IO.userError s!"error: pathspec '{rev}' did not match any file(s) known to git")
+  gitCreateBranch dir name start := do
+    let d ← repoAt dir
+    let some c ← resolve d start | throw (IO.userError s!"fatal: '{start}' is not a commit")
+    let d := { d with branches := d.branches.filter (·.1 != name) ++ [(name, c)] }
+    if d.head == some c then setDir dir { d with branch := some name }
+    else if (← statusOf d).any (!·.startsWith "??") then
+      throw (IO.userError s!"error: your local changes would be overwritten by checking out {start}")
+    else setDir dir (← switchTo d c (some name))
+  gitConfigGet dir key := return (← repoAt dir).config.lookup key
+  gitConfigSet dir key value := do
+    let d ← repoAt dir
+    setDir dir { d with config := d.config.filter (·.1 != key) ++ [(key, value)] }
+  gitStatus dir := do statusOf (← repoAt dir)
+  gitDiffNames dir base := do
+    let d ← repoAt dir
+    let some b ← resolve d base | throw (IO.userError s!"fatal: bad revision '{base}'")
+    let baseTree ← treeOf (some b)
+    let headTree ← treeOf d.head
+    let paths := (baseTree.map (·.1) ++ headTree.map (·.1)).eraseDups
+    return (paths.filter fun p => baseTree.lookup p != d.files.lookup p).toArray.qsort (· < ·)
+  gitCommitAll dir message := do
+    let d ← repoAt dir
+    if (← statusOf d).isEmpty then return none
+    let id ← newCommitId
+    modify fun w => { w with
+      gitCommits := w.gitCommits.push { id, parent := d.head, message, files := d.files } }
+    let branches := match d.branch with
+      | some b => d.branches.filter (·.1 != b) ++ [(b, id)]
+      | none => d.branches
+    setDir dir { d with head := some id, branches }
+    return some id
+  gitPush dir remote refspec token force := do
+    gitRemote
+    let d ← repoAt dir
+    let url ← urlIn d remote
+    let r ← remoteOf url
+    let (src, dst) := match refspec.splitOn ":" with
+      | [s, t] => (s, t)
+      | _ => (refspec, refspec)
+    let dst := if dst.startsWith "refs/heads/" then (dst.drop 11).toString else dst
+    let some c ← resolve d src
+      | throw (IO.userError s!"error: src refspec {src} does not match any")
+    let w ← get
+    if let some old := r.branches.lookup dst then
+      unless force || descends w c old do
+        throw (IO.userError s!"! [rejected] {src} -> {dst} (non-fast-forward)")
+    modify fun w => { w with
+      gitRemotes := w.gitRemotes.map fun r' =>
+        if r'.url == url then { r' with branches := r'.branches.filter (·.1 != dst) ++ [(dst, c)] }
+        else r'
+      gitPushes := w.gitPushes.push { dir := dirKey dir, url, branch := dst, commit := c, token, force } }
+
+/-! ### The workspace -/
+
+private def wsCall (line : String) : M Unit :=
+  modify fun w => { w with workspaceCalls := w.workspaceCalls.push line }
+
+private def removeDir (p : System.FilePath) : M Unit := do
+  let key := dirKey p
+  let w ← get
+  if w.dirs.any (fun (k, _) => k == key || k.startsWith (key ++ "/")) then
+    modify fun w => { w with
+      dirs := w.dirs.filter fun (k, _) => !(k == key || k.startsWith (key ++ "/"))
+      removedDirs := w.removedDirs.push key }
+
+/-- `dest`, made afresh as a clone of `upstream` with `origin` at `fork`, as `Repo` leaves a tree. -/
+private def freshTree (dest : System.FilePath) (fork upstream : Repository) : M System.FilePath := do
+  removeDir dest
+  cloneFake (urlOf upstream) dest
+  let d ← repoAt dest
+  setDir dest { d with config := [("remote.origin.url", urlOf fork), ("remote.upstream.url", urlOf upstream)] }
+  return dest
+
+private def taskBase (fork : Repository) : System.FilePath :=
+  s!"repos/{fork.owner}/{fork.name}-tasks"
+
+private def configPathOf (fork : Repository) (taskId : String) : System.FilePath :=
+  taskBase fork / s!"{taskId}.config"
+
+/-- The configuration copy for `taskId`: the default branch's `.orchestra/` (or `.agent/`). -/
+private def copyScriptsFake (fork upstream : Repository) (taskId : String) : M System.FilePath := do
+  gitRemote
+  let r ← remoteOf (urlOf upstream)
+  let files ← treeOf (r.branches.lookup r.defaultBranch)
+  let dest := configPathOf fork taskId
+  removeDir dest
+  setDir dest { files := files.filter fun (p, _) => p.startsWith ".orchestra/" || p.startsWith ".agent/" }
+  return dest
+
+/-- A slot kept for `resumeFrom` when its occupant is that, and otherwise made with `make`. -/
+private def slotFake (key : String) (path : System.FilePath) (assign : Repo.SlotAssignment)
+    (make : M Unit) : M System.FilePath := do
+  let w ← get
+  let kept := match assign.resumeFrom with
+    | some r => w.slotOccupants.lookup key == some r && (w.dirs.lookup (dirKey path)).isSome
+    | none => false
+  unless kept do make
+  if let some o := assign.occupant then
+    modify fun w => { w with slotOccupants := (key, o) :: w.slotOccupants.filter (·.1 != key) }
+  return path
+
+private def emptyDir (p : System.FilePath) : M System.FilePath := do
+  removeDir p
+  setDir p {}
+  return p
+
+instance : MonadWorkspace M where
+  ensureCloned fork upstream _ _ := do
+    wsCall s!"ensureCloned {fork}"
+    let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}"
+    if (← dirAt? p).isSome then return p
+    freshTree p fork upstream
+  ensureSlot fork upstream assign _ := do
+    wsCall s!"ensureSlot {fork} {assign.slot}"
+    let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}-slots/{assign.slot}"
+    slotFake s!"{fork}/{assign.slot}" p assign (discard <| freshTree p fork upstream)
+  ensureTaskCheckout fork upstream taskId _ := do
+    wsCall s!"ensureTaskCheckout {fork} {taskId}"
+    freshTree (taskBase fork / taskId) fork upstream
+  prepareCheckout fork upstream taskId spec _ buildTree := do
+    wsCall s!"prepareCheckout {fork} {taskId} {spec.commit}"
+    let w ← get
+    unless (commitOf w spec.commit).isSome do
+      throw (IO.userError s!"checkout: {spec.commit} is not a commit of {upstream}")
+    let config ← copyScriptsFake fork upstream taskId
+    let tree := taskBase fork / taskId
+    if buildTree then
+      removeDir tree
+      setDir tree { git := true, head := some spec.commit, files := ← treeOf (some spec.commit)
+                    config := [("remote.origin.url", urlOf fork)] }
+    return (tree, config)
+  prepareScripts fork upstream taskId _ _ := do
+    wsCall s!"prepareScripts {fork} {taskId}"
+    copyScriptsFake fork upstream taskId
+  checkoutConfigPath fork taskId := return configPathOf fork taskId
+  ensureCheckoutTmp fork taskId := do
+    let p := taskBase fork / s!"{taskId}.tmp"
+    if (← dirAt? p).isNone then setDir p {}
+    return p
+  seedPath fork := return s!"repos/{fork.owner}/{fork.name}-seed"
+  ensureTaskWorkspace taskId := do
+    wsCall s!"ensureTaskWorkspace {taskId}"
+    emptyDir s!"workspaces/task-{taskId}"
+  ensureWorkspace assign := do
+    wsCall s!"ensureWorkspace {assign.slot}"
+    let p : System.FilePath := s!"workspaces/slot-{assign.slot}"
+    slotFake s!"workspace/{assign.slot}" p assign (discard <| emptyDir p)
+  ensureAdhocWorkspace occupant resumeFrom := do
+    wsCall "ensureAdhocWorkspace"
+    slotFake "workspace/adhoc" "workspaces/adhoc" { slot := 0, occupant, resumeFrom }
+      (discard <| emptyDir "workspaces/adhoc")
+  poolOccupant fork slot := do
+    let key := match fork with
+      | some f => s!"{f}/{slot}"
+      | none => s!"workspace/{slot}"
+    return (← get).slotOccupants.lookup key
+  workspacePathExists p := do
+    let key := dirKey p
+    return (← get).dirs.any fun (k, d) =>
+      k == key || k.startsWith (key ++ "/") || d.files.any fun (f, _) => s!"{k}/{f}" == key
+  removeTaskDir p := do
+    wsCall s!"removeTaskDir {p}"
+    removeDir p
+  removeCheckoutDirs fork taskId := do
+    wsCall s!"removeCheckoutDirs {fork} {taskId}"
+    for p in [taskBase fork / taskId, taskBase fork / s!"{taskId}.src", configPathOf fork taskId,
+              taskBase fork / s!"{taskId}.tmp"] do
+      removeDir p
+
+/-! ### The sandbox -/
+
+private def sandboxAt (i : Nat) : M FakeSandbox := do
+  let some s := (← get).sandboxes[i]? | throw (IO.userError s!"fake sandbox {i}: no such session")
+  if s.closed then throw (IO.userError s!"fake sandbox {i} ({s.label}): already closed")
+  return s
+
+private def setSandbox (i : Nat) (f : FakeSandbox → FakeSandbox) : M Unit :=
+  modify fun w => { w with sandboxes := w.sandboxes.modify i f }
+
+private def openFake (spec : Exec.SessionSpec) (snapshot : Option Json) : M (Nat × SandboxInfo) := do
+  let w ← get
+  if let some msg := w.sandboxFailure then throw (IO.userError msg)
+  let info := { w.sandboxTraits with
+    id := s!"fake-{spec.label}", snapshot := snapshot <|> w.sandboxTraits.snapshot }
+  modify fun w => { w with sandboxes := w.sandboxes.push {
+    label := spec.label, workdir := spec.workdir.toString, info, reopened := snapshot.isSome } }
+  return (w.sandboxes.size, info)
+
+/-- Do `steps` in `workdir`: the output they make, the exit code, and whether the agent hangs. -/
+private def actOut (workdir : System.FilePath) (steps : List AgentStep) :
+    M (Array (ProcessStream × String) × UInt32 × Bool) := do
+  let mut out := #[]
+  for step in steps do
+    match step with
+    | .write path content => writeFile workdir path content
+    | .remove path => removeFile workdir path
+    | .branch name => gitCreateBranch workdir name "HEAD"
+    | .commit message => discard <| gitCommitAll workdir message
+    | .push branch remote force =>
+      try gitPush workdir remote branch none force
+      catch e => out := out.push (.stderr, toString e)
+    | .say line => out := out.push (.stdout, line)
+    | .sayErr line => out := out.push (.stderr, line)
+    | .hang => return (out, 0, true)
+    | .exit code => return (out, code, false)
+  return (out, 0, false)
+
+instance : MonadSandbox M where
+  Sandbox := Nat × SandboxInfo
+  Run := FakeRun
+  sandboxBackend := return (← get).sandboxBackendName
+  openSandbox spec := openFake spec none
+  reopenSandbox snapshot spec := openFake spec (some snapshot)
+  sandboxInfo s := s.2
+  sandboxEndpoint s e := do discard <| sandboxAt s.1; return e
+  describeRun s spec := do discard <| sandboxAt s.1; return s!"{spec.command} {spec.args}"
+  startRun s spec := do
+    discard <| sandboxAt s.1
+    let steps ← match (← get).agentScripts with
+      | [] => throw (IO.userError s!"fake sandbox: no agent scripted for {spec.command}")
+      | a :: rest => modify (fun w => { w with agentScripts := rest }) *> pure a
+    modify fun w => { w with runsStarted := w.runsStarted.push (s.1, spec.command, spec.args) }
+    let (output, exitCode, hangs) ← actOut spec.workdir steps.toList
+    let pspec : ProcessSpec := {
+      cmd := spec.command, args := spec.args, env := spec.env.map fun (k, v) => (k, some v)
+      cwd := some spec.workdir, stdin := if spec.stdio == .stream then .piped else .null }
+    let i ← startProcess pspec { output, exitCode, hangs }
+    return { process := i, label := s!"fake-run-{i}" }
+  runScript s spec := do
+    discard <| sandboxAt s.1
+    modify fun w => { w with scriptsRun := w.scriptsRun.push (s.1, spec.path, spec.workdir.toString) }
+    let name := (System.FilePath.mk spec.path).fileName.getD spec.path
+    return ((← get).scriptResults.lookup name).getD { exitCode := 0 }
+  provideFiles s grants := do
+    discard <| sandboxAt s.1
+    setSandbox s.1 fun b => { b with provided := b.provided ++ grants.map (·.path) }
+  putHomeFile s rel mode content := do
+    discard <| sandboxAt s.1
+    setSandbox s.1 fun b => { b with homeFiles := b.homeFiles.push (rel, mode, content) }
+  syncBack s := do
+    discard <| sandboxAt s.1
+    setSandbox s.1 fun b => { b with syncs := b.syncs + 1 }
+  closeSandbox s := do
+    discard <| sandboxAt s.1
+    setSandbox s.1 ({ · with closed := true })
+  runLabel r := r.label
+  runReplayBytes r := r.replayBytes
+  runOutput r := nextFake r.process
+  writeRunStdin r text := writeFake r.process text
+  closeRunStdin r := setProcess r.process ({ · with stdinClosed := true })
+  waitRun r := waitFake r.process
+  tryWaitRun r := tryWaitFake r.process
+  terminateRun r := signalFake r.process 15
+  killRun r := signalFake r.process 9
 
 end Orchestra.Fake
