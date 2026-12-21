@@ -607,6 +607,10 @@ instance : MonadGitHubApp M where
     return { owner := org, name := target.name }
   rememberedFork target := return (← get).knownForks.find? (·.1 == target) |>.map (·.2)
   rememberFork target fork := modify fun w => { w with knownForks := w.knownForks.push (target, fork) }
+  isInstalledOn login := do
+    gitHubRequest
+    modify fun w => { w with installationLookups := w.installationLookups.push (.owner login) }
+    return ((← get).installations.lookup login).isSome
   installationFor lookup := do
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push lookup }

@@ -214,6 +214,7 @@ def mint_anInstalledTaskFetchesAVouchedForUpstreamWithThePat : Test := do
   TestM.assertEqual (a.map (·.fetchToken)) (some "ghs-fake-7-1")
     (msg := "an upstream whose owner has an installation is fetched with the installation token")
   TestM.assertEqual w.installationLookups #[.owner "chrisflav-agents", .owner "chrisflav"]
+  TestM.assertEqual w.tokensMinted #[7] (msg := "asked without minting a token of the other installation")
   -- And when the fork is the upstream, nothing more is asked and the PAT is not used.
   let (a, w) ← runFake (mint vouching (some { upstream, fork := upstream }))
     { installations := [("chrisflav", 8)] }

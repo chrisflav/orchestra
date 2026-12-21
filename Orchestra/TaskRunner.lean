@@ -623,11 +623,12 @@ def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
   let repoOwner := repo.map (·.fork.owner)
   let upstreamOwner := repo.map (·.upstream.owner)
   -- An installed task's upstream of another owner is fetched with the installation token when the
-  -- App is installed on that owner too; asked only when the answer could change the token.
+  -- App is installed on that owner too; asked only when the answer could change the token, and
+  -- without minting a token of that installation (`isInstalledOn`).
   let upstreamInstalled ← match installation, upstreamOwner with
     | some _, some owner =>
       if TaskGitHubAuth.upstreamNeedsPat repoOwner upstreamOwner pat patVouched then
-        Option.isSome <$> installationFor (.owner owner)
+        isInstalledOn owner
       else pure false
     | _, _ => pure false
   match TaskGitHubAuth.decide repoOwner writes pat installation (patVouched := patVouched)
