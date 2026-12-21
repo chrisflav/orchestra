@@ -218,6 +218,49 @@ def runPrepared_aSessionThatCannotOpenTakesTheCheckoutWithIt : Test := do
   TestM.assert (w.removedDirs.any (mentions · "t1")) "and the checkout made for it is gone"
   TestM.assert (!w.log.contains "mcp started") "no server was started"
 
+/-- What each workspace operation of a `runPrepared` with `auth` was given, for each way the
+    workspace is prepared: a per-task checkout, a pooled slot and the cache clone. -/
+private def tokensGiven (auth : TaskRunner.TaskGitHubAuth) :
+    TestM (List (Array (String × Option String × Option String))) := do
+  let modes : List (TaskRunner.Prepared .unit .string) :=
+    [{ prepared with auth },
+     { prepared with auth, persistent := false, slotOverride := some { slot := 0 } },
+     { prepared with auth, persistent := false }]
+  return modes.map fun p =>
+    (Fake.run (TaskRunner.runPrepared (n := Fake.M) (fun _ x => x) hooks p) world).2.workspaceTokens
+
+@[test]
+def runPrepared_theUpstreamGetsThePatOnlyWhenVouchedForAndTheForkNever : Test := do
+  let pat := "ghp_thepat"
+  let app := "ghs_app"
+  let installed (vouched : Bool) (upstreamInstalled : Bool := false) :=
+    TaskRunner.TaskGitHubAuth.decide (some fork.owner) true pat (some (7, app))
+      (patVouched := vouched) (upstreamOwner := some upstream.owner)
+      (upstreamInstalled := upstreamInstalled)
+  let cases :=
+    [(installed true, true, "a vouched-for upstream the installation cannot see"),
+     (installed false, false, "an upstream nobody vouched for"),
+     (installed true (upstreamInstalled := true), false, "an upstream whose owner is installed too")]
+  for (r, usesPat, what) in cases do
+    let .ok auth := r | TestM.fail s!"{what}: refused"
+    for calls in ← tokensGiven auth do
+      TestM.assert (!calls.isEmpty) s!"{what}: the workspace was prepared"
+      for (op, token, forkToken) in calls do
+        TestM.assertEqual token (some (if usesPat then pat else app))
+          (msg := s!"{what}: {op} fetches the upstream with the {if usesPat then "PAT" else "App"}")
+        if op != "prepareCheckout" && op != "prepareScripts" then
+          TestM.assertEqual forkToken (some app)
+            (msg := s!"{what}: {op} clones the fork with the installation token, never the PAT")
+  -- Without an installation there is no other token: a vouched-for read-only task is fetched and
+  -- cloned with the PAT, as before, and runs with none.
+  let .ok auth := TaskRunner.TaskGitHubAuth.decide (some fork.owner) false pat none
+    | TestM.fail "a read-only task was refused"
+  for calls in ← tokensGiven auth do
+    for (op, token, forkToken) in calls do
+      TestM.assertEqual token (some pat) (msg := s!"fallback: {op}")
+      if op != "prepareCheckout" && op != "prepareScripts" then
+        TestM.assertEqual forkToken (some pat) (msg := s!"fallback: {op}")
+
 /-! ## The daemon's per-slot step -/
 
 private def entry : Queue.QueueEntry :=

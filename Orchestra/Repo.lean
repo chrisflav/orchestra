@@ -502,7 +502,16 @@ private initialize cloneMutex : Std.BaseMutex ← Std.BaseMutex.new
     never works in the cache clone — it exists only as an object source for `ensureSlot`'s
     `git clone --local` — and every slot fetches `upstream` itself, so refreshing here
     would only add ref-lock contention between parallel tasks in order to retrieve objects
-    the slot's own fetch retrieves anyway. -/
+    the slot's own fetch retrieves anyway.
+
+    The cache clone is keyed by `fork` alone, whoever's task it was made or used for. After a task
+    whose upstream is private and fetched with the PAT (`TaskRunner.TaskGitHubAuth`), it holds that
+    upstream's objects and `refs/remotes/upstream/*`. What keeps them from a later task on the same
+    fork that may not read the upstream is the order here: a slot or task checkout made from the
+    cache clone reaches an agent only after `resetSlot` has fetched the upstream with that task's
+    own token, and that fetch fails for a task the PAT is not vouched for, so the task fails before
+    its agent starts. Confidentiality relies on this; a change that hands an agent a tree from the
+    cache clone without that fetch must keep the upstream's objects out of it some other way. -/
 private def ensureCacheClone (fork upstream : Repository) (token : Option String)
     (forkToken : Option String := token) : IO System.FilePath := do
   let mainPath ← clonePath fork

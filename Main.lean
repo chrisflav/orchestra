@@ -2538,11 +2538,11 @@ execution.options.task_volumes); this one starts every session afresh."
   let sessionId := s!"interactive-{← Orchestra.Exec.randomHex 6}"
   let repoPath ← match repo with
     | some r =>
-      -- The upstream with the PAT where a `github.pats` entry vouches for it, as a task's
-      -- (`TaskRunner.TaskGitHubAuth.upstreamToken`); the fork with the installation token.
-      let upstreamToken := if token.isEmpty then token else
-        TaskRunner.TaskGitHubAuth.upstreamToken (appConfig.patFor r.upstream) token
-          (TaskRunner.TaskGitHubAuth.patVouchedFor appConfig r.upstream none)
+      -- The upstream with the PAT where a `github.pats` entry vouches for it and the App cannot
+      -- reach it, as a task's (`TaskRunner.TaskGitHubAuth.upstreamToken`); the fork with the
+      -- installation token.
+      let upstreamToken ← if token.isEmpty then pure token else
+        TaskRunner.TaskGitHubAuth.sessionUpstreamToken appConfig jwt r.fork r.upstream token
       if persistent then
         Repo.ensureTaskCheckout r.fork r.upstream sessionId (token := some upstreamToken)
           (forkToken := some token)

@@ -209,5 +209,15 @@ def mint_anInstalledTaskFetchesAVouchedForUpstreamWithThePat : Test := do
   TestM.assertEqual (a.map (·.fetchToken)) (some pat) (msg := "the upstream is fetched with the PAT")
   TestM.assertEqual (a.map (·.forkToken)) (some "ghs-fake-7-1") (msg := "the fork with the App")
   TestM.assertEqual (a.map (·.appToken)) (some "ghs-fake-7-1") (msg := "and the run gets the App's")
+  -- Unless the App is installed on the upstream's owner too: then the installation token, as before.
+  let (a, w) ← runFake (mint vouching) { installations := [("chrisflav-agents", 7), ("chrisflav", 8)] }
+  TestM.assertEqual (a.map (·.fetchToken)) (some "ghs-fake-7-1")
+    (msg := "an upstream whose owner has an installation is fetched with the installation token")
+  TestM.assertEqual w.installationLookups #[.owner "chrisflav-agents", .owner "chrisflav"]
+  -- And when the fork is the upstream, nothing more is asked and the PAT is not used.
+  let (a, w) ← runFake (mint vouching (some { upstream, fork := upstream }))
+    { installations := [("chrisflav", 8)] }
+  TestM.assertEqual (a.map (·.fetchToken)) (some "ghs-fake-8-1")
+  TestM.assertEqual w.installationLookups #[.owner "chrisflav"]
 
 end OrchestraTest.IdentityEffects

@@ -701,15 +701,17 @@ without a repository ({e}); starting it without one"
     -- A session without a repository has a scratch workspace instead: on such a backend an empty
     -- one to fill a new volume from, and otherwise one of its own that is kept across wakes.
     let keepsWorkspaces := Exec.keepsWorkspaces appConfig.execution
-    -- The upstream is fetched with the PAT where a `github.pats` entry vouches for it, as a
-    -- task's is (`TaskRunner.TaskGitHubAuth.upstreamToken`): the installation is the fork owner's
-    -- and may not see a private upstream. The fork's clone keeps the installation token, and the
+    -- The upstream is fetched with the PAT where a `github.pats` entry vouches for it and it
+    -- belongs to another owner the App is not installed on, as a task's is
+    -- (`TaskRunner.TaskGitHubAuth.upstreamToken`): the installation is the fork owner's and may not
+    -- see a private upstream there. The fork's clone keeps the installation token, and the
     -- PAT goes only to the daemon's own git.
     let repoPath ← match repoPair with
       | some p =>
-        let upstreamToken := if token.isEmpty then token else
-          TaskRunner.TaskGitHubAuth.upstreamToken (appConfig.patFor p.upstream) token
-            (TaskRunner.TaskGitHubAuth.patVouchedFor appConfig p.upstream none)
+        let upstreamToken ← match jwt with
+          | some jwt => if token.isEmpty then pure token else
+            TaskRunner.TaskGitHubAuth.sessionUpstreamToken appConfig jwt p.fork p.upstream token
+          | none => pure token
         if keepsWorkspaces then
           Repo.ensureTaskCheckout p.fork p.upstream record.id (token := some upstreamToken)
             (forkToken := some token)

@@ -459,16 +459,18 @@ def resumeAttempt (recorded maxAttempts : Nat) : Nat :=
     remote URL, a repository's configuration or a command line.
 
     With an App installation the run and the fork's clone get the installation token, as they
-    always did. The upstream is fetched with it too, unless the PAT is vouched for the upstream
-    (`patVouchedFor`): the App is installed on the fork's owner and may not see a private upstream,
-    which the PAT can read. Without an installation, for a task that only reads, the run gets no
-    token at all (`appToken = ""`) and the fetch and the clone are made with the PAT, or
-    anonymously when there is none (`fetchToken = ""`, `Repo.credentialArgs`). -/
+    always did, and so does the upstream's fetch unless the installation cannot be what reads it:
+    the upstream belongs to another owner, the App is not installed there, and the PAT is vouched
+    for it (`decide`). Without an installation, for a task that only reads, the run gets no token
+    at all (`appToken = ""`) and the fetch and the clone are made with the PAT, or anonymously when
+    there is none (`fetchToken = ""`, `Repo.credentialArgs`). -/
 structure TaskGitHubAuth where
   installationId : Option Nat := none
   appToken : String := ""
   fetchToken : String := ""
   forkToken : String := ""
+  /-- Whether `fetchToken` is the PAT: said in the log, and in the error of a fetch that fails. -/
+  fetchesWithPat : Bool := false
   /-- What to log when the fallback was taken. Names the owner and which way the fetch goes, never
       the token. -/
   fallback : Option String := none
@@ -494,23 +496,52 @@ def TaskGitHubAuth.patVouchedFor (cfg : AppConfig) (upstream : Repository)
   (cfg.patSourceFor upstream).isSome ||
     client.any fun c => RepoPattern.admits c.policy.repos upstream || c.defaults.repo == some upstream
 
-/-- What the daemon's git fetches the upstream with when the fork has an App installation whose
-    token is `appToken`: the PAT `pat` when it is vouched for the upstream (`patVouchedFor`) — the
-    installation is the fork owner's, and a private upstream is not among what it can see — and the
-    installation token otherwise. -/
-def TaskGitHubAuth.upstreamToken (pat appToken : String) (patVouched : Bool) : String :=
-  if patVouched && !pat.isEmpty then pat else appToken
+/-- Whether an installed task's upstream, owned by `upstreamOwner`, may need the PAT rather than the
+    installation on the fork's owner `repoOwner`: it belongs to someone else, there is a PAT, and it
+    is vouched for. Whether the App is installed on `upstreamOwner` is asked only then
+    (`mint`), and settles it (`decide`). -/
+def TaskGitHubAuth.upstreamNeedsPat (repoOwner upstreamOwner : Option String) (pat : String)
+    (patVouched : Bool) : Bool :=
+  patVouched && !pat.isEmpty && (upstreamOwner.isSome && upstreamOwner != repoOwner)
+
+/-- What the daemon's git fetches the upstream with when the fork, owned by `repoOwner`, has an App
+    installation whose token is `appToken`: the PAT `pat` when the upstream needs it
+    (`upstreamNeedsPat`) and the App is not installed on the upstream's owner (`upstreamInstalled`),
+    and the installation token otherwise. The rule tasks (`decide`) and interactive sessions share. -/
+def TaskGitHubAuth.upstreamToken (repoOwner upstreamOwner : Option String) (pat appToken : String)
+    (patVouched upstreamInstalled : Bool) : String :=
+  if TaskGitHubAuth.upstreamNeedsPat repoOwner upstreamOwner pat patVouched && !upstreamInstalled
+  then pat else appToken
+
+/-- `upstreamToken` for an interactive session on `fork` and `upstream`, whose installation token is
+    `appToken`: vouched for by a `github.pats` entry alone (a session has no API client), and the
+    App's installation on the upstream's owner looked up with `jwt` only when the answer matters. -/
+def TaskGitHubAuth.sessionUpstreamToken (appConfig : AppConfig) (jwt : String)
+    (fork upstream : Repository) (appToken : String) : IO String := do
+  let pat := appConfig.patFor upstream
+  let vouched := TaskGitHubAuth.patVouchedFor appConfig upstream none
+  let installed ←
+    if TaskGitHubAuth.upstreamNeedsPat (some fork.owner) (some upstream.owner) pat vouched then
+      Option.isSome <$> GitHub.getInstallationId? jwt upstream.owner
+    else pure false
+  return TaskGitHubAuth.upstreamToken (some fork.owner) (some upstream.owner) pat appToken vouched
+    installed
 
 /-- Decide a task's GitHub credentials from what was found: `installation`, the App's installation
     for it with a token minted from it, if there is one; `repoOwner`, the owner the installation
     was looked up on, when the task has a repository; `pat`, the PAT configured for the repository
     (`AppConfig.patFor`), `""` when there is none; `patVouched`, whether the operator named the
-    repository as one the PAT may read (`patVouchedFor`).
+    repository as one the PAT may read (`patVouchedFor`); `upstreamOwner`, the upstream's owner,
+    and `upstreamInstalled`, whether the App is installed on it too.
 
-    * An installation: its token for the run and for the fork's clone, exactly as before. The
-      upstream is fetched with the PAT when it is vouched for — the installation is the fork
-      owner's, and a private upstream is not among what it can see — and with the installation
-      token otherwise.
+    * An installation: its token for the run, for the fork's clone and for the upstream's fetch,
+      exactly as before — with one exception. An upstream whose owner is not the fork's and has no
+      installation of the App is out of the installation's reach if it is private, so it is fetched
+      with the PAT when the PAT is vouched for it. The rule is decided from configuration and the
+      installation lookup alone, never from whether a fetch failed: the same task always fetches
+      with the same token. A vouched-for public upstream of such an owner is fetched with the PAT
+      too; the operator vouched for it, and a PAT that cannot read it fails with an error saying
+      the PAT was used.
     * No installation and no repository: no token, as before — a repository-independent task
       may run without GitHub.
     * No installation on a repository's owner, for a task that `writes`: the error it always got.
@@ -519,12 +550,15 @@ def TaskGitHubAuth.upstreamToken (pat appToken : String) (patVouched : Bool) : S
       daemon fetches the workspace with the PAT when the repository is vouched for, and anonymously
       otherwise — enough for a public repository. -/
 def TaskGitHubAuth.decide (repoOwner : Option String) (writes : Bool) (pat : String)
-    (installation : Option (Nat × String)) (patVouched : Bool := true) :
+    (installation : Option (Nat × String)) (patVouched : Bool := true)
+    (upstreamOwner : Option String := none) (upstreamInstalled : Bool := false) :
     Except String TaskGitHubAuth :=
   match installation, repoOwner with
   | some (id, token), _ =>
-    .ok { installationId := some id, appToken := token
-          fetchToken := TaskGitHubAuth.upstreamToken pat token patVouched, forkToken := token }
+    let fetchesWithPat := TaskGitHubAuth.upstreamNeedsPat repoOwner upstreamOwner pat patVouched
+      && !upstreamInstalled
+    .ok { installationId := some id, appToken := token, forkToken := token, fetchesWithPat
+          fetchToken := if fetchesWithPat then pat else token }
   | none, none => .ok {}
   | none, some owner =>
     if writes then
@@ -538,8 +572,19 @@ repository, so the PAT is not used for it)"
         else "with the PAT"
       .ok { fetchToken
             forkToken := fetchToken
+            fetchesWithPat := !fetchToken.isEmpty
             fallback := some s!"the App is not installed on {owner}; this read-only task is \
 checked out {how}, and runs with no GitHub token of its own" }
+
+/-- `x`, with an error it throws saying that the upstream was fetched with the PAT when `auth` says
+    it was (`fetchesWithPat`) — so an expired PAT, or a fine-grained one that does not cover the
+    repository, is told apart from a missing branch. Names the PAT, never prints it. -/
+def TaskGitHubAuth.notingPat [Monad m] [MonadExceptOf IO.Error m] (auth : TaskGitHubAuth)
+    (upstream : Repository) (x : m α) : m α :=
+  if !auth.fetchesWithPat then x
+  else tryCatchThe IO.Error x fun e => throwThe IO.Error (.userError s!"{e} (the upstream \
+{upstream} was fetched with the PAT configured for it, not the App's installation token: check that \
+the PAT is still valid and can read {upstream})")
 
 /-- Which installation a task's token comes from. One with a repository looks up the installation
     on its fork's owner; one without has no owner to look up, so it falls back to the configured
@@ -566,8 +611,8 @@ def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
   let writes := TaskGitHubAuth.writes readOnly backend
   let pat := (repo.map fun r => appConfig.patFor r.upstream).getD ""
   -- What decides whether the PAT may be spent on this upstream: the fallback's whole fetch, or an
-  -- installed task's fetch of an upstream its installation may not see. Not asked without a PAT.
-  -- A client file that cannot be read vouches for nothing.
+  -- installed task's fetch of an upstream of another owner. Not asked without a PAT. A client file
+  -- that cannot be read vouches for nothing.
   let patVouched ← match repo with
     | some r => if pat.isEmpty then pure false else do
       let client ← match apiClient with
@@ -575,7 +620,18 @@ def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
         | none => pure none
       pure (TaskGitHubAuth.patVouchedFor appConfig r.upstream client)
     | none => pure false
-  match TaskGitHubAuth.decide (repo.map (·.fork.owner)) writes pat installation (patVouched := patVouched) with
+  let repoOwner := repo.map (·.fork.owner)
+  let upstreamOwner := repo.map (·.upstream.owner)
+  -- An installed task's upstream of another owner is fetched with the installation token when the
+  -- App is installed on that owner too; asked only when the answer could change the token.
+  let upstreamInstalled ← match installation, upstreamOwner with
+    | some _, some owner =>
+      if TaskGitHubAuth.upstreamNeedsPat repoOwner upstreamOwner pat patVouched then
+        Option.isSome <$> installationFor (.owner owner)
+      else pure false
+    | _, _ => pure false
+  match TaskGitHubAuth.decide repoOwner writes pat installation (patVouched := patVouched)
+      (upstreamOwner := upstreamOwner) (upstreamInstalled := upstreamInstalled) with
   | .ok auth => pure auth
   | .error e => throwThe IO.Error (.userError e)
 
@@ -1010,7 +1066,7 @@ toolchain file say runs as the daemon's user."
           throwThe IO.Error (Exec.reattachFailed s!"its configuration copy {c} is gone")
       pure path
     else match ioTask.repo with
-    | some repo =>
+    | some repo => TaskGitHubAuth.notingPat p.auth repo.upstream do
       -- A task that names a commit is never prepared in a slot, nor in the cache clone outside the
       -- queue: a tree of its own, built from a repository only the daemon touches
       -- (`Repo.prepareCheckout` says why). The same for every backend and for `orchestra run`.
@@ -1730,7 +1786,7 @@ def startTask {i o : ResultType} [Monad m] [MonadExceptOf IO.Error m] [MonadCloc
     say s!"  {note}"
   else if token.isEmpty then
     say "  No GitHub App installation for this task; running without a token"
-  else if auth.fetchToken != token then
+  else if auth.fetchesWithPat then
     say "  Token ready; the upstream is fetched with the PAT"
   else
     say "  Token ready"

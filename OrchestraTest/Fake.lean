@@ -445,6 +445,9 @@ structure World where
   slotOccupants : List (String × String) := []
   /-- Every workspace operation, oldest first, as a line: `ensureSlot owner/name 0`. -/
   workspaceCalls : Array String := #[]
+  /-- Each `MonadWorkspace` operation that reaches GitHub, with the token it was given for the
+      upstream and the one for the fork's clone (`none` where the operation takes none), in order. -/
+  workspaceTokens : Array (String × Option String × Option String) := #[]
   /-- Every directory removed, oldest first. -/
   removedDirs : Array String := #[]
   /-- When set, making a task's scratch directory (`ensureCheckoutTmp`) fails with this message. -/
@@ -1379,6 +1382,10 @@ instance : MonadGit M where
 private def wsCall (line : String) : M Unit :=
   modify fun w => { w with workspaceCalls := w.workspaceCalls.push line }
 
+/-- Record the tokens operation `op` was given (`World.workspaceTokens`). -/
+private def wsTokens (op : String) (token forkToken : Option String) : M Unit :=
+  modify fun w => { w with workspaceTokens := w.workspaceTokens.push (op, token, forkToken) }
+
 private def removeDir (p : System.FilePath) : M Unit := do
   let key := dirKey p
   let w ← get
@@ -1429,20 +1436,24 @@ private def emptyDir (p : System.FilePath) : M System.FilePath := do
   return p
 
 instance : MonadWorkspace M where
-  ensureCloned fork upstream _ _ _ := do
+  ensureCloned fork upstream _ token forkToken := do
     wsCall s!"ensureCloned {fork}"
+    wsTokens "ensureCloned" token forkToken
     let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}"
     if (← dirAt? p).isSome then return p
     freshTree p fork upstream
-  ensureSlot fork upstream assign _ _ := do
+  ensureSlot fork upstream assign token forkToken := do
     wsCall s!"ensureSlot {fork} {assign.slot}"
+    wsTokens "ensureSlot" token forkToken
     let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}-slots/{assign.slot}"
     slotFake s!"{fork}/{assign.slot}" p assign (discard <| freshTree p fork upstream)
-  ensureTaskCheckout fork upstream taskId _ _ := do
+  ensureTaskCheckout fork upstream taskId token forkToken := do
     wsCall s!"ensureTaskCheckout {fork} {taskId}"
+    wsTokens "ensureTaskCheckout" token forkToken
     freshTree (taskBase fork / taskId) fork upstream
-  prepareCheckout fork upstream taskId spec _ buildTree := do
+  prepareCheckout fork upstream taskId spec token buildTree := do
     wsCall s!"prepareCheckout {fork} {taskId} {spec.commit}"
+    wsTokens "prepareCheckout" token none
     let w ← get
     unless (commitOf w spec.commit).isSome do
       throw (IO.userError s!"checkout: {spec.commit} is not a commit of {upstream}")
@@ -1453,8 +1464,9 @@ instance : MonadWorkspace M where
       setDir tree { git := true, head := some spec.commit, files := ← treeOf (some spec.commit)
                     config := [("remote.origin.url", urlOf fork)] }
     return (tree, config)
-  prepareScripts fork upstream taskId _ _ := do
+  prepareScripts fork upstream taskId _ token := do
     wsCall s!"prepareScripts {fork} {taskId}"
+    wsTokens "prepareScripts" token none
     copyScriptsFake fork upstream taskId
   checkoutConfigPath fork taskId := return configPathOf fork taskId
   ensureCheckoutTmp fork taskId := do

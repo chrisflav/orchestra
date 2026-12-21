@@ -54,21 +54,31 @@ def anInstallationIsUsedAsBefore : Test := do
           TestM.assert a.fallback.isNone "no fallback is logged"
 
 @[test]
-def anInstalledTaskFetchesAVouchedForUpstreamWithThePat : Test := do
-  -- The installation is the fork owner's; a private upstream is not among what it can see.
+def anInstalledTaskFetchesAVouchedForUpstreamWithThePatOnlyWhereItsInstallationCannot : Test := do
+  -- The installation is the fork owner's. Only an upstream of another owner the App is not
+  -- installed on may be out of its reach, and only that one is fetched with the PAT.
   for readOnly in [true, false] do
-    let decideFor (p : String) (vouched : Bool) :=
+    let decideFor (p : String) (vouched : Bool) (upstreamOwner : String)
+        (upstreamInstalled : Bool := false) :=
       TaskGitHubAuth.decide (some "chrisflav-agents") (TaskGitHubAuth.writes readOnly none) p
-        (some (42, appToken)) (patVouched := vouched)
-    match decideFor pat true, decideFor pat false, decideFor "" true with
-    | .ok vouched, .ok unvouched, .ok noPat =>
-      TestM.assertEqual vouched.fetchToken pat (msg := "a vouched-for upstream is fetched with the PAT")
-      TestM.assertEqual vouched.appToken appToken (msg := "while the run keeps the installation token")
-      TestM.assertEqual vouched.forkToken appToken (msg := "and the fork is cloned with it")
-      TestM.assertEqual unvouched.fetchToken appToken
-        (msg := "an upstream nobody vouched for is fetched with the installation token")
-      TestM.assertEqual noPat.fetchToken appToken (msg := "and so is one with no PAT configured")
-    | _, _, _ => TestM.fail "an installed owner was refused"
+        (some (42, appToken)) (patVouched := vouched) (upstreamOwner := some upstreamOwner)
+        (upstreamInstalled := upstreamInstalled)
+    let cases :=
+      [(decideFor pat true "chrisflav", true, "a vouched-for upstream of an uninstalled owner"),
+       (decideFor pat false "chrisflav", false, "an upstream nobody vouched for"),
+       (decideFor "" true "chrisflav", false, "one with no PAT configured"),
+       (decideFor pat true "chrisflav-agents", false, "the fork's own owner (or fork == upstream)"),
+       (decideFor pat true "chrisflav" (upstreamInstalled := true), false,
+         "an owner the App is installed on too")]
+    for (r, usesPat, what) in cases do
+      match r with
+      | .error e => TestM.fail s!"an installed owner was refused ({what}): {e}"
+      | .ok a =>
+        TestM.assertEqual a.fetchToken (if usesPat then pat else appToken)
+          (msg := s!"{what}: fetched with the {if usesPat then "PAT" else "installation token"}")
+        TestM.assertEqual a.fetchesWithPat usesPat (msg := s!"{what}: and says so")
+        TestM.assertEqual a.appToken appToken (msg := s!"{what}: the run keeps the installation token")
+        TestM.assertEqual a.forkToken appToken (msg := s!"{what}: and the fork is cloned with it")
 
 @[test]
 def withoutAnInstallationAReadOnlyTaskIsFetchedWithThePat : Test := do
@@ -113,6 +123,24 @@ def aRepositoryIndependentTaskStillRunsWithoutAToken : Test := do
     TestM.assertEqual a.appToken ""
     TestM.assertEqual a.fetchToken "" (msg := "and the PAT is not picked up for it")
     TestM.assert a.fallback.isNone "it is not the fallback"
+
+@[test]
+def aFailedFetchWithThePatSaysThePatWasUsed : Test := do
+  let upstream : Repository := { owner := "chrisflav", name := "orchestra" }
+  let fail : Except IO.Error Unit := throw (IO.userError "could not determine the default branch")
+  let withPat : TaskGitHubAuth := { appToken, fetchToken := pat, forkToken := appToken, fetchesWithPat := true }
+  match TaskGitHubAuth.notingPat withPat upstream fail with
+  | .ok _ => TestM.fail "the failure was swallowed"
+  | .error e =>
+    let msg := toString e
+    TestM.assert (mentions msg "could not determine the default branch") s!"the cause is kept: {msg}"
+    TestM.assert (mentions msg "with the PAT") s!"the PAT is named: {msg}"
+    TestM.assert (!mentions msg pat) "but never printed"
+  match TaskGitHubAuth.notingPat { withPat with fetchToken := appToken, fetchesWithPat := false }
+      upstream fail with
+  | .ok _ => TestM.fail "the failure was swallowed"
+  | .error e => TestM.assertEqual (toString e) "could not determine the default branch"
+      (msg := "a fetch with the installation token is left as it was")
 
 /-! ## Where the token goes -/
 
@@ -260,9 +288,15 @@ def anInstallationTokenIsHandledAsBefore : Test := do
 
 @[test]
 def anInteractiveSessionsUpstreamTokenFollowsTheSameRule : Test := do
-  TestM.assertEqual (TaskGitHubAuth.upstreamToken pat appToken true) pat
-  TestM.assertEqual (TaskGitHubAuth.upstreamToken pat appToken false) appToken
-  TestM.assertEqual (TaskGitHubAuth.upstreamToken "" appToken true) appToken
+  let tokenFor (p : String) (vouched : Bool) (upstreamOwner : String := "chrisflav")
+      (installed : Bool := false) :=
+    TaskGitHubAuth.upstreamToken (some "chrisflav-agents") (some upstreamOwner) p appToken vouched
+      installed
+  TestM.assertEqual (tokenFor pat true) pat
+  TestM.assertEqual (tokenFor pat false) appToken
+  TestM.assertEqual (tokenFor "" true) appToken
+  TestM.assertEqual (tokenFor pat true (upstreamOwner := "chrisflav-agents")) appToken
+  TestM.assertEqual (tokenFor pat true (installed := true)) appToken
 
 @[test]
 def anInstalledTasksPatFetchStaysOutOfEverythingTheAgentSees : Test := do
