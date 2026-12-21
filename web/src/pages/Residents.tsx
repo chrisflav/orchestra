@@ -55,7 +55,7 @@ function SpendMeter({ r }: { r: ResidentSummary }) {
             display: "block",
             height: "100%",
             width: `${Math.round(frac * 100)}%`,
-            background: frac >= 0.9 ? "var(--percussion, #c0392b)" : "var(--brass, #b8860b)",
+            background: frac >= 0.9 ? "var(--perc, #c0392b)" : "var(--brass, #b8860b)",
           }}
         />
       </span>

@@ -192,7 +192,9 @@ def writePrivateAtomic (path : System.FilePath) (content : String) : IO Unit := 
   IO.FS.writeFile tmp content
   Utils.FileRange.fsync tmp
   IO.FS.rename tmp path
-  Utils.FileRange.fsync (path.parent.getD ".")
+  -- The rename is done: a directory that cannot be synced (some network filesystems answer
+  -- EINVAL) must not turn a completed write into a failure.
+  try Utils.FileRange.fsync (path.parent.getD ".") catch _ => pure ()
 
 /-- The command an operator runs to sign in to `vault`, as the daemon's user, with the `agy` at
     `agy` (`resolveAgy`): by its absolute path, never `agy` as `PATH` finds it, since the first
