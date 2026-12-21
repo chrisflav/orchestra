@@ -1429,16 +1429,16 @@ private def emptyDir (p : System.FilePath) : M System.FilePath := do
   return p
 
 instance : MonadWorkspace M where
-  ensureCloned fork upstream _ _ := do
+  ensureCloned fork upstream _ _ _ := do
     wsCall s!"ensureCloned {fork}"
     let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}"
     if (← dirAt? p).isSome then return p
     freshTree p fork upstream
-  ensureSlot fork upstream assign _ := do
+  ensureSlot fork upstream assign _ _ := do
     wsCall s!"ensureSlot {fork} {assign.slot}"
     let p : System.FilePath := s!"repos/{fork.owner}/{fork.name}-slots/{assign.slot}"
     slotFake s!"{fork}/{assign.slot}" p assign (discard <| freshTree p fork upstream)
-  ensureTaskCheckout fork upstream taskId _ := do
+  ensureTaskCheckout fork upstream taskId _ _ := do
     wsCall s!"ensureTaskCheckout {fork} {taskId}"
     freshTree (taskBase fork / taskId) fork upstream
   prepareCheckout fork upstream taskId spec _ buildTree := do

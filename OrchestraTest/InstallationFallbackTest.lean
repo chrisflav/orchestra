@@ -39,16 +39,36 @@ private def decide (readOnly : Bool) (backend : Option String) (pat : String)
 
 @[test]
 def anInstallationIsUsedAsBefore : Test := do
-  -- Read-only or not, with a PAT configured or not: an installation is what the task runs on.
+  -- Read-only or not, with a PAT configured or not, vouched for or not: an installation is what
+  -- the task runs on, and what its fork is cloned with.
   for readOnly in [true, false] do
     for p in [pat, ""] do
-      match decide readOnly none p (some (42, appToken)) with
-      | .error e => TestM.fail s!"an installed owner was refused: {e}"
-      | .ok a =>
-        TestM.assertEqual a.installationId (some 42)
-        TestM.assertEqual a.appToken appToken (msg := "the agent gets the installation token")
-        TestM.assertEqual a.fetchToken appToken (msg := "and so does the checkout")
-        TestM.assert a.fallback.isNone "no fallback is logged"
+      for vouched in [true, false] do
+        match TaskGitHubAuth.decide (some "chrisflav-agents")
+            (TaskGitHubAuth.writes readOnly none) p (some (42, appToken)) (patVouched := vouched) with
+        | .error e => TestM.fail s!"an installed owner was refused: {e}"
+        | .ok a =>
+          TestM.assertEqual a.installationId (some 42)
+          TestM.assertEqual a.appToken appToken (msg := "the agent gets the installation token")
+          TestM.assertEqual a.forkToken appToken (msg := "and so does the fork's clone")
+          TestM.assert a.fallback.isNone "no fallback is logged"
+
+@[test]
+def anInstalledTaskFetchesAVouchedForUpstreamWithThePat : Test := do
+  -- The installation is the fork owner's; a private upstream is not among what it can see.
+  for readOnly in [true, false] do
+    let decideFor (p : String) (vouched : Bool) :=
+      TaskGitHubAuth.decide (some "chrisflav-agents") (TaskGitHubAuth.writes readOnly none) p
+        (some (42, appToken)) (patVouched := vouched)
+    match decideFor pat true, decideFor pat false, decideFor "" true with
+    | .ok vouched, .ok unvouched, .ok noPat =>
+      TestM.assertEqual vouched.fetchToken pat (msg := "a vouched-for upstream is fetched with the PAT")
+      TestM.assertEqual vouched.appToken appToken (msg := "while the run keeps the installation token")
+      TestM.assertEqual vouched.forkToken appToken (msg := "and the fork is cloned with it")
+      TestM.assertEqual unvouched.fetchToken appToken
+        (msg := "an upstream nobody vouched for is fetched with the installation token")
+      TestM.assertEqual noPat.fetchToken appToken (msg := "and so is one with no PAT configured")
+    | _, _, _ => TestM.fail "an installed owner was refused"
 
 @[test]
 def withoutAnInstallationAReadOnlyTaskIsFetchedWithThePat : Test := do
@@ -225,7 +245,8 @@ def anAnonymousFetchPresentsNoCredential : Test := do
 
 @[test]
 def anInstallationTokenIsHandledAsBefore : Test := do
-  let some auth := (decide false none pat (some (42, appToken))).toOption
+  let some auth := (TaskGitHubAuth.decide (some "chrisflav-agents") true pat (some (42, appToken))
+      (patVouched := false)).toOption
     | TestM.fail "an installed owner was refused"
   let r ← Orchestra.withTempData "installation-fallback-app" do
     let tree ← checkoutWith auth.fetchToken
@@ -236,6 +257,26 @@ def anInstallationTokenIsHandledAsBefore : Test := do
   TestM.assert (env.any fun (k, v) => k == "GH_TOKEN" && v == appToken)
     "and the agent gets it as GH_TOKEN, as before (without kleis)"
   TestM.assert (!env.any fun (_, v) => mentions v pat) "the PAT is in neither"
+
+@[test]
+def anInstalledTasksPatFetchStaysOutOfEverythingTheAgentSees : Test := do
+  let some auth := (TaskGitHubAuth.decide (some "chrisflav-agents") true pat (some (42, appToken))
+      (patVouched := true)).toOption
+    | TestM.fail "an installed owner was refused"
+  let r ← Orchestra.withTempData "installation-upstream-pat" do
+    let tree ← checkoutWith auth.fetchToken
+    return (← credentialFor tree (some auth.fetchToken), ← anyFileHolds tree pat,
+            agentEnv auth tree, podOf tree)
+  let (toGitHub, inTree, env, pod) := r
+  TestM.assert ((toGitHub.map (mentions · s!"password={pat}")).getD false)
+    s!"the daemon's git presents the PAT to github.com for the upstream: {toGitHub}"
+  TestM.assert (!inTree) "the PAT is in no file of the tree, `.git` included"
+  TestM.assert (env.any fun (k, v) => k == "GH_TOKEN" && v == appToken)
+    "the agent gets the installation token (without kleis)"
+  TestM.assert (!env.any fun (_, v) => mentions v pat) "and never the PAT"
+  TestM.assert (!mentions (Kubernetes.envFileContents env) pat)
+    "nor does the environment file the kubernetes backend writes into the pod"
+  TestM.assert (!mentions pod.compress pat) "nor the pod spec"
 
 /-! ## Which repositories the PAT may read -/
 

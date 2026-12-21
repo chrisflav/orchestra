@@ -54,7 +54,7 @@ private def launch (tree : System.FilePath) (cancel : Option Std.CancellationTok
 
 /-- Task `t1`'s checkout, a session on it, and the agent run there. -/
 private def runOnce (cancel : Option Std.CancellationToken := none) : Fake.M Sandbox.LaunchResult := do
-  let tree ← ensureTaskCheckout fork upstream "t1" none
+  let tree ← ensureTaskCheckout fork upstream "t1" none none
   let s ← openSandbox { workdir := tree, label := "t1", taskId := some "t1" }
   Sandbox.runAgent host s (launch tree cancel) (cancelRequested := Fake.cancelRequested)
     (onSessionId := fun sid => logLine s!"session {sid}")
@@ -107,7 +107,7 @@ def runAgent_aCancelKillsTheRunItWatches : Test := do
 /-! ## A streaming run asked to stop -/
 
 private def streamRun : Fake.M (MonadSandbox.Run Fake.M) := do
-  let tree ← ensureTaskCheckout fork upstream "t1" none
+  let tree ← ensureTaskCheckout fork upstream "t1" none none
   let s ← openSandbox { workdir := tree, label := "t1" }
   let some (r, _) ← Sandbox.startStreaming host s AgentDef.claude tree 4000 "" { mcpContext := "" }
     | throwThe IO.Error (IO.userError "no streaming mode")
@@ -135,7 +135,7 @@ def shutdownRun_aHungAgentIsKilledAfterItsGraceAndOneThatStopsIsNot : Test := do
 @[test]
 def attemptLoop_aUsageLimitEndsTheLoopUnfinishedAndIsRecorded : Test := do
   let loop : Fake.M TaskRunner.LoopOutcome := do
-    let tree ← ensureTaskCheckout fork upstream "t1" none
+    let tree ← ensureTaskCheckout fork upstream "t1" none none
     let s ← openSandbox { workdir := tree, label := "t1" }
     TaskRunner.attemptLoop 3 0 none "" Fake.cancelRequested
       (fun _ _ _ => Sandbox.runAgent host s (launch tree) (cancelRequested := Fake.cancelRequested))

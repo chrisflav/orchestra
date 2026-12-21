@@ -197,4 +197,17 @@ def mint_theQueuingClientsFileVouchesForThePat : Test := do
     { w with clients := [("ci", "{")] }
   TestM.assertEqual (a.map (·.fetchToken)) (some "")
 
+@[test]
+def mint_anInstalledTaskFetchesAVouchedForUpstreamWithThePat : Test := do
+  let installed : Fake.World := { installations := [("chrisflav-agents", 7)] }
+  -- github.pat alone vouches for nothing: the upstream is fetched with the installation token.
+  let (a, _) ← runFake mint installed
+  TestM.assertEqual (a.map (·.fetchToken)) (some "ghs-fake-7-1")
+  -- A github.pats entry covering the upstream does.
+  let vouching := { cfg with patEntries := #[{ label := "mine", token := pat, repos := ["chrisflav/*"] }] }
+  let (a, _) ← runFake (mint vouching) installed
+  TestM.assertEqual (a.map (·.fetchToken)) (some pat) (msg := "the upstream is fetched with the PAT")
+  TestM.assertEqual (a.map (·.forkToken)) (some "ghs-fake-7-1") (msg := "the fork with the App")
+  TestM.assertEqual (a.map (·.appToken)) (some "ghs-fake-7-1") (msg := "and the run gets the App's")
+
 end OrchestraTest.IdentityEffects
