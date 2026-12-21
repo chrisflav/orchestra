@@ -389,6 +389,48 @@ def aGrantIsRememberedAcrossProcesses : Test := withData do
   IO.FS.removeDirAll tools
 
 @[test]
+def aDirectoryLeftByDotDotIsChecked : Test := do
+  let writable ← IO.FS.createTempDir
+  let safe ← IO.FS.createTempDir
+  writeScript (safe / "agy") "exit 0"
+  IO.FS.createDirAll (writable / "sub")
+  IO.FS.createDirAll (safe / "bin")
+  let safeName := safe.fileName.getD ""
+  -- `sub` could be replaced by a link, and `sub/..` would then be wherever an agent wanted.
+  let through := s!"{writable}/sub/../../{safeName}/agy"
+  try
+    discard <| AgyVault.resolveAgy (some through) none [writable.toString]
+    TestM.fail s!"a directory a sandbox could replace is not checked when left by ..: {through}"
+  catch e =>
+    TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
+    TestM.assert (mentions (toString e) "left by `..`") (toString e)
+  -- Leaving a directory no sandbox can write is fine.
+  let fine := s!"{safe}/bin/../agy"
+  TestM.assertEqual (← AgyVault.resolveAgy (some fine) none [writable.toString])
+    (← IO.FS.realPath (safe / "agy")).toString
+  for d in [writable, safe] do IO.FS.removeDirAll d
+
+@[test]
+def aGrantIsRecordedWithItsLinksResolved : Test := withData do
+  let real ← IO.FS.createTempDir
+  let links ← IO.FS.createTempDir
+  ln real (links / "granted")
+  AgyVault.recordWritable [(links / "granted").toString]
+  let kept ← AgyVault.recordedWritable
+  TestM.assert (kept.contains (links / "granted").toString) s!"as given: {kept}"
+  TestM.assert (kept.contains (← IO.FS.realPath real).toString) s!"resolved: {kept}"
+  for d in [real, links] do IO.FS.removeDirAll d
+
+@[test]
+def aRecordThatCannotBeLookedAtIsNotTakenForNone : Test := withData do
+  -- Where the record's directory should be is a file: looking for the record fails with something
+  -- other than "no such file", which must not read as "nothing was ever granted".
+  IO.FS.writeFile (← AgyVault.vaultsDir) ""
+  match ← AgyVault.recordedWritable.toBaseIO with
+  | .ok dirs => TestM.fail s!"an unreadable record is taken for {dirs}"
+  | .error e => TestM.assert (mentions (toString e) "cannot tell") (toString e)
+
+@[test]
 def aRefreshThatLeavesItsOutputOpenIsStoppedInTime : Test := do
   let dir ← IO.FS.createTempDir
   -- agy that exits and leaves a child holding its output, and one that hangs with a child that

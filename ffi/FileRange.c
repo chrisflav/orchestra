@@ -58,3 +58,22 @@ LEAN_EXPORT lean_obj_res lean_orchestra_read_link(b_lean_obj_arg path, lean_obj_
     buf[n] = '\0';
     return lean_io_result_mk_ok(lean_mk_string(buf));
 }
+
+/* lean_orchestra_fsync_path: what was written to the file or directory at `path` is on disk
+   (`fsync`). Lean's handles only `fflush`, which leaves it in the kernel's cache, where a crash
+   loses it; a directory's `fsync` keeps a rename done in it. */
+LEAN_EXPORT lean_obj_res lean_orchestra_fsync_path(b_lean_obj_arg path, lean_obj_arg world) {
+    (void)world;
+    int fd = open(lean_string_cstr(path), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return io_error_from_errno(lean_string_cstr(path));
+    int rc;
+    do rc = fsync(fd); while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return io_error_from_errno(lean_string_cstr(path));
+    }
+    close(fd);
+    return lean_io_result_mk_ok(lean_box(0));
+}

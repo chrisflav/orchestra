@@ -2,6 +2,7 @@ import Orchestra.Dirs
 import Orchestra.Utils.Time
 import Orchestra.Effects.Clock
 import Orchestra.Exec.Backend
+import Orchestra.Exec.Landrun
 import Orchestra.Utils.FileRange
 import Lean.Data.Json
 import Std.Sync
@@ -181,13 +182,17 @@ structure Ops where
       (`signInCommand`). -/
   agy : String
 
-/-- `content` written to `path` as a whole or not at all, readable by its owner only. -/
+/-- `content` written to `path` as a whole or not at all, readable by its owner only, and on disk
+    before this returns: after a crash, `path` holds what it held before or `content`, never an
+    empty or partly written file the rename got to disk ahead of. -/
 def writePrivateAtomic (path : System.FilePath) (content : String) : IO Unit := do
   let tmp := path.withFileName (path.fileName.getD "file" ++ ".orchestra-tmp")
   IO.FS.writeFile tmp ""
   IO.Prim.setAccessRights tmp 0o600
   IO.FS.writeFile tmp content
+  Utils.FileRange.fsync tmp
   IO.FS.rename tmp path
+  Utils.FileRange.fsync (path.parent.getD ".")
 
 /-- The command an operator runs to sign in to `vault`, as the daemon's user, with the `agy` at
     `agy` (`resolveAgy`): by its absolute path, never `agy` as `PATH` finds it, since the first
@@ -310,11 +315,12 @@ google_signin source")
 agy_binary on the google_signin source to where it is")
   return (path, real.toString)
 
-/-- Each link met on the way from the absolute `path` to the file it names, one hop at a time:
-    every link in a directory above it and every link a link points to, each as where it sits
+/-- What is met on the way from the absolute `path` to the file it names, one hop at a time.
+    First, every link in a directory above it and every link a link points to, each as where it sits
     with the links above it resolved. Whoever can write where one of them sits can point it, and so
-    `path`, at another file. -/
-def linksAlong (path : String) : IO (Array String) := do
+    `path`, at another file. Second, each directory passed through and left again by a `..`, such
+    as `/a/b` in `/a/b/../agy`: whoever can write where it is can put a link in its place. -/
+def linksAlong (path : String) : IO (Array String × Array String) := do
   let parts (p : String) : List String := (p.splitOn "/").filter (· != "")
   let join (dir c : String) : String := if dir == "/" then "/" ++ c else dir ++ "/" ++ c
   let up (dir : String) : String :=
@@ -324,17 +330,21 @@ def linksAlong (path : String) : IO (Array String) := do
   let mut pending := parts path
   let mut dir := "/"
   let mut links : Array String := #[]
+  let mut left : Array String := #[]
   while true do
     let c :: rest := pending | break
     pending := rest
     if c == "." then continue
     if c == ".." then
+      unless dir == "/" || left.contains dir do left := left.push dir
       dir := up dir
       continue
     let next := join dir c
+    -- Something that cannot be looked at may be a link: refused, not taken for a directory.
     let isLink ← match ← (System.FilePath.mk next).symlinkMetadata.toBaseIO with
       | .ok md => pure (md.type == .symlink)
-      | .error _ => pure false
+      | .error (.noFileOrDirectory ..) => pure false
+      | .error e => throw (IO.userError s!"agy: cannot look at {next} on the way to {path}: {e}")
     unless isLink do
       dir := next
       continue
@@ -343,26 +353,38 @@ def linksAlong (path : String) : IO (Array String) := do
     let target := (← Utils.FileRange.readLink next).toString
     if target.startsWith "/" then dir := "/"
     pending := parts target ++ pending
-  return links
+  return (links, left)
 
 /-- Why the `agy` at `path` (`real`, every link resolved) must not be run with a sign-in, if it
-    must not: it, `path` as written, or a link on the way from one to the other (`linksAlong`) lies
-    in a directory of `writable`, compared with links resolved and as written. That covers a grant
-    of a directory above it too, from where it could be renamed away and replaced, and a link a
-    sandbox could point at another program, such as a shell. -/
+    must not: it, `path` as written, or a link or a directory left by `..` on the way from one to
+    the other (`linksAlong`) lies in a directory of `writable`, compared with links resolved and as
+    written. That covers a grant of a directory above it too, from where it could be renamed away
+    and replaced, and a link a sandbox could point at another program, such as a shell. -/
 def writableAgyProblem? (path real : String) (writable : List String) : IO (Option String) := do
-  let links ← linksAlong path
-  let places := [real, path] ++ links.toList
+  let (links, left) ← linksAlong path
+  let places := [real, path] ++ links.toList ++ left.toList
   for w in writable do
     let w' ← canonical w
     for place in places do
       if pathWithin place w' || pathWithin place w then
-        let which := if place == real || place == path then "it is" else s!"the link {place} on \
-the way to it is"
+        let which :=
+          if place == real || place == path then "it is"
+          else if links.contains place then s!"the link {place} on the way to it is"
+          else s!"the directory {place} left by `..` on the way to it is"
         return some s!"agy: refusing to run {path} ({real}) with a Google sign-in: {which} in \
 {w}, which a sandbox may write. Install agy where no agent can write, such as ~/.local/bin, or \
 set agy_binary to such a place"
   return none
+
+/-- Whether something is at `p`: no only when there is nothing there (`ENOENT`), and an error for
+    anything else that keeps it from being looked at, such as a directory above it that cannot be
+    searched. `pathExists` says no to those as well, which for what must not be forgotten would be
+    forgetting it. -/
+def existsFailClosed (p : System.FilePath) : IO Bool := do
+  match ← p.symlinkMetadata.toBaseIO with
+  | .ok _ => return true
+  | .error (.noFileOrDirectory ..) => return false
+  | .error e => throw (IO.userError s!"agy: cannot tell whether {p} exists: {e}")
 
 /-- Where every directory a run was granted to write is kept (`recordWritable`), beside the
     vaults: a run may be granted more than the daemon's configuration says, and an `agy` it could
@@ -374,7 +396,7 @@ def writableRecordPath : IO System.FilePath := return (← vaultsDir) / "sandbox
     error, never nothing: what it held must not be forgotten. -/
 def recordedWritable : IO (List String) := do
   let p ← writableRecordPath
-  unless ← p.pathExists do return []
+  unless ← existsFailClosed p do return []
   let raw ← IO.FS.readFile p
   match Json.parse raw >>= FromJson.fromJson? (α := List String) with
   | .ok dirs => return dirs
@@ -382,8 +404,11 @@ def recordedWritable : IO (List String) := do
 cannot be read ({e}), so no agy is run with a Google sign-in")
 
 /-- Add `dirs` to what `recordedWritable` says, written as a whole or not at all, under a file
-    lock beside it so that two runs starting at once both keep theirs. Never taken away again. -/
+    lock beside it so that two runs starting at once both keep theirs. Never taken away again.
+    Each as given and with its links resolved as they are now (`Landrun.canonicalize`): a link that
+    is pointed elsewhere later does not take the directory it granted out of the record. -/
 def recordWritable (dirs : List String) : IO Unit := do
+  let dirs ← dirs.flatMapM fun d => return [d, ← Exec.Landrun.canonicalize d]
   let p ← writableRecordPath
   if let some d := p.parent then IO.FS.createDirAll d
   let h ← IO.FS.Handle.mk (p.withFileName ".sandbox-writable.lock") .append

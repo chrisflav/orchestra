@@ -52,6 +52,12 @@
   `~/.local/bin/agy` there, or the source's `agy_binary`, never one from `PATH`, and refuses one
   that lies in a directory a sandbox may write. See the README's *the agy backend* and `docs/agy-auth.md`, which also states the terms
   risk.
+- The check of the `agy` run with a Google sign-in is stricter. A directory the path passes
+  through and leaves again with `..` is refused when a sandbox may write where it is, like the
+  links on the way. A granted directory is kept in `agy/sandbox-writable.json` both as written and
+  with its links resolved. When that file cannot be looked at for a reason other than its absence,
+  no agy is run with a sign-in. Vault files and the record are put on disk (`fsync`) before they
+  replace the old ones.
 - agy run homes, and now their token files, are made in `agy/runs` in orchestra's data directory
   (mode `0700`) instead of the system's temporary directory, which every sandbox may write.
   `~/.gemini/antigravity-cli` in a run's home is now a directory of links to your entries rather
