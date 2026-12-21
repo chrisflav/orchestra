@@ -494,6 +494,13 @@ def TaskGitHubAuth.patVouchedFor (cfg : AppConfig) (upstream : Repository)
   (cfg.patSourceFor upstream).isSome ||
     client.any fun c => RepoPattern.admits c.policy.repos upstream || c.defaults.repo == some upstream
 
+/-- What the daemon's git fetches the upstream with when the fork has an App installation whose
+    token is `appToken`: the PAT `pat` when it is vouched for the upstream (`patVouchedFor`) — the
+    installation is the fork owner's, and a private upstream is not among what it can see — and the
+    installation token otherwise. -/
+def TaskGitHubAuth.upstreamToken (pat appToken : String) (patVouched : Bool) : String :=
+  if patVouched && !pat.isEmpty then pat else appToken
+
 /-- Decide a task's GitHub credentials from what was found: `installation`, the App's installation
     for it with a token minted from it, if there is one; `repoOwner`, the owner the installation
     was looked up on, when the task has a repository; `pat`, the PAT configured for the repository
@@ -516,8 +523,8 @@ def TaskGitHubAuth.decide (repoOwner : Option String) (writes : Bool) (pat : Str
     Except String TaskGitHubAuth :=
   match installation, repoOwner with
   | some (id, token), _ =>
-    let fetchToken := if patVouched && !pat.isEmpty then pat else token
-    .ok { installationId := some id, appToken := token, fetchToken, forkToken := token }
+    .ok { installationId := some id, appToken := token
+          fetchToken := TaskGitHubAuth.upstreamToken pat token patVouched, forkToken := token }
   | none, none => .ok {}
   | none, some owner =>
     if writes then

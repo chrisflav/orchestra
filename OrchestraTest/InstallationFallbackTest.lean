@@ -259,6 +259,12 @@ def anInstallationTokenIsHandledAsBefore : Test := do
   TestM.assert (!env.any fun (_, v) => mentions v pat) "the PAT is in neither"
 
 @[test]
+def anInteractiveSessionsUpstreamTokenFollowsTheSameRule : Test := do
+  TestM.assertEqual (TaskGitHubAuth.upstreamToken pat appToken true) pat
+  TestM.assertEqual (TaskGitHubAuth.upstreamToken pat appToken false) appToken
+  TestM.assertEqual (TaskGitHubAuth.upstreamToken "" appToken true) appToken
+
+@[test]
 def anInstalledTasksPatFetchStaysOutOfEverythingTheAgentSees : Test := do
   let some auth := (TaskGitHubAuth.decide (some "chrisflav-agents") true pat (some (42, appToken))
       (patVouched := true)).toOption

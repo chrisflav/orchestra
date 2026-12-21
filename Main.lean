@@ -2538,12 +2538,20 @@ execution.options.task_volumes); this one starts every session afresh."
   let sessionId := s!"interactive-{← Orchestra.Exec.randomHex 6}"
   let repoPath ← match repo with
     | some r =>
-      if persistent then Repo.ensureTaskCheckout r.fork r.upstream sessionId (token := some token)
+      -- The upstream with the PAT where a `github.pats` entry vouches for it, as a task's
+      -- (`TaskRunner.TaskGitHubAuth.upstreamToken`); the fork with the installation token.
+      let upstreamToken := if token.isEmpty then token else
+        TaskRunner.TaskGitHubAuth.upstreamToken (appConfig.patFor r.upstream) token
+          (TaskRunner.TaskGitHubAuth.patVouchedFor appConfig r.upstream none)
+      if persistent then
+        Repo.ensureTaskCheckout r.fork r.upstream sessionId (token := some upstreamToken)
+          (forkToken := some token)
       else do
         IO.println s!"Cloning/updating {r.fork}..."
         -- With the token explicitly: under kleis there is no hosts.yml login to fall back on.
         let p ← Repo.ensureCloned r.fork r.upstream
-          (token := if token.isEmpty then none else some token)
+          (token := if token.isEmpty then none else some upstreamToken)
+          (forkToken := if token.isEmpty then none else some token)
         IO.println s!"  Repo at {p}"
         pure p
     | none =>

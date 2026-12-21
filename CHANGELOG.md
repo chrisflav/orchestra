@@ -42,7 +42,8 @@
   token is the App installation on the fork's owner, which cannot see private repositories it is
   not installed on, so such a task failed at its first fetch with "Repository not found". When a
   `github.pats` entry or the queuing API client's file names the upstream, the daemon's own `git`
-  now fetches the upstream with the PAT, also when the fork has an installation. The fork's clone,
+  now fetches the upstream with the PAT, also when the fork has an installation; interactive
+  sessions and `orchestra interactive` do the same where a `github.pats` entry names it. The fork's clone,
   the agent's token, pushes and pull requests stay on the installation token; the PAT never enters
   the sandbox or the workspace's git configuration.
 

@@ -370,7 +370,8 @@ creates a repository from scratch rather than by forking — and the only owner 
 installation, and that token is what fetches the upstream — unless the operator named the upstream
 as one the PAT may read: a `github.pats` entry covers it, or the task was queued by an API client
 whose file names it (`queue_policy.repos`, or its default repository). Then the daemon fetches the
-upstream with that PAT instead, so a private upstream the App is not installed on works. The PAT goes
+upstream with that PAT instead, so a private upstream the App is not installed on works.
+Interactive sessions follow the same rule, vouched for by a `github.pats` entry. The PAT goes
 only to the daemon's own `git`, through that process's environment, while the workspace is prepared;
 it is never written to the workspace's git configuration, and the fork's clone, the agent's token
 and everything pushed or opened stay on the installation token. Public targets are fine either way.
