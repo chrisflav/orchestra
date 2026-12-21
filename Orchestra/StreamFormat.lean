@@ -439,9 +439,4 @@ def format : Event → String
     | none   => "[rate-limit]"
   | .unknown t => s!"[{t}]"
 
-/-- Parse and format a single stream-json event line for human-readable display.
-    Returns `none` if the event should be suppressed. -/
-def formatEvent (line : String) : Option String :=
-  parseEvent line |>.map format
-
 end Orchestra.StreamFormat

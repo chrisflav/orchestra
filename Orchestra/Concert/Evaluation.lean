@@ -112,8 +112,4 @@ mutual
         evalQueued mgr appConfig debug cancelToken concertId (k ())
 end
 
-def evalWithConfig (c : Concert α) : IO α := do
-  let appConfig ← loadAppConfig
-  eval appConfig false none c
-
 end Orchestra.Concert

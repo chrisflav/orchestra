@@ -811,7 +811,7 @@ as a callback, for no decision that is not already in one of the steps.
   in §5.5: the entry's `createdAt` was `TaskStore.currentIso8601`, which runs `date -u`; it is now
   `secsToIso8601` of the clock, the same string.
 - **`Resident.Zulip`'s renewal.** `deriveTokenWith`, `revokeTokenWith` and `updateState` are generic,
-  with `deriveToken` and `revokeToken` as their `IO` entries. A renewal is `renewTokenWith`: derive,
+  with `revokeToken` as their `IO` entry (the runner derives through `renewTokenWith`). A renewal is `renewTokenWith`: derive,
   hand the new token to the runner (a callback that sets its refs), then revoke the old one. The
   feed's bundle is cached by the runner and stays where it was.
 - **Tests.** `TaskPrepTest` (20): the token tried again 5 and then 10 seconds later, and given up on

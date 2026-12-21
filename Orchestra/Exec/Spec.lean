@@ -329,11 +329,6 @@ namespace RunSpec
 def resolveGrants (home : String) (spec : RunSpec) : RunSpec :=
   { spec with grants := spec.grants.map (PathGrant.resolve home) }
 
-/-- The paths orchestra itself supplies, which a backend running the agent elsewhere has to carry
-    there. -/
-def orchestraGrants (spec : RunSpec) : Array PathGrant :=
-  spec.grants.filter (·.from_ == .orchestra)
-
 end RunSpec
 
 /-- Why `ref` cannot be the image a task runs in, or `none` when it can.
