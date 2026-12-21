@@ -2536,14 +2536,24 @@ private def interactiveHandler (p : Parsed) : IO UInt32 := do
 execution.options.task_volumes); this one starts every session afresh."
     return 1
   let sessionId := s!"interactive-{← Orchestra.Exec.randomHex 6}"
+  -- The upstream with the PAT where a `github.pats` entry vouches for it and the App cannot reach
+  -- it, as a task's (`TaskRunner.TaskGitHubAuth.upstreamToken`): for the checkout and for the
+  -- default branch's configuration. The fork with the installation token.
+  let upstreamToken ← match repo with
+    | some r => if token.isEmpty then pure token else
+      TaskRunner.TaskGitHubAuth.sessionUpstreamToken appConfig jwt r.fork r.upstream token
+    | none => pure token
   let repoPath ← match repo with
     | some r =>
-      if persistent then Repo.ensureTaskCheckout r.fork r.upstream sessionId (token := some token)
+      if persistent then
+        Repo.ensureTaskCheckout r.fork r.upstream sessionId (token := some upstreamToken)
+          (forkToken := some token)
       else do
         IO.println s!"Cloning/updating {r.fork}..."
         -- With the token explicitly: under kleis there is no hosts.yml login to fall back on.
         let p ← Repo.ensureCloned r.fork r.upstream
-          (token := if token.isEmpty then none else some token)
+          (token := if token.isEmpty then none else some upstreamToken)
+          (forkToken := if token.isEmpty then none else some token)
         IO.println s!"  Repo at {p}"
         pure p
     | none =>
@@ -2598,7 +2608,7 @@ execution.options.task_volumes); this one starts every session afresh."
   let repoConfig ← match repo with
     | some r =>
       RepoConfig.loadDefaultBranchConfig r.fork r.upstream sessionId repoPath
-        (if token.isEmpty then none else some token)
+        (if token.isEmpty then none else some upstreamToken)
     | none => pure {}
   -- The conversation to reopen, when picking up a queued task: the session id its run recorded. An
   -- earlier interactive session recorded none; its conversation is in the restored home all the

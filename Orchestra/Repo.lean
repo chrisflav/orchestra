@@ -373,9 +373,13 @@ subsequent network operation through this invocation's environment only. Passing
 falls back to whatever ambient `gh` credentials exist, which is only appropriate for
 single-task CLI commands. `some ""` is anonymous: a plain `git clone`, and no credential at all
 (`tokenEnv`, `credentialArgs`), which reaches public repositories only.
+`forkToken` is what the fork's clone runs with instead, when it differs from the upstream's: a
+task whose App installation is on the fork's owner fetches an upstream it may not see with the PAT
+(`TaskRunner.TaskGitHubAuth`).
 -/
 def ensureCloned (fork upstream : Repository) (interactive : Bool := true)
-    (token : Option String := none) : IO System.FilePath := do
+    (token : Option String := none) (forkToken : Option String := token) :
+    IO System.FilePath := do
   let base ← workDir
   let repoPath := base / fork.owner / fork.name
   let clone : IO Unit := do
@@ -383,10 +387,10 @@ def ensureCloned (fork upstream : Repository) (interactive : Bool := true)
     IO.FS.createDirAll repoPath
     -- `gh` has no anonymous mode: without a token it falls back to the login in
     -- `~/.config/gh`, which is not ours to spend. An anonymous clone is git's own, over HTTPS.
-    if token == some "" then
-      runGit' #["clone", "--quiet", githubUrl fork, repoPath.toString] (token := token)
+    if forkToken == some "" then
+      runGit' #["clone", "--quiet", githubUrl fork, repoPath.toString] (token := forkToken)
     else
-      runGh' #["repo", "clone", fork.toString, repoPath.toString] (token := token)
+      runGh' #["repo", "clone", fork.toString, repoPath.toString] (token := forkToken)
   if ← repoPath.pathExists then
     let entries ← repoPath.readDir
     if entries.isEmpty then
@@ -498,9 +502,18 @@ private initialize cloneMutex : Std.BaseMutex ← Std.BaseMutex.new
     never works in the cache clone — it exists only as an object source for `ensureSlot`'s
     `git clone --local` — and every slot fetches `upstream` itself, so refreshing here
     would only add ref-lock contention between parallel tasks in order to retrieve objects
-    the slot's own fetch retrieves anyway. -/
+    the slot's own fetch retrieves anyway.
+
+    The cache clone is keyed by `fork` alone, whoever's task it was made or used for. After a task
+    whose upstream is private and fetched with the PAT (`TaskRunner.TaskGitHubAuth`), it holds that
+    upstream's objects and `refs/remotes/upstream/*`. What keeps them from a later task on the same
+    fork that may not read the upstream is the order here: a slot or task checkout made from the
+    cache clone reaches an agent only after `resetSlot` has fetched the upstream with that task's
+    own token, and that fetch fails for a task the PAT is not vouched for, so the task fails before
+    its agent starts. Confidentiality relies on this; a change that hands an agent a tree from the
+    cache clone without that fetch must keep the upstream's objects out of it some other way. -/
 private def ensureCacheClone (fork upstream : Repository) (token : Option String)
-    : IO System.FilePath := do
+    (forkToken : Option String := token) : IO System.FilePath := do
   let mainPath ← clonePath fork
   cloneMutex.lock
   try
@@ -518,7 +531,7 @@ private def ensureCacheClone (fork upstream : Repository) (token : Option String
     if (← pathKind mainPath).isSome then
       IO.println s!"  Removing {mainPath}, which is not a repository orchestra can work in; re-cloning..."
       removeTree mainPath
-    ensureCloned fork upstream (interactive := false) (token := token)
+    ensureCloned fork upstream (interactive := false) (token := token) (forkToken := forkToken)
   finally
     cloneMutex.unlock
 
@@ -605,9 +618,10 @@ private def configureClone (fork upstream : Repository) (path : System.FilePath)
     references to files it had just edited and would otherwise wake up to a wiped tree. The
     tree is only kept when the slot's recorded occupant still matches; see `SlotAssignment`. -/
 def ensureSlot (fork upstream : Repository) (assign : SlotAssignment)
-    (token : Option String := none) : IO System.FilePath := do
+    (token : Option String := none) (forkToken : Option String := token) :
+    IO System.FilePath := do
   let slot := assign.slot
-  let mainPath ← ensureCacheClone fork upstream token
+  let mainPath ← ensureCacheClone fork upstream token forkToken
   let sPath ← slotPath fork slot
   if ← isGitRepo sPath then
     IO.println s!"  Reusing slot {slot} at {sPath}"
@@ -679,8 +693,8 @@ def seedPath (fork : Repository) : IO System.FilePath := do
     away. A leftover directory of the same name — a task that died before it was removed — is
     replaced. -/
 def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
-    (token : Option String := none) : IO System.FilePath := do
-  let mainPath ← ensureCacheClone fork upstream token
+    (token : Option String := none) (forkToken : Option String := token) : IO System.FilePath := do
+  let mainPath ← ensureCacheClone fork upstream token forkToken
   let path ← taskCheckoutPath fork taskId
   removeTree path
   if let some parent := path.parent then IO.FS.createDirAll parent

@@ -93,9 +93,12 @@ class MonadGitHubApp (m : Type → Type) where
       installation, and when GitHub cannot be asked. The App's key is used in every case, `.noLookup`
       included, so a key that cannot sign fails a task here whatever it looks up. -/
   installationFor : (lookup : InstallationLookup) → m (Option (Nat × String))
+  /-- Whether the App is installed on `login`, asked without minting a token of the installation:
+      `false` when GitHub says it is not. Throws when GitHub cannot be asked. -/
+  isInstalledOn : (login : String) → m Bool
 
 export MonadGitHubApp (installationToken openPullRequestAsApp createRepository canPush forkInto
-  rememberedFork rememberFork installationFor)
+  rememberedFork rememberFork installationFor isInstalledOn)
 
 /-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
 
@@ -146,6 +149,10 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
     match installationId with
     | some id => pure (some (id, ← GitHub.createInstallationToken jwt id))
     | none    => pure none
+  isInstalledOn login := do
+    let app ← read
+    let jwt ← GitHub.createJWT app.appId app.privateKeyPath
+    Option.isSome <$> GitHub.getInstallationId? jwt login
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHubApp n where
   installationToken i := liftM (installationToken i : m String)
@@ -157,5 +164,6 @@ instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHu
   rememberedFork t := liftM (rememberedFork t : m (Option Repository))
   rememberFork t f := liftM (rememberFork t f : m Unit)
   installationFor l := liftM (installationFor l : m (Option (Nat × String)))
+  isInstalledOn l := liftM (isInstalledOn l : m Bool)
 
 end Orchestra

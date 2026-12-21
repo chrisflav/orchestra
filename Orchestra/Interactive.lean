@@ -701,13 +701,25 @@ without a repository ({e}); starting it without one"
     -- A session without a repository has a scratch workspace instead: on such a backend an empty
     -- one to fill a new volume from, and otherwise one of its own that is kept across wakes.
     let keepsWorkspaces := Exec.keepsWorkspaces appConfig.execution
+    -- The upstream is fetched with the PAT where a `github.pats` entry vouches for it and it
+    -- belongs to another owner the App is not installed on, as a task's is
+    -- (`TaskRunner.TaskGitHubAuth.upstreamToken`): the installation is the fork owner's and may not
+    -- see a private upstream there. The fork's clone keeps the installation token, and the
+    -- PAT goes only to the daemon's own git.
+    -- The same token reads the default branch's configuration below.
+    let upstreamToken ← match repoPair, jwt with
+      | some p, some jwt => if token.isEmpty then pure token else
+        TaskRunner.TaskGitHubAuth.sessionUpstreamToken appConfig jwt p.fork p.upstream token
+      | _, _ => pure token
     let repoPath ← match repoPair with
       | some p =>
         if keepsWorkspaces then
-          Repo.ensureTaskCheckout p.fork p.upstream record.id (token := some token)
+          Repo.ensureTaskCheckout p.fork p.upstream record.id (token := some upstreamToken)
+            (forkToken := some token)
         else
           Repo.ensureSlot p.fork p.upstream
-            { slot, occupant := some record.id, resumeFrom := resumeSlotOf } (token := some token)
+            { slot, occupant := some record.id, resumeFrom := resumeSlotOf }
+            (token := some upstreamToken) (forkToken := some token)
       | none =>
         if keepsWorkspaces then Repo.ensureTaskWorkspace record.id
         else Repo.ensureSessionWorkspace record.id
@@ -735,7 +747,7 @@ without a repository ({e}); starting it without one"
     -- must not have that agent choose what it runs in (`Repo.prepareScripts`).
     let repoConfig ← match repoPair with
       | some p =>
-        RepoConfig.loadDefaultBranchConfig p.fork p.upstream record.id repoPath (some token)
+        RepoConfig.loadDefaultBranchConfig p.fork p.upstream record.id repoPath (some upstreamToken)
       | none => pure {}
     let seedDir ← match keepsWorkspaces, fork with
       | true, some f => some <$> Repo.seedPath f

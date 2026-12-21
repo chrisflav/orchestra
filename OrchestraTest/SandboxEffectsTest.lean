@@ -52,7 +52,7 @@ def drainRun [Monad m] [MonadSandbox m] (r : MonadSandbox.Run m) :
     exit code, and the session. -/
 def runAgent [Monad m] [MonadWorkspace m] [MonadSandbox m] :
     m (Array (ProcessStream × String) × UInt32 × MonadSandbox.Sandbox m) := do
-  let tree ← ensureTaskCheckout fork upstream "t1" none
+  let tree ← ensureTaskCheckout fork upstream "t1" none none
   let s ← openSandbox { workdir := tree, label := "t1", taskId := some "t1" }
   let r ← startRun s { command := "claude", args := #["-p", "fix it"], workdir := tree }
   let out ← drainRun r
@@ -90,7 +90,7 @@ def anAgentAtItsUsageLimitSaysSoOnStderrAndExitsOne : Test := do
 @[test]
 def anAgentThatHangsRunsUntilItIsKilled : Test := do
   let (r, w) ← runFake (do
-      let tree ← ensureTaskCheckout fork upstream "t1" none
+      let tree ← ensureTaskCheckout fork upstream "t1" none none
       let s ← openSandbox { workdir := tree, label := "t1" }
       let r ← startRun s { command := "claude", workdir := tree, stdio := .stream }
       let said ← runOutput r

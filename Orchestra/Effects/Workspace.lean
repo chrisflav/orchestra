@@ -17,7 +17,8 @@ hardening and the scripts' snapshot stay in `Repo`, where they are tested agains
 (`Orchestra.Effects.Git`).
 
 A token argument is the one each git runs with (`Repo.tokenEnv`): `none` the daemon's own
-environment, `some ""` anonymous, anything else a GitHub token for this call only.
+environment, `some ""` anonymous, anything else a GitHub token for this call only. `token` is
+presented to the upstream; `forkToken`, where there is one, to the fork when it is cloned.
 -/
 
 namespace Orchestra
@@ -27,15 +28,15 @@ class MonadWorkspace (m : Type → Type) where
   /-- The cache clone of `fork`, made if there is none and brought up to date with `upstream`'s
       default branch (`Repo.ensureCloned`). -/
   ensureCloned : (fork upstream : Repository) → (interactive : Bool) → (token : Option String) →
-    m System.FilePath
+    (forkToken : Option String) → m System.FilePath
   /-- Pooled slot `assign.slot` of `fork`, reset to `upstream`'s default branch unless it is kept
       for `assign.resumeFrom` (`Repo.ensureSlot`). -/
   ensureSlot : (fork upstream : Repository) → (assign : Repo.SlotAssignment) →
-    (token : Option String) → m System.FilePath
+    (token forkToken : Option String) → m System.FilePath
   /-- A fresh checkout of `fork` for task `taskId` alone, on `upstream`'s default branch
       (`Repo.ensureTaskCheckout`). -/
   ensureTaskCheckout : (fork upstream : Repository) → (taskId : String) →
-    (token : Option String) → m System.FilePath
+    (token forkToken : Option String) → m System.FilePath
   /-- Task `taskId`'s checkout at `spec`'s commit, from a repository only the daemon touches, and
       its configuration copy: the tree (not built when `buildTree` is off) and the directory the
       configuration is read from (`Repo.prepareCheckout`). -/
@@ -81,9 +82,11 @@ export MonadWorkspace (ensureCloned ensureSlot ensureTaskCheckout prepareCheckou
   removeTaskDir removeCheckoutDirs)
 
 instance : MonadWorkspace IO where
-  ensureCloned fork upstream interactive token := Repo.ensureCloned fork upstream interactive token
-  ensureSlot fork upstream assign token := Repo.ensureSlot fork upstream assign token
-  ensureTaskCheckout fork upstream taskId token := Repo.ensureTaskCheckout fork upstream taskId token
+  ensureCloned fork upstream interactive token forkToken :=
+    Repo.ensureCloned fork upstream interactive token forkToken
+  ensureSlot fork upstream assign token forkToken := Repo.ensureSlot fork upstream assign token forkToken
+  ensureTaskCheckout fork upstream taskId token forkToken :=
+    Repo.ensureTaskCheckout fork upstream taskId token forkToken
   prepareCheckout fork upstream taskId spec token buildTree :=
     Repo.prepareCheckout fork upstream taskId spec token (buildTree := buildTree)
   prepareScripts fork upstream taskId tree token := Repo.prepareScripts fork upstream taskId tree token
@@ -106,11 +109,12 @@ instance : MonadWorkspace IO where
   removeCheckoutDirs := Repo.removeCheckoutDirs
 
 instance (priority := low) (m n) [MonadLift m n] [MonadWorkspace m] : MonadWorkspace n where
-  ensureCloned fork upstream interactive token :=
-    liftM (ensureCloned fork upstream interactive token : m System.FilePath)
-  ensureSlot fork upstream assign token := liftM (ensureSlot fork upstream assign token : m _)
-  ensureTaskCheckout fork upstream taskId token :=
-    liftM (ensureTaskCheckout fork upstream taskId token : m System.FilePath)
+  ensureCloned fork upstream interactive token forkToken :=
+    liftM (ensureCloned fork upstream interactive token forkToken : m System.FilePath)
+  ensureSlot fork upstream assign token forkToken :=
+    liftM (ensureSlot fork upstream assign token forkToken : m _)
+  ensureTaskCheckout fork upstream taskId token forkToken :=
+    liftM (ensureTaskCheckout fork upstream taskId token forkToken : m System.FilePath)
   prepareCheckout fork upstream taskId spec token buildTree :=
     liftM (prepareCheckout fork upstream taskId spec token buildTree : m _)
   prepareScripts fork upstream taskId tree token :=

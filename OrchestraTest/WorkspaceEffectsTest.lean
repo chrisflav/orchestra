@@ -121,7 +121,7 @@ def git_aFailingRemoteChangesNothing : Test := do
 @[test]
 def workspace_aTaskCheckoutIsTheDefaultBranchWithItsOwnConfigurationCopy : Test := do
   let (r, w) ← runFake (do
-      let tree ← ensureTaskCheckout fork upstream "t1" (some "ghs")
+      let tree ← ensureTaskCheckout fork upstream "t1" (some "ghs") none
       let config ← prepareScripts fork upstream "t1" tree (some "ghs")
       let tmp ← ensureCheckoutTmp fork "t1"
       return (tree, config, tmp, ← gitRemoteUrl tree, ← gitCurrentBranch tree))
@@ -144,11 +144,11 @@ def workspace_aTaskCheckoutIsTheDefaultBranchWithItsOwnConfigurationCopy : Test 
 @[test]
 def workspace_aSlotIsKeptOnlyForTheContinuationOfItsOccupant : Test := do
   let (r, w) ← runFake (do
-      let p ← ensureSlot fork upstream { slot := 0, occupant := some "t1" } none
+      let p ← ensureSlot fork upstream { slot := 0, occupant := some "t1" } none none
       Fake.writeFile p "WIP.md" "t1's work"
-      let kept ← ensureSlot fork upstream { slot := 0, occupant := some "t2", resumeFrom := some "t1" } none
+      let kept ← ensureSlot fork upstream { slot := 0, occupant := some "t2", resumeFrom := some "t1" } none none
       let keptWip ← workspacePathExists (kept / "WIP.md")
-      let reset ← ensureSlot fork upstream { slot := 0, occupant := some "t3", resumeFrom := some "t1" } none
+      let reset ← ensureSlot fork upstream { slot := 0, occupant := some "t3", resumeFrom := some "t1" } none none
       return (keptWip, ← workspacePathExists (reset / "WIP.md"), ← poolOccupant (some fork) 0))
     world
   TestM.assertEqual r (some (true, false, some "t3"))
