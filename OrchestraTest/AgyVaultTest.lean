@@ -390,17 +390,20 @@ def aGrantIsRememberedAcrossProcesses : Test := withData do
 
 @[test]
 def aDirectoryLeftByDotDotIsChecked : Test := do
+  let home ← IO.FS.createTempDir
   let writable ← IO.FS.createTempDir
   let safe ← IO.FS.createTempDir
   writeScript (safe / "agy") "exit 0"
   IO.FS.createDirAll (writable / "sub")
   IO.FS.createDirAll (safe / "bin")
   let safeName := safe.fileName.getD ""
-  -- `sub` could be replaced by a link, and `sub/..` would then be wherever an agent wanted.
-  let through := s!"{writable}/sub/../../{safeName}/agy"
+  -- A link no sandbox can change, whose target passes through `sub` and leaves it again: `sub`
+  -- could be replaced by a link, and `sub/..` would then be wherever an agent wanted. Neither the
+  -- path, nor the link, nor the file it names is in the granted directory.
+  ln (System.FilePath.mk s!"{writable}/sub/../../{safeName}") (home / "tools")
   try
-    discard <| AgyVault.resolveAgy (some through) none [writable.toString]
-    TestM.fail s!"a directory a sandbox could replace is not checked when left by ..: {through}"
+    discard <| AgyVault.resolveAgy (some (home / "tools/agy").toString) none [writable.toString]
+    TestM.fail "a directory a sandbox could replace is not checked when left by .."
   catch e =>
     TestM.assert (mentions (toString e) "a sandbox may write") (toString e)
     TestM.assert (mentions (toString e) "left by `..`") (toString e)
@@ -408,7 +411,7 @@ def aDirectoryLeftByDotDotIsChecked : Test := do
   let fine := s!"{safe}/bin/../agy"
   TestM.assertEqual (← AgyVault.resolveAgy (some fine) none [writable.toString])
     (← IO.FS.realPath (safe / "agy")).toString
-  for d in [writable, safe] do IO.FS.removeDirAll d
+  for d in [home, writable, safe] do IO.FS.removeDirAll d
 
 @[test]
 def aGrantIsRecordedWithItsLinksResolved : Test := withData do
