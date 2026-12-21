@@ -139,7 +139,8 @@ def aFailedFetchWithThePatSaysThePatWasUsed : Test := do
   match TaskGitHubAuth.notingPat { withPat with fetchToken := appToken, fetchesWithPat := false }
       upstream fail with
   | .ok _ => TestM.fail "the failure was swallowed"
-  | .error e => TestM.assertEqual (toString e) "could not determine the default branch"
+  | .error e =>
+    TestM.assertEqual (toString e) "could not determine the default branch"
       (msg := "a fetch with the installation token is left as it was")
 
 /-! ## Where the token goes -/
@@ -301,7 +302,7 @@ def anInteractiveSessionsUpstreamTokenFollowsTheSameRule : Test := do
 @[test]
 def anInstalledTasksPatFetchStaysOutOfEverythingTheAgentSees : Test := do
   let some auth := (TaskGitHubAuth.decide (some "chrisflav-agents") true pat (some (42, appToken))
-      (patVouched := true)).toOption
+      (patVouched := true) (upstreamOwner := some "chrisflav")).toOption
     | TestM.fail "an installed owner was refused"
   let r ← Orchestra.withTempData "installation-upstream-pat" do
     let tree ← checkoutWith auth.fetchToken
