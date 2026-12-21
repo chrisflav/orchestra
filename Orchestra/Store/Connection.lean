@@ -14,7 +14,7 @@ let their transactions interleave — a `withTransaction` on one thread would wr
 thread happened to be doing at the time. So each `run` holds a connection of its own for as long
 as it runs, and nobody else touches it meanwhile.
 
-**Kept, between calls.** Opening one is a TCP handshake, a SCRAM authentication and the three
+**Kept, between calls.** Opening one is a TCP handshake, a SCRAM authentication and the
 `SET`s below: several milliseconds, against well under one for the query it was opened for. That
 was small while the busiest caller was a listener tick; it stopped being small once the dashboard
 read every listener's state, every resident's inbox and spend, and every source's usage on each
@@ -321,10 +321,12 @@ private def acquire (u : String) : IO (Except PostgreSQL.Exception PostgreSQL.Co
   let some conn ← PostgreSQL.connect u | return .error .connectionError
   -- `SET`, not `SET LOCAL`: these are to hold for every statement the connection goes on to
   -- run, including the ones inside a `withTransaction`, and a `SET LOCAL` outside a
-  -- transaction lasts exactly one statement.
+  -- transaction lasts exactly one statement. `extra_float_digits` is what the library's
+  -- `PostgreSQL.M.run` sets before every computation, set here once instead (`withConnection`).
   for sql in [s!"SET lock_timeout = {lockTimeoutMs}",
               s!"SET statement_timeout = {statementTimeoutMs}",
-              s!"SET idle_in_transaction_session_timeout = {idleInTransactionTimeoutMs}"] do
+              s!"SET idle_in_transaction_session_timeout = {idleInTransactionTimeoutMs}",
+              "SET extra_float_digits = 3"] do
     let _ ← conn.exec sql
   return .ok conn
 
@@ -338,8 +340,11 @@ private def withConnection {α : Type} (u : String) (x : PostgreSQL.M α) : IO �
   let conn ← match ← acquire u with
     | .ok conn => pure conn
     | .error e => throw <| IO.userError (describe e)
+  -- `x` run as `PostgreSQL.M.run` runs it, without the `SET extra_float_digits` that sends
+  -- first every time: the connection was given it when it was opened (`acquire`), and a session
+  -- setting stays for as long as the connection does. One round trip fewer per call.
   let result ← try
-      PostgreSQL.M.run { connectionInfo := u, connection := conn } x
+      pure (← StateT.run (ExceptT.run x) { connectionInfo := u, connection := conn }).1
     catch e =>
       -- An `IO` error from underneath may leave a transaction open; the connection goes.
       conn.close

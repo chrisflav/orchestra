@@ -268,10 +268,6 @@ kleis_token); a feed reads Zulip only through kleis with the resident's own key"
   updateState listener fun s => { s with revocations := s.revocations.push minted.revocationId }
   return minted
 
-/-- `deriveTokenWith`, against the kleis `kc` configures. -/
-def deriveToken (kc : KleisConfig) (listener resident feed : String) : IO Kleis.Minted :=
-  withKleis kc (deriveTokenWith listener resident feed)
-
 /-- Revoke a feed token and forget its revocation id. -/
 def revokeTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadKleis m]
     [MonadListenerStore m] (listener : String) (minted : Kleis.Minted) : m Unit := do

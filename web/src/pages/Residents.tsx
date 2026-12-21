@@ -7,7 +7,7 @@ import { Facts, LivePage, Section } from "../components/Page";
 import type { Fact } from "../components/Page";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
-import { orDash, truncate, untilTime } from "../format";
+import { errorMessage, orDash, truncate, untilTime } from "../format";
 
 /** The state as the design names it, with why a paused one is paused. */
 function stateLabel(r: ResidentSummary): string {
@@ -55,7 +55,7 @@ function SpendMeter({ r }: { r: ResidentSummary }) {
             display: "block",
             height: "100%",
             width: `${Math.round(frac * 100)}%`,
-            background: frac >= 0.9 ? "var(--percussion, #c0392b)" : "var(--brass, #b8860b)",
+            background: frac >= 0.9 ? "var(--perc, #c0392b)" : "var(--brass, #b8860b)",
           }}
         />
       </span>
@@ -131,7 +131,7 @@ function Controls({ r }: { r: ResidentSummary }) {
     try {
       await controlResident(r.name, action);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }

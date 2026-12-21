@@ -539,10 +539,6 @@ def fetchSetupWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (token : 
     | .ok s => return s
     | .error e => throwThe IO.Error (.userError s!"kleis's setup for a task token: {e}")
 
-/-- `fetchSetupWith`, against the kleis `cfg` configures. -/
-def fetchSetup (cfg : KleisConfig) (token : String) : IO Setup :=
-  withKleis cfg (fetchSetupWith token)
-
 /-- The card for `token` (`GET /.kleis/v1/card`), as JSON `{"card": …}` or as text. For when
     neither derive nor setup carried one. -/
 def fetchCardWith [Monad m] [MonadExceptOf IO.Error m] [MonadKleis m] (token : String) :

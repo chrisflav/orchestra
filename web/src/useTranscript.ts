@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { transcriptStreamUrl, transcriptUrl, UnauthorizedError } from "./api";
 import type { Transcript, TranscriptEvent } from "./api";
 import { useAuth } from "./auth";
+import { errorMessage } from "./format";
 
 export interface LiveTranscript {
   events: TranscriptEvent[];
@@ -155,7 +156,7 @@ export function useTranscript(id: string, finished = false): LiveTranscript {
           onUnauthorizedRef.current();
           return;
         }
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errorMessage(err));
       });
 
     return () => {

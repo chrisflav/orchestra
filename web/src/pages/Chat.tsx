@@ -8,8 +8,8 @@ import {
   startSession,
   UnauthorizedError,
 } from "../api";
-import type { SessionDetail, TranscriptEvent } from "../api";
-import { orDash } from "../format";
+import type { LogEvent, SessionDetail, TranscriptEvent } from "../api";
+import { errorMessage, orDash } from "../format";
 import { Empty, List, Row } from "../components/List";
 import { LogView } from "../components/LogView";
 import { Facts, LivePage, Section } from "../components/Page";
@@ -79,7 +79,7 @@ function turnState(session: SessionDetail): {
 function errorText(err: unknown): string {
   if (err instanceof ApiError) return err.message;
   if (err instanceof UnauthorizedError) return "the session expired";
-  return err instanceof Error ? err.message : String(err);
+  return errorMessage(err);
 }
 
 /**
@@ -129,25 +129,44 @@ function agentEvents(events: TranscriptEvent[]) {
  * cannot say: what the person typed, and what the daemon did.
  */
 function Conversation({ events, working }: { events: TranscriptEvent[]; working: boolean }) {
+  // What `agentEvents` gave for each agent block so far, by the block's first event (the same
+  // object for as long as the transcript only grows): a block that has not grown keeps the array
+  // it had, so its memoised `LogView` is not drawn again.
+  const shownCache = useRef(new Map<TranscriptEvent, { count: number; shown: LogEvent[] }>());
   // Grouped so a run of agent events becomes one `LogView` rather than one per line, which is
   // what keeps the tool calls lined up the way they are on a task page. Memoised because the
   // arrays it builds are `LogView`'s props: rebuilt on every render they would make every block
-  // in the conversation look new on every frame.
+  // in the conversation look new on every frame. A new event only rebuilds the blocks: the
+  // `shown` arrays of all but a growing one are the ones from before (`shownCache`).
   const blocks = useMemo(() => {
-    const out: { kind: "agent" | "other"; events: TranscriptEvent[] }[] = [];
+    const out: { kind: "agent" | "other"; events: TranscriptEvent[]; shown: LogEvent[] }[] = [];
     for (const e of events) {
       const kind = e.kind === "agent" ? "agent" : "other";
       const last = out[out.length - 1];
       if (last && last.kind === kind) last.events.push(e);
-      else out.push({ kind, events: [e] });
+      else out.push({ kind, events: [e], shown: [] });
     }
+    const cache = shownCache.current;
+    const next = new Map<TranscriptEvent, { count: number; shown: LogEvent[] }>();
+    for (const b of out) {
+      if (b.kind !== "agent") continue;
+      const key = b.events[0]!;
+      const known = cache.get(key);
+      const entry =
+        known && known.count === b.events.length
+          ? known
+          : { count: b.events.length, shown: agentEvents(b.events) };
+      next.set(key, entry);
+      b.shown = entry.shown;
+    }
+    shownCache.current = next;
     // An agent block that renders nothing must not reach `LogView`, which draws its empty state
     // for an empty array — "This task has no log file.", in the middle of a conversation. Asked
     // with `agentEvents` itself rather than with a predicate that ought to agree with it: the
     // two differ on an `agent` event carrying no payload, which `readEvents` will happily hand
     // over because it validates `seq` and nothing else, deliberately, so that a field written by
     // a newer orchestra survives an older reader.
-    return out.filter((b) => b.kind !== "agent" || agentEvents(b.events).length > 0);
+    return out.filter((b) => b.kind !== "agent" || b.shown.length > 0);
   }, [events]);
 
   // "Thinking…" is a live status, not a line of transcript: it belongs at the end and only while
@@ -193,8 +212,8 @@ function Conversation({ events, working }: { events: TranscriptEvent[]; working:
         block.kind === "agent" ? (
           <LogView
             key={i}
-            events={agentEvents(block.events)}
-            total={agentEvents(block.events).length}
+            events={block.shown}
+            total={block.shown.length}
             truncated={false}
             flow
             collapseTools
