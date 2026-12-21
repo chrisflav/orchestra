@@ -38,6 +38,14 @@
 
 ### Other changes
 
+- **A private upstream is fetched with the PAT when the operator vouched for it.** A writing task's
+  token is the App installation on the fork's owner, which cannot see private repositories it is
+  not installed on, so such a task failed at its first fetch with "Repository not found". When a
+  `github.pats` entry or the queuing API client's file names the upstream, the daemon's own `git`
+  now fetches the upstream with the PAT, also when the fork has an installation. The fork's clone,
+  the agent's token, pushes and pull requests stay on the installation token; the PAT never enters
+  the sandbox or the workspace's git configuration.
+
 - **agy with a Google subscription sign-in.** A `google_signin` auth source of the `agy` backend
   names a vault: a directory of agy's own where the operator signs in once, as the daemon's user,
   and which no sandbox or pod is ever given. The official `agy` refreshes the token there

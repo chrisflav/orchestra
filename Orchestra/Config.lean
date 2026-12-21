@@ -1098,10 +1098,10 @@ structure IOTask (i o : ResultType) where
       the operator can read off and grant. -/
   nodeSelector : Option Json := none
   /-- The API client that queued this task (`Queue.QueueEntry.apiClient`), carried from its queue
-      entry. Never read from a task file. What it is used for: a read-only task on a repository the
-      GitHub App is not installed on is checked out with the PAT only when the operator named that
-      repository for it, and a client's `queue_policy.repos` is one place the operator does
-      (`TaskRunner.TaskGitHubAuth.patVouchedFor`). -/
+      entry. Never read from a task file. What it is used for: a task's upstream is fetched with the
+      PAT (rather than anonymously, or with the fork's App installation token) only when the
+      operator named that repository for it, and a client's `queue_policy.repos` is one place the
+      operator does (`TaskRunner.TaskGitHubAuth.patVouchedFor`). -/
   apiClient : Option String := none
 deriving Repr, Inhabited
 

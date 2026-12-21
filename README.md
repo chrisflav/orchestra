@@ -366,10 +366,16 @@ orchestra goes back to needing the source-side installation.
 It is also the destination of the `create_repository` MCP tool, which is the only way an agent
 creates a repository from scratch rather than by forking — and the only owner that tool will use.
 
-**The target must be readable by the App.** A task's token is minted for the *fork's* installation,
-and that token is what fetches the upstream. Public targets are fine. A private target the App is
-not installed on cannot be fetched — and cannot be forked in the first place — so such a task is
-skipped, with the reason on stderr under `[fork]`.
+**A private target needs the App or a vouched-for PAT.** A task's token is minted for the *fork's*
+installation, and that token is what fetches the upstream — unless the operator named the upstream
+as one the PAT may read: a `github.pats` entry covers it, or the task was queued by an API client
+whose file names it (`queue_policy.repos`, or its default repository). Then the daemon fetches the
+upstream with that PAT instead, so a private upstream the App is not installed on works. The PAT goes
+only to the daemon's own `git`, through that process's environment, while the workspace is prepared;
+it is never written to the workspace's git configuration, and the fork's clone, the agent's token
+and everything pushed or opened stay on the installation token. Public targets are fine either way.
+A private target with neither cannot be fetched, and a target that cannot be forked is skipped, with
+the reason on stderr under `[fork]`.
 
 A **read-only reviewer** never forks: it pushes nothing, so it works in the pull request's own
 repository and needs no writable fork at all.
