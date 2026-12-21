@@ -7,61 +7,44 @@ open Orchestra.StreamFormat
 
 namespace Orchestra.AgentDef
 
-private def jStr' (j : Json) (key : String) : String :=
-  j.getObjValAs? String key |>.toOption |>.getD ""
-
-private def jVal' (j : Json) (key : String) : Option Json :=
-  j.getObjVal? key |>.toOption
-
-/-- A string field that may be absent, where absent and empty mean the same thing. -/
-private def jStrOpt' (j : Json) (key : String) : Option String :=
-  match j.getObjValAs? String key with
-  | .ok s => if s.isEmpty then none else some s
-  | _     => none
-
-private def jArr' (j : Json) (key : String) : Option (Array Json) :=
-  match j.getObjVal? key with
-  | .ok (.arr a) => some a
-  | _ => none
-
 /-- Parse one line of vibe's `--output streaming` (newline-delimited LLMMessage JSON)
     into a `StreamFormat.Event`. Returns `none` for suppressed messages. -/
 private def vibeParseOutputLine (line : String) : Option Event :=
   match (Json.parse line.trimAscii.toString).toOption with
   | none => none
   | some json =>
-    match jStr' json "role" with
+    match jStr json "role" with
     | "assistant" =>
       -- Reasoning / thinking content takes priority
-      let reasoning := jStr' json "reasoning_content"
+      let reasoning := jStr json "reasoning_content"
       if !reasoning.isEmpty then
         some (.assistant (.thinking reasoning))
       else
         -- Tool calls
         let toolCallEvent : Option Event :=
-          match jArr' json "tool_calls" with
+          match jArr json "tool_calls" with
           | none => none
           | some toolCalls =>
             match toolCalls.back? with
             | none => none
             | some tc =>
-              let fn := jVal' tc "function" |>.getD (Json.mkObj [])
-              let name := jStr' fn "name"
-              let argsStr := jStr' fn "arguments"
+              let fn := jVal tc "function" |>.getD (Json.mkObj [])
+              let name := jStr fn "name"
+              let argsStr := jStr fn "arguments"
               let input := (Json.parse argsStr).toOption |>.getD (Json.mkObj [])
               -- `id` on a tool call and `tool_call_id` on the message that answers it are the
               -- OpenAI message shape vibe speaks. Read rather than required: a release that
               -- stops sending them leaves the pairing unknown, which is what `none` says.
-              some (.assistant (.toolUse name input (jStrOpt' tc "id")))
+              some (.assistant (.toolUse name input (jStr? tc "id")))
         match toolCallEvent with
         | some e => some e
         | none =>
           -- Plain text content
-          let content := jStr' json "content"
+          let content := jStr json "content"
           if content.isEmpty then none
           else some (.assistant (.text content))
     | "tool" =>
-      some (.toolResult (jStr' json "content") "" (jStrOpt' json "tool_call_id"))
+      some (.toolResult (jStr json "content") "" (jStr? json "tool_call_id"))
     | _ => none
 
 /-- Read the full session ID from the most recent session log under `vibeHome/logs/session/`. -/

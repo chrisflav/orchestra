@@ -11,13 +11,17 @@ private def truncate (s : String) (n : Nat := 150) : String :=
   if s.length ≤ n then s
   else String.ofList (s.toList.take n) ++ "..."
 
-private def jStr (j : Json) (key : String) : String :=
+/-- The string field `key` of `j`, or empty when it is absent or not a string. Shared with the
+    backends' own stream parsers (`Agents/Vibe.lean`). -/
+def jStr (j : Json) (key : String) : String :=
   j.getObjValAs? String key |>.toOption |>.getD ""
 
-private def jVal (j : Json) (key : String) : Option Json :=
+/-- The field `key` of `j`, if there is one. -/
+def jVal (j : Json) (key : String) : Option Json :=
   j.getObjVal? key |>.toOption
 
-private def jArr (j : Json) (key : String) : Option (Array Json) :=
+/-- The array field `key` of `j`, if it is one. -/
+def jArr (j : Json) (key : String) : Option (Array Json) :=
   match j.getObjVal? key with
   | .ok (.arr a) => some a
   | _ => none
@@ -164,7 +168,8 @@ instance : FromJson Event where
 
 -- Parsing
 
-private def jStr? (j : Json) (key : String) : Option String :=
+/-- A string field that may be absent, where absent and empty mean the same thing. -/
+def jStr? (j : Json) (key : String) : Option String :=
   match j.getObjValAs? String key with
   | .ok s => if s.isEmpty then none else some s
   | _     => none
