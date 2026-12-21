@@ -52,6 +52,9 @@
   `~/.local/bin/agy` there, or the source's `agy_binary`, never one from `PATH`, and refuses one
   that lies in a directory a sandbox may write. See the README's *the agy backend* and `docs/agy-auth.md`, which also states the terms
   risk.
+- Each database call makes one round trip fewer: `extra_float_digits` is set once when a
+  connection is opened, not again on every call. An idle daemon sends about a third fewer
+  statements. A live conversation on the dashboard redraws only the turn that is growing.
 - The check of the `agy` run with a Google sign-in is stricter. A directory the path passes
   through and leaves again with `..` is refused when a sandbox may write where it is, like the
   links on the way. A granted directory is kept in `agy/sandbox-writable.json` both as written and
