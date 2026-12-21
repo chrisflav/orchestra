@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LogEvent } from "../api";
 import { truncate } from "../format";
@@ -326,7 +326,11 @@ function FoldedRun({ events, maxBlob }: { events: LogEvent[]; maxBlob: number })
  * `scrollHeight` on every frame, a synchronous layout per block, for a page that has exactly one
  * place worth pinning to — the window.
  */
-export function LogView({
+/**
+ * Memoised: a conversation draws one per agent turn, and every frame of a live turn would
+ * otherwise draw all the earlier ones again, which do not change.
+ */
+export const LogView = memo(function LogView({
   events,
   total,
   truncated,
@@ -360,6 +364,24 @@ export function LogView({
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [events, flow]);
 
+  // Consecutive folded events become one run; everything else stays one entry per event. What
+  // folds depends on the reader: in a conversation, everything that is the agent working; in a
+  // task log, only its bookkeeping — the tool calls there are what the log is for. Noise never
+  // splits a run of work, so in a conversation it folds into whichever run it falls in.
+  // Above the early return below, as a hook has to be.
+  const runs = useMemo(() => {
+    const folds = (event: LogEvent) =>
+      isNoise(event) || (collapseTools && (isToolwork(event) || isThought(event)));
+    const out: { folded: boolean; events: LogEvent[] }[] = [];
+    for (const event of withoutEchoedResults(events)) {
+      const folded = folds(event);
+      const last = out[out.length - 1];
+      if (last && last.folded === folded) last.events.push(event);
+      else out.push({ folded, events: [event] });
+    }
+    return out;
+  }, [events, collapseTools]);
+
   if (events.length === 0) {
     return <p className="empty">{empty}</p>;
   }
@@ -369,19 +391,6 @@ export function LogView({
     if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
   };
 
-  // Consecutive folded events become one run; everything else stays one entry per event. What
-  // folds depends on the reader: in a conversation, everything that is the agent working; in a
-  // task log, only its bookkeeping — the tool calls there are what the log is for. Noise never
-  // splits a run of work, so in a conversation it folds into whichever run it falls in.
-  const folds = (event: LogEvent) =>
-    isNoise(event) || (collapseTools && (isToolwork(event) || isThought(event)));
-  const runs: { folded: boolean; events: LogEvent[] }[] = [];
-  for (const event of withoutEchoedResults(events)) {
-    const folded = folds(event);
-    const last = runs[runs.length - 1];
-    if (last && last.folded === folded) last.events.push(event);
-    else runs.push({ folded, events: [event] });
-  }
 
   return (
     <div className={flow ? "log-plain" : "panel"}>
@@ -413,4 +422,4 @@ export function LogView({
       </div>
     </div>
   );
-}
+});
