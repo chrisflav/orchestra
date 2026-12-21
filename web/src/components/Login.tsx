@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { useAuth } from "../auth";
+import { errorMessage } from "../format";
 import { ThemeToggle } from "../theme";
 import { Mark } from "./Mark";
 
@@ -71,7 +72,7 @@ export function Login() {
         setPassword("");
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setBusy(false);
     }

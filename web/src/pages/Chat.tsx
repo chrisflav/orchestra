@@ -9,7 +9,7 @@ import {
   UnauthorizedError,
 } from "../api";
 import type { SessionDetail, TranscriptEvent } from "../api";
-import { orDash } from "../format";
+import { errorMessage, orDash } from "../format";
 import { Empty, List, Row } from "../components/List";
 import { LogView } from "../components/LogView";
 import { Facts, LivePage, Section } from "../components/Page";
@@ -79,7 +79,7 @@ function turnState(session: SessionDetail): {
 function errorText(err: unknown): string {
   if (err instanceof ApiError) return err.message;
   if (err instanceof UnauthorizedError) return "the session expired";
-  return err instanceof Error ? err.message : String(err);
+  return errorMessage(err);
 }
 
 /**

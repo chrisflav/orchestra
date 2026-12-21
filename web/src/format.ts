@@ -4,6 +4,11 @@ export function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
+/** What went wrong, as text: an `Error`'s message, or whatever else was thrown. */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 /**
  * An absent value reads as an em dash, so a blank never looks like a missing one.
  *

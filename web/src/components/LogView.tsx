@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LogEvent } from "../api";
+import { truncate } from "../format";
 import { Markdown } from "./Markdown";
 
 /** Cap on how much of a single stdout/stderr blob is rendered inline.
@@ -12,10 +13,6 @@ const MAX_BLOB = 4000;
 
 function clamp(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n… ${text.length - max} more characters`;
-}
-
-function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
 /**

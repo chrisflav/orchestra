@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { cancelTask, UnauthorizedError } from "../api";
 import { useAuth } from "../auth";
+import { errorMessage } from "../format";
 
 /** What the control is in the middle of, which is the only state it has. */
 type Phase =
@@ -42,7 +43,7 @@ export function CancelTask({ id }: { id: string }) {
         onUnauthorized();
         return;
       }
-      setPhase({ kind: "said", text: err instanceof Error ? err.message : String(err), bad: true });
+      setPhase({ kind: "said", text: errorMessage(err), bad: true });
     }
   };
 

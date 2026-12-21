@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, fetchEndpoint, sseUrl, UnauthorizedError } from "./api";
 import type { Endpoint, PayloadOf, QueryParams } from "./api";
 import { useAuth } from "./auth";
+import { errorMessage } from "./format";
 
 export interface LiveData<T> {
   data: T | null;
@@ -115,7 +116,7 @@ export function useLiveData<E extends Endpoint>(
             const definitive = err instanceof ApiError && err.status >= 400 && err.status < 500;
             // A page already on screen stays there through an outage rather than being
             // replaced by the error of one failed reconnect.
-            if (definitive || !shown) setError(err instanceof Error ? err.message : String(err));
+            if (definitive || !shown) setError(errorMessage(err));
             // A 4xx is an answer about this request, and asking again will not change it. A 5xx
             // or a network failure is a server that may come back: keep trying.
             if (definitive) {
