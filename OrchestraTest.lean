@@ -37,6 +37,7 @@ import OrchestraTest.ExamplesTest
 import OrchestraTest.ExecTest
 import OrchestraTest.CancelTest
 import OrchestraTest.KubernetesTest
+import OrchestraTest.KubernetesConnectionTest
 import OrchestraTest.ReattachTest
 import OrchestraTest.KubernetesLiveTest
 import OrchestraTest.ParallelQueueTest

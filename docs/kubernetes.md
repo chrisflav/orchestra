@@ -1221,6 +1221,25 @@ see restarts, above). An interactive session's agent is still a plain
 launch kills whatever the last one left behind before starting, so two agents never share a
 checkout.
 
+**A connection that stalls or drops while a task starts.** Starting a task writes into its pod
+through `kubectl exec`: the run helper, each command's environment, kleis's files, the directories,
+the checkout and the other staged directories. Each of those goes over the API server's connection
+to the node's kubelet, which can drop (`error dialing backend: EOF`, `unable to upgrade
+connection`) or stall without failing. These writes, and every other `kubectl` call except the
+copies back out of the pod and the connections that follow a running command, are therefore
+killed, with the `tar` feeding them, once they have run for `kubectl_timeout_seconds` (60 by
+default). A call that waits by
+design gets that much on top of its own wait (`kubectl wait`, a delete that waits for the pod), and
+a copy of a directory gets its size at `copy_bytes_per_second` (1 MiB/s by default) on top: a
+300 MiB checkout may take six minutes before it counts as stalled. A write that failed for its
+connection, a stall included, is tried twice more, 2 and 4 seconds later. Each write can be
+repeated: a file is written whole again, a directory's archive is extracted again over whatever
+half of it the attempt before left, and `mkdir -p` of a directory already there does nothing. A
+write that fails for a reason of the pod's own (`Permission denied`, a container that is gone) is
+not tried again. If it still fails, the task fails with what `kubectl` said
+(`could not write …`, `could not copy …`, with `did not finish within …s; killed` for a stall), the
+pod is deleted and the slot is free for the next task.
+
 **Every task failing the same way at the first launch** is almost always the image running as
 root — see "what you need". Two symptoms, depending on how far it gets:
 `--dangerously-skip-permissions cannot be used with root/sudo privileges` from the agent, or
@@ -1254,6 +1273,8 @@ the cluster was actually asked for.
 | `mcp_ports` | *(any free port)* | `[from, to]` the MCP server may listen on, for a daemon something has to route to |
 | `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod |
 | `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count, up to a cap of the room wait plus twice this ([several nodes](#several-nodes)) |
+| `kubectl_timeout_seconds` | `60` | how long one `kubectl` call may run before it is killed; a call that waits by design gets its own wait on top ([operating it](#operating-it)) |
+| `copy_bytes_per_second` | `1048576` | the slowest rate a directory is expected to reach the pod at: a copy gets `kubectl_timeout_seconds` plus its size at this rate before it counts as stalled |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `seccomp_profile` | `RuntimeDefault` | the agent container's seccomp profile: `RuntimeDefault`, `Unconfined` or `Localhost:<path under /var/lib/kubelet/seccomp>` ([user namespaces](#a-seccomp-profile-that-allows-user-namespaces)) |
