@@ -1228,17 +1228,25 @@ to the node's kubelet, which can drop (`error dialing backend: EOF`, `unable to 
 connection`) or stall without failing. These writes, and every other `kubectl` call except the
 copies back out of the pod and the connections that follow a running command, are therefore
 killed, with the `tar` feeding them, once they have run for `kubectl_timeout_seconds` (60 by
-default). A call that waits by
-design gets that much on top of its own wait (`kubectl wait`, a delete that waits for the pod), and
-a copy of a directory gets its size at `copy_bytes_per_second` (1 MiB/s by default) on top: a
-300 MiB checkout may take six minutes before it counts as stalled. A write that failed for its
-connection, a stall included, is tried twice more, 2 and 4 seconds later. Each write can be
-repeated: a file is written whole again, a directory's archive is extracted again over whatever
-half of it the attempt before left, and `mkdir -p` of a directory already there does nothing. A
-write that fails for a reason of the pod's own (`Permission denied`, a container that is gone) is
-not tried again. If it still fails, the task fails with what `kubectl` said
-(`could not write …`, `could not copy …`, with `did not finish within …s; killed` for a stall), the
-pod is deleted and the slot is free for the next task.
+default). A call that waits by design gets that much on top of its own wait (`kubectl wait`, a
+delete that waits for the pod). A copy of a directory gets its size on top, at
+`copy_bytes_per_second` (256 KiB/s by default) with 1 KiB more for each file, directory and link:
+a 300 MiB checkout of 20,000 files may take about 22 minutes before it counts as stalled. A call
+that exited successfully as its time ran out counts as a success.
+
+A write that failed for its connection, a stall included, is tried twice more, 2 and 4 seconds
+later. Killing the local `kubectl` does not stop what it started in the pod, and a stalled stream
+can deliver the rest of its input after the next attempt has finished; a `tar` left to read it
+would replace files that attempt wrote with cut-off ones. So each attempt leaves a marker in
+`/orchestra`, and before it writes anything it stops every earlier attempt of the same write that
+is still running in the pod, or gives up if a later one has started. With that, writing again is
+safe: a file is written whole again, an archive is extracted again over what the attempt before
+left, and `mkdir -p` of a directory already there does nothing. A write that fails for a reason
+of the pod's own (`Permission denied`, a container that is gone) is not tried again. If it still
+fails, the task fails with what `kubectl` said (`could not write …`, `could not copy …`, with
+`did not finish within …s; killed` for a stall), the pod is deleted and the slot is free for the
+next task. A pod or workspace claim whose create stalled is deleted by name, at once and again a
+`kubectl_timeout_seconds` later, in case the create was carried out after all.
 
 **Every task failing the same way at the first launch** is almost always the image running as
 root — see "what you need". Two symptoms, depending on how far it gets:
@@ -1274,7 +1282,7 @@ the cluster was actually asked for.
 | `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod |
 | `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count, up to a cap of the room wait plus twice this ([several nodes](#several-nodes)) |
 | `kubectl_timeout_seconds` | `60` | how long one `kubectl` call may run before it is killed; a call that waits by design gets its own wait on top ([operating it](#operating-it)) |
-| `copy_bytes_per_second` | `1048576` | the slowest rate a directory is expected to reach the pod at: a copy gets `kubectl_timeout_seconds` plus its size at this rate before it counts as stalled |
+| `copy_bytes_per_second` | `262144` | the slowest rate a directory is expected to reach the pod at: a copy gets `kubectl_timeout_seconds` plus its size, with 1 KiB for each entry, at this rate before it counts as stalled |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `seccomp_profile` | `RuntimeDefault` | the agent container's seccomp profile: `RuntimeDefault`, `Unconfined` or `Localhost:<path under /var/lib/kubelet/seccomp>` ([user namespaces](#a-seccomp-profile-that-allows-user-namespaces)) |

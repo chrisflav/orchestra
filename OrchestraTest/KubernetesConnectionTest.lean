@@ -42,19 +42,28 @@ private def droppedError : String :=
 
     - `hang`: it never answers, leaving its pid in `root/hung`;
     - `drop-once`: the first `exec` lets 3 KiB of its input through and then drops;
+    - `stale`: the first `exec` drops for the daemon, but what it started in the pod goes on: it
+      has 3 KiB of its input at once, and the next 4 KiB (or as many bytes as `root/tail` says;
+      not the rest) only once the second `exec` has finished, which waits for it to end;
     - `drop`: every `exec` drops;
-    - `real`: every `exec` fails as a `tar` in the pod that may not write would. -/
+    - `real`: every `exec` fails as a `tar` in the pod that may not write would;
+    - `create-hang`: a `create` never answers; everything else succeeds. -/
 private def fakeKubectl (root : System.FilePath) (mode : String) : IO System.FilePath := do
   let kubectl := root / "kubectl"
   IO.FS.writeFile (root / "mode") mode
   IO.FS.writeFile kubectl s!"#!/bin/sh
-echo \"$*\" >> '{root}/calls'
-case \" $* \" in *' exec '*) ;; *) exit 0 ;; esac
+echo \"$1 $2 $3 $4 $5\" >> '{root}/calls'
+mode=$(cat '{root}/mode')
+case \" $* \" in
+  *' create '*) [ \"$mode\" = create-hang ] && exec sleep 600; exit 0 ;;
+  *' exec '*) ;;
+  *) exit 0 ;;
+esac
 n=$(( $(cat '{root}/n' 2>/dev/null || echo 0) + 1 ))
 echo $n > '{root}/n'
 while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done
 shift
-case $(cat '{root}/mode') in
+case $mode in
   hang) echo $$ > '{root}/hung'; exec sleep 600 ;;
   drop-once)
     if [ $n -eq 1 ]; then
@@ -63,19 +72,38 @@ case $(cat '{root}/mode') in
       echo '{droppedError}' >&2
       exit 1
     fi ;;
+  stale)
+    if [ $n -eq 1 ]; then
+      cat > '{root}/stale.tar'
+      ( \{ head -c 3072 '{root}/stale.tar'
+          while [ ! -e '{root}/go' ]; do sleep 0.05; done
+          tail -c +3073 '{root}/stale.tar' |
+            head -c $(cat '{root}/tail' 2>/dev/null || echo 4096); } | \"$@\"
+        touch '{root}/stale-done' ) > /dev/null 2>&1 < /dev/null &
+      sleep 0.5
+      echo '{droppedError}' >&2
+      exit 1
+    fi
+    \"$@\"; rc=$?
+    touch '{root}/go'
+    while [ ! -e '{root}/stale-done' ]; do sleep 0.05; done
+    exit $rc ;;
   drop) cat > /dev/null; echo '{droppedError}' >&2; exit 1 ;;
   real) cat > /dev/null; echo 'tar: ./f: Cannot open: Permission denied' >&2; exit 2 ;;
 esac
 exec \"$@\"
 "
+  IO.FS.createDirAll (root / "markers")
   let out ← IO.Process.output { cmd := "chmod", args := #["+x", kubectl.toString] }
   unless out.exitCode == 0 do throw (.userError s!"chmod: {out.stderr}")
   return kubectl
 
-/-- A configuration for the stand-in: one second for a call, retries a tenth of a second apart. -/
+/-- A configuration for the stand-in: one second for a call, retries a tenth of a second apart,
+    the attempts' markers (`supersedeScript`) beside it. -/
 private def configFor (kubectl : System.FilePath) : Config :=
   { kubectl := kubectl.toString, mcpHost := "localhost", kubectlTimeoutSeconds := 1
-    connectionRetryMs := 100 }
+    connectionRetryMs := 100
+    markerDir := ((kubectl.parent.getD ".") / "markers").toString }
 
 /-- How many `exec`s the stand-in was asked for. -/
 private def execCalls (root : System.FilePath) : IO Nat := do
@@ -107,13 +135,24 @@ namespaces/o/pods/p/exec\": EOF\ntar: -: Wrote only 4096 of 10240 bytes")
 (\"agent\")") "not a container that is gone, in the same words"
   TestM.assert (!connectionFailure "Error from server (NotFound): pods \"p\" not found")
     "not a pod that is gone"
+  TestM.assert (!connectionFailure "tar: Unexpected EOF in archive\ntar: Error is not recoverable")
+    "not a tar that read a cut stream, on its own"
+  TestM.assert (connectionFailure "error: http2: server sent GOAWAY and closed the connection")
+    "an API server going away"
+  TestM.assert (connectionFailure "error: context deadline exceeded") "a deadline"
+  TestM.assert (connectionFailure "dial tcp 10.0.0.7:10250: connect: connection timed out")
+    "a connection that timed out"
+  TestM.assert (connectionFailure "error: unable to upgrade connection: 503 Service Unavailable")
+    "an API server that cannot answer"
 
 @[test]
 def copyBoundGrowsWithTheCopy : Test := do
   let cfg : Config := { mcpHost := "h" }
   TestM.assertEqual (copyBoundSeconds cfg 0) 60 (msg := "an empty copy gets a call's time")
-  TestM.assertEqual (copyBoundSeconds cfg (300 * 1048576)) 360
-    (msg := "300 MiB get five minutes more at the default 1 MiB/s")
+  TestM.assertEqual (copyBoundSeconds cfg (300 * 1048576) 0) 1260
+    (msg := "300 MiB get twenty minutes more at the default 256 KiB/s")
+  TestM.assertEqual (copyBoundSeconds cfg 0 100000) 450
+    (msg := "a hundred thousand empty files cost a KiB each")
   match Config.fromJson (Lean.Json.mkObj [("mcp_host", .str "h"),
       ("kubectl_timeout_seconds", .num 30), ("copy_bytes_per_second", .num 0)]) with
   | .ok c =>
@@ -122,15 +161,15 @@ def copyBoundGrowsWithTheCopy : Test := do
   | .error e => TestM.fail e
 
 @[test]
-def treeBytesLeavesOutTheExcludes : Test := do
+def treeSizeLeavesOutTheExcludes : Test := do
   let n ← withScratch "k8s-tree-bytes" fun root => do
     IO.FS.createDirAll (root / "src" / ".lake")
     IO.FS.writeFile (root / "src" / "a") "12345"
     IO.FS.writeFile (root / "src" / ".lake" / "big") (String.ofList (List.replicate 1000 'x'))
     IO.FS.createDirAll (root / "src" / "mem")
     IO.FS.writeFile (root / "src" / "mem" / "m") "123"
-    treeBytes (root / "src") #[".lake", "./mem"]
-  TestM.assertEqual n 5 (msg := "only what is not excluded or staged on its own")
+    treeSize (root / "src") #[".lake", "./mem"]
+  TestM.assertEqual n (5, 1) (msg := "only what is not excluded or staged on its own")
 
 /-! ## Writing a file -/
 
@@ -205,6 +244,39 @@ def stageInCopiesAgainOverAHalfCopy : Test := do
   TestM.assertEqual calls 2 (msg := "the copy cut off half way is made again")
   TestM.assert same "and the tree in the pod is the tree, whole"
 
+/-- The bad order: the first attempt's stream stalls, the daemon gives up on it and copies again,
+    and only after that copy has finished does the stalled stream deliver more. A `tar` in the pod
+    left to read it would unlink files the second attempt wrote and leave one cut off; the second
+    attempt stopped it before it began (`supersedeScript`). -/
+@[test]
+def stageInIsNotUndoneByAStaleAttempt : Test := do
+  let (same, calls) ← withScratch "k8s-stage-stale" fun root => do
+    let kubectl ← fakeKubectl root "stale"
+    -- Ten files of 3000 bytes, 3584 in the archive each: the stale input ends inside the fifth,
+    -- whose header it carries, so a `tar` left reading it would make that file again, cut off.
+    IO.FS.writeFile (root / "tail") "12288"
+    for i in [0:10] do
+      IO.FS.createDirAll (root / "src")
+      IO.FS.writeFile (root / "src" / s!"f{i}") (String.ofList (List.replicate 3000 'f'))
+    IO.FS.createDirAll (root / "pod")
+    stageIn (configFor kubectl) "pod" (root / "src").toString (root / "pod").toString
+    let diff ← IO.Process.output
+      { cmd := "diff", args := #["-r", "--no-dereference", (root / "src").toString,
+          (root / "pod").toString] }
+    return (diff.exitCode == 0, ← execCalls root)
+  TestM.assertEqual calls 2 (msg := "copied again after the first attempt dropped")
+  TestM.assert same "and the stale attempt's input, arriving after, changes nothing"
+
+@[test]
+def putFileIsNotUndoneByAStaleAttempt : Test := do
+  let contents ← withScratch "k8s-put-stale" fun root => do
+    let kubectl ← fakeKubectl root "stale"
+    IO.FS.createDirAll (root / "pod")
+    let big := String.ofList (List.replicate 9000 'e')
+    putFile (configFor kubectl) "pod" (root / "pod" / "env").toString big
+    return (← IO.FS.readFile (root / "pod" / "env")).length
+  TestM.assertEqual contents 9000 (msg := "the file the retry wrote stays whole")
+
 @[test]
 def stageInStalledIsKilledAndFails : Test := do
   let (err, calls, hungAlive, tookMs) ← withScratch "k8s-stage-hang" fun root => do
@@ -248,5 +320,23 @@ def openSessionOverAStalledPodFailsAndDeletesIt : Test := do
       s!"the task fails, naming the write that stalled: {e}"
   | none => TestM.fail "a session over a pod that cannot be written to opened"
   TestM.assert deleted "and the pod is deleted"
+
+@[test]
+def openSessionWhoseCreateStallsDeletesThePod : Test := do
+  let (err, deleted) ← withScratch "k8s-create-hang" fun root => do
+    let kubectl ← fakeKubectl root "create-hang"
+    IO.FS.createDirAll (root / "work")
+    let spec : SessionSpec := {
+      workdir := root / "work", label := "t-2"
+      grants := #[{ path := (root / "work").toString, access := .rwx, from_ := .orchestra }] }
+    let err ← thrown (discard <| openSession (configFor kubectl) spec)
+    let calls ← IO.FS.readFile (root / "calls")
+    return (err, contains calls "delete pod orchestra-")
+  match err with
+  | some e =>
+    TestM.assert (contains e "could not create pod" && contains e "did not finish within")
+      s!"the task fails, saying the create stalled: {e}"
+  | none => TestM.fail "a session whose pod create stalled opened"
+  TestM.assert deleted "and the pod it may have made is deleted by name"
 
 end OrchestraTest.KubernetesConnection

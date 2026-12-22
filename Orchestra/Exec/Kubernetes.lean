@@ -223,6 +223,10 @@ def seccompRepoKeyError? (k : String) : Option String :=
     else some s!"'{k}' is not a repository's owner/name"
   | _ => some s!"'{k}' is not a repository's owner/name (e.g. 'acme/widgets')"
 
+/-- Where orchestra keeps its own files in the pod: the environment for each command. An
+    `emptyDir`, so nothing survives the task. -/
+def controlPath : String := "/orchestra"
+
 /-- What this backend needs from `execution.options`.
 
     `mcp_host` is the only one without a default — nothing can guess where a pod reaches this
@@ -357,12 +361,19 @@ structure Config where
       this, and a copy of a directory its size at `copyBytesPerSecond` (`copyBoundSeconds`). -/
   kubectlTimeoutSeconds : Nat := 60
   /-- The slowest rate a directory is expected to reach the pod at. Only a bound: a copy still
-      going after `kubectlTimeoutSeconds` plus its size at this rate is taken to have stalled. -/
-  copyBytesPerSecond : Nat := 1048576
+      going after `kubectlTimeoutSeconds` plus its size at this rate (`copyBoundSeconds`) is
+      taken to have stalled. Cautious, at 256 KiB/s: a copy killed for a bound that was too tight
+      is tried again under the same bound, and a copy that would have finished fails three times
+      over. -/
+  copyBytesPerSecond : Nat := 262144
   /-- The wait before a write into the pod whose connection failed is tried again, doubled before
       each further attempt (`retryOnConnection`). Not read from the configuration: tests shorten
       it. -/
   connectionRetryMs : Nat := 2000
+  /-- Where the attempts of a write into the pod leave their markers (`supersedeScript`):
+      `controlPath`, which every pod has. Not read from the configuration: in tests the stand-in
+      pod is a directory on this machine. -/
+  markerDir : String := controlPath
   /-- Whether the *checkout* is copied back out when the task ends. Off means the daemon's copy
       stays as the agent found it — which is only right when nothing local reads it afterwards.
 
@@ -403,10 +414,6 @@ structure Config where
       without regard to case, as the repository pins under `images` are (`Config.pinFor`). -/
   repoSeccompProfiles : Array (String × SeccompProfile) := #[]
 deriving Inhabited
-
-/-- Where orchestra keeps its own files in the pod: the environment for each command. An
-    `emptyDir`, so nothing survives the task. -/
-def controlPath : String := "/orchestra"
 
 /-- Whether `s` is a Kubernetes label value as one this backend selects on: 1–63 characters of
     `[A-Za-z0-9._-]`, starting and ending alphanumeric. Kubernetes itself also allows the empty
@@ -631,7 +638,7 @@ $HOME. Use task_volumes, which gives each task chain its own checkout and home"
     deadlineSeconds := nat "deadline_seconds" 14400
     startupTimeoutSeconds := nat "startup_timeout_seconds" 600
     kubectlTimeoutSeconds := max 1 (nat "kubectl_timeout_seconds" 60)
-    copyBytesPerSecond := max 1 (nat "copy_bytes_per_second" 1048576)
+    copyBytesPerSecond := max 1 (nat "copy_bytes_per_second" 262144)
     syncBack := j.getObjValAs? Bool "sync_back" |>.toOption |>.getD true
     excludes
     homePath := (jsonStr? j "home_path").getD "/home/agent"
@@ -1078,13 +1085,17 @@ def timedOutCode : UInt32 := 124
 /-- Run `cmd` to its end, for at most `seconds` when given, and collect what it said. In a process
     group of its own, so that one still running at the end is killed with everything it started —
     a shell's whole pipeline, not the shell alone — and answers `timedOutCode`, with a standard
-    error that says so. `input`, when given, is its standard input; otherwise it reads none. -/
+    error that says so. `input`, when given, is its standard input; otherwise it reads none.
+
+    One that exited 0 as its time ran out succeeded, and says so: the kill came too late to undo
+    anything, and answering `timedOutCode` would have its caller undo it (`openSession` deletes a
+    pod whose create timed out). -/
 def runBounded (cmd : String) (args : Array String) (seconds : Option Nat)
     (input : Option String := none) : IO (UInt32 × String × String) := do
   let out ← Process.runProcessIO
     { cmd, args, setsid := true, stdin := if input.isSome then .piped else .null }
     (input.getD "") (seconds.map (· * 1000))
-  if out.timedOut then
+  if out.timedOut && out.exitCode != 0 then
     let said := out.stderr.trimAscii.toString
     return (timedOutCode, out.stdout, s!"{said}{if said.isEmpty then "" else "\n"}\
 did not finish within {seconds.getD 0}s; killed")
@@ -1106,16 +1117,21 @@ private def shell (script : String) (seconds : Option Nat := none) :
 
 /-- Whether `kubectl` failed for its connection rather than for what ran in the pod: the API
     server could not reach the node's kubelet (`error dialing backend`), the stream could not be
-    set up (`unable to upgrade connection`) or broke (`EOF`, a reset), or the call stalled and was
-    killed (`runBounded`). Each is the network's, and a second attempt can go through; a pod or a
-    container that is not there is not, though it can come with the same words
+    set up (`unable to upgrade connection`) or broke (`: EOF`, a reset, an HTTP/2 `GOAWAY`), the API
+    server was not there to answer (`503`, a deadline), or the call stalled and was killed
+    (`runBounded`). Each is the network's, and a second attempt can go through; a pod or a container
+    that is not there is not, though it can come with the same words
     (`unable to upgrade connection: container not found`), and neither is anything a command in
-    the pod said. -/
+    the pod said — `tar: Unexpected EOF in archive` included, which is a `tar` reading a cut
+    stream, and says nothing about why it was cut. Go's own `EOF` is matched as the end of an error
+    (`: EOF`) or as `unexpected EOF`, which `tar`'s capital `Unexpected` is not. -/
 def connectionFailure (err : String) : Bool :=
   let refusals := ["not found", "NotFound", "Forbidden", "forbidden"]
-  let markers := ["error dialing backend", "unable to upgrade connection", "EOF",
-    "connection reset by peer", "connection refused", "i/o timeout", "TLS handshake timeout",
-    "http2: client connection lost", "use of closed network connection",
+  let markers := ["error dialing backend", "unable to upgrade connection", ": EOF",
+    "unexpected EOF", "connection reset by peer", "connection refused", "connection timed out",
+    "i/o timeout", "TLS handshake timeout", "http2: client connection lost", "GOAWAY",
+    "use of closed network connection", "context deadline exceeded", "Service Unavailable",
+    "ServiceUnavailable", "the server is currently unable to handle the request",
     "did not finish within"]
   !refusals.any (err.contains ·) && markers.any (err.contains ·)
 
@@ -1124,45 +1140,104 @@ def connectionAttempts : Nat := 3
 
 /-- Run `attempt`, a write into the pod that can be repeated, and run it again while it fails
     for its connection (`connectionFailure`): up to `connectionAttempts` times in all, after
-    `cfg.connectionRetryMs` and then twice that. What the last attempt answered is the answer, so a
-    write that never gets through fails with the connection's error, and one that fails for a real
-    reason fails at once with its own. `what` names the write in the log. -/
-def retryOnConnection (cfg : Config) (what : String) (attempt : IO (UInt32 × String × String)) :
-    IO (UInt32 × String × String) := do
-  let mut result ← attempt
+    `cfg.connectionRetryMs` and then twice that. `attempt` is told which attempt it is, from 1, for
+    `supersedeScript`. What the last attempt answered is the answer, so a write that never gets
+    through fails with the connection's error, and one that fails for a real reason fails at once
+    with its own. `what` names the write in the log. -/
+def retryOnConnection (cfg : Config) (what : String)
+    (attempt : Nat → IO (UInt32 × String × String)) : IO (UInt32 × String × String) := do
+  let mut result ← attempt 1
   for i in [1:connectionAttempts] do
     if result.1 == 0 || !connectionFailure result.2.2 then return result
     let waitMs := cfg.connectionRetryMs * 2 ^ (i - 1)
     IO.eprintln s!"  [k8s] {what}: the connection to the pod failed; trying again in \
 {waitMs} ms ({i + 1} of {connectionAttempts}): {result.2.2.trimAscii}"
     IO.sleep (UInt32.ofNat waitMs)
-    result ← attempt
+    result ← attempt (i + 1)
   return result
 
-/-- How long a copy of `bytes` into the pod may take: `kubectlTimeoutSeconds`, and the bytes at
-    `copyBytesPerSecond`. -/
-def copyBoundSeconds (cfg : Config) (bytes : Nat) : Nat :=
-  cfg.kubectlTimeoutSeconds + bytes / max 1 cfg.copyBytesPerSecond
+/-- What each attempt of a repeatable write runs in the pod, in front of the write itself:
+    `sh -c supersedeScript orchestra <dir> <key> <n> <command...>`, for attempt `n` of the write
+    called `key`, with its markers in `dir` (`Config.markerDir`).
 
-/-- The bytes in the regular files under `root`, following no link, leaving out an entry whose
-    name, or path from `root` as `./name`, is in `skip`. What `stageIn` is about to copy, near
-    enough for a bound: an exclude that is a glob rather than a name is not matched here, and what
-    it leaves out is counted; a directory that cannot be read counts for nothing, and is the
-    copy's to fail on. -/
-partial def treeBytes (root : System.FilePath) (skip : Array String) (rel : String := ".") :
-    IO Nat := do
-  let mut total := 0
+    Killing the local `kubectl` of an attempt that stalled does not stop what it started in the
+    pod. A stream that stalled can still deliver the rest of its input once the next attempt has
+    written everything — and a `tar` that goes on then unlinks the files that attempt wrote and
+    leaves the last one it reaches cut off where its stream ends. So every attempt writes its
+    process id to `<dir>/.write-<key>.<n>` before it starts, and then:
+
+    - gives up, without writing anything, if a later attempt's marker is there;
+    - otherwise kills each earlier attempt's process and waits (up to ten seconds) for it to be
+      gone, and only then runs the write, `exec`'d so that its process id is the one in its
+      marker.
+
+    Whatever order two attempts' scripts run in, the earlier one never writes after the later one
+    has begun: each writes its marker before it looks for the other's, so of two that overlap the
+    later one sees the earlier's marker and kills it, or the earlier one sees the later's and stops.
+    -/
+def supersedeScript : String := "\n".intercalate [
+  "m=$1/.write-$2; n=$3; shift 3",
+  "echo $$ > \"$m.$n\"",
+  "for f in \"$m\".*; do",
+  "  [ -e \"$f\" ] || continue",
+  "  if [ \"${f##*.}\" -gt \"$n\" ]; then echo \"superseded by attempt ${f##*.}\" >&2; exit 75; fi",
+  "done",
+  "for f in \"$m\".*; do",
+  "  [ -e \"$f\" ] || continue",
+  "  [ \"${f##*.}\" -lt \"$n\" ] || continue",
+  "  p=$(cat \"$f\" 2>/dev/null); rm -f \"$f\"",
+  "  [ -n \"$p\" ] || continue",
+  "  kill -9 \"$p\" 2>/dev/null",
+  "  i=0",
+  "  while kill -0 \"$p\" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done",
+  "done",
+  "exec \"$@\""]
+
+/-- The arguments that run `command` in the pod as attempt `n` of the write `key`
+    (`supersedeScript`). -/
+def supersededArgs (cfg : Config) (key : String) (n : Nat) (command : Array String) :
+    Array String :=
+  #["/bin/sh", "-c", supersedeScript, "orchestra", cfg.markerDir, key, toString n] ++ command
+
+/-- `supersededArgs` as words of a shell command line on this machine. -/
+def supersededLine (cfg : Config) (key : String) (n : Nat) (command : Array String) : String :=
+  String.intercalate " " ((supersededArgs cfg key n command).toList.map shellEscape)
+
+/-- What one entry of a copy costs on top of its contents, in bytes: its `tar` header, and the
+    creating, writing and closing of a file at the far end, which for many small files is most of
+    the time a copy takes. -/
+def entryCostBytes : Nat := 1024
+
+/-- How long a copy of `bytes` in `entries` files, directories and links into the pod may take:
+    `kubectlTimeoutSeconds`, and the bytes with `entryCostBytes` for each entry at
+    `copyBytesPerSecond`. -/
+def copyBoundSeconds (cfg : Config) (bytes : Nat) (entries : Nat := 1) : Nat :=
+  cfg.kubectlTimeoutSeconds + (bytes + entries * entryCostBytes) / max 1 cfg.copyBytesPerSecond
+
+/-- The bytes in the regular files under `root`, and the number of entries (files, directories,
+    links), following no link, leaving out an entry whose name, or path from `root` as `./name`,
+    is in `skip`. What `stageIn` is about to copy, near enough for a bound: an exclude that is a
+    glob rather than a name is not matched here, and what it leaves out is counted; a directory
+    that cannot be read counts for nothing, and is the copy's to fail on. -/
+partial def treeSize (root : System.FilePath) (skip : Array String) (rel : String := ".") :
+    IO (Nat × Nat) := do
+  let mut bytes := 0
+  let mut entries := 0
   for e in ← (try root.readDir catch _ => pure #[]) do
     let r := s!"{rel}/{e.fileName}"
     if skip.contains e.fileName || skip.contains r then continue
+    entries := entries + 1
     match ← e.path.symlinkMetadata.toBaseIO with
     | .ok md =>
       match md.type with
-      | .dir => total := total + (← treeBytes e.path skip r)
-      | .file => total := total + md.byteSize.toNat
+      | .dir =>
+        let (b, n) ← treeSize e.path skip r
+        bytes := bytes + b
+        entries := entries + n
+      | .file => bytes := bytes + md.byteSize.toNat
       | _ => pure ()
     | .error _ => pure ()
-  return total
+  return (bytes, entries)
 
 /-- The `kubectl exec` argument vector for running `command` with `args` in the pod.
 
@@ -1234,24 +1309,28 @@ def stageIn (cfg : Config) (podName hostPath podPath : String)
   let excludes := String.intercalate " " ((excludeArgs cfg) ++ nested).toList
   -- `--exclude` before `-T`, not after: it applies only to names that come after it on the
   -- command line, so the other order silently carries everything `excludes` names.
-  let script := s!"cd {shellEscape hostPath} && \
+  let key ← randomHex 6
+  let script (n : Nat) := s!"cd {shellEscape hostPath} && \
 find . -mindepth 1 -maxdepth 1 -print0 | \
 tar {excludes} --null -T - -cf - | \
 {shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec -i {shellEscape podName} -- \
-tar -C {shellEscape podPath} {extractFlags} -xf -"
-  -- Bounded by its size, and tried again when the connection fails: extracting the same archive
+{supersededLine cfg key n #["tar", "-C", podPath]} \
+{extractFlags} -xf -"
+  -- Bounded by its size, and tried again when the connection fails. Extracting the same archive
   -- into the same directory again writes every file of it again, over whatever half of it the
-  -- attempt before left, and adds nothing else.
-  let bytes ← treeBytes (System.FilePath.mk hostPath)
+  -- attempt before left, and adds nothing else — once that attempt's `tar` in the pod is stopped,
+  -- which `supersedeScript` sees to: one left running could go on after this one, over its files.
+  let (bytes, entries) ← treeSize (System.FilePath.mk hostPath)
     (cfg.excludes ++ nestedUnder hostPath alsoStaged)
-  let seconds := copyBoundSeconds cfg bytes
+  let seconds := copyBoundSeconds cfg bytes entries
   let (code, _, err) ← retryOnConnection cfg s!"copying {hostPath} into pod {podName}"
-    (shell script seconds)
+    fun n => shell (script n) seconds
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not copy {hostPath} into the pod: {err.trimAscii}")
 
 /-- Write a small file into the pod, without it ever appearing on a command line. Tried again when
-    the connection fails: the file is written whole each time. -/
+    the connection fails: the file is written whole each time, once the attempt before is stopped
+    in the pod (`supersedeScript`). -/
 def putFile (cfg : Config) (podName path contents : String) : IO Unit := do
   let dir := System.FilePath.mk s!"/tmp/orchestra-k8s-{← randomHex 8}"
   IO.FS.createDirAll dir
@@ -1261,12 +1340,14 @@ def putFile (cfg : Config) (podName path contents : String) : IO Unit := do
   let name := (System.FilePath.mk path).fileName.getD "file"
   IO.FS.writeFile (dir / name) contents
   let podDir := (System.FilePath.mk path).parent.map (·.toString) |>.getD "/"
-  let script := s!"tar -C {shellEscape dir.toString} -cf - {shellEscape name} | \
+  let key ← randomHex 6
+  let script (n : Nat) := s!"tar -C {shellEscape dir.toString} -cf - {shellEscape name} | \
 {shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec -i {shellEscape podName} -- \
-tar -C {shellEscape podDir} {extractFlags} -xf -"
+{supersededLine cfg key n #["tar", "-C", podDir]} \
+{extractFlags} -xf -"
   let (code, _, err) ← try
       retryOnConnection cfg s!"writing {path} in pod {podName}"
-        (shell script (copyBoundSeconds cfg contents.utf8ByteSize))
+        fun n => shell (script n) (copyBoundSeconds cfg contents.utf8ByteSize)
     finally
       try IO.FS.removeDirAll dir catch _ => pure ()
   if code != 0 then
@@ -1276,7 +1357,7 @@ tar -C {shellEscape podDir} {extractFlags} -xf -"
     fails: `mkdir -p` of what is there already is nothing. -/
 def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
   let (code, _, err) ← retryOnConnection cfg s!"creating {dir} in pod {podName}"
-    (kube cfg #["exec", podName, "--", "mkdir", "-p", dir])
+    fun _ => kube cfg #["exec", podName, "--", "mkdir", "-p", dir]
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not create {dir} in the pod: {err.trimAscii}")
 
@@ -1334,17 +1415,20 @@ def putHomeFileScript : String := "\n".intercalate [
 
     Tried again when the connection fails: the script writes beside the destination and renames,
     so an attempt cut off half way leaves the destination as it was, or whole, and at worst a
-    temporary file beside it. -/
+    temporary file beside it. An attempt before is stopped in the pod first (`supersedeScript`):
+    one that went on with the end of its input cut off would rename its half of the file over the
+    whole one. -/
 private def putHomeFileInPod (cfg : Config) (podName home rel mode content : String) : IO Unit := do
   if let some e := homePathError? rel then
     throw (IO.userError s!"kubernetes: refusing to write {e}")
   if (fileModeOf? mode).isNone then
     throw (IO.userError s!"kubernetes: refusing to write {rel}: '{mode}' is not a file mode")
-  let args := #["-n", cfg.ns, "exec", "-i", podName, "--", "/bin/sh", "-c", putHomeFileScript,
-    "orchestra", home, rel, mode]
+  let key ← randomHex 6
+  let args (n : Nat) := #["-n", cfg.ns, "exec", "-i", podName, "--"] ++
+    supersededArgs cfg key n #["/bin/sh", "-c", putHomeFileScript, "orchestra", home, rel, mode]
   let (code, _, err) ← retryOnConnection cfg s!"writing ~/{rel} in pod {podName}"
-    (runBounded cfg.kubectl args (some (copyBoundSeconds cfg content.utf8ByteSize))
-      (input := some content))
+    fun n => runBounded cfg.kubectl (args n) (some (copyBoundSeconds cfg content.utf8ByteSize))
+      (input := some content)
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write ~/{rel} in the pod: {err.trimAscii}")
 
@@ -2038,6 +2122,19 @@ def quotaExceeded (err : String) : Bool :=
     `SessionSpec.roomWaitSeconds`. -/
 def quotaPollSeconds : Nat := 15
 
+/-- Delete `kind` `name`, which a `kubectl create` that was killed for its time may have made all
+    the same, only its answer lost: now, and once more after `kubectlTimeoutSeconds` in the
+    background, for a create the API server carries out only after the first delete found nothing.
+    By name, which the create chose at random, so nothing else is touched. -/
+private def deleteAfterStalledCreate (cfg : Config) (kind name : String) : IO Unit := do
+  let delete : IO Unit := do
+    try discard <| kube cfg #["delete", kind, name, "--wait=false", "--ignore-not-found"]
+    catch _ => pure ()
+  delete
+  discard <| IO.asTask (prio := .dedicated) do
+    IO.sleep (UInt32.ofNat (cfg.kubectlTimeoutSeconds * 1000))
+    delete
+
 /-- Make a new claim for `taskId`, already marked in use by it. -/
 private def createClaim (cfg : Config) (tv : TaskVolumes) (spec : SessionSpec) (taskId : String)
     : IO String := do
@@ -2049,6 +2146,7 @@ private def createClaim (cfg : Config) (tv : TaskVolumes) (spec : SessionSpec) (
   let (code, _, err) ← kube cfg #["create", "-f", path.toString]
   try IO.FS.removeDirAll dir catch _ => pure ()
   if code != 0 then
+    if code == timedOutCode then deleteAfterStalledCreate cfg "pvc" name
     throw (IO.userError s!"kubernetes: could not create workspace claim {name}: {err.trimAscii}")
   return name
 
@@ -2496,7 +2594,9 @@ private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
       s!"--timeout={step}s"] (extra := step)
     if code == 0 then return .ready
     -- Not found, or no answer: nothing waiting longer would change.
-    unless waitTimedOut err do return .failed err
+    -- A `kubectl wait` killed for its time (`runBounded`) is a wait that ran out as well: the
+    -- startup deadline (`podStartPoll`) is what ends the looking, not one stalled request.
+    unless waitTimedOut err || code == timedOutCode do return .failed err
     let (_, scheduling, _) ← kube cfg #["get", "pod", podName, "-o", schedulingJsonPath]
     let (next, poll) := podStartPoll startupMs (spec.roomWaitSeconds * 1000) clock
       (← IO.monoMsNow) scheduling err
@@ -2840,7 +2940,7 @@ execution.options.node_selector"
   if code != 0 then
     -- A create that stalled may have been made all the same, and only its answer lost: the pod
     -- is removed in case, before its claim is let go of.
-    if code == timedOutCode then discard <| removePodOf cfg podName volume
+    if code == timedOutCode then deleteAfterStalledCreate cfg "pod" podName
     abandonClaim
     if ← spec.cancelled then
       throw (IO.userError s!"kubernetes: cancelled while waiting for room in namespace {cfg.ns}")
