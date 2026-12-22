@@ -294,24 +294,26 @@ private def collect (stdout stderr : IO.FS.Handle) (kill : IO Unit)
     unless ← timedOut.get do throw e
   return { exitCode, stdout := out, stderr := err, timedOut := ← timedOut.get }
 
-/-- `runProcess` in `IO`. -/
+/-- `runProcess` in `IO`. A program started with `setsid` is killed with its process group when
+    its time is up, so that a pipeline run through `sh -c` goes whole: killing the shell alone
+    leaves the commands in it running and holding the pipes `collect` reads to their end. -/
 def runProcessIO (spec : ProcessSpec) (input : String) (timeoutMs : Option Nat) :
     IO ProcessOutput := do
+  let kill {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) : IO Unit :=
+    if spec.setsid then Exec.Handle.killChild child.pid true else try child.kill catch _ => pure ()
   match spec.stdin with
   | .piped =>
     let child ← IO.Process.spawn (spawnArgs spec .piped)
     let (stdin, child) ← child.takeStdin
     -- `stdin` is dropped when the write is done, which is the end of input the program waits for.
-    collect child.stdout child.stderr (try child.kill catch _ => pure ())
+    collect child.stdout child.stderr (kill child)
       child.wait timeoutMs (feed := do stdin.putStr input; stdin.flush)
   | .null =>
     let child ← IO.Process.spawn (spawnArgs spec .null)
-    collect child.stdout child.stderr (try child.kill catch _ => pure ())
-      child.wait timeoutMs
+    collect child.stdout child.stderr (kill child) child.wait timeoutMs
   | .inherit =>
     let child ← IO.Process.spawn (spawnArgs spec .inherit)
-    collect child.stdout child.stderr (try child.kill catch _ => pure ())
-      child.wait timeoutMs
+    collect child.stdout child.stderr (kill child) child.wait timeoutMs
 
 end Process
 

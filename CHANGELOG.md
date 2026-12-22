@@ -38,6 +38,16 @@
 
 ### Other changes
 
+- **Kubernetes: a task no longer hangs, or fails at once, when the connection to its pod stalls
+  or drops while it starts.** The writes into a new pod (the run helper, environment files, kleis's
+  files, directories, the checkout) had no time limit, so a stalled connection to the node's
+  kubelet held the task, and its slot, until the daemon restarted; a dropped one
+  (`error dialing backend: EOF`) failed the task. These writes, and every other `kubectl` call
+  except the copies back out and the connections following a running command, are now killed,
+  with what feeds them, after `kubectl_timeout_seconds` (60), plus its own wait for one that waits,
+  plus its size at `copy_bytes_per_second` (1 MiB/s) for a copy. A write that failed for its connection is
+  tried twice more; one the pod refused is not. A write that never gets through fails the task,
+  saying so, and its pod is deleted. See *operating it* in `docs/kubernetes.md`.
 - **A private upstream is fetched with the PAT when the operator vouched for it.** A writing task's
   token is the App installation on the fork's owner, which cannot see private repositories it is
   not installed on, so such a task failed at its first fetch with "Repository not found". When a

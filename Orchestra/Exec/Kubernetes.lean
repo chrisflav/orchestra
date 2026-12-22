@@ -1,3 +1,4 @@
+import Orchestra.Effects.Process
 import Orchestra.Exec.Backend
 import Orchestra.Exec.Runner
 import Orchestra.Utils.Tree
@@ -348,6 +349,20 @@ structure Config where
   /-- How long to wait for the pod to be ready before giving up on the task. Image pulls on a cold
       node are the reason this is minutes rather than seconds. -/
   startupTimeoutSeconds : Nat := 600
+  /-- How long one `kubectl` call may take before it is killed, with everything it started: a
+      request to the API server, or a `kubectl exec` that makes a directory or writes a file in the
+      pod. A connection to the API server or to a node's kubelet can stall without failing, and a
+      call left waiting on one holds its task, and the task's slot, for ever. A call that waits by
+      design (`kubectl wait`, a delete that waits for the pod to go) is given its own wait on top of
+      this, and a copy of a directory its size at `copyBytesPerSecond` (`copyBoundSeconds`). -/
+  kubectlTimeoutSeconds : Nat := 60
+  /-- The slowest rate a directory is expected to reach the pod at. Only a bound: a copy still
+      going after `kubectlTimeoutSeconds` plus its size at this rate is taken to have stalled. -/
+  copyBytesPerSecond : Nat := 1048576
+  /-- The wait before a write into the pod whose connection failed is tried again, doubled before
+      each further attempt (`retryOnConnection`). Not read from the configuration: tests shorten
+      it. -/
+  connectionRetryMs : Nat := 2000
   /-- Whether the *checkout* is copied back out when the task ends. Off means the daemon's copy
       stays as the agent found it — which is only right when nothing local reads it afterwards.
 
@@ -615,6 +630,8 @@ $HOME. Use task_volumes, which gives each task chain its own checkout and home"
     mcpPorts
     deadlineSeconds := nat "deadline_seconds" 14400
     startupTimeoutSeconds := nat "startup_timeout_seconds" 600
+    kubectlTimeoutSeconds := max 1 (nat "kubectl_timeout_seconds" 60)
+    copyBytesPerSecond := max 1 (nat "copy_bytes_per_second" 1048576)
     syncBack := j.getObjValAs? Bool "sync_back" |>.toOption |>.getD true
     excludes
     homePath := (jsonStr? j "home_path").getD "/home/agent"
@@ -1055,16 +1072,97 @@ def runnerScript (envFile : String) (workdir : String) (guard : Bool := false) :
 
 /-! ## Talking to the cluster -/
 
-/-- Run `kubectl` and collect what it said. -/
-private def kube (cfg : Config) (args : Array String) : IO (UInt32 × String × String) := do
-  let out ← IO.Process.output { cmd := cfg.kubectl, args := #["-n", cfg.ns] ++ args }
+/-- The exit code of a call that was killed for its time (`runBounded`), as `timeout(1)` has it. -/
+def timedOutCode : UInt32 := 124
+
+/-- Run `cmd` to its end, for at most `seconds` when given, and collect what it said. In a process
+    group of its own, so that one still running at the end is killed with everything it started —
+    a shell's whole pipeline, not the shell alone — and answers `timedOutCode`, with a standard
+    error that says so. `input`, when given, is its standard input; otherwise it reads none. -/
+def runBounded (cmd : String) (args : Array String) (seconds : Option Nat)
+    (input : Option String := none) : IO (UInt32 × String × String) := do
+  let out ← Process.runProcessIO
+    { cmd, args, setsid := true, stdin := if input.isSome then .piped else .null }
+    (input.getD "") (seconds.map (· * 1000))
+  if out.timedOut then
+    let said := out.stderr.trimAscii.toString
+    return (timedOutCode, out.stdout, s!"{said}{if said.isEmpty then "" else "\n"}\
+did not finish within {seconds.getD 0}s; killed")
   return (out.exitCode, out.stdout, out.stderr)
 
+/-- Run `kubectl` and collect what it said. For at most `cfg.kubectlTimeoutSeconds`, and `extra`
+    seconds more for a call that waits by design (its own `--timeout`): see
+    `Config.kubectlTimeoutSeconds`. -/
+private def kube (cfg : Config) (args : Array String) (extra : Nat := 0) :
+    IO (UInt32 × String × String) :=
+  runBounded cfg.kubectl (#["-n", cfg.ns] ++ args) (some (cfg.kubectlTimeoutSeconds + extra))
+
 /-- Run a shell pipeline, for the places one is genuinely needed: `tar` into `kubectl exec` and
-    back out again. Every interpolated path goes through `shellEscape`. -/
-private def shell (script : String) : IO (UInt32 × String × String) := do
-  let out ← IO.Process.output { cmd := "/bin/sh", args := #["-c", script] }
-  return (out.exitCode, out.stdout, out.stderr)
+    back out again. Every interpolated path goes through `shellEscape`. For at most `seconds`
+    when given (`runBounded`). -/
+private def shell (script : String) (seconds : Option Nat := none) :
+    IO (UInt32 × String × String) :=
+  runBounded "/bin/sh" #["-c", script] seconds
+
+/-- Whether `kubectl` failed for its connection rather than for what ran in the pod: the API
+    server could not reach the node's kubelet (`error dialing backend`), the stream could not be
+    set up (`unable to upgrade connection`) or broke (`EOF`, a reset), or the call stalled and was
+    killed (`runBounded`). Each is the network's, and a second attempt can go through; a pod or a
+    container that is not there is not, though it can come with the same words
+    (`unable to upgrade connection: container not found`), and neither is anything a command in
+    the pod said. -/
+def connectionFailure (err : String) : Bool :=
+  let refusals := ["not found", "NotFound", "Forbidden", "forbidden"]
+  let markers := ["error dialing backend", "unable to upgrade connection", "EOF",
+    "connection reset by peer", "connection refused", "i/o timeout", "TLS handshake timeout",
+    "http2: client connection lost", "use of closed network connection",
+    "did not finish within"]
+  !refusals.any (err.contains ·) && markers.any (err.contains ·)
+
+/-- How many times a write into the pod is tried when its connection fails. -/
+def connectionAttempts : Nat := 3
+
+/-- Run `attempt`, a write into the pod that can be repeated, and run it again while it fails
+    for its connection (`connectionFailure`): up to `connectionAttempts` times in all, after
+    `cfg.connectionRetryMs` and then twice that. What the last attempt answered is the answer, so a
+    write that never gets through fails with the connection's error, and one that fails for a real
+    reason fails at once with its own. `what` names the write in the log. -/
+def retryOnConnection (cfg : Config) (what : String) (attempt : IO (UInt32 × String × String)) :
+    IO (UInt32 × String × String) := do
+  let mut result ← attempt
+  for i in [1:connectionAttempts] do
+    if result.1 == 0 || !connectionFailure result.2.2 then return result
+    let waitMs := cfg.connectionRetryMs * 2 ^ (i - 1)
+    IO.eprintln s!"  [k8s] {what}: the connection to the pod failed; trying again in \
+{waitMs} ms ({i + 1} of {connectionAttempts}): {result.2.2.trimAscii}"
+    IO.sleep (UInt32.ofNat waitMs)
+    result ← attempt
+  return result
+
+/-- How long a copy of `bytes` into the pod may take: `kubectlTimeoutSeconds`, and the bytes at
+    `copyBytesPerSecond`. -/
+def copyBoundSeconds (cfg : Config) (bytes : Nat) : Nat :=
+  cfg.kubectlTimeoutSeconds + bytes / max 1 cfg.copyBytesPerSecond
+
+/-- The bytes in the regular files under `root`, following no link, leaving out an entry whose
+    name, or path from `root` as `./name`, is in `skip`. What `stageIn` is about to copy, near
+    enough for a bound: an exclude that is a glob rather than a name is not matched here, and what
+    it leaves out is counted; a directory that cannot be read counts for nothing, and is the
+    copy's to fail on. -/
+partial def treeBytes (root : System.FilePath) (skip : Array String) (rel : String := ".") :
+    IO Nat := do
+  let mut total := 0
+  for e in ← (try root.readDir catch _ => pure #[]) do
+    let r := s!"{rel}/{e.fileName}"
+    if skip.contains e.fileName || skip.contains r then continue
+    match ← e.path.symlinkMetadata.toBaseIO with
+    | .ok md =>
+      match md.type with
+      | .dir => total := total + (← treeBytes e.path skip r)
+      | .file => total := total + md.byteSize.toNat
+      | _ => pure ()
+    | .error _ => pure ()
+  return total
 
 /-- The `kubectl exec` argument vector for running `command` with `args` in the pod.
 
@@ -1125,7 +1223,7 @@ def nestedUnder (hostPath : String) (paths : Array String) : Array String :=
     here is a mount point owned by root, under a `tar` that is not root, so the whole extraction
     fails on the first thing it does. Nothing wants that member: the mount point already exists,
     and its mode is the kubelet's business rather than the daemon's. -/
-private def stageIn (cfg : Config) (podName hostPath podPath : String)
+def stageIn (cfg : Config) (podName hostPath podPath : String)
     (alsoStaged : Array String := #[]) : IO Unit := do
   unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
   -- An empty directory has no entries to list, and `tar` refuses to create an empty archive.
@@ -1141,12 +1239,20 @@ find . -mindepth 1 -maxdepth 1 -print0 | \
 tar {excludes} --null -T - -cf - | \
 {shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec -i {shellEscape podName} -- \
 tar -C {shellEscape podPath} {extractFlags} -xf -"
-  let (code, _, err) ← shell script
+  -- Bounded by its size, and tried again when the connection fails: extracting the same archive
+  -- into the same directory again writes every file of it again, over whatever half of it the
+  -- attempt before left, and adds nothing else.
+  let bytes ← treeBytes (System.FilePath.mk hostPath)
+    (cfg.excludes ++ nestedUnder hostPath alsoStaged)
+  let seconds := copyBoundSeconds cfg bytes
+  let (code, _, err) ← retryOnConnection cfg s!"copying {hostPath} into pod {podName}"
+    (shell script seconds)
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not copy {hostPath} into the pod: {err.trimAscii}")
 
-/-- Write a small file into the pod, without it ever appearing on a command line. -/
-private def putFile (cfg : Config) (podName path contents : String) : IO Unit := do
+/-- Write a small file into the pod, without it ever appearing on a command line. Tried again when
+    the connection fails: the file is written whole each time. -/
+def putFile (cfg : Config) (podName path contents : String) : IO Unit := do
   let dir := System.FilePath.mk s!"/tmp/orchestra-k8s-{← randomHex 8}"
   IO.FS.createDirAll dir
   -- Narrowed before anything is written: what goes through here is an environment file, and the
@@ -1158,14 +1264,19 @@ private def putFile (cfg : Config) (podName path contents : String) : IO Unit :=
   let script := s!"tar -C {shellEscape dir.toString} -cf - {shellEscape name} | \
 {shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec -i {shellEscape podName} -- \
 tar -C {shellEscape podDir} {extractFlags} -xf -"
-  let (code, _, err) ← shell script
-  try IO.FS.removeDirAll dir catch _ => pure ()
+  let (code, _, err) ← try
+      retryOnConnection cfg s!"writing {path} in pod {podName}"
+        (shell script (copyBoundSeconds cfg contents.utf8ByteSize))
+    finally
+      try IO.FS.removeDirAll dir catch _ => pure ()
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write {path} in the pod: {err.trimAscii}")
 
-/-- Create a directory in the pod, and everything above it. -/
-private def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
-  let (code, _, err) ← kube cfg #["exec", podName, "--", "mkdir", "-p", dir]
+/-- Create a directory in the pod, and everything above it. Tried again when the connection
+    fails: `mkdir -p` of what is there already is nothing. -/
+def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
+  let (code, _, err) ← retryOnConnection cfg s!"creating {dir} in pod {podName}"
+    (kube cfg #["exec", podName, "--", "mkdir", "-p", dir])
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not create {dir} in the pod: {err.trimAscii}")
 
@@ -1219,24 +1330,21 @@ def putHomeFileScript : String := "\n".intercalate [
     `kubectl` is run directly, with the content on its stdin, rather than through a shell on this
     machine: the path comes from kleis, and `shellEscape` quotes only the characters it lists — a
     `>` in a path left unquoted would be a redirection on the daemon's host. In the pod the path
-    is `$2` of a fixed script, so it is never parsed as shell there either. -/
+    is `$2` of a fixed script, so it is never parsed as shell there either.
+
+    Tried again when the connection fails: the script writes beside the destination and renames,
+    so an attempt cut off half way leaves the destination as it was, or whole, and at worst a
+    temporary file beside it. -/
 private def putHomeFileInPod (cfg : Config) (podName home rel mode content : String) : IO Unit := do
   if let some e := homePathError? rel then
     throw (IO.userError s!"kubernetes: refusing to write {e}")
   if (fileModeOf? mode).isNone then
     throw (IO.userError s!"kubernetes: refusing to write {rel}: '{mode}' is not a file mode")
-  let child ← IO.Process.spawn {
-    cmd := cfg.kubectl
-    args := #["-n", cfg.ns, "exec", "-i", podName, "--", "/bin/sh", "-c", putHomeFileScript,
-              "orchestra", home, rel, mode]
-    stdin := .piped, stdout := .piped, stderr := .piped }
-  let (stdin, child) ← child.takeStdin
-  stdin.putStr content
-  stdin.flush
-  -- The handle is dropped here: the EOF `cat` in the pod waits for.
-  let _ ← child.stdout.readToEnd
-  let err ← child.stderr.readToEnd
-  let code ← child.wait
+  let args := #["-n", cfg.ns, "exec", "-i", podName, "--", "/bin/sh", "-c", putHomeFileScript,
+    "orchestra", home, rel, mode]
+  let (code, _, err) ← retryOnConnection cfg s!"writing ~/{rel} in pod {podName}"
+    (runBounded cfg.kubectl args (some (copyBoundSeconds cfg content.utf8ByteSize))
+      (input := some content))
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write ~/{rel} in the pod: {err.trimAscii}")
 
@@ -1660,10 +1768,8 @@ private def agentAlive (cfg : Config) (podName : String) : IO Bool := do
   let script := s!"[ -f {agentPidPath} ] || exit 1\n\
 kill -0 \"$(cat {agentPidPath} 2>/dev/null)\" 2>/dev/null\n"
   try
-    let out ← IO.Process.output {
-      cmd := cfg.kubectl
-      args := #["-n", cfg.ns, "exec", podName, "--", "/bin/sh", "-c", script] }
-    return out.exitCode == 0
+    let (code, _, _) ← kube cfg #["exec", podName, "--", "/bin/sh", "-c", script]
+    return code == 0
   catch _ => return false
 
 /-- End the run inside the pod, leaving the pod itself alone.
@@ -1683,12 +1789,7 @@ private def killAgent (cfg : Config) (podName : String) (localPid : UInt32) : IO
   for _ in 1 2 3 4 5; do kill -0 \"$pid\" 2>/dev/null || exit 0; sleep 1; done\n\
   kill -9 \"$pid\" 2>/dev/null || true\n\
 fi\n"
-  try
-    let child ← IO.Process.spawn {
-      cmd := cfg.kubectl
-      args := #["-n", cfg.ns, "exec", podName, "--", "/bin/sh", "-c", script]
-      stdin := .null, stdout := .null, stderr := .null }
-    let _ ← child.wait
+  try discard <| kube cfg #["exec", podName, "--", "/bin/sh", "-c", script]
   catch _ => pure ()
   Handle.killPid localPid
 
@@ -2000,7 +2101,7 @@ tree would undo each other's work; continue that task instead, or wait for it to
       if ownHold then
         let (dc, _, derr) ← kube cfg #["delete", "pods", "-l",
           s!"app.kubernetes.io/managed-by=orchestra,orchestra.dev/task={labelValue taskId}",
-          "--now", "--ignore-not-found", "--timeout=120s"]
+          "--now", "--ignore-not-found", "--timeout=120s"] (extra := 120)
         if dc != 0 then
           throw (IO.userError s!"kubernetes: {taskId} has a pod left over from before that could \
 not be removed ({derr.trimAscii}); refusing to start a second agent in its workspace")
@@ -2073,12 +2174,7 @@ private def startRun (cfg : Config) (podName id : String) (argv : Array String) 
 /-- One of the helper's control verbs (`kill`, `term`) for run `id`. Best effort: a run that cannot
     be reached to be stopped is stopped by the pod going, which `close` sees to. -/
 private def runControl (cfg : Config) (podName : String) (args : Array String) : IO Unit := do
-  try
-    let child ← IO.Process.spawn {
-      cmd := cfg.kubectl
-      args := #["-n", cfg.ns, "exec", podName, "--", "sh", runnerPath] ++ args
-      stdin := .null, stdout := .null, stderr := .null }
-    discard child.wait
+  try discard <| kube cfg (#["exec", podName, "--", "sh", runnerPath] ++ args)
   catch _ => pure ()
 
 /-- What the pod says about run `id`, or `none` if it could not be asked. -/
@@ -2352,7 +2448,7 @@ private def releaseClaimOf (cfg : Config) (spec : SessionSpec)
 private def removePodOf (cfg : Config) (podName : String)
     (volume : Option (TaskVolumes × String × Bool)) : IO Bool := do
   let (code, _, _) ← try kube cfg #["delete", "pod", podName, "--now", "--ignore-not-found",
-                         if volume.isSome then "--timeout=120s" else "--wait=false"]
+                         if volume.isSome then "--timeout=120s" else "--wait=false"] (extra := 120)
           catch _ => pure (1, "", "")
   return code == 0
 
@@ -2397,7 +2493,7 @@ private def awaitPodReady (cfg : Config) (spec : SessionSpec) (podName : String)
     let step := if clock.roomSince.isSome then quotaPollSeconds
       else max 1 (min quotaPollSeconds left)
     let (code, _, err) ← kube cfg #["wait", "--for=condition=Ready", s!"pod/{podName}",
-      s!"--timeout={step}s"]
+      s!"--timeout={step}s"] (extra := step)
     if code == 0 then return .ready
     -- Not found, or no answer: nothing waiting longer would change.
     unless waitTimedOut err do return .failed err
@@ -2742,6 +2838,9 @@ execution.options.node_selector"
   try IO.FS.removeDirAll dir catch _ => pure ()
   let (code, _, err) := result
   if code != 0 then
+    -- A create that stalled may have been made all the same, and only its answer lost: the pod
+    -- is removed in case, before its claim is let go of.
+    if code == timedOutCode then discard <| removePodOf cfg podName volume
     abandonClaim
     if ← spec.cancelled then
       throw (IO.userError s!"kubernetes: cancelled while waiting for room in namespace {cfg.ns}")
@@ -2984,7 +3083,7 @@ def reclaim (cfg : Config) (isLeftover : String → IO Bool) : IO Unit := do
     -- watch `--timeout` waits on included, and would end that wait at thirty seconds; `--timeout`
     -- bounds it instead. The one that does not wait has only the delete request to bound.
     let (dc, _, derr) ← kube cfg (#["delete", "pod"]
-      ++ leftovers.map (·.1) ++ #["--now", "--ignore-not-found"] ++ waitArgs)
+      ++ leftovers.map (·.1) ++ #["--now", "--ignore-not-found"] ++ waitArgs) (extra := 120)
     if dc != 0 then
       IO.eprintln s!"  [k8s] could not remove every leftover pod: {derr.trimAscii}"
   catch e =>
@@ -3000,7 +3099,7 @@ def removeTask (cfg : Config) (taskId : String) : IO Bool := do
     if attempt > 0 then IO.sleep 10000
     try
       let (dc, _, derr) ← kube cfg #["delete", "pods", "-l", selector, "--now",
-        "--ignore-not-found", "--timeout=120s"]
+        "--ignore-not-found", "--timeout=120s"] (extra := 120)
       if dc != 0 then
         IO.eprintln s!"  [k8s] could not delete the pods of {taskId}: {derr.trimAscii}"
         continue
