@@ -44,10 +44,11 @@
   kubelet held the task, and its slot, until the daemon restarted; a dropped one
   (`error dialing backend: EOF`) failed the task. These writes, and every other `kubectl` call
   except the copies back out and the connections following a running command, are now killed,
-  with what feeds them, after `kubectl_timeout_seconds` (60), plus its own wait for one that waits,
-  plus its size at `copy_bytes_per_second` (1 MiB/s) for a copy. A write that failed for its connection is
-  tried twice more; one the pod refused is not. A write that never gets through fails the task,
-  saying so, and its pod is deleted. See *operating it* in `docs/kubernetes.md`.
+  with what feeds them, after `kubectl_timeout_seconds` (60). A call that waits gets its own wait
+  on top, and a copy its size, with 1 KiB per entry, at `copy_bytes_per_second` (256 KiB/s). A
+  write that failed for its connection is tried twice more, after stopping what the attempt
+  before left running in the pod; one the pod refused is not. A write that never gets through
+  fails the task, saying so, and its pod is deleted. See *operating it* in `docs/kubernetes.md`.
 - **A private upstream is fetched with the PAT when the operator vouched for it.** A writing task's
   token is the App installation on the fork's owner, which cannot see private repositories it is
   not installed on, so such a task failed at its first fetch with "Repository not found". When a
