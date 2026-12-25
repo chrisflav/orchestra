@@ -13,7 +13,7 @@ def sendLine_largeLineArrivesWhole : Test := do
   try
     let path := dir / "s.sock"
     let server ← Server.listen path
-    let line := String.mk (List.replicate (4 * 1024 * 1024) 'x')
+    let line := String.ofList (List.replicate (4 * 1024 * 1024) 'x')
     let reader ← IO.asTask (prio := .dedicated) do
       let c ← server.accept
       let got ← c.recvLine

@@ -527,7 +527,7 @@ private def optNum [ToJson α] : Option α → Json
 /-- Epoch seconds as an RFC 3339 UTC instant. -/
 def isoOfEpoch (epoch : Int) : String :=
   let ts := Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt epoch)
-  (Std.Time.DateTime.ofTimestamp ts Std.Time.TimeZone.UTC).format "uuuu-MM-dd'T'HH:mm:ss'Z'"
+  (Std.Time.DateTime.ofTimestamp ts Std.Time.TimeZone.ZoneRules.UTC).format "uuuu-MM-dd'T'HH:mm:ss'Z'"
 
 private def optEpochIso : Option Int → Json
   | some e => Json.str (isoOfEpoch e)

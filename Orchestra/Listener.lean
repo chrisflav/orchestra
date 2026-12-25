@@ -389,7 +389,6 @@ instance : FromJson ActionConfig where
     if deliverTo.isSome && workflowPath.isSome then
       throw "an action delivers to a resident (deliver_to) or starts a workflow (workflow_path), not both"
     let trusted := j.getObjValAs? Bool "trusted" |>.toOption |>.getD false
-    let kleisNarrow ← parseKleisNarrow? j
     let executionImage ← parseExecutionImage? j
     return { upstream, fork, mode, promptTemplate, series, backend, model, agent, systemPrompt,
              budget, memory, identity, kleisSpec, kleisNarrow, authSource, authSources, authMode, tools, readOnly, priority,
@@ -1240,12 +1239,11 @@ span accounts, so one listener can watch repositories no single PAT can see. Pol
 heaviest PAT consumer there is — every tick, per repository — and GitHub's rate limits are per
 token, so splitting a source across two raises its ceiling as well as its reach.
 
-`say` reports to whoever runs the daemon (its standard output), as in `runTick`. `shell` runs a
-`shell` source's command with its arguments and answers what it printed.
+`shell` runs a `shell` source's command with its arguments and answers what it printed.
 -/
 def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHubPoll m]
     [MonadQueueRead m]
-    (source : SourceConfig) (state : ListenerState) (say : String → m Unit)
+    (source : SourceConfig) (state : ListenerState)
     (shell : String → List String → m String) (globalAuthorizedUsers : List String := [])
     : m (Array (String × List (String × String)) × Option (Array String)) := do
   match source with
@@ -1582,11 +1580,11 @@ def runShellSource (cmd : String) (args : List String) : IO String := do
   return out
 
 /-- `pollSource` as the daemon runs it: each repository read with its PAT from `patFor`, a `shell`
-    source's command run as a process, and the shell's lines on standard output. -/
+    source's command run as a process. -/
 def pollSourceIO (source : SourceConfig) (state : ListenerState) (patFor : Repository → String)
     (globalAuthorizedUsers : List String := []) :
     IO (Array (String × List (String × String)) × Option (Array String)) :=
-  withPats patFor <| pollSource source state (fun line => (IO.println line : IO Unit))
+  withPats patFor <| pollSource source state
     (fun cmd args => (runShellSource cmd args : IO String)) globalAuthorizedUsers
 
 end Orchestra.Listener

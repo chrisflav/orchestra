@@ -33,13 +33,13 @@ private def commandFailure (cmd : String) (code : UInt32) (stdout stderr : Strin
 private def runCmd (cmd : String) (args : Array String)
     (input : Option String := none)
     (env : Array (String × Option String) := #[]) : IO String := do
-  let child ← IO.Process.spawn {
-    cmd, args, env
-    stdin := if input.isSome then .piped else .null
-    stdout := .piped
-    stderr := .piped
-  }
   if let some s := input then
+    let child ← IO.Process.spawn {
+      cmd, args, env
+      stdin := .piped
+      stdout := .piped
+      stderr := .piped
+    }
     -- takeStdin extracts stdin so it can be dropped (closed/EOF) while child is still alive
     let (stdinHandle, child') ← child.takeStdin
     stdinHandle.putStr s
@@ -51,6 +51,12 @@ private def runCmd (cmd : String) (args : Array String)
     if code != 0 then
       throw (.userError (commandFailure cmd code stdout stderr))
     return stdout.trimAscii.toString
+  let child ← IO.Process.spawn {
+    cmd, args, env
+    stdin := .null
+    stdout := .piped
+    stderr := .piped
+  }
   let stdout ← child.stdout.readToEnd
   let stderr ← child.stderr.readToEnd
   let code ← child.wait

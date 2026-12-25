@@ -1286,7 +1286,7 @@ def extractFlags : String := "--no-overwrite-dir --no-same-owner --no-same-permi
     staged in its own right, into the mount that is its actual home, and copying it twice was only
     ever writing the same bytes through a second door. -/
 def nestedUnder (hostPath : String) (paths : Array String) : Array String :=
-  let root := if hostPath.endsWith "/" then hostPath.dropRight 1 else hostPath
+  let root := if hostPath.endsWith "/" then (hostPath.dropEnd 1).toString else hostPath
   paths.filterMap fun p =>
     if p.startsWith (root ++ "/") then some ("." ++ p.drop root.length) else none
 
