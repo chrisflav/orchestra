@@ -39,7 +39,7 @@ private def noShell (_ : String) (_ : List String) : Fake.M String :=
 private def poll (source : SourceConfig) (state : ListenerState := blank)
     (users : List String := []) (shell := noShell) :
     Fake.M (Array (String × List (String × String)) × Option (Array String)) :=
-  pollSource source state say shell users
+  pollSource source state shell users
 
 private def runFake (x : Fake.M α) (w : Fake.World := { epoch := t0 }) :
     TestM (Option α × Fake.World) := do

@@ -95,7 +95,7 @@ def MemoryDir.relPath : MemoryDir → Except String System.FilePath
 def MemoryDir.layoutCurrent (memBase : System.FilePath) : IO Bool := do
   let marker := memBase / MemoryDir.layoutMarker
   if !(← marker.pathExists) then return false
-  return (← IO.FS.readFile marker).trim == MemoryDir.layoutVersion
+  return (← IO.FS.readFile marker).trimAscii.toString == MemoryDir.layoutVersion
 
 /-- Make sure `memBase` is in the current layout before a directory is created in it: a tree that
     does not exist yet, or is empty, simply gets the marker. One with content and no marker is an

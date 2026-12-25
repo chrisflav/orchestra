@@ -157,7 +157,7 @@ private def spanFrom (cs : Array Char) (p : Char → Bool) (i : Nat) : Nat := Id
     the run is longer than `cap`. -/
 private def spanCapped (cs : Array Char) (p : Char → Bool) (i cap : Nat) : Nat := Id.run do
   let mut j := i
-  while h : j < cs.size do
+  while j < cs.size do
     if j > i + cap then break
     if p cs[j]! then j := j + 1 else break
   return j
@@ -213,7 +213,7 @@ private def skipSpaces (cs : Array Char) (i : Nat) : Nat :=
     newline or an escaped `\n` — or the value would be implausibly long. -/
 private def closingQuote (cs : Array Char) (q : String) (i : Nat) : Option Nat := Id.run do
   let mut j := i
-  while h : j < cs.size do
+  while j < cs.size do
     if j > i + maxQuotedValue then return none
     if startsAt cs j q then return some j
     let c := cs[j]!
