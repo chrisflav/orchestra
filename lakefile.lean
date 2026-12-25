@@ -49,6 +49,14 @@ package orchestra where
 require Cli from git "https://github.com/leanprover/lean4-cli.git" @ "v4.37.0"
 require Yaml from git "https://github.com/chrisflav/lean-yaml" @ "edc155dde9b02354ebb5b701831aef2a2c2e8871"
 
+-- Batteries is not used here directly: it comes in through lean-yaml, whose parser library imports
+-- all of it. Held at v4.37.0-rc2, the last release before Batteries gained a root-level `Equiv`
+-- (`Batteries.Logic.Equiv`, new in v4.37.0). `db` declares a root-level `Equiv` of its own
+-- (`Db/Utils/Equiv.lean`), and no module can import both, so with v4.37.0 every module that sees
+-- `Yaml` and `db` together fails at its imports. Move this to v4.37.0 or later once `db` has put
+-- its `Equiv` in a namespace or switched to Batteries'.
+require batteries from git "https://github.com/leanprover-community/batteries" @ "v4.37.0-rc2"
+
 -- The record store's database layer: `Orchestra.Store` is written against it. Pinned to the
 -- revision of its master built with Lean v4.37.1. It has to be at least the revision that frees a
 -- query's result when its handle is dropped -- before that, every query leaked its whole result,
