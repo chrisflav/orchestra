@@ -46,18 +46,19 @@ package orchestra where
   version := v!"0.1.0"
   testDriver := "orchestraTest"
 
-require Cli from git "https://github.com/leanprover/lean4-cli.git" @ "main"
-require Yaml from git "https://github.com/chrisflav/lean-yaml" @ "master"
+require Cli from git "https://github.com/leanprover/lean4-cli.git" @ "v4.37.0"
+require Yaml from git "https://github.com/chrisflav/lean-yaml" @ "edc155dde9b02354ebb5b701831aef2a2c2e8871"
 
 -- The record store's database layer: `Orchestra.Store` is written against it. Pinned to the
--- revision of its master that frees a query's result when its handle is dropped -- before it,
--- every query leaked its whole result, which took the dashboard to ~37 GiB in 32 hours.
+-- revision of its master built with Lean v4.37.1. It has to be at least the revision that frees a
+-- query's result when its handle is dropped -- before that, every query leaked its whole result,
+-- which took the dashboard to ~37 GiB in 32 hours.
 --
 -- `postgres = "on"` builds the libpq FFI shim, which is off by default so that a package using
 -- only the vendored SQLite needs no PostgreSQL headers. Orchestra keeps its records in
 -- PostgreSQL (see `Orchestra/Store/Connection.lean`), so it needs both the shim and, on every
 -- executable that calls into it, the libpq to resolve it against.
-require db from git "https://github.com/chrisflav/db" @ "f2c288850706028b79c964b70bf44b3cae15023c"
+require db from git "https://github.com/chrisflav/db" @ "f37cacf9fa57a17aaf7250b80bc5b3f42d693090"
   with NameMap.empty.insert `postgres "on"
 
 /-- Compile a single C shim under `ffi/` into a static library of the same name. -/
