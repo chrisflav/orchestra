@@ -55,7 +55,7 @@ def namingAnUnlistedBackendIsRefused : Test := do
   match p.resolve parent { ask with backend := some "vibe" } with
   | .ok _ => TestM.fail "'vibe' is not in the policy and should have been refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "claude, codex")
+    TestM.assert (e.contains "claude, codex")
       s!"the refusal should name what may be picked instead, got: {e}"
 
 @[test]
@@ -72,7 +72,7 @@ def emptyListMeansNoChoiceAtAll : Test := do
   match widensNothing.resolve parent { ask with model := some "haiku" } with
   | .ok _ => TestM.fail "no models are listed, so naming one should be refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "only inherit its own")
+    TestM.assert (e.contains "only inherit its own")
       s!"the refusal should say the task may only inherit, got: {e}"
 
 @[test]
@@ -81,7 +81,7 @@ def unlistedRepositoryIsRefused : Test := do
   match p.resolve parent { ask with repo := some (repoOf "acme/secrets") } with
   | .ok _ => TestM.fail "acme/secrets is not listed and should have been refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "acme/docs")
+    TestM.assert (e.contains "acme/docs")
       s!"the refusal should name the repositories allowed, got: {e}"
 
 @[test]
@@ -117,7 +117,7 @@ def toolsBeyondBothAreRefused : Test := do
   match p.resolve parent { ask with tools := some ["create_pr", "merge_pr"] } with
   | .ok _ => TestM.fail "merge_pr is neither listed nor held, so it should be refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "merge_pr")
+    TestM.assert (e.contains "merge_pr")
       s!"the refusal should name the tool it turned down, got: {e}"
 
 /-- `none` (inherit) and `some []` (grant nothing) are different answers, and a task queued
@@ -144,7 +144,7 @@ def budgetOverTheCeilingIsRefused : Test := do
   match p.resolve parent { ask with budget := some 8.0 } with
   | .ok _ => TestM.fail "8.0 is over the 2.0 ceiling and should be refused"
   | .error e =>
-    TestM.assert (e.containsSubstr "2.0") s!"the refusal should carry the ceiling, got: {e}"
+    TestM.assert (e.contains "2.0") s!"the refusal should carry the ceiling, got: {e}"
 
 /-- The one field that could have failed open: with no ceiling configured, naming a budget is
     refused rather than granted, so the ceiling on how many tasks may be queued does not sit
@@ -154,7 +154,7 @@ def budgetWithNoCeilingIsRefused : Test := do
   match widensNothing.resolve parent { ask with budget := some 5000.0 } with
   | .ok r => TestM.fail s!"no max_budget is set, so naming one should be refused (got {repr r.budget})"
   | .error e =>
-    TestM.assert (e.containsSubstr "max_budget")
+    TestM.assert (e.contains "max_budget")
       s!"the refusal should name the field that would allow it, got: {e}"
 
 @[test]
@@ -200,7 +200,7 @@ def maxTasksIsCarriedToTheEnqueuer : Test := do
 def blankPromptIsRefused : Test := do
   match widensNothing.resolve parent { ask with prompt := "   " } with
   | .ok _ => TestM.fail "a queued task with a blank prompt runs an agent against nothing"
-  | .error e => TestM.assert (e.containsSubstr "prompt") s!"names the empty field: {e}"
+  | .error e => TestM.assert (e.contains "prompt") s!"names the empty field: {e}"
 
 /-! ## Config: policies are read strictly, and validated against the grantable tools -/
 
@@ -264,13 +264,13 @@ def validateRejectsUnknownTools : Test := do
   let p : SpawnPolicy := { tools := ["label_issue", "rm_rf"] }
   match p.validate knownTools with
   | .ok _    => TestM.fail "'rm_rf' is not a tool a task may be granted"
-  | .error e => TestM.assert (e.containsSubstr "rm_rf") s!"names the offending tool: {e}"
+  | .error e => TestM.assert (e.contains "rm_rf") s!"names the offending tool: {e}"
 
 @[test]
 def validateRejectsZeroMaxTasks : Test := do
   match ({ maxTasks := 0 } : SpawnPolicy).validate knownTools with
   | .ok _    => TestM.fail "max_tasks 0 refuses every call and is an off switch in disguise"
-  | .error e => TestM.assert (e.containsSubstr "max_tasks") s!"names the field: {e}"
+  | .error e => TestM.assert (e.contains "max_tasks") s!"names the field: {e}"
 
 @[test]
 def validateAcceptsAKnownSet : Test := do
@@ -358,7 +358,7 @@ private def baseState (policy : Option SpawnPolicy) (hook : Bool) : Orchestra.Se
   , enqueueTask := if hook then some (fun _ _ => return .ok ("queued", "orchestra#1")) else none }
 
 private def listsQueueTask (s : Orchestra.Server.State) : Bool :=
-  (Orchestra.Server.toolsList s).compress.containsSubstr "\"queue_task\""
+  (Orchestra.Server.toolsList s).compress.contains "\"queue_task\""
 
 @[test]
 def queueTaskListedOnlyWithAPolicy : Test := do

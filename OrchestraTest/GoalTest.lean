@@ -79,7 +79,7 @@ def claudeGoalArgsCarryTheConditionVerbatim : Test := do
   let some args := AgentDef.claude.goalArgs goal
     | TestM.fail "claude supports goals"
   TestM.assert (args.contains "--settings") "the goal travels as a settings argument"
-  TestM.assert (args.any (·.containsSubstr "Stop")) "installed as a Stop hook"
+  TestM.assert (args.any (·.contains "Stop")) "installed as a Stop hook"
   let payload := args[1]?.getD ""
   match Json.parse payload with
   | .error err => TestM.fail s!"settings payload is not JSON: {err}"
