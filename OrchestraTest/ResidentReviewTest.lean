@@ -188,8 +188,11 @@ def aPauseForFailuresLiftsAfterHalfAnHourAndOneMoreFailurePausesAgain : Test := 
   -- A resident paused for failures whose half hour is over: the next delivery lifts the pause and
   -- tries it — here it fails at kleis (nobody listens on port 9) — and that one failure pauses it
   -- again, for another half hour.
+  -- The local backend, so that the wake gets as far as kleis without landrun installed: with
+  -- the default one, `Landrun.preflight` would fail it first wherever landrun is missing.
   let cfg : AppConfig := { appId := 1, privateKeyPath := "/nonexistent/key.pem"
-                           kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" } }
+                           kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" }
+                           execution := { backend := "local" } }
   let (outcome, record, failures, opOutcome) ← withDirs fun ids => withTempData "resident-failed-pause" do
     let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ()) ids
     let dir ← Identity.identityDir "secretary" ids

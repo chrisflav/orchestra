@@ -254,8 +254,11 @@ def aResidentWakesWithoutReadingTheGitHubAppKey : Test := do
   -- Before phase 3 a repository-less session signed a JWT on every wake, and a daemon whose App
   -- key could not be read could wake no resident at all. Behind kleis it signs none: what fails
   -- here is kleis (nobody listens on port 9), not the key.
+  -- The local backend, so that the wake gets as far as kleis without landrun installed: with
+  -- the default one, `Landrun.preflight` would fail it first wherever landrun is missing.
   let cfg : AppConfig := { appId := 1, privateKeyPath := "/nonexistent/orchestra-app-key.pem"
-                           kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" } }
+                           kleis := some { url := "http://127.0.0.1:9", issuerToken := "t" }
+                           execution := { backend := "local" } }
   let outcome ← withIdentities fun ids => withTempData "resident-nokey" do
     let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ()) ids
     let dir ← Identity.identityDir "secretary" ids
