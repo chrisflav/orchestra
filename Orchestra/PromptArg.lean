@@ -13,11 +13,10 @@ namespace Orchestra.Sandbox
     prompt and the appended system prompt.
 
     `execve` rejects any single argument longer than `MAX_ARG_STRLEN` — 32 pages, so 131072
-    bytes on every architecture orchestra runs on — with `E2BIG`. The failure lands in the
-    forked child, which can only report it as a bare `could not execute external process
-    'landrun'` and exit 255: nothing names the prompt, and the task then burns its whole retry
-    budget failing the same way. The margin below the hard limit is for the rest of the command
-    line, which is bounded (flags, paths, one env var per name) but not free.
+    bytes on every architecture orchestra runs on — with `E2BIG`. The launch then throws a bare
+    `argument list too long`: nothing names the prompt, and every attempt of the task fails the
+    same way. The margin below the hard limit is for the rest of the command line, which is
+    bounded (flags, paths, one env var per name) but not free.
 
     The ceiling is per argument, not shared between the two: the *combined* size of a command
     line is governed by a separate and far larger limit (`ARG_MAX`, a couple of megabytes),

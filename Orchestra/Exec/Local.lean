@@ -39,6 +39,27 @@ can read and write everything this daemon can, orchestra's own configuration and
 included. Use it only where Landlock is unavailable."
   return .ok ()
 
+/-- What to throw when `spec` could not be started, in place of `e`.
+
+    A missing command and a missing working directory both throw a bare `no such file or
+    directory` (`IO.Process.spawn`, since Lean v4.37), which names neither the command nor the
+    directory: on a task it is all the queue entry would say. Which of the two it was is told apart
+    by looking. -/
+def launchError (spec : RunSpec) (e : IO.Error) : IO IO.Error := do
+  if !(← spec.workdir.isDir) then
+    return .userError s!"cannot start '{spec.command}': its working directory {spec.workdir} \
+does not exist ({e})"
+  match e with
+  | .noFileOrDirectory .. =>
+    return .userError s!"cannot start '{spec.command}': it is not installed or not on PATH ({e})"
+  | _ => return .userError s!"cannot start '{spec.command}': {e}"
+
+/-- `IO.Process.spawn` for `spec`, with a failure said in terms of it (`launchError`). -/
+private def spawnFor (spec : RunSpec) (args : IO.Process.SpawnArgs) :
+    IO (IO.Process.Child args.toStdioConfig) := do
+  try IO.Process.spawn args
+  catch e => throw (← launchError spec e)
+
 /-- Start `spec` as a plain child process.
 
     Passthrough variables need no work: a child inherits the environment, and `env` here only adds
@@ -51,13 +72,13 @@ def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : 
   let env := spec.env.map (fun (k, v) => (k, some v)) ++ (← agentPathEnv spec)
   match spec.stdio with
   | .inherit =>
-    let child ← IO.Process.spawn {
+    let child ← spawnFor spec {
       cmd := spec.command, args := spec.args, cwd := spec.workdir, env
       stdin := .inherit, stdout := .inherit, stderr := .inherit
     }
     return Handle.ofInheritChild child
   | .piped =>
-    let child ← IO.Process.spawn {
+    let child ← spawnFor spec {
       cmd := spec.command, args := spec.args, cwd := spec.workdir, env
       stdin := .null, stdout := .piped, stderr := .piped
       setsid := true
@@ -65,7 +86,7 @@ def start (spec : RunSpec) (onGroup : UInt32 → IO Unit := fun _ => pure ()) : 
     onGroup child.pid
     return Handle.ofPipedChild child (group := true)
   | .stream =>
-    let child ← IO.Process.spawn {
+    let child ← spawnFor spec {
       cmd := spec.command, args := spec.args, cwd := spec.workdir, env
       stdin := .piped, stdout := .piped, stderr := .piped
       setsid := true

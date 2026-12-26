@@ -653,8 +653,8 @@ structure Backend where
   /-- Check that this backend can actually run something here, before a task depends on it.
 
       Called once per task, ahead of the clone and the token, so that a machine without `landrun`
-      says so in one line instead of failing every attempt with `could not execute external
-      process` and burning the retry budget on it. -/
+      says so in one line naming what is missing, instead of every attempt failing with a bare
+      `no such file or directory` from the launch. -/
   preflight : IO (Except String Unit) := pure (.ok ())
   /-- Whether this backend keeps each task's workspace itself, after the task, for a continuation
       to be handed back (`SessionSpec.continuesFrom`).
