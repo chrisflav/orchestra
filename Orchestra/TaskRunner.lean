@@ -1818,8 +1818,8 @@ def closeStrandedRecord (taskId : String) (status : TaskStore.TaskStatus) (e : I
     let some r ← TaskStore.loadTask taskId | return
     unless r.status == .running do return
     TaskStore.saveTask { r with status }
-    logLine s!"  Task {r.label} ended {(Lean.toJson status).compress} before the agent could \
-finish: {e}"
+    let name := (Lean.toJson status).getStr?.toOption.getD "closed"
+    logLine s!"  Task {r.label} marked {name}: {e}"
   catch e2 : IO.Error =>
     logLine s!"  Warning: could not close the record of task {taskId}: {e2}"
 

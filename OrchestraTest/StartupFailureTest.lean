@@ -50,12 +50,14 @@ private def contains (s sub : String) : Bool := (s.splitOn sub).length > 1
 @[test]
 def aRunThatFailsAtStartUpEndsFailed : Test := do
   let cfg : AppConfig := { appId := 0, privateKeyPath := "", execution := { backend := "local" } }
-  let task : Task := { i := .unit, o := .unit,
-    ioTask := { repo := none, prompt := "x", identity := some "no-such-identity-for-this-test" } }
+  let task : Task := { i := .unit, o := .unit
+                       ioTask := { repo := none, prompt := "x"
+                                   identity := some "no-such-identity-for-this-test" } }
   let (err, statuses) ← runAndLook "startup-identity" cfg task
   match err with
   | none   => TestM.fail "a run with an identity that is not configured went ahead"
-  | some e => TestM.assert (contains e "no-such-identity-for-this-test")
+  | some e =>
+    TestM.assert (contains e "no-such-identity-for-this-test")
       s!"the error names the identity, got: {e}"
   TestM.assertEqual statuses.size 1 (msg := "the run made one record")
   TestM.assert (statuses.all (· == some .failed))
@@ -69,12 +71,13 @@ def aMissingAgentCliOnTheLocalBackendEndsFailed : Test := do
     TestM.skip "pi is installed here, so the run would start it"
     return
   let cfg : AppConfig := { appId := 0, privateKeyPath := "", execution := { backend := "local" } }
-  let task : Task := { i := .unit, o := .unit,
-    ioTask := { repo := none, prompt := "x", backend := some "pi" } }
+  let task : Task := { i := .unit, o := .unit
+                       ioTask := { repo := none, prompt := "x", backend := some "pi" } }
   let (err, statuses) ← runAndLook "startup-missing-cli" cfg task
   match err with
   | none   => TestM.fail "a run whose agent CLI is missing reported no error"
-  | some e => TestM.assert (contains e "cannot start") s!"the error says what failed, got: {e}"
+  | some e =>
+    TestM.assert (contains e "cannot start") s!"the error says what failed, got: {e}"
   TestM.assertEqual statuses.size 1 (msg := "the run made one record")
   TestM.assert (statuses.all (· == some .failed))
     s!"the record ends failed, not running: {repr statuses}"
