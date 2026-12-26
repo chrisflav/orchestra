@@ -70,6 +70,7 @@ import OrchestraTest.TaskResourcesTest
 import OrchestraTest.TaskNodeSelectorTest
 import OrchestraTest.SpawnPlacementTest
 import OrchestraTest.StaleTaskTest
+import OrchestraTest.StartupFailureTest
 import OrchestraTest.RebootOrderingTest
 import OrchestraTest.GitHubPatTest
 import OrchestraTest.IdentityTest

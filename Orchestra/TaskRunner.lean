@@ -1793,6 +1793,36 @@ def startTask {i o : ResultType} [Monad m] [MonadExceptOf IO.Error m] [MonadCloc
     say "  Token ready"
   return { taskId, initialRecord, initialResume, sessionOwnerId, predecessorOver, identity, auth }
 
+/-- The status a run's record is closed with when the run threw instead of writing one: cancelled
+    when it was cancelled (a throw after a cancel was most likely brought down by it, as the queue
+    daemon judges too), `unfinished` when its backend had no room for it yet — the queue entry
+    goes back to be run again, as a new task — and failed otherwise. -/
+def statusOnThrow (cancelled : Bool) (e : IO.Error) : TaskStore.TaskStatus :=
+  if cancelled then .cancelled
+  else if Exec.isNoRoom e then .unfinished
+  else .failed
+
+/-- Close the record of a run that threw before writing its own verdict, with `status`, and say
+    why in the log.
+
+    Every failure from the record's creation until the attempt loop — an identity that is not
+    configured, a token that cannot be minted, a clone that cannot be made, an agent CLI that is
+    not installed, a working directory that is gone — throws out of `runIOTask`. The queue daemon
+    then marks the entry failed with the error; without this the task's own record stayed
+    `running` until the next daemon start swept it to `unfinished`, and the dashboard showed it
+    as still going. A record that is no longer `running` already says how the run ended, and is
+    left alone. Best effort: a store that cannot be reached must not hide the error the run threw. -/
+def closeStrandedRecord (taskId : String) (status : TaskStore.TaskStatus) (e : IO.Error) :
+    IO Unit := do
+  try
+    let some r ← TaskStore.loadTask taskId | return
+    unless r.status == .running do return
+    TaskStore.saveTask { r with status }
+    logLine s!"  Task {r.label} ended {(Lean.toJson status).compress} before the agent could \
+finish: {e}"
+  catch e2 : IO.Error =>
+    logLine s!"  Warning: could not close the record of task {taskId}: {e2}"
+
 /-- Run a single IOTask: clone repo, start MCP server, run validation loop.
     Returns the task ID, the status the run ended in, and the typed output.
 
@@ -1845,38 +1875,50 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
     throw (IO.userError e)
   admitGrants appConfig
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
-  let started ← withApp appConfig.appId appConfig.privateKeyPath <|
-      startTask appConfig ioTask continuesFrom series (reattach.map (·.record))
-        (fun id => liftM (onStart id)) (fun line => liftM (IO.println line))
-  let { taskId, initialRecord, .. } := started
-  -- Triage: add/remove labels on an issue or PR. Purely a GitHub API call, so it runs before
-  -- any repository work — it needs no checkout, and provisioning a clone slot for it would
-  -- mean a full `git clone` plus fetch to change a label.
-  if ioTask.backend == some "triage" then
-    runTriage appConfig ioTask initialRecord
-    return ((taskId, ← finalStatusOf taskId), none, none)
-  -- The execution backend, resolved before the workspace because it decides what kind of workspace
-  -- to prepare: one that keeps each task's workspace itself (`Backend.persistentWorkspaces`) needs
-  -- a fresh checkout per task to fill a new one from, not a pooled slot whose tree it would never
-  -- use. Checked (`Backend.preflight`) while resolving, so a missing `landrun` or `kubectl` is one
-  -- line naming the task rather than every attempt failing as a bare `no such file or directory`.
-  let execBackend ← match ← Exec.resolve appConfig.execution with
-    | .ok b => pure b
-    | .error e =>
-      -- Recorded and then thrown, rather than returned as a failed status: this is a setup
-      -- failure like a clone that cannot be created or a token that cannot be minted, and those
-      -- all leave through the same door.
-      -- Not for a picked-up task, which falls back to being resumed and must stay `running` until
-      -- the daemon has decided that (`Daemon.run`).
-      if reattach.isNone then TaskStore.saveTask { initialRecord with status := .failed }
-      throw (IO.userError s!"cannot run the agent: {e}")
-  withSandbox execBackend <|
-    runPrepared (m := SandboxT IO) (n := KleisT (SandboxT IO)) (fun kc x => withKleis kc x)
-      (TaskHooks.io appConfig ioTask taskId execBackend (reattach.map (·.started)) cancelToken)
-      (started.prepared appConfig ioTask input idx debug execBackend.name
-        execBackend.persistentWorkspaces continuesFrom series cancelToken interactive
-        interactiveAgent slotOverride preresolvedAuth (reattach.map fun r => (r.record, r.state))
-        handOverable)
+  -- The record this run made, once it has made one: what `closeStrandedRecord` closes if the run
+  -- throws before writing its own verdict.
+  let recorded ← IO.mkRef (none : Option String)
+  try
+    let started ← withApp appConfig.appId appConfig.privateKeyPath <|
+        startTask appConfig ioTask continuesFrom series (reattach.map (·.record))
+          (fun id => liftM (do recorded.set (some id); onStart id))
+          (fun line => liftM (IO.println line))
+    let { taskId, initialRecord, .. } := started
+    -- Triage: add/remove labels on an issue or PR. Purely a GitHub API call, so it runs before
+    -- any repository work — it needs no checkout, and provisioning a clone slot for it would
+    -- mean a full `git clone` plus fetch to change a label.
+    if ioTask.backend == some "triage" then
+      runTriage appConfig ioTask initialRecord
+      return ((taskId, ← finalStatusOf taskId), none, none)
+    -- The execution backend, resolved before the workspace because it decides what kind of workspace
+    -- to prepare: one that keeps each task's workspace itself (`Backend.persistentWorkspaces`) needs
+    -- a fresh checkout per task to fill a new one from, not a pooled slot whose tree it would never
+    -- use. Checked (`Backend.preflight`) while resolving, so a missing `landrun` or `kubectl` is one
+    -- line naming the task rather than every attempt failing as a bare `no such file or directory`.
+    let execBackend ← match ← Exec.resolve appConfig.execution with
+      | .ok b => pure b
+      | .error e =>
+        -- Thrown, rather than returned as a failed status: this is a setup failure like a clone
+        -- that cannot be created or a token that cannot be minted, and those all leave through the
+        -- same door, which closes the record (`closeStrandedRecord`).
+        throw (IO.userError s!"cannot run the agent: {e}")
+    withSandbox execBackend <|
+      runPrepared (m := SandboxT IO) (n := KleisT (SandboxT IO)) (fun kc x => withKleis kc x)
+        (TaskHooks.io appConfig ioTask taskId execBackend (reattach.map (·.started)) cancelToken)
+        (started.prepared appConfig ioTask input idx debug execBackend.name
+          execBackend.persistentWorkspaces continuesFrom series cancelToken interactive
+          interactiveAgent slotOverride preresolvedAuth (reattach.map fun r => (r.record, r.state))
+          handOverable)
+  catch e =>
+    -- Not a picked-up task, which falls back to being resumed and must stay `running` until the
+    -- daemon has decided that (`Daemon.run`).
+    if reattach.isNone then
+      if let some taskId ← recorded.get then
+        let cancelled ← match cancelToken with
+          | some t => t.isCancelled
+          | none => pure false
+        closeStrandedRecord taskId (statusOnThrow cancelled e) e
+    throw e
 
 /-- Run a single task: clone repo, start MCP server, run validation loop.
 
