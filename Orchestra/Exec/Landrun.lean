@@ -208,8 +208,8 @@ def describe (spec : RunSpec) : IO String := do
 
     Presence only. That it can build a ruleset *here* depends on the kernel's Landlock support and
     is probed once at container start (`docker/entrypoint.sh`); what this catches is the other
-    failure, where the binary is simply absent and every launch dies as `could not execute
-    external process 'landrun'` — a message that names neither landrun's absence nor the task. -/
+    failure, where the binary is simply absent and every launch throws a bare `no such file or
+    directory` — a message that names neither landrun nor the task. -/
 def preflight : IO (Except String Unit) := do
   try
     let _ ← IO.Process.output { cmd := "landrun", args := #["--help"] }

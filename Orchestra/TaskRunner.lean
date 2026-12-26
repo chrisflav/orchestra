@@ -1859,7 +1859,7 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   -- to prepare: one that keeps each task's workspace itself (`Backend.persistentWorkspaces`) needs
   -- a fresh checkout per task to fill a new one from, not a pooled slot whose tree it would never
   -- use. Checked (`Backend.preflight`) while resolving, so a missing `landrun` or `kubectl` is one
-  -- line naming the task rather than every attempt failing as `could not execute external process`.
+  -- line naming the task rather than every attempt failing as a bare `no such file or directory`.
   let execBackend ← match ← Exec.resolve appConfig.execution with
     | .ok b => pure b
     | .error e =>
