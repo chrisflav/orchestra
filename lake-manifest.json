@@ -7,10 +7,10 @@
    "type": "git",
    "subDir": null,
    "scope": "",
-   "rev": "f37cacf9fa57a17aaf7250b80bc5b3f42d693090",
+   "rev": "c682a0a9f896884ddee367886ccbb0d118022df0",
    "name": "db",
    "manifestFile": "lake-manifest.json",
-   "inputRev": "f37cacf9fa57a17aaf7250b80bc5b3f42d693090",
+   "inputRev": "c682a0a9f896884ddee367886ccbb0d118022df0",
    "inherited": false,
    "configFile": "lakefile.lean"
   },
@@ -35,18 +35,6 @@
    "name": "Cli",
    "manifestFile": "lake-manifest.json",
    "inputRev": "v4.37.0",
-   "inherited": false,
-   "configFile": "lakefile.toml"
-  },
-  {
-   "url": "https://github.com/leanprover-community/batteries",
-   "type": "git",
-   "subDir": null,
-   "scope": "",
-   "rev": "e8e5cbcdeaa844fd93d3b5cab6b64b05f16d633b",
-   "name": "batteries",
-   "manifestFile": "lake-manifest.json",
-   "inputRev": "v4.37.0-rc2",
    "inherited": false,
    "configFile": "lakefile.toml"
   },
@@ -97,6 +85,18 @@
    "inputRev": "68349f4c3ae229bf2c41164eed0ec443edeb1425",
    "inherited": true,
    "configFile": "lakefile.lean"
+  },
+  {
+   "url": "https://github.com/leanprover-community/batteries",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "18769424d1fbdc9c879be31a1c59d2f3aa5622b1",
+   "name": "batteries",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "v4.37.0",
+   "inherited": true,
+   "configFile": "lakefile.toml"
   }
  ],
  "name": "orchestra",
