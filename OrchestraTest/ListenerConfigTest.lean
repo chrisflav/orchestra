@@ -440,3 +440,13 @@ def unsubstituteSecretsPutsPlaceholdersBack : Test := do
   TestM.assert ((out.splitOn "{{feed_token}}").length > 1) s!"placeholder in {out}"
   TestM.assertEqual (unsubstituteSecrets secrets raw "hi there") "hi there"
     (msg := "a secret the config does not reference is not replaced")
+  -- A value with `"` or `\` in it is caught as written inside a JSON string, and as decoded.
+  let quoted := [("pw", "q\"r\\s")]
+  let qraw := r#"{"action": {"prompt_template": "{{pw}}"}}"#
+  TestM.assertEqual (unsubstituteSecrets quoted qraw "got \"q\\\"r\\\\s\"")
+    "got \"{{pw}}\"" (msg := "the JSON-escaped form is put back")
+  TestM.assertEqual (unsubstituteSecrets quoted qraw "got q\"r\\s") "got {{pw}}"
+    (msg := "the value as it is is put back")
+  let escaped := [("pw", "a\\\"b")]
+  TestM.assertEqual (unsubstituteSecrets escaped qraw "got a\"b") "got {{pw}}"
+    (msg := "a value written escaped is put back as the JSON string decodes it")

@@ -732,14 +732,27 @@ def residentFeedListeners (identities : Identity.Dir := {}) :
 def listenerConfigFile (name : String) : IO System.FilePath := do
   return (← listenersConfigDir) / s!"{name}.json"
 
+/-- The forms in which a secret's value `v`, substituted into a JSON file, can show up in an
+    error about it: as it is, as it is written inside a JSON string (`"` and `\` escaped), and
+    as the JSON string it spells decodes to (when the file holds it inside quotes). -/
+private def secretForms (v : String) : List String :=
+  let c := (Json.str v).compress
+  let escaped := String.ofList (c.toList.drop 1).dropLast
+  let decoded := match Json.parse ("\"" ++ v ++ "\"") with
+    | .ok (.str d) => [d]
+    | _ => []
+  ([v, escaped] ++ decoded).filter (!·.isEmpty) |>.eraseDups
+
 /-- `msg`, an error about the listener config `raw` read through `applySecrets secrets`, with each
     value substituted for a placeholder in `raw` put back as that placeholder, so an error that
-    quotes a field does not quote the secret in it. Longest value first, so a value that contains
-    another is put back whole. -/
+    quotes a field does not quote the secret in it. Each value is put back in every form of
+    `secretForms`, so one with `"` or `\` in it is caught as well. Longest form first, so a
+    value that contains another is put back whole. -/
 def unsubstituteSecrets (secrets : List (String × String)) (raw msg : String) : String :=
   let used := secrets.filter fun (k, v) =>
     !v.isEmpty && (raw.splitOn ("{{" ++ k ++ "}}")).length > 1
-  (used.mergeSort (·.2.length ≥ ·.2.length)).foldl (init := msg) fun acc (k, v) =>
+  let forms := used.flatMap fun (k, v) => (secretForms v).map (k, ·)
+  (forms.mergeSort (·.2.length ≥ ·.2.length)).foldl (init := msg) fun acc (k, v) =>
     acc.replace v ("{{" ++ k ++ "}}")
 
 def loadListenerConfig (name : String) (identities : Identity.Dir := {}) :
