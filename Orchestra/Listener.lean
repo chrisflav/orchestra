@@ -66,7 +66,8 @@ inductive SourceConfig where
       the configured `labels` (empty = any label).  Unlike `githubIssues`, this
       source covers **both** issues and pull requests.
       `kind` controls what is matched: `"issues"`, `"pulls"`, or `"all"` (default).
-      Only users in `authorizedUsers` may trigger (`isAuthorized`).
+      Only items whose author is in `authorizedUsers` fire (`isAuthorizedAuthor`: not the PAT's
+      own account unless listed).
       Template variables: `issue_number`, `title`, `body`, `url`, `author`,
       `labels` (all labels on the item, comma-separated),
       `matched_labels` (subset that matched the configured list),
@@ -808,6 +809,12 @@ def loadListenerConfigRaw (name : String) : IO (Option String) := do
   if !(← path.pathExists) then return none
   return some (← IO.FS.readFile path)
 
+/-- `raw`, a listener config file as stored, read without substituting its secrets: the config a
+    display shows, `{{secret}}` placeholders in place of the values. `none` when the text only
+    makes a config once its secrets are filled in (a placeholder standing for a number, say). -/
+def displayListenerConfig? (raw : String) : Option ListenerConfig :=
+  (Json.parse raw >>= FromJson.fromJson?).toOption
+
 /-- Whether `raw` is a listener config that can be stored under `name`.
 
     Returns the config as the daemon would read it, so a caller can report what it accepted.
@@ -1496,6 +1503,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     -- processedIds so that a label removal followed by re-application re-triggers).
     let mut currentIds : Array String := #[]
     for entry in repos do
+      let pat ← patLogin entry.upstream
       -- Collect candidate items. One query per label (OR logic); one unlabelled query if empty.
       let mut items : Array Json := #[]
       if labels.isEmpty then
@@ -1536,7 +1544,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
         let author := match item.getObjVal? "user" |>.toOption with
           | none   => ""
           | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
-        if !isAuthorized allowed author then continue
+        if !isAuthorizedAuthor allowed pat author then continue
         let title := item.getObjValAs? String "title"    |>.toOption |>.getD ""
         let body  := item.getObjValAs? String "body"     |>.toOption |>.getD ""
         let url   := item.getObjValAs? String "html_url" |>.toOption |>.getD ""

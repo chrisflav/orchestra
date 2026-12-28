@@ -181,6 +181,19 @@ def poll_githubLabelsReFiresWhenALabelComesBack : Test := do
   TestM.assertEqual (var r 0 "matched_labels") (some "ready")
   TestM.assertEqual (r.bind (·.2)) (some #["o/a:1", "o/a:2"])
 
+/-- A labelled item the PAT's own account opened (an agent's, say) does not fire under `"*"`; it
+    does when `authorized_users` names that account. -/
+@[test]
+def poll_githubLabelsSkipsThePatOwnerUnlessListed : Test := do
+  let w : Fake.World := { epoch := t0, patOwner := some "Orchestra-Bot", gitHubPages := [
+    (s!"{issuesOf repoA}&labels=ready", json r#"[
+      {"number": 1, "user": {"login": "orchestra-bot"}, "labels": [{"name": "ready"}]},
+      {"number": 2, "user": {"login": "alice"}, "labels": [{"name": "ready"}]}]"#)] }
+  let (r, _) ← runFake (poll (.githubLabels [entryA] ["ready"] "all" ["*"])) w
+  TestM.assertEqual (ids r) ["o/a:2"] (msg := "`*` does not admit the PAT's account")
+  let (r, _) ← runFake (poll (.githubLabels [entryA] ["ready"] "all" ["orchestra-bot", "alice"])) w
+  TestM.assertEqual (ids r) ["o/a:1", "o/a:2"] (msg := "naming it does")
+
 @[test]
 def poll_githubLabelCountAsksForWhatIsMissing : Test := do
   let w : Fake.World := { epoch := t0, gitHubPages := [(s!"{issuesOf repoA}&labels=todo",
