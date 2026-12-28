@@ -40,6 +40,42 @@
 
 ### Other changes
 
+- **Residents no longer lose identity memory when the daemon restarts.** A resident's memory
+  directory used to be copied from its pod to the daemon's disk only when the resident went to
+  warm sleep or its pod was closed. A daemon stop that ran out its drain was SIGKILLed before
+  either happened, and the next daemon deleted the old pods, so the next pod started from an
+  older copy. Now the memory is copied back:
+  - for every live session when a stop begins, alongside the drain. Each copy has at most
+    `residents.memory_sync_timeout` (default `"2m"`). A failure is logged and the other
+    sessions are still copied;
+  - by the start-up sweep, from each pod a previous daemon left behind, before the pod is deleted.
+    Only into paths that are this daemon's memory directories. A pod the sweep cannot reach, even
+    after retries, is kept for the next start rather than deleted, and logged as a warning, until
+    `kubernetes.leftover_keep_sweeps` sweeps (default `3`, counted in the pod's
+    `orchestra.dev/kept-by-sweeps` annotation) have kept it over at least
+    `kubernetes.leftover_keep_seconds` (default six hours); the sweep after that deletes it.
+    Counting needs `patch` on pods, which the documented Role now grants; without it the pod is
+    deleted once it is `leftover_keep_seconds` old, and the daemon warns at start;
+  - on every cycle (a token renewal or a new budget day), not only on warm sleep;
+  - every `residents.memory_sync_interval` (default `"15m"`, `0` turns it off) while a resident
+    is awake, each copy bounded by `residents.memory_sync_timeout`. A copy that fails is tried
+    again a minute later, then two, four, up to ten minutes (never longer than the interval),
+    not on every reaper pass. A pod memory directory refused because a symlink in it leads
+    outside it or nowhere is logged once, as staying refused until the link is fixed.
+
+  Copying memory back never makes the daemon's copy older. Nothing is deleted. A file is
+  replaced only by a pod copy with a newer modification time, compared to the nanosecond; with
+  equal times and different contents the pod's copy wins. An empty or stale pod directory
+  changes nothing. Each file is put in place by a rename, so a daemon killed during a copy leaves
+  every file whole (old or new), never truncated. What such a cut-off copy leaves beside or
+  inside a memory directory (`<dir>.orchestra-incoming-<tag>`, `<dir>.orchestra-<tag>.tar`,
+  `<file>.orchestra-new-<tag>`, with an eight-hex-digit tag, and never a directory that is itself
+  a memory directory) is removed when the daemon starts, and is never carried into or out of a
+  pod; a checkout's files of such names are copied as usual. FIFOs, sockets
+  and devices in a pod's memory directory are not copied back.
+  Pods now carry an `orchestra.dev/memory` annotation that tells the sweep where their memory
+  directories are; pods created by an older version have none and are deleted as before.
+  Refs: taxis #738.
 - **Dashboard: failed password attempts are limited per address.** A wrong password on
   `POST /api/login` and a wrong `Authorization: Bearer` token both count. After ten failures from
   one address within a minute, the operator password from it, on the form or as a bearer token,

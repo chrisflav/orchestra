@@ -108,6 +108,8 @@ def defaultsAreTheOnesAClusterUsuallyWants : Test := do
   TestM.assertEqual c.kubectl "kubectl" (msg := "kubectl binary")
   TestM.assertEqual c.mcpBind "0.0.0.0" (msg := "the daemon binds where a pod can reach it")
   TestM.assert c.syncBack "the checkout comes back by default"
+  TestM.assertEqual c.leftoverKeepSweeps 3 (msg := "an unreachable leftover is kept by three sweeps")
+  TestM.assertEqual c.leftoverKeepSeconds 21600 (msg := "and for six hours")
   TestM.assertEqual c.homePath "/home/agent" (msg := "home")
 
 @[test]
@@ -115,11 +117,15 @@ def clusterSpecificSettingsAreReadThrough : Test := do
   let c := config [("namespace", .str "orchestra"),
                    ("service_account", .str "orchestra-runner"),
                    ("sync_back", .bool false),
+                   ("leftover_keep_sweeps", .num 0),
+                   ("leftover_keep_seconds", .num 600),
                    ("excludes", .arr #[.str ".lake"]),
                    ("image_pull_secrets", .arr #[.str "ghcr"])]
   TestM.assertEqual c.ns "orchestra" (msg := "namespace")
   TestM.assertEqual c.serviceAccount (some "orchestra-runner") (msg := "service account")
   TestM.assert (!c.syncBack) "sync_back can be turned off"
+  TestM.assertEqual c.leftoverKeepSweeps 0 (msg := "leftover_keep_sweeps")
+  TestM.assertEqual c.leftoverKeepSeconds 600 (msg := "leftover_keep_seconds")
   TestM.assertEqual (excludeArgs c) #["--exclude", ".lake"] (msg := "excludes become tar flags")
   TestM.assertEqual c.imagePullSecrets #["ghcr"] (msg := "pull secrets")
 

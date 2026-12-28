@@ -311,7 +311,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["create", "get", "list", "watch", "delete"]
+    verbs: ["create", "get", "list", "watch", "delete", "patch"]
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
@@ -319,6 +319,11 @@ rules:
     resources: ["pods/log"]
     verbs: ["get"]
 ```
+
+`patch` on pods is optional: the start-up sweep uses it only to count, on a leftover pod it could
+not reach, how many sweeps have kept it (see [memory](#memory-continuations-and-series)). Without
+it the daemon warns at start, and such a pod is kept until it is `leftover_keep_seconds` old
+instead.
 
 ### where the daemon runs
 
@@ -937,6 +942,65 @@ Two differences from a daemon that runs its agents locally, both consequences of
 - a file the agent *deletes* comes back, since a merge never deletes. Correcting a memory by adding
   a file that supersedes it — which is what the agent is told to do — works; deleting one does not.
 
+**A merge never makes the daemon's copy older.** It deletes nothing, and it replaces a file only
+with a copy from the pod that is newer by modification time, compared to the nanosecond (the times
+travel into the pod and back with the files, in POSIX-format archives, which keep sub-second
+times). So a pod whose memory directory is empty, or was copied in days ago, brings back what its
+agent wrote and nothing else: a file written on the daemon's side since — by another task, or by
+an earlier sync of the same resident — is kept. Two copies of one file changed on both sides are
+settled by the later time; the convention of one new file per memory is what keeps that from
+happening. Clocks are trusted to agree to within the time between two writes of one file.
+
+The finer rules:
+
+- **Equal times, different contents: the pod's copy wins.** The host's copy is what the pod
+  started from, so the agent wrote last. Equal times and equal contents change nothing.
+- **A directory on one side and a file (or symlink) of the same name on the other: the daemon's
+  stays,** whichever is newer, and a warning is logged. Replacing a directory would delete what is
+  under it, and replacing a file with a directory would delete the file.
+- **A copy cut off half way leaves every file whole.** The pod's tree is unpacked beside the
+  daemon's memory directory and checked (no symlink may lead out of it), and each file that wins
+  is then renamed into place. A daemon killed during a merge leaves each file as it was or as the
+  pod had it, never truncated. The merge holds a `flock` on the directory, so two tasks closing at
+  once take turns. What a merge cut off this way leaves beside or inside the directory (the pod's
+  unpacked tree `<dir>.orchestra-incoming-<tag>`, its archive `<dir>.orchestra-<tag>.tar`, a copy
+  on its way into place `<file>.orchestra-new-<tag>`, each `<tag>` eight lowercase hex digits) is
+  removed when the daemon starts, holding the same lock, and is never carried into a pod or back
+  out of one. Only names of exactly these forms are matched, and a directory that is itself a
+  memory directory is never removed: a repository's name may contain dots, so an unpacked tree
+  beside a repository's memory directory stays (no merge reads it). A checkout's own files of such
+  names are copied as any other.
+- **A tree with a symlink leading outside it, or nowhere, is refused whole.** Nothing of it is
+  merged, and it stays refused at every copy until the link is fixed or removed in the pod. A
+  resident's periodic copy logs that once (and once more when it comes back), not at every sync.
+  Links on the daemon's side that lead outside the directory are removed before and after the
+  merge.
+- **FIFOs, sockets and devices are not memory,** and do not come back, also when they are inside
+  a directory the daemon does not have yet.
+
+**When memory comes back.** At the end of a task, and for an interactive session or a resident when
+its pod is closed. A resident's pod can live for days, so its memory also comes back at each warm
+sleep and each cycle, every `residents.memory_sync_interval` (`"15m"`) while it is awake, and for
+every live session as soon as the daemon is asked to stop, alongside the drain (each copy bounded
+by `residents.memory_sync_timeout`, `"2m"`, which bounds the timer's, sleep's and cycle's copies
+too). A timer copy that fails is tried again after a minute, then two, four, up to ten minutes,
+never later than the interval, rather than at every pass of the reaper. A daemon killed
+anyway leaves its pods to the next one, whose start-up sweep brings each pod's memory back before
+deleting it: every pod is annotated with `orchestra.dev/memory`, which names its memory
+directories, and the sweep writes only into paths that are this daemon's memory directories. The
+sweep copies from all pods at once, within one budget. A pod that is gone or no longer running is
+logged as a warning, and the daemon's own copy is kept. A pod the sweep cannot reach — a
+connection failure that persists through retries, or a copy that does not finish in time — is not
+deleted: it is left for the next start's sweep, and a warning says so. A resident's pod has no
+`deadline_seconds`, so this is bounded by count and time instead: each sweep that keeps a pod
+counts itself in the pod's `orchestra.dev/kept-by-sweeps` annotation (and the first one notes when
+in `orchestra.dev/kept-since`), and once `leftover_keep_sweeps` (`3`) have, and at least
+`leftover_keep_seconds` (`21600`, six hours) have passed since the first, the next sweep deletes
+it, memory and all, with a warning. Restarts in quick succession therefore do not use the bound up
+in minutes. Counting needs `patch` on pods; when the count cannot be read or written, the pod's age
+decides instead: it is deleted once it is `leftover_keep_seconds` old. A count that cannot be read
+is not written over.
+
 Memories are copied back even when `sync_back` is off. That setting is about the checkout, for the
 case where the agent pushes its work and nothing local reads the tree afterwards; it is not a
 statement about what the agent learned.
@@ -1279,11 +1343,13 @@ the cluster was actually asked for.
 | `task_volumes` | *(none)* | a claim per task chain for the checkout and `$HOME`, kept for continuations; see [per-task volumes](#per-task-volumes). Also `seed_paths` and `finish_command` |
 | `mcp_bind` | `0.0.0.0` | address the daemon's MCP server binds |
 | `mcp_ports` | *(any free port)* | `[from, to]` the MCP server may listen on, for a daemon something has to route to |
-| `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod |
+| `deadline_seconds` | `14400` | `activeDeadlineSeconds` on the pod; a resident's pod has none |
 | `startup_timeout_seconds` | `600` | how long to wait for the pod to be ready; time spent waiting for a node with room does not count, up to a cap of the room wait plus twice this ([several nodes](#several-nodes)) |
 | `kubectl_timeout_seconds` | `60` | how long one `kubectl` call may run before it is killed; a call that waits by design gets its own wait on top ([operating it](#operating-it)) |
 | `copy_bytes_per_second` | `262144` | the slowest rate a directory is expected to reach the pod at: a copy gets `kubectl_timeout_seconds` plus its size, with 1 KiB for each entry, at this rate before it counts as stalled |
 | `sync_back` | `true` | whether the *checkout* is copied back out; memory directories always are |
+| `leftover_keep_sweeps` | `3` | how many start-up sweeps may keep a leftover pod whose memory could not be copied for a connection reason before one deletes it anyway; `0` never keeps one ([memory](#memory-continuations-and-series)) |
+| `leftover_keep_seconds` | `21600` | how long, at least, since the first sweep kept it, before such a pod is deleted; when the sweeps cannot be counted (no `patch` on pods), how old the pod must be instead ([memory](#memory-continuations-and-series)) |
 | `excludes` | `[]` | `tar --exclude` patterns, applied in both directions; excluded paths stay as they are in the daemon's checkout |
 | `seccomp_profile` | `RuntimeDefault` | the agent container's seccomp profile: `RuntimeDefault`, `Unconfined` or `Localhost:<path under /var/lib/kubelet/seccomp>` ([user namespaces](#a-seccomp-profile-that-allows-user-namespaces)) |
 | `seccomp_profiles` | `{}` | per-image (`images`, exact with a tag or digest, or a prefix ending in `/`; only for an image this configuration chose) and per-repository (`repositories`, `owner/name`) overrides of `seccomp_profile`; a repository's beats an image's |

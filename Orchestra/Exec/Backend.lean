@@ -449,8 +449,10 @@ structure Session where
       an environment held for a long time between agent processes — a resident's pod while it is
       warm (`docs/design/resident-sessions.md` §9) — whose memories would otherwise come back only
       at `close`. A no-op for the backends that run the agent here, where the memory directory is
-      the daemon's own. -/
-  syncBack : IO Unit := pure ()
+      the daemon's own. Each copy out of the environment is bounded by `seconds` when given, so
+      one that hangs holds up no one for long. Answers whether everything came back; it warns
+      rather than throws when not. -/
+  syncBack : (seconds : Option Nat) → IO Bool := fun _ => pure true
   /-- Finish: bring back anything that has to come back, and release whatever was held. Called once
       per task, including when the task failed. -/
   close : IO Unit
@@ -681,10 +683,15 @@ structure Backend where
       foreground, a previous version that labelled nothing) runs ids this database either does
       not know or still calls `running`, and is left alone.
 
+      The second argument says whether a path on the daemon's disk is one of its memory
+      directories. A backend that brings a leftover's memory back before removing it (kubernetes:
+      `Kubernetes.salvageMemory`) writes only into one it accepts, since what names the path is
+      something the backend read back from outside the daemon.
+
       Must not throw for an ordinary failure to reach the place: the daemon logs and carries on,
       since leftovers that were not removed are a nuisance and a daemon that would not start is an
       outage. -/
-  reclaim : (String → IO Bool) → IO Unit := fun _ => pure ()
+  reclaim : (String → IO Bool) → (String → IO Bool) → IO Unit := fun _ _ => pure ()
   /-- Remove whatever was opened for task `taskId`, and say whether it is confirmed gone. For the
       daemon giving up on a task it was picking up again: a continuation of it may only take its
       workspace once nothing of the old run can still be writing there. `true` for a backend whose
