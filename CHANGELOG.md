@@ -13,7 +13,9 @@
 - **The PAT's own account no longer triggers issue, comment, PR-review or label listeners** unless
   `authorized_users` names it explicitly; `["*"]` does not admit it. Agents post as that account,
   so before, anything an agent wrote could start another task. If you use your own account's PAT
-  and trigger listeners yourself, add your login to `authorized_users`.
+  and trigger listeners yourself, add your login to `authorized_users`. A label listener checks
+  the author of the labelled issue or pull request, not who added the label: anyone who can label
+  an item an authorized user opened can trigger it.
 - **Memory directory layout.** Global memory moves from `<data>/memory` to
   `<data>/memory/_global`, and a repository's memory from `<data>/memory/<owner>-<name>` to
   `<data>/memory/<owner>/<name>` (lowercased). No memory directory is inside another any more, so
@@ -38,14 +40,22 @@
 
 ### Other changes
 
-- **Dashboard: failed password logins are limited per address.** After ten failed
-  `POST /api/login` attempts from one address within a minute, logins from it answer `429` until
-  the minute is over. Bearer requests are not affected.
+- **Dashboard: failed password attempts are limited per address.** A wrong password on
+  `POST /api/login` and a wrong `Authorization: Bearer` token both count. After ten failures from
+  one address within a minute, logins and bearer requests from it answer `429` until the minute is
+  over, also with the right password. A right token is never refused while the address is below
+  the limit, and is not counted. A script that keeps retrying a wrong token is limited too.
 - **Dashboard: a listener's detail shows `{{secret}}` placeholders** in its source, action and
   extras, as the stored file has them, instead of the substituted values.
 - **pi: the MCP configuration under `~/.pi/agent` is installed and restored without following
   symbolic links**, and the daemon no longer copies the JSON files of that directory into its
-  log.
+  log. An existing `mcp.json` is no longer read: it is renamed to
+  `~/.pi/agent/.mcp.json.orchestra-backup-<random>` for the run and renamed back afterwards. A
+  pi task now fails at the start when `~/.pi` or `~/.pi/agent` is a symbolic link. If you link
+  `~/.pi` to your dotfiles, make it a real directory and link the files inside it instead.
+- **Listener validation errors show `{{secret}}` placeholders** instead of the values from
+  `secrets.json` when they quote a field, and so do the daemon's warnings about listener configs
+  it cannot load.
 - **Dashboard login screen: an unknown `oidc_error` word shows the generic failure message.**
 
 - **Kubernetes: a task no longer hangs, or fails at once, when the connection to its pod stalls
