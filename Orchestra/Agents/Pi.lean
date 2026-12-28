@@ -124,28 +124,35 @@ private def isSymlink (path : System.FilePath) : IO Bool := do
 private def piDirLinked (home : System.FilePath) : IO Bool := do
   return (← isSymlink (home / ".pi")) || (← isSymlink (home / ".pi" / "agent"))
 
+/-- Refuse to work below `home` when `~/.pi` or `~/.pi/agent` is a symbolic link, naming the one
+    that is. -/
+private def refuseLinkedPiDir (home : System.FilePath) : IO Unit := do
+  for dir in [home / ".pi", home / ".pi" / "agent"] do
+    if ← isSymlink dir then
+      throw (IO.userError s!"refusing to set up pi's MCP configuration: {dir} is a symbolic \
+        link. The agent can write ~/.pi, so orchestra does not follow links there; make \
+        ~/.pi and ~/.pi/agent directories of their own (link files inside ~/.pi/agent instead, \
+        if you keep them in dotfiles)")
+
 /-- Put `content` at pi's MCP configuration under `home`, and return the name of the backup that
     `piRestoreMcpConfig` puts back, or `none` when nothing was there.
 
     The agent can write `~/.pi` and everything below it, so the daemon never reads or writes
     through what it finds there: an existing `mcp.json` (a file, a link, whatever it is) is renamed
     to a backup in the same directory, and the new file is written beside it and renamed into
-    place. A rename moves the final name itself, never what a link there points to.
+    place. A rename moves the final name itself, never what a link there points to. The backup
+    stays in `~/.pi/agent` for the whole run, where the agent can read, change or remove it.
 
     The directories `~/.pi` and `~/.pi/agent` are checked before use, and refused if either is a
-    symbolic link. Lean has no `openat`, so the check and the rename are two lookups of the path;
-    an agent that swaps a directory for a link in between redirects the rename to a directory of
-    its choosing. What moves is then a file named `mcp.json` there, never its contents. -/
+    symbolic link. Lean has no `openat`, so the check and the rename are two lookups of the path:
+    an agent that swaps a directory for a link in between redirects the rename, and a file named
+    `mcp.json` in another directory of its choosing could be moved to the backup name there. Its
+    contents are never read or written. -/
 def piInstallMcpConfig (home : System.FilePath) (content : String) : IO (Option String) := do
-  if ← isSymlink (home / ".pi") then
-    throw (IO.userError s!"refusing to set up pi's MCP configuration: {home / ".pi"} is a \
-      symbolic link. The agent can write ~/.pi, so orchestra does not follow links there; make \
-      it a directory of its own (link files inside ~/.pi/agent instead, if you keep them in \
-      dotfiles)")
+  refuseLinkedPiDir home
   let dir := home / ".pi" / "agent"
   let path := home / piMcpConfigRel
-  let backup ← if ← piDirLinked home then pure none else
-    match ← path.symlinkMetadata.toBaseIO with
+  let backup ← match ← path.symlinkMetadata.toBaseIO with
     | .error _ => pure none
     | .ok md =>
       if md.type == .dir then
@@ -166,7 +173,10 @@ def piInstallMcpConfig (home : System.FilePath) (content : String) : IO (Option 
 
 /-- Undo `piInstallMcpConfig`: rename the backup named `backup` back to `mcp.json`, or remove the
     file when there was none (`""`). Nothing is done while `~/.pi` or `~/.pi/agent` is a symbolic
-    link; the same limitation as for the install applies to the check. -/
+    link, and when the backup cannot be renamed back (the agent removed it, say) everything is
+    left as it is: a failed restore deletes nothing. The check has the install's window: a link
+    swapped in between could make the rename or removal act on a file named `mcp.json` (or the
+    backup's name) in another directory. -/
 def piRestoreMcpConfig (home : System.FilePath) (backup : String) : IO Unit := do
   if ← piDirLinked home then return
   let path := home / piMcpConfigRel
@@ -174,9 +184,7 @@ def piRestoreMcpConfig (home : System.FilePath) (backup : String) : IO Unit := d
     -- `removeFile` unlinks a link itself rather than its target.
     try IO.FS.removeFile path catch _ => pure ()
   else if backup.startsWith piMcpBackupPrefix && !backup.contains '/' then
-    -- If the agent removed the backup, the run's file is removed instead.
-    try IO.FS.rename (home / ".pi" / "agent" / backup) path
-    catch _ => try IO.FS.removeFile path catch _ => pure ()
+    try IO.FS.rename (home / ".pi" / "agent" / backup) path catch _ => pure ()
 
 /-- The pi coding agent backend (https://github.com/badlogic/pi-mono). -/
 def pi : AgentDef where

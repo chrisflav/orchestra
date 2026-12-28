@@ -33,6 +33,14 @@ def piMcpConfig_installsAndRestores : Test := do
     piRestoreMcpConfig home backup
     TestM.assertEqual (← IO.FS.readFile (mcpPath home)) "{\"mine\":true}"
     TestM.assert (!(← (home / ".pi" / "agent" / backup).pathExists)) "the backup is gone"
+    -- A backup the agent removed during the run: nothing is deleted, the run's file stays.
+    let some gone ← piInstallMcpConfig home "{\"run\":3}"
+      | throw (IO.userError "an existing file has a backup")
+    IO.FS.removeFile (home / ".pi" / "agent" / gone)
+    piRestoreMcpConfig home gone
+    TestM.assertEqual (← IO.FS.readFile (mcpPath home)) "{\"run\":3}"
+      (msg := "a failed restore removes nothing")
+    IO.FS.writeFile (mcpPath home) "{\"mine\":true}"
     -- A backup name that is not one of ours is not renamed from.
     IO.FS.writeFile (home / ".pi" / "agent" / "other") "other"
     piRestoreMcpConfig home "other"
@@ -67,11 +75,12 @@ def piMcpConfig_followsNoLink : Test := do
     IO.FS.removeDirAll (home / ".pi" / "agent")
     IO.FS.writeFile (outside / "mcp.json") "theirs"
     run "ln" #["-s", outside.toString, (home / ".pi" / "agent").toString]
-    let refused ← try
+    let agentMsg ← try
         let _ ← piInstallMcpConfig home "{}"
-        pure false
-      catch _ => pure true
-    TestM.assert refused "a linked ~/.pi/agent is not written under"
+        pure ""
+      catch e => pure (toString e)
+    TestM.assert ((agentMsg.splitOn s!"{home / ".pi" / "agent"} is a symbolic link").length > 1)
+      s!"a linked ~/.pi/agent is not written under, and the message names it: {agentMsg}"
     piRestoreMcpConfig home ""
     TestM.assertEqual (← IO.FS.readFile (outside / "mcp.json")) "theirs"
       (msg := "nor removed from")
