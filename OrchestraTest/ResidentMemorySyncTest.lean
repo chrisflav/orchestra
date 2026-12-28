@@ -76,12 +76,12 @@ private def sampleRecord (id : String) : SessionRecord := {
 
 /-- A session in an environment whose `syncBack` is `onSync`, with no agent process. -/
 private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit := pure ())
-    (syncedAt : Int := 0) : IO LiveSession := do
+    (syncedAt : Int := 0) (comesBack : Bool := true) : IO LiveSession := do
   let exec : Exec.Session := {
     id, mcpEndpoint := pure, describe := fun _ => pure ""
     start := fun _ => throw (IO.userError "no agent here")
     runScript := fun _ => throw (IO.userError "no scripts here")
-    syncBack := fun _ => do onSync; pure true, close := pure () }
+    syncBack := fun _ => do onSync; pure comesBack, close := pure () }
   return {
     id, fork := none, slot := 0, record := ← IO.mkRef (sampleRecord id)
     lock := ← Std.BaseMutex.new, stream := ← IO.mkRef none, exec
@@ -130,6 +130,47 @@ def anAwakeResidentsMemoryComesBackOnTheClock : Test := do
   TestM.assert (!(← syncMemoryIfDue fresh 900)) "not before it"
   TestM.assert (!(← syncMemoryIfDue stale 0)) "never with an interval of 0"
   TestM.assertEqual (← syncs.get) 1
+
+@[test]
+def aFailedSyncIsTriedAgainLaterAndLaterUpToTheInterval : Test := do
+  TestM.assertEqual (memorySyncRetrySeconds 1 900) 60 (msg := "a minute after the first failure")
+  TestM.assertEqual (memorySyncRetrySeconds 2 900) 120 (msg := "doubled after the second")
+  TestM.assertEqual (memorySyncRetrySeconds 3 900) 240
+  TestM.assertEqual (memorySyncRetrySeconds 4 900) 480
+  TestM.assertEqual (memorySyncRetrySeconds 5 900) 600 (msg := "at most ten minutes")
+  TestM.assertEqual (memorySyncRetrySeconds 1000 900) 600 (msg := "however many failures")
+  TestM.assertEqual (memorySyncRetrySeconds 3 120) 120 (msg := "never longer than the interval")
+  TestM.assert (memorySyncAttemptDue 0 0 1000 0 900) "no failure: due on the interval alone"
+  TestM.assert (!memorySyncAttemptDue 0 950 1000 1 900) "a failure 50s ago: not yet"
+  TestM.assert (memorySyncAttemptDue 0 940 1000 1 900) "a failure a minute ago: again"
+  TestM.assert (!memorySyncAttemptDue 900 940 1000 1 900) "and never before the interval itself"
+
+@[test]
+def aResidentWhoseSyncFailsIsNotCopiedOnEveryReaperPass : Test := do
+  let syncs ← IO.mkRef 0
+  let now ← Usage.nowEpoch
+  let s ← liveSession "resident-f" (syncs.modify (· + 1)) (syncedAt := now - 1000)
+    (comesBack := false)
+  TestM.assert (← syncMemoryIfDue s 900) "tried once the interval has passed"
+  TestM.assertEqual (← s.memorySyncFailures.get) 1 (msg := "one failure")
+  TestM.assertEqual (← s.memorySyncedAt.get) (now - 1000) (msg := "a failure is not a sync")
+  TestM.assert (!(← syncMemoryIfDue s 900)) "the next reaper pass leaves it alone"
+  TestM.assertEqual (← syncs.get) 1 (msg := "copied once so far")
+  s.memorySyncTriedAt.set (now - 61)
+  TestM.assert (← syncMemoryIfDue s 900) "a minute later it is tried again"
+  TestM.assertEqual (← s.memorySyncFailures.get) 2 (msg := "two failures")
+  s.memorySyncTriedAt.set (now - 61)
+  TestM.assert (!(← syncMemoryIfDue s 900)) "and after a second failure, a minute is not enough"
+  s.memorySyncTriedAt.set (now - 121)
+  TestM.assert (← syncMemoryIfDue s 900) "two are"
+  TestM.assertEqual (← syncs.get) 3 (msg := "copied three times in all")
+  -- One that works resets the count.
+  let ok ← liveSession "resident-g" (pure ()) (syncedAt := now - 1000)
+  ok.memorySyncFailures.set 4
+  ok.memorySyncTriedAt.set (now - 600)
+  TestM.assert (← syncMemoryIfDue ok 900) "due after its backoff"
+  TestM.assertEqual (← ok.memorySyncFailures.get) 0 (msg := "a sync that works starts the count over")
+  TestM.assert ((← ok.memorySyncedAt.get) ≥ now)
 
 @[test]
 def theStopCopiesEverySessionsMemoryAndAHangingOneHoldsNoneUp : Test := do
@@ -281,7 +322,8 @@ def aMergeKeepsTheHostsSideWhereADirectoryMeetsAFile : Test := do
     IO.FS.writeFile (pod / "index" / "new.md") "pod\n"
     IO.FS.createDirAll pod
     IO.FS.writeFile (pod / "topics") "pod topics\n"
-    let _ ← mergeFrom kubectl host pod
+    let outcome ← mergeFrom kubectl host pod
+    unless outcome == .done do throw (IO.userError s!"the merge said {repr outcome}")
     return (← readOr (host / "index"), ← readOr (host / "topics" / "a.md"),
       ← (host / "index" / "new.md").pathExists)
   TestM.assertEqual file "host index\n" (msg := "a newer pod directory does not replace a host file")
@@ -326,6 +368,104 @@ def aMergeRefusesLinksAndNamesThatLeadOutOfTheDirectory : Test := do
   TestM.assert (linkKind == some .symlink) "a link inside the tree comes back"
   TestM.assert (!dotdot) "a member named with `..` is not written outside the directory"
   TestM.assertEqual dotdotKept "pod\n"
+
+@[test]
+def aMergeLeavesFifosOutAndRefusesADanglingLink : Test := do
+  let (fifoTop, fifoInNew, fileInNew, refused, kept, dangling) ← withScratch "memsync-special"
+      fun root => do
+    let kubectl ← localExecKubectl root
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll host
+    IO.FS.createDirAll (pod / "topics")
+    run "mkfifo" #[(pod / "pipe").toString]
+    run "mkfifo" #[(pod / "topics" / "pipe").toString]
+    IO.FS.writeFile (pod / "topics" / "a.md") "pod a\n"
+    let outcome ← mergeFrom kubectl host pod
+    unless outcome == .done do throw (IO.userError s!"the merge said {repr outcome}")
+    let fifoTop ← Utils.pathKind (host / "pipe")
+    let fifoInNew ← Utils.pathKind (host / "topics" / "pipe")
+    let fileInNew ← readOr (host / "topics" / "a.md")
+    -- A link to nothing: the whole tree is refused, and refused again at the next copy.
+    IO.FS.writeFile (host / "notes.md") "host\n"
+    run "touch" #["-d", "2026-12-25 10:00", (host / "notes.md").toString]
+    IO.FS.writeFile (pod / "notes.md") "pod\n"
+    run "ln" #["-s", "missing.md", (pod / "dangling").toString]
+    let noted ← IO.mkRef ({} : Std.HashSet String)
+    let cfg : Exec.Kubernetes.Config := { kubectl := kubectl.toString, mcpHost := "localhost" }
+    let again := Exec.Kubernetes.syncOutReporting cfg "pod" host.toString pod.toString
+      (merge := true) (noted := some noted)
+    let first ← again
+    let second ← again
+    let notedWhileRefused := (← noted.get).contains s!"refused {host}"
+    let kept ← readOr (host / "notes.md")
+    let dangling ← Utils.pathKind (host / "dangling")
+    -- Fixed in the pod: it comes back, and the refusal is forgotten.
+    IO.FS.removeFile (pod / "dangling")
+    let third ← again
+    let refused := first matches .refused _ && second matches .refused _ && notedWhileRefused
+      && third == .done && !(← noted.get).contains s!"refused {host}"
+    return (fifoTop, fifoInNew, fileInNew, refused, kept, dangling)
+  TestM.assert fifoTop.isNone "a FIFO is not memory, and does not come back"
+  TestM.assert fifoInNew.isNone "nor one inside a directory that comes back whole"
+  TestM.assertEqual fileInNew "pod a\n" (msg := "while the files beside it do")
+  TestM.assert refused
+    "a dangling link refuses the tree at every copy, noted once, and forgotten once it is fixed"
+  TestM.assertEqual kept "host\n" (msg := "nothing of a refused tree is merged")
+  TestM.assert dangling.isNone
+
+@[test]
+def leftoversOfACutOffMergeAreNeitherCarriedNorKept : Test := do
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-incoming-1a2b")
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-1a2b.tar")
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "notes.md.orchestra-new-1a2b")
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "notes.md")
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "orchestra-notes.tar")
+  let (carried, gone, kept, found) ← withScratch "memsync-leftovers" fun root => do
+    let kubectl ← localExecKubectl root
+    -- Not brought back out of a pod.
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll host
+    IO.FS.createDirAll pod
+    IO.FS.writeFile (pod / "a.md.orchestra-new-0000") "half\n"
+    IO.FS.createDirAll (pod / "acme.orchestra-incoming-0000")
+    IO.FS.writeFile (pod / "acme.orchestra-incoming-0000" / "x.md") "half\n"
+    IO.FS.writeFile (pod / "real.md") "real\n"
+    let _ ← mergeFrom kubectl host pod
+    let carried := (← (host / "a.md.orchestra-new-0000").pathExists)
+      || (← (host / "acme.orchestra-incoming-0000").pathExists)
+      || !(← (host / "real.md").pathExists)
+    -- Removed at the start, beside and under each memory directory.
+    let base := root / "data"
+    let global := base / "memory" / "_global"
+    let repo := base / "memory" / "acme" / "widgets"
+    let ident := base / "identities" / "pm" / "memory"
+    for d in [global, repo, ident] do IO.FS.createDirAll d
+    let leftovers := #[
+      base / "memory" / "_global.orchestra-incoming-1a2b",
+      base / "memory" / "_global.orchestra-1a2b.tar",
+      global / "notes.md.orchestra-new-1a2b",
+      global / "topics" / "deep.md.orchestra-new-1a2b",
+      base / "memory" / "acme" / "widgets.orchestra-incoming-3c4d",
+      repo / "inner.orchestra-9f9f.tar",
+      base / "identities" / "pm" / "memory.orchestra-incoming-5e6f"]
+    for l in leftovers do
+      IO.FS.createDirAll l.parent.get!
+      IO.FS.writeFile l "left\n"
+    IO.FS.writeFile (global / "notes.md") "kept\n"
+    IO.FS.writeFile (ident / "who.md") "kept\n"
+    let found ← MemoryDir.existingDirs base
+    for d in found do discard <| Exec.Kubernetes.removeMergeLeftovers d
+    let mut gone := true
+    for l in leftovers do
+      if (← Utils.pathKind l).isSome then gone := false
+    return (carried, gone, (← readOr (global / "notes.md")) ++ (← readOr (ident / "who.md")),
+      found.map (·.toString))
+  TestM.assert (!carried) "what a cut-off merge left in a pod does not come back"
+  TestM.assertEqual found.size 3 (msg := s!"the global, a repository's and an identity's: {found}")
+  TestM.assert gone "every leftover beside or under a memory directory is removed"
+  TestM.assertEqual kept "kept\nkept\n" (msg := "and nothing else")
 
 /-! ## The start-up sweep -/
 
@@ -487,5 +627,53 @@ exit 0\n"
     "the pod that was copied from is removed"
   TestM.assert (!log.any fun l => mentions l "delete" && mentions l "pod-a")
     s!"the pod that could not be reached is kept, with its memory: {log}"
+
+@[test]
+def theStartUpSweepKeepsAnUnreachablePodOnlySoManyTimes : Test := do
+  let run1 (kept : String) : IO (List String) := withScratch "memsync-kept" fun root => do
+    let kubectl := root / "kubectl"
+    -- One running, annotated pod that `exec` cannot reach, kept `kept` times already.
+    IO.FS.writeFile kubectl s!"#!/bin/sh\n\
+echo \"$*\" >> {root / "log"}\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -n) shift 2;;\n\
+    --request-timeout=*) shift;;\n\
+    *) break;;\n\
+  esac\n\
+done\n\
+case \"$1\" in\n\
+  get)\n\
+    if [ \"$2\" = pods ]; then printf 'pod-a\\tresident-a\\n'; exit 0; fi\n\
+    case \"$*\" in\n\
+      *kept-by-sweeps*) echo {kept}; exit 0;;\n\
+      *annotations*) cat {root}/ann; exit 0;;\n\
+      *status.phase*) echo Running; exit 0;;\n\
+    esac;;\n\
+  exec) echo 'error dialing backend: dial tcp 10.0.0.7:10250: i/o timeout' >&2; exit 1;;\n\
+esac\n\
+exit 0\n"
+    run "chmod" #["+x", kubectl.toString]
+    let host := root / "host"
+    IO.FS.createDirAll host
+    let staged : Array Exec.Kubernetes.StagedPath :=
+      #[{ hostPath := host.toString, podPath := "/home/agent/memory", writable := true
+          isWorkspace := false }]
+    IO.FS.writeFile (root / "ann") ((Exec.Kubernetes.memoryAnnotationValue staged).getD "")
+    let cfg : Exec.Kubernetes.Config :=
+      { kubectl := kubectl.toString, mcpHost := "localhost", connectionRetryMs := 10 }
+    Exec.Kubernetes.reclaim cfg (fun _ => pure true) (fun _ => pure true)
+    return (← IO.FS.readFile (root / "log")).splitOn "\n"
+  let once ← run1 "1"
+  TestM.assert (!once.any fun l => mentions l "delete") s!"kept by one sweep, it is kept: {once}"
+  TestM.assert (once.any fun l => mentions l "annotate --overwrite pod pod-a orchestra.dev/kept-by-sweeps=2")
+    s!"and this sweep is counted on it: {once}"
+  let first ← run1 ""
+  TestM.assert (first.any fun l => mentions l "orchestra.dev/kept-by-sweeps=1")
+    "a pod no sweep has kept yet is counted from one"
+  let last ← run1 "3"
+  TestM.assert (last.any fun l => mentions l "delete pod pod-a")
+    s!"kept by leftover_keep_sweeps sweeps already, it is removed: {last}"
+  TestM.assert (!last.any fun l => mentions l "annotate") "without counting again"
 
 end OrchestraTest.ResidentMemorySync
