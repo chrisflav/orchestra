@@ -2734,22 +2734,6 @@ private def countLoginFailure (st : ServeState) (key : String) (now : Int) : IO 
 private def loginLimited (st : ServeState) (key : String) (now : Int) : IO Bool := do
   return Oidc.rateLimitExhausted (← st.loginFailures.get) key now
 
-/-- The address a request is counted under (`Oidc.clientKey`). An `X-Forwarded-For` header from
-    a peer that is not a trusted proxy is ignored; the first one is logged, since behind a
-    reverse proxy that is not named with `--trusted-proxy` every client is counted under the
-    proxy's address. -/
-private def requestClientKey (st : ServeState) (req : Request Body.Stream) : IO String := do
-  let peer := peerAddress req
-  let forwarded := reqHeader req "x-forwarded-for"
-  if forwarded.isSome then
-    let p := peer.getD "unknown"
-    unless st.cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) do
-      unless ← st.forwardedWarned.swap true do
-        IO.eprintln s!"dashboard: a request from {Utils.escapeForLog p} carries X-Forwarded-For, \
-but {Utils.escapeForLog p} is not a trusted proxy; the header is ignored. Behind a reverse proxy, \
-name it with --trusted-proxy, or every client shares its address for the login limit"
-  return Oidc.clientKey peer forwarded st.cfg.trustedProxies
-
 /-- What `authenticate` found. -/
 private inductive AuthOutcome where
   /-- The principal, or `none` for a request without a valid credential. -/
@@ -2878,6 +2862,22 @@ private def peerAddress (req : Request Body.Stream) : Option String :=
   (req.extensions.get Std.Http.Server.RemoteAddr).map fun r => match r.addr with
     | .v4 a => toString a.addr
     | .v6 a => toString a.addr
+
+/-- The address a request is counted under (`Oidc.clientKey`). An `X-Forwarded-For` header from
+    a peer that is not a trusted proxy is ignored; the first one is logged, since behind a
+    reverse proxy that is not named with `--trusted-proxy` every client is counted under the
+    proxy's address. -/
+private def requestClientKey (st : ServeState) (req : Request Body.Stream) : IO String := do
+  let peer := peerAddress req
+  let forwarded := reqHeader req "x-forwarded-for"
+  if forwarded.isSome then
+    let p := peer.getD "unknown"
+    unless st.cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) do
+      unless ← st.forwardedWarned.swap true do
+        IO.eprintln s!"dashboard: a request from {Utils.escapeForLog p} carries X-Forwarded-For, \
+but {Utils.escapeForLog p} is not a trusted proxy; the header is ignored. Behind a reverse proxy, \
+name it with --trusted-proxy, or every client shares its address for the login limit"
+  return Oidc.clientKey peer forwarded st.cfg.trustedProxies
 
 /-- `GET /api/oidc/login`: start a flow and send the browser to the provider.
 
