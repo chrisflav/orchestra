@@ -732,6 +732,16 @@ def residentFeedListeners (identities : Identity.Dir := {}) :
 def listenerConfigFile (name : String) : IO System.FilePath := do
   return (← listenersConfigDir) / s!"{name}.json"
 
+/-- `msg`, an error about the listener config `raw` read through `applySecrets secrets`, with each
+    value substituted for a placeholder in `raw` put back as that placeholder, so an error that
+    quotes a field does not quote the secret in it. Longest value first, so a value that contains
+    another is put back whole. -/
+def unsubstituteSecrets (secrets : List (String × String)) (raw msg : String) : String :=
+  let used := secrets.filter fun (k, v) =>
+    !v.isEmpty && (raw.splitOn ("{{" ++ k ++ "}}")).length > 1
+  (used.mergeSort (·.2.length ≥ ·.2.length)).foldl (init := msg) fun acc (k, v) =>
+    acc.replace v ("{{" ++ k ++ "}}")
+
 def loadListenerConfig (name : String) (identities : Identity.Dir := {}) :
     IO (Option ListenerConfig) := do
   Utils.ensureConfigName "listener" name
@@ -780,12 +790,14 @@ def loadAllListenerConfigs (identities : Identity.Dir := {}) :
     match Utils.checkConfigName "listener" name with
     | .error e => IO.eprintln s!"Warning: ignoring listener config {file}: {e}"; continue
     | .ok _    => pure ()
-    let raw := applySecrets secrets (← IO.FS.readFile entry.path)
+    let stored ← IO.FS.readFile entry.path
+    let raw := applySecrets secrets stored
+    let scrub := unsubstituteSecrets secrets stored
     match Json.parse raw with
-    | .error e => IO.eprintln s!"Warning: failed to parse listener config {file}: {e}"
+    | .error e => IO.eprintln s!"Warning: failed to parse listener config {file}: {scrub e}"
     | .ok j    =>
       match FromJson.fromJson? j (α := ListenerConfig) with
-      | .error e => IO.eprintln s!"Warning: failed to load listener config {file}: {e}"
+      | .error e => IO.eprintln s!"Warning: failed to load listener config {file}: {scrub e}"
       | .ok cfg  => configs := configs.push (name, cfg)
   return configs ++ (← residentFeedListeners identities).filter fun (n, _) => !configs.any (·.1 == n)
 
@@ -815,17 +827,10 @@ def loadListenerConfigRaw (name : String) : IO (Option String) := do
 def displayListenerConfig? (raw : String) : Option ListenerConfig :=
   (Json.parse raw >>= FromJson.fromJson?).toOption
 
-/-- Whether `raw` is a listener config that can be stored under `name`.
-
-    Returns the config as the daemon would read it, so a caller can report what it accepted.
-    Everything that can be wrong is reported as a sentence naming the field, because the only
-    consumer of these is a person who has just typed something wrong. -/
-def validateListenerConfig (name : String) (raw : String) (identities : Identity.Dir := {}) :
-    IO (Except String ListenerConfig) := do
-  match Utils.checkConfigName "listener" name with
-  | .error e => return .error e
-  | .ok _    => pure ()
-  let secrets ← loadSecrets
+/-- `validateListenerConfig` once the name is known to be valid, with `secrets` loaded; its
+    messages may still quote substituted values. -/
+private def validateExpandedListenerConfig (name raw : String) (secrets : List (String × String))
+    (identities : Identity.Dir) : IO (Except String ListenerConfig) := do
   let j ← match Json.parse (applySecrets secrets raw) with
     | .error e => return .error s!"the body is not valid JSON: {e}"
     | .ok j    => pure j
@@ -862,6 +867,22 @@ to switch one off, use 'orchestra listener disable' instead"
     if let .error e := sp.validate knownTools then
       return .error e
   return .ok cfg
+
+/-- Whether `raw` is a listener config that can be stored under `name`.
+
+    Returns the config as the daemon would read it, so a caller can report what it accepted.
+    Everything that can be wrong is reported as a sentence naming the field, because the only
+    consumer of these is a person who has just typed something wrong. The config is checked with
+    its secrets substituted, but a message that quotes a field quotes it with the `{{secret}}`
+    placeholder the body has (`unsubstituteSecrets`), never the value. -/
+def validateListenerConfig (name : String) (raw : String) (identities : Identity.Dir := {}) :
+    IO (Except String ListenerConfig) := do
+  match Utils.checkConfigName "listener" name with
+  | .error e => return .error e
+  | .ok _    => pure ()
+  let secrets ← loadSecrets
+  return (← validateExpandedListenerConfig name raw secrets identities).mapError
+    (unsubstituteSecrets secrets raw)
 
 /-- Store a listener config verbatim. Validation is the caller's business — see
     `validateListenerConfig`, which the API and the CLI both run first. -/

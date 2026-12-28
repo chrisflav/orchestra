@@ -422,3 +422,21 @@ def scrubJsonReplacesNestedValues : Test := do
   let out := (Redact.scrubJson [secret] j).compress
   TestM.assertEqual ((out.splitOn secret).length) 1 (msg := s!"secret left in {out}")
   TestM.assertEqual ((out.splitOn Redact.marker).length) 4 (msg := s!"three markers in {out}")
+
+/-- An error about a config read with its secrets substituted quotes the placeholders again, not
+    the values: here the unknown source type that a secret's value filled in. -/
+@[test]
+def unsubstituteSecretsPutsPlaceholdersBack : Test := do
+  let secrets := [("short", "abc"), ("feed_token", "tok-abcdef-123"), ("unused", "hi")]
+  let raw := r#"{"interval_seconds": 60, "source": {"type": "{{feed_token}}"},
+    "action": {"prompt_template": "{{short}}"}}"#
+  let err := match Json.parse (applySecrets secrets raw) >>=
+      (FromJson.fromJson? · : Json → Except String ListenerConfig) with
+    | .error e => e
+    | .ok _ => ""
+  TestM.assert ((err.splitOn "tok-abcdef-123").length > 1) s!"the error quotes the value: {err}"
+  let out := unsubstituteSecrets secrets raw err
+  TestM.assertEqual ((out.splitOn "tok-abcdef-123").length) 1 (msg := s!"value left in {out}")
+  TestM.assert ((out.splitOn "{{feed_token}}").length > 1) s!"placeholder in {out}"
+  TestM.assertEqual (unsubstituteSecrets secrets raw "hi there") "hi there"
+    (msg := "a secret the config does not reference is not replaced")
