@@ -43,10 +43,16 @@ function takeOidcError(passwordLogin: boolean): string | null {
   if (reason === null) return null;
   url.searchParams.delete("oidc_error");
   window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  return oidcErrorMessage(reason, passwordLogin);
+}
+
+/** The sentence for the `oidc_error` reason word the server redirected back with. The word comes
+ *  from the URL, so only the table's own keys count: anything else is the generic failure. */
+export function oidcErrorMessage(reason: string, passwordLogin: boolean): string {
   if (reason === "unavailable" && passwordLogin) {
     return "The login provider could not be reached. Try again, or use the password.";
   }
-  return oidcErrors[reason] ?? oidcFailed;
+  return Object.prototype.hasOwnProperty.call(oidcErrors, reason) ? oidcErrors[reason]! : oidcFailed;
 }
 
 export function Login() {
