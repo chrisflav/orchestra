@@ -262,8 +262,9 @@ Every field is optional and falls back to the `residents` block of `config.json`
 `turn_timeout_seconds` (`1800`, or a span; config only, below),
 `max_schedules` (`50`; config only, below), `min_schedule_interval` (`"5m"`, or seconds; config
 only, below), `memory_sync_interval` (`"15m"`, or seconds, `0` for never; config only: how often an
-awake resident's memory directory is copied back from its pod), `memory_sync_timeout` (`"2m"`;
-config only: the most each session's copy may take when the daemon stops, and on the timer) and
+awake resident's memory directory is copied back from its pod; a copy that fails is tried again
+after a minute, doubling up to ten minutes), `memory_sync_timeout` (`"2m"`; config only: the most
+each session's copy may take when the daemon stops, on the timer, and at a sleep or cycle) and
 `volume_size` (the backend's own size when absent). The block
 may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `auth_sources` and
 `auth_mode` (below), `execution_image` and

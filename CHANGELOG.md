@@ -50,16 +50,24 @@
     sessions are still copied;
   - by the start-up sweep, from each pod a previous daemon left behind, before the pod is deleted.
     Only into paths that are this daemon's memory directories. A pod the sweep cannot reach, even
-    after retries, is kept for the next start rather than deleted, and logged as a warning;
+    after retries, is kept for the next start rather than deleted, and logged as a warning, by at
+    most `kubernetes.leftover_keep_sweeps` sweeps (default `3`, counted in the pod's
+    `orchestra.dev/kept-by-sweeps` annotation); the sweep after that deletes it;
   - on every cycle (a token renewal or a new budget day), not only on warm sleep;
   - every `residents.memory_sync_interval` (default `"15m"`, `0` turns it off) while a resident
-    is awake, each copy bounded by `residents.memory_sync_timeout`.
+    is awake, each copy bounded by `residents.memory_sync_timeout`. A copy that fails is tried
+    again a minute later, then two, four, up to ten minutes (never longer than the interval),
+    not on every reaper pass. A pod memory directory refused because a symlink in it leads
+    outside it or nowhere is logged once, as staying refused until the link is fixed.
 
   Copying memory back never makes the daemon's copy older. Nothing is deleted. A file is
   replaced only by a pod copy with a newer modification time, compared to the nanosecond; with
   equal times and different contents the pod's copy wins. An empty or stale pod directory
   changes nothing. Each file is put in place by a rename, so a daemon killed during a copy leaves
-  every file whole (old or new), never truncated.
+  every file whole (old or new), never truncated. What such a cut-off copy leaves beside or
+  inside a memory directory (`*.orchestra-incoming-*`, `*.orchestra-*.tar`, `*.orchestra-new-*`)
+  is removed when the daemon starts, and is never carried into or out of a pod. FIFOs, sockets
+  and devices in a pod's memory directory are not copied back.
   Pods now carry an `orchestra.dev/memory` annotation that tells the sweep where their memory
   directories are; pods created by an older version have none and are deleted as before.
   Refs: taxis #738.
