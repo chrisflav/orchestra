@@ -45,19 +45,21 @@
   warm sleep or its pod was closed. A daemon stop that ran out its drain was SIGKILLed before
   either happened, and the next daemon deleted the old pods, so the next pod started from an
   older copy. Now the memory is copied back:
-  - for every live session when a stop begins, before the drain. Each copy has at most
+  - for every live session when a stop begins, alongside the drain. Each copy has at most
     `residents.memory_sync_timeout` (default `"2m"`). A failure is logged and the other
     sessions are still copied;
   - by the start-up sweep, from each pod a previous daemon left behind, before the pod is deleted.
-    Only into paths that are this daemon's memory directories. A pod that cannot be reached is
-    logged as a warning, and the daemon keeps its own copy;
+    Only into paths that are this daemon's memory directories. A pod the sweep cannot reach, even
+    after retries, is kept for the next start rather than deleted, and logged as a warning;
   - on every cycle (a token renewal or a new budget day), not only on warm sleep;
   - every `residents.memory_sync_interval` (default `"15m"`, `0` turns it off) while a resident
-    is awake.
+    is awake, each copy bounded by `residents.memory_sync_timeout`.
 
   Copying memory back never makes the daemon's copy older. Nothing is deleted. A file is
-  replaced only by a pod copy with a newer modification time, so an empty or stale pod directory
-  changes nothing.
+  replaced only by a pod copy with a newer modification time, compared to the nanosecond; with
+  equal times and different contents the pod's copy wins. An empty or stale pod directory
+  changes nothing. Each file is put in place by a rename, so a daemon killed during a copy leaves
+  every file whole (old or new), never truncated.
   Pods now carry an `orchestra.dev/memory` annotation that tells the sweep where their memory
   directories are; pods created by an older version have none and are deleted as before.
   Refs: taxis #738.

@@ -938,23 +938,39 @@ Two differences from a daemon that runs its agents locally, both consequences of
   a file that supersedes it — which is what the agent is told to do — works; deleting one does not.
 
 **A merge never makes the daemon's copy older.** It deletes nothing, and it replaces a file only
-with a copy from the pod that is newer by modification time (a copy exactly as old is not; the
-times travel into the pod and back with the files). So a pod whose memory directory is empty, or
-was copied in days ago, brings back what its agent wrote and nothing else: a file written on the
-daemon's side since — by another task, or by an earlier sync of the same resident — is kept. Two
-copies of one file changed on both sides are settled by the later time; the convention of one new
-file per memory is what keeps that from happening. Clocks are trusted to agree to within the time
-between two writes of one file.
+with a copy from the pod that is newer by modification time, compared to the nanosecond (the times
+travel into the pod and back with the files, in POSIX-format archives, which keep sub-second
+times). So a pod whose memory directory is empty, or was copied in days ago, brings back what its
+agent wrote and nothing else: a file written on the daemon's side since — by another task, or by
+an earlier sync of the same resident — is kept. Two copies of one file changed on both sides are
+settled by the later time; the convention of one new file per memory is what keeps that from
+happening. Clocks are trusted to agree to within the time between two writes of one file.
+
+The finer rules:
+
+- **Equal times, different contents: the pod's copy wins.** The host's copy is what the pod
+  started from, so the agent wrote last. Equal times and equal contents change nothing.
+- **A directory on one side and a file (or symlink) of the same name on the other: the daemon's
+  stays,** whichever is newer, and a warning is logged. Replacing a directory would delete what is
+  under it, and replacing a file with a directory would delete the file.
+- **A copy cut off half way leaves every file whole.** The pod's tree is unpacked beside the
+  daemon's memory directory and checked (no symlink may lead out of it), and each file that wins
+  is then renamed into place. A daemon killed during a merge leaves each file as it was or as the
+  pod had it, never truncated. The merge holds a `flock` on the directory, so two tasks closing at
+  once take turns.
 
 **When memory comes back.** At the end of a task, and for an interactive session or a resident when
 its pod is closed. A resident's pod can live for days, so its memory also comes back at each warm
 sleep and each cycle, every `residents.memory_sync_interval` (`"15m"`) while it is awake, and for
-every live session as soon as the daemon is asked to stop, before the drain (each copy bounded by
-`residents.memory_sync_timeout`, `"2m"`). A daemon killed anyway leaves its pods to the next one,
-whose start-up sweep brings each pod's memory back before deleting it: every pod is annotated with
-`orchestra.dev/memory`, which names its memory directories, and the sweep writes only into paths
-that are this daemon's memory directories. A pod that cannot be reached any more is logged as a
-warning, and the daemon's own copy is kept.
+every live session as soon as the daemon is asked to stop, alongside the drain (each copy bounded
+by `residents.memory_sync_timeout`, `"2m"`, which bounds the timer's copies too). A daemon killed
+anyway leaves its pods to the next one, whose start-up sweep brings each pod's memory back before
+deleting it: every pod is annotated with `orchestra.dev/memory`, which names its memory
+directories, and the sweep writes only into paths that are this daemon's memory directories. The
+sweep copies from all pods at once, within one budget. A pod that is gone or no longer running is
+logged as a warning, and the daemon's own copy is kept. A pod the sweep cannot reach — a
+connection failure that persists through retries, or a copy that does not finish in time — is not
+deleted: it is left for the next start's sweep, or its own deadline, and a warning says so.
 
 Memories are copied back even when `sync_back` is off. That setting is about the checkout, for the
 case where the agent pushes its work and nothing local reads the tree afterwards; it is not a

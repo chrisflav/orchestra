@@ -400,8 +400,8 @@ agent's own compaction; the memory directory is the durable part.
 
 ## 10. Restarts, failures and limits
 
-* **Daemon stop**: every live session's memory directory is copied back first, before the drain
-  (each copy bounded by `residents.memory_sync_timeout`); then residents go to sleep (as sessions
+* **Daemon stop**: every live session's memory directory is copied back first, alongside the
+  drain (each copy bounded by `residents.memory_sync_timeout`); then residents go to sleep (as sessions
   do today), cold on Kubernetes (pods are swept at restart, and the sweep copies a pod's memory
   back before deleting it, for a daemon killed before its residents slept); feeds stop; their
   tokens are revoked. **Start**: tokens recorded by the previous run

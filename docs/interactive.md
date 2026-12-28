@@ -263,7 +263,7 @@ Every field is optional and falls back to the `residents` block of `config.json`
 `max_schedules` (`50`; config only, below), `min_schedule_interval` (`"5m"`, or seconds; config
 only, below), `memory_sync_interval` (`"15m"`, or seconds, `0` for never; config only: how often an
 awake resident's memory directory is copied back from its pod), `memory_sync_timeout` (`"2m"`;
-config only: the most each session's copy may take when the daemon stops, before the drain) and
+config only: the most each session's copy may take when the daemon stops, and on the timer) and
 `volume_size` (the backend's own size when absent). The block
 may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `auth_sources` and
 `auth_mode` (below), `execution_image` and

@@ -449,8 +449,10 @@ structure Session where
       an environment held for a long time between agent processes — a resident's pod while it is
       warm (`docs/design/resident-sessions.md` §9) — whose memories would otherwise come back only
       at `close`. A no-op for the backends that run the agent here, where the memory directory is
-      the daemon's own. -/
-  syncBack : IO Unit := pure ()
+      the daemon's own. Each copy out of the environment is bounded by `seconds` when given, so
+      one that hangs holds up no one for long. Answers whether everything came back; it warns
+      rather than throws when not. -/
+  syncBack : (seconds : Option Nat) → IO Bool := fun _ => pure true
   /-- Finish: bring back anything that has to come back, and release whatever was held. Called once
       per task, including when the task failed. -/
   close : IO Unit

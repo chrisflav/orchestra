@@ -81,7 +81,7 @@ private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit :=
     id, mcpEndpoint := pure, describe := fun _ => pure ""
     start := fun _ => throw (IO.userError "no agent here")
     runScript := fun _ => throw (IO.userError "no scripts here")
-    syncBack := onSync, close := pure () }
+    syncBack := fun _ => do onSync; pure true, close := pure () }
   return {
     id, fork := none, slot := 0, record := ← IO.mkRef (sampleRecord id)
     lock := ← Std.BaseMutex.new, stream := ← IO.mkRef none, exec
@@ -180,7 +180,7 @@ def aMemoryMergeNeverMakesTheHostCopyOlder : Test := do
     IO.FS.writeFile (host / "only-here.md") "host only\n"
     IO.FS.writeFile (pod / "only-there.md") "pod only\n"
     let ok ← Exec.Kubernetes.syncOutReporting cfg "pod" host.toString pod.toString (merge := true)
-    unless ok do throw (IO.userError "the merge said it failed")
+    unless ok == .done do throw (IO.userError "the merge said it failed")
     -- An empty pod directory: nothing to bring, so nothing changes.
     let empty := root / "empty"
     IO.FS.createDirAll empty
@@ -193,6 +193,138 @@ def aMemoryMergeNeverMakesTheHostCopyOlder : Test := do
   TestM.assertEqual hostOnly "host only\n" (msg := "a file the pod lacks is never deleted")
   TestM.assertEqual podOnly "pod only\n" (msg := "a file only the pod has comes back")
   TestM.assertEqual emptyKept "pod, newer\n" (msg := "an empty pod directory changes nothing")
+
+/-- `syncOutReporting cfg "pod" host pod` with the stand-in `kubectl`: a memory merge. -/
+private def mergeFrom (kubectl host pod : System.FilePath) :
+    IO Exec.Kubernetes.SyncOutcome := do
+  let cfg : Exec.Kubernetes.Config := { kubectl := kubectl.toString, mcpHost := "localhost" }
+  Exec.Kubernetes.syncOutReporting cfg "pod" host.toString pod.toString (merge := true)
+
+@[test]
+def aMergeComparesTimesToTheNanosecondAndTiesGoToThePod : Test := do
+  let (hostLater, podLater, tie, same) ← withScratch "memsync-nanos" fun root => do
+    let kubectl ← localExecKubectl root
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll host
+    IO.FS.createDirAll pod
+    let write (dir : System.FilePath) (name content stamp : String) : IO Unit := do
+      IO.FS.writeFile (dir / name) content
+      run "touch" #["-d", stamp, (dir / name).toString]
+    -- Within one second, either way round: a comparison to the second would call these equal.
+    write host "a.md" "host, later\n" "2026-12-27 10:00:00.700000000"
+    write pod "a.md" "pod, earlier\n" "2026-12-27 10:00:00.300000000"
+    write host "b.md" "host, earlier\n" "2026-12-27 10:00:00.300000000"
+    write pod "b.md" "pod, later\n" "2026-12-27 10:00:00.700000000"
+    -- The same time to the nanosecond and different bytes: the agent wrote last.
+    write host "tie.md" "host\n" "2026-12-27 10:00:00.500000000"
+    write pod "tie.md" "pod\n" "2026-12-27 10:00:00.500000000"
+    write host "same.md" "same\n" "2026-12-27 10:00:00.500000000"
+    write pod "same.md" "same\n" "2026-12-27 10:00:00.500000000"
+    let outcome ← mergeFrom kubectl host pod
+    unless outcome == .done do throw (IO.userError s!"the merge said {repr outcome}")
+    return (← readOr (host / "a.md"), ← readOr (host / "b.md"), ← readOr (host / "tie.md"),
+      ← readOr (host / "same.md"))
+  TestM.assertEqual hostLater "host, later\n" (msg := "a host file later within the same second is kept")
+  TestM.assertEqual podLater "pod, later\n" (msg := "a pod file later within the same second wins")
+  TestM.assertEqual tie "pod\n" (msg := "equal times and different contents: the pod's copy wins")
+  TestM.assertEqual same "same\n"
+
+@[test]
+def aMergeRenamesFilesIntoPlaceAndNeverWritesThroughOne : Test := do
+  let (outside, inHost, linked, cut, cutExtra) ← withScratch "memsync-rename" fun root => do
+    let kubectl ← localExecKubectl root
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll host
+    IO.FS.createDirAll pod
+    -- A host file with a second name outside the directory: written in place, both would change.
+    IO.FS.writeFile (host / "learned.md") "host, old\n"
+    run "touch" #["-d", "2026-12-25 10:00", (host / "learned.md").toString]
+    run "ln" #[(host / "learned.md").toString, (root / "outside.md").toString]
+    IO.FS.writeFile (pod / "learned.md") "pod, newer\n"
+    -- Two names for one file in the pod: both come back.
+    IO.FS.writeFile (pod / "one.md") "linked\n"
+    run "ln" #[(pod / "one.md").toString, (pod / "two.md").toString]
+    let outcome ← mergeFrom kubectl host pod
+    unless outcome == .done do throw (IO.userError s!"the merge said {repr outcome}")
+    -- A stream cut off half way: the archive is incomplete, and nothing of it is installed.
+    let big := String.join (List.replicate 4000 "a line the agent learned\n")
+    IO.FS.writeFile (pod / "learned.md") big
+    IO.FS.writeFile (pod / "extra.md") "extra\n"
+    let cutKubectl := root / "kubectl-cut"
+    IO.FS.writeFile cutKubectl s!"#!/bin/sh\n\
+tar -C {pod} --format=posix -cf - . | head -c 20000\n"
+    run "chmod" #["+x", cutKubectl.toString]
+    let _ ← mergeFrom cutKubectl host pod
+    return (← readOr (root / "outside.md"), ← readOr (host / "learned.md"),
+      ← readOr (host / "two.md"), ← readOr (host / "learned.md"), ← (host / "extra.md").pathExists)
+  TestM.assertEqual outside "host, old\n"
+    (msg := "the host's file is replaced by a rename, not written through its other name")
+  TestM.assertEqual inHost "pod, newer\n"
+  TestM.assertEqual linked "linked\n" (msg := "a hard link within the pod's tree comes back")
+  TestM.assertEqual cut "pod, newer\n" (msg := "a copy cut off half way leaves the file as it was")
+  TestM.assert (!cutExtra) "and installs nothing of what it carried"
+
+@[test]
+def aMergeKeepsTheHostsSideWhereADirectoryMeetsAFile : Test := do
+  let (file, dir, inner) ← withScratch "memsync-kinds" fun root => do
+    let kubectl ← localExecKubectl root
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll (host / "topics")
+    IO.FS.writeFile (host / "topics" / "a.md") "host a\n"
+    IO.FS.writeFile (host / "index") "host index\n"
+    run "touch" #["-d", "2026-12-25 10:00", (host / "index").toString]
+    IO.FS.createDirAll (pod / "index")
+    IO.FS.writeFile (pod / "index" / "new.md") "pod\n"
+    IO.FS.createDirAll pod
+    IO.FS.writeFile (pod / "topics") "pod topics\n"
+    let _ ← mergeFrom kubectl host pod
+    return (← readOr (host / "index"), ← readOr (host / "topics" / "a.md"),
+      ← (host / "index" / "new.md").pathExists)
+  TestM.assertEqual file "host index\n" (msg := "a newer pod directory does not replace a host file")
+  TestM.assertEqual dir "host a\n" (msg := "a newer pod file does not replace a host directory")
+  TestM.assert (!inner) "and nothing is written under the host's file"
+
+@[test]
+def aMergeRefusesLinksAndNamesThatLeadOutOfTheDirectory : Test := do
+  let (escaped, kept, linkKind, dotdot, dotdotKept) ← withScratch "memsync-escape" fun root => do
+    let kubectl ← localExecKubectl root
+    let host := root / "host"
+    let pod := root / "pod"
+    IO.FS.createDirAll host
+    IO.FS.createDirAll pod
+    IO.FS.writeFile (host / "notes.md") "host\n"
+    run "touch" #["-d", "2026-12-25 10:00", (host / "notes.md").toString]
+    IO.FS.writeFile (pod / "notes.md") "pod\n"
+    -- A link leading out of the tree: the whole tree is refused.
+    run "ln" #["-s", "/etc/hostname", (pod / "evil").toString]
+    let refused ← mergeFrom kubectl host pod
+    let escaped := refused != .done || (← Utils.pathKind (host / "evil")).isSome
+    let kept ← readOr (host / "notes.md")
+    -- A link inside the tree is fine, and comes back as a link.
+    IO.FS.removeFile (pod / "evil")
+    run "ln" #["-s", "notes.md", (pod / "alias.md").toString]
+    let _ ← mergeFrom kubectl host pod
+    let linkKind ← Utils.pathKind (host / "alias.md")
+    -- An archive whose member climbs out with `..`: nothing is written outside.
+    let craft := root / "craft"
+    IO.FS.createDirAll (craft / "in")
+    IO.FS.writeFile (craft / "planted.md") "planted\n"
+    run "tar" #["-C", (craft / "in").toString, "-P", "--format=posix", "-cf",
+      (root / "crafted.tar").toString, "../planted.md"]
+    let craftKubectl := root / "kubectl-craft"
+    IO.FS.writeFile craftKubectl s!"#!/bin/sh\ncat {root / "crafted.tar"}\n"
+    run "chmod" #["+x", craftKubectl.toString]
+    let _ ← mergeFrom craftKubectl host pod
+    return (escaped, kept, linkKind, ← (root / "planted.md").pathExists,
+      ← readOr (host / "notes.md"))
+  TestM.assert escaped "a tree with a link leading out is refused, and the link not installed"
+  TestM.assertEqual kept "host\n" (msg := "and nothing else of it is merged either")
+  TestM.assert (linkKind == some .symlink) "a link inside the tree comes back"
+  TestM.assert (!dotdot) "a member named with `..` is not written outside the directory"
+  TestM.assertEqual dotdotKept "pod\n"
 
 /-! ## The start-up sweep -/
 
@@ -301,5 +433,58 @@ exit 0\n"
   | _, _ => TestM.fail s!"expected a copy and a delete in the log: {log}"
   TestM.assert (log.any fun l => mentions l "delete pod pod-a pod-b pod-c")
     "every leftover is removed all the same"
+
+@[test]
+def theStartUpSweepKeepsAPodItCouldNotReach : Test := do
+  let (log, brought) ← withScratch "memsync-unreachable" fun root => do
+    let kubectl := root / "kubectl"
+    -- Two pods, both running and annotated: `exec` into pod-a fails for its connection every
+    -- time, `exec` into pod-b runs here.
+    IO.FS.writeFile kubectl s!"#!/bin/sh\n\
+echo \"$*\" >> {root / "log"}\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -n) shift 2;;\n\
+    --request-timeout=*) shift;;\n\
+    *) break;;\n\
+  esac\n\
+done\n\
+case \"$1\" in\n\
+  get)\n\
+    if [ \"$2\" = pods ]; then printf 'pod-a\\tresident-a\\npod-b\\tresident-b\\n'; exit 0; fi\n\
+    case \"$*\" in\n\
+      *annotations*) cat {root}/ann-$3; exit 0;;\n\
+      *status.phase*) echo Running; exit 0;;\n\
+    esac;;\n\
+  exec)\n\
+    if [ \"$2\" = pod-a ]; then echo 'error dialing backend: dial tcp 10.0.0.7:10250: i/o timeout' >&2; exit 1; fi\n\
+    while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n\
+    shift\n\
+    exec \"$@\";;\n\
+esac\n\
+exit 0\n"
+    run "chmod" #["+x", kubectl.toString]
+    let mut hosts := #[]
+    for name in ["a", "b"] do
+      let host := root / s!"host-{name}"
+      let pod := root / "pods" / name / "memory"
+      IO.FS.createDirAll host
+      IO.FS.createDirAll pod
+      IO.FS.writeFile (pod / "learned.md") s!"learned in {name}\n"
+      let staged : Array Exec.Kubernetes.StagedPath :=
+        #[{ hostPath := host.toString, podPath := pod.toString, writable := true, isWorkspace := false }]
+      IO.FS.writeFile (root / s!"ann-pod-{name}") ((Exec.Kubernetes.memoryAnnotationValue staged).getD "")
+      hosts := hosts.push host
+    let cfg : Exec.Kubernetes.Config :=
+      { kubectl := kubectl.toString, mcpHost := "localhost", connectionRetryMs := 10 }
+    Exec.Kubernetes.reclaim cfg (fun _ => pure true) (fun _ => pure true)
+    return ((← IO.FS.readFile (root / "log")).splitOn "\n", ← readOr (hosts[1]! / "learned.md"))
+  TestM.assertEqual brought "learned in b\n" (msg := "the pod that answered is copied from")
+  TestM.assert ((log.filter fun l => mentions l "exec pod-a").length ≥ 2)
+    "the copy from the one that did not is tried again"
+  TestM.assert (log.any fun l => mentions l "delete pod pod-b")
+    "the pod that was copied from is removed"
+  TestM.assert (!log.any fun l => mentions l "delete" && mentions l "pod-a")
+    s!"the pod that could not be reached is kept, with its memory: {log}"
 
 end OrchestraTest.ResidentMemorySync

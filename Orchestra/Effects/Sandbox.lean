@@ -151,7 +151,7 @@ instance [Monad m] [MonadLiftT IO m] : MonadSandbox (SandboxT m) where
   runScript s spec := liftM (s.runScript spec : IO _)
   provideFiles s grants := liftM (s.provide grants : IO _)
   putHomeFile s rel mode content := liftM (s.putHomeFile rel mode content : IO _)
-  syncBack s := liftM (s.syncBack : IO _)
+  syncBack s := liftM (discard (s.syncBack none) : IO Unit)
   closeSandbox s := liftM (s.close : IO _)
   runLabel r := r.label
   runReplayBytes r := r.replayBytes

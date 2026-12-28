@@ -1527,9 +1527,9 @@ structure ResidentsConfig where
       daemon's disk (`Exec.Session.syncBack`), on top of every sleep, cycle and close: what bounds
       how much it can lose if the daemon is killed before it is put to sleep. `0` is never. -/
   memorySyncIntervalSeconds : Nat := 900
-  /-- The longest one session's memory copy may take when the daemon stops, before the drain: a
-      cluster that does not answer must not hold the stop, nor keep the other residents' copies
-      from being made. -/
+  /-- The longest one session's memory copy may take: when the daemon stops (alongside the
+      drain) and on the timer of `memorySyncIntervalSeconds`. A cluster that does not answer must
+      not hold the stop or the reaper, nor keep the other residents' copies from being made. -/
   memorySyncTimeoutSeconds : Nat := 120
 deriving Repr, Inhabited
 

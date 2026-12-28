@@ -1239,8 +1239,8 @@ holds it. Marked unfinished."
   if !adopted.isEmpty then
     IO.println s!"Carrying on {adopted.size} task(s) the previous daemon handed over."
   -- The memory of every live session — a resident's pod above all — is brought back as soon as a
-  -- stop is asked for, before the drain: a drain that runs out ends in a `SIGKILL`, and nothing
-  -- after that point runs. Each copy is bounded (`residents.memory_sync_timeout`), so a cluster
+  -- stop is asked for, alongside the drain rather than after it: a drain that runs out ends in a
+  -- `SIGKILL`, and nothing after that point runs. Each copy is bounded (`residents.memory_sync_timeout`), so a cluster
   -- that does not answer holds neither the stop nor the other sessions' copies. The hand-off and
   -- the close at the end of the drain wait for it, so a session is not closed under its own copy.
   let memorySyncAtStop ← IO.asTask (prio := .dedicated) do

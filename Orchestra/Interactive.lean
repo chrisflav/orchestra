@@ -533,20 +533,26 @@ private def teardown (mgr : Manager) (s : LiveSession) (status : SessionStatus)
 
 /-- Bring what the agent wrote to its memory directory back from the session's environment to the
     daemon's disk (`Exec.Session.syncBack`, a merge that never makes the daemon's copy older), and
-    note when. Never throws.
+    note when — only when every directory came back, so one that did not is due again. Each copy
+    out of the environment is bounded by `seconds` when given. Answers whether it came back. Never
+    throws.
 
     Done at every warm sleep and every cycle, every `residents.memory_sync_interval` while a
     resident is awake (`Manager.reap`), for every live session when the daemon starts to stop
     (`Manager.syncAllMemory`), and by the environment's own `close`. A resident's pod may live for
     days, and a daemon killed before it closes the pod leaves the daemon's copy as old as the last
     of these. -/
-def syncMemory (s : LiveSession) : IO Unit := do
+def syncMemory (s : LiveSession) (seconds : Option Nat := none) : IO Bool := do
   try
-    s.exec.syncBack
-    s.memorySyncedAt.set (← Usage.nowEpoch)
+    if ← s.exec.syncBack seconds then
+      s.memorySyncedAt.set (← Usage.nowEpoch)
+      return true
+    IO.eprintln s!"session {s.id}: its memory directory did not all come back; tried again later"
+    return false
   catch e =>
     try IO.eprintln s!"session {s.id}: could not bring its memory directory back: {e}"
     catch _ => pure ()
+    return false
 
 /-- Stop a resident's agent process and keep everything else: its environment, its MCP server,
     its credentials. The session is then `warm`, and the next delivery starts a process on the
@@ -562,7 +568,7 @@ def stopProcess (s : LiveSession) (cycle : Bool := false) : IO Unit := do
     try st.shutdown catch _ => pure ()
   unless cycle do
     try s.releaseCreds catch e => IO.eprintln s!"session {s.id}: could not release its tokens: {e}"
-  syncMemory s
+  discard <| syncMemory s
   update s fun r =>
     if r.status.isTerminal || r.status == .paused then r else { r with status := .warm }
 
@@ -2126,10 +2132,13 @@ sleep; what it carried is handed over again with the next turn")
 def memorySyncDue (syncedAt now : Int) (interval : Nat) : Bool :=
   interval > 0 && now - syncedAt ≥ Int.ofNat interval
 
-/-- `syncMemory`, if `s`'s memory is due (`memorySyncDue`); answers whether it was. -/
-def syncMemoryIfDue (s : LiveSession) (interval : Nat) : IO Bool := do
+/-- `syncMemory`, each copy bounded by `seconds`, if `s`'s memory is due (`memorySyncDue`); answers
+    whether it was. Bounded because the reaper holds the resident's lock meanwhile, and goes
+    through every resident in turn: one `kubectl exec` that hangs must not hold up the rest. -/
+def syncMemoryIfDue (s : LiveSession) (interval : Nat) (seconds : Option Nat := none) :
+    IO Bool := do
   unless memorySyncDue (← s.memorySyncedAt.get) (← Usage.nowEpoch) interval do return false
-  syncMemory s
+  discard <| syncMemory s seconds
   return true
 
 /-- What the reaper does about one resident's live session, holding its lock: release one that is
@@ -2154,6 +2163,7 @@ private def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : Strin
       return
     -- Awake, its memory comes back on a clock too: one woken often enough never sleeps.
     discard <| syncMemoryIfDue s mgr.cfg.residents.memorySyncIntervalSeconds
+      (seconds := some mgr.cfg.residents.memorySyncTimeoutSeconds)
     if r.status == .running then
       let started ← s.turnStartedAt.get
       let now ← Usage.nowEpoch
@@ -2269,17 +2279,18 @@ private def finishesWithin (t : _root_.Task (Except IO.Error Unit)) (deadlineMs 
   return false
 
 /-- Bring the memory directory of every session in `ss` back (`syncMemory`), all at once, each given
-    at most `seconds`. The first thing the daemon does when it is asked to stop, before the drain: a
-    stop whose drain runs out ends in a `SIGKILL` before any session is closed, and the next
+    at most `seconds`. The first thing the daemon does when it is asked to stop, alongside the
+    drain rather than after it: a stop whose drain runs out ends in a `SIGKILL` before any session
+    is closed, and the next
     daemon's start-up sweep is then the only other chance (`Kubernetes.salvageMemory`). A copy
     that fails or runs out of time is logged and does not hold the others up; the session's own
     `close`, later in the stop, tries again. Answers how many did not finish in time. -/
 def syncAllMemory (ss : Array LiveSession) (seconds : Nat) : IO Nat := do
   if ss.isEmpty then return 0
-  IO.println s!"Bringing back the memory directories of {ss.size} session(s) before the drain."
+  IO.println s!"Bringing back the memory directories of {ss.size} session(s) as the drain starts."
   let deadline := (← IO.monoMsNow) + seconds * 1000
   let tasks ← ss.mapM fun s => do
-    return (s, ← IO.asTask (prio := .dedicated) (syncMemory s))
+    return (s, ← IO.asTask (prio := .dedicated) (discard <| syncMemory s (some seconds)))
   let mut late := 0
   for (s, t) in tasks do
     unless ← finishesWithin t deadline do
