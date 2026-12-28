@@ -859,6 +859,10 @@
           "403": {
             "description": "The password login is switched off on this server (`--no-password-login`); browsers log in through the OpenID Connect provider. The password still works as a bearer token.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "429": {
+            "description": "Too many failed logins from this address in the last minute; every login from it, right password or not, is refused until the minute is over.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
           }
         }
       }

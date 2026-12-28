@@ -2695,6 +2695,9 @@ private structure ServeState where
   /-- The provider's runtime state — its discovery document and the logins in flight — when one
       is configured. -/
   oidc : Option Oidc.Runtime := none
+  /-- Failed password logins per client address in the current window (`Oidc.rateLimitAllow`):
+      an address that has used up its window is refused until it closes. -/
+  loginFailures : IO.Ref (Array Oidc.RateWindow)
 
 def sessionCookieName : String := "orchestra_session"
 
@@ -2743,12 +2746,19 @@ Max-Age={maxAge}"
     an attempt to sit on memory; `Std.Http.Config` bounds everything else about a request. -/
 private def maxLoginBytes : UInt64 := 8192
 
-private def loginHandler (st : ServeState) (body : String) : Async (Response Body.Any) := do
+private def loginHandler (st : ServeState) (key : String) (body : String) :
+    Async (Response Body.Any) := do
   -- Refused before the body is looked at, so that the answer is the same whatever was sent: a
   -- correct password learns nothing here that a wrong one does not.
   unless st.cfg.passwordLogin do
     return ← errorResp "password login is switched off on this server; log in through the \
 OpenID Connect provider (GET /api/oidc/login)" .forbidden
+  let now ← Usage.nowEpoch
+  -- Also before the body: once an address is over its limit, the right password is refused too,
+  -- so guessing on past it tells nothing.
+  if Oidc.rateLimitExhausted (← st.loginFailures.get) key now then
+    return ← errorResp "too many failed logins from this address; wait a minute and try again"
+      .tooManyRequests
   let supplied := match Json.parse body with
     | .ok j    => (j.getObjValAs? String "password").toOption
     | .error _ => none
@@ -2756,6 +2766,7 @@ OpenID Connect provider (GET /api/oidc/login)" .forbidden
   | none => errorResp "expected a JSON body of the form {\"password\": \"…\"}" .badRequest
   | some p =>
     unless constantTimeEq p st.cfg.password do
+      st.loginFailures.modify fun t => (Oidc.rateLimitAllow t key now).2
       return ← errorResp "invalid password" .unauthorized
     let sid ← issueSession st
     jsonResp (Json.mkObj [("authenticated", Json.bool true)])
@@ -3628,7 +3639,9 @@ a resident's client its resident's watches" .forbidden
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
     let body : String ← req.body.readAll (maximumSize := some maxLoginBytes)
-    return ← loginHandler st body
+    let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
+      st.cfg.trustedProxies
+    return ← loginHandler st key body
   if path == "/api/logout" then
     unless method == .post do return ← methodNotAllowedResp
     return ← logoutHandler st req
@@ -3742,7 +3755,8 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
     | throw (.userError s!"dashboard: '{cfg.host}' is not an IPv4 address")
   let sessions ← IO.mkRef (#[] : Array (String × Int))
   let oidc ← cfg.oidc.mapM Oidc.Runtime.new
-  let st : ServeState := { cfg, sessions, oidc }
+  let loginFailures ← IO.mkRef #[]
+  let st : ServeState := { cfg, sessions, oidc, loginFailures }
   let server ← Async.block do
     Std.Http.Server.serve (SocketAddress.v4 { addr := hostAddr, port := cfg.port })
       (Dashboard.mk st) httpConfig
