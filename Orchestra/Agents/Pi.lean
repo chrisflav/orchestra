@@ -1,5 +1,6 @@
 import Orchestra.AgentDef
 import Orchestra.StreamFormat
+import Orchestra.Exec.Backend
 import Lean.Data.Json
 
 open Lean (Json)
@@ -105,6 +106,42 @@ private def piParseOutputLine (line : String) : Option Event :=
       some (.unknown s!"compaction_end aborted={aborted} reason={reason}")
     | other => some (.unknown s!"pi_event type={other} raw={line.trimAscii.toString}")
 
+/-- Where pi discovers its MCP configuration, relative to the home. -/
+def piMcpConfigRel : String := ".pi/agent/mcp.json"
+
+/-- Whether `path` is there and is a symbolic link. -/
+private def isSymlink (path : System.FilePath) : IO Bool := do
+  match ← path.symlinkMetadata.toBaseIO with
+  | .ok md => return md.type == .symlink
+  | .error _ => return false
+
+/-- Whether `~/.pi` or `~/.pi/agent` under `home` is a symbolic link. The agent can write both, so
+    either may point anywhere; the daemon reads and writes below them only when neither does. -/
+private def piDirLinked (home : System.FilePath) : IO Bool := do
+  return (← isSymlink (home / ".pi")) || (← isSymlink (home / ".pi" / "agent"))
+
+/-- Put `content` at pi's MCP configuration under `home`, and return what was there before: the
+    text of a regular file, `none` for anything else. Nothing is read or written through a
+    symbolic link, since the agent can write `~/.pi` and everything below it. -/
+def piInstallMcpConfig (home : System.FilePath) (content : String) : IO (Option String) := do
+  let path := home / piMcpConfigRel
+  let backup ← if ← piDirLinked home then pure none else
+    match ← path.symlinkMetadata.toBaseIO with
+    | .ok md => if md.type == .file then some <$> IO.FS.readFile path else pure none
+    | .error _ => pure none
+  Exec.writeUnderHome home piMcpConfigRel 0o600 content
+  return backup
+
+/-- Undo `piInstallMcpConfig`: put `backup` back, or remove the file when there was none. Like the
+    install, it refuses to go through a symbolic link below `home`. -/
+def piRestoreMcpConfig (home : System.FilePath) (backup : String) : IO Unit := do
+  if backup.isEmpty then
+    unless ← piDirLinked home do
+      -- `removeFile` unlinks a link itself rather than its target.
+      try IO.FS.removeFile (home / piMcpConfigRel) catch _ => pure ()
+  else
+    Exec.writeUnderHome home piMcpConfigRel 0o600 backup
+
 /-- The pi coding agent backend (https://github.com/badlogic/pi-mono). -/
 def pi : AgentDef where
   command := "pi"
@@ -139,26 +176,7 @@ def pi : AgentDef where
     match ← IO.getEnv "HOME" with
     | none => return ("", #[("PI_SKIP_VERSION_CHECK", some "1")], #[])
     | some home => do
-      let piAgentDir := System.FilePath.mk home / ".pi" / "agent"
-      let mcpJsonPath := piAgentDir / "mcp.json"
-      -- Save any existing mcp.json
-      let backup : Option String ← if ← mcpJsonPath.pathExists then
-        some <$> IO.FS.readFile mcpJsonPath
-      else
-        pure none
-      -- Write the new MCP config (pi-mcp-adapter picks it up via auto-discovery)
-      IO.FS.createDirAll piAgentDir
-      IO.FS.writeFile mcpJsonPath mcpConfig.compress
-      -- Log pi config files for debugging
-      let err ← IO.getStderr
-      if ← piAgentDir.pathExists then
-        let entries ← try System.FilePath.readDir piAgentDir catch _ => pure #[]
-        let jsonFiles := entries.filter (fun e => e.fileName.endsWith ".json")
-        for entry in jsonFiles do
-          let path := piAgentDir / entry.fileName
-          let contents ← try IO.FS.readFile path catch _ => pure "(unreadable)"
-          err.putStrLn s!"[pi] config {path}: {contents.trimAscii}"
-      err.flush
+      let backup ← piInstallMcpConfig ⟨home⟩ mcpConfig.compress
       -- Home-scoped: written under the daemon's `$HOME`, read from the agent's, which is only the
       -- same directory when the agent runs here.
       return (backup.getD "", #[("PI_SKIP_VERSION_CHECK", some "1")],
@@ -197,13 +215,7 @@ def pi : AgentDef where
     match ← IO.getEnv "HOME" with
     | none => pure ()
     | some home => do
-      let mcpJsonPath := System.FilePath.mk home / ".pi" / "agent" / "mcp.json"
-      if backup.isEmpty then
-        -- We wrote it, so remove it
-        try IO.FS.removeFile mcpJsonPath catch _ => pure ()
-      else
-        -- Restore the previous config
-        IO.FS.writeFile mcpJsonPath backup
+      piRestoreMcpConfig ⟨home⟩ backup
   isUsageLimitError := stdUsageLimitError
   -- Map an API key auth source to ANTHROPIC_API_KEY (pi's most common provider).
   -- Users relying on other providers should set the appropriate env var directly.
