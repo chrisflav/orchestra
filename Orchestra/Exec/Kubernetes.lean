@@ -3459,7 +3459,8 @@ Always, IfNotPresent or Never"
   if code != 0 || out.trimAscii.toString != "yes" then
     return .error s!"this daemon may not create pods in namespace '{cfg.ns}' \
 ({(out ++ err).trimAscii}). It needs create/get/list/watch/delete on pods, create on pods/exec, \
-and get on pods/log."
+and get on pods/log; patch on pods is optional (without it a leftover pod that cannot be reached \
+is kept by its age, leftover_keep_seconds, rather than by counted start-up sweeps)."
   -- `patch` is only for counting the sweeps that keep a leftover pod (`keepLeftover`), which fall
   -- back to the pod's age without it; worth a warning, not a refusal.
   let (pc, pout, _) ← kube cfg #["auth", "can-i", "patch", "pods"]
