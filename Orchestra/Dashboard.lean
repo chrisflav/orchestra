@@ -2699,6 +2699,9 @@ private structure ServeState where
       through the login form or as an `Authorization: Bearer` token: an address that has used up
       its window is refused until it closes. -/
   loginFailures : IO.Ref (Array Oidc.RateWindow)
+  /-- Whether the warning about an `X-Forwarded-For` header from a peer that is not a trusted
+      proxy has been logged; it is logged once per server. -/
+  forwardedWarned : IO.Ref Bool
 
 def sessionCookieName : String := "orchestra_session"
 
@@ -2731,6 +2734,22 @@ private def countLoginFailure (st : ServeState) (key : String) (now : Int) : IO 
 private def loginLimited (st : ServeState) (key : String) (now : Int) : IO Bool := do
   return Oidc.rateLimitExhausted (← st.loginFailures.get) key now
 
+/-- The address a request is counted under (`Oidc.clientKey`). An `X-Forwarded-For` header from
+    a peer that is not a trusted proxy is ignored; the first one is logged, since behind a
+    reverse proxy that is not named with `--trusted-proxy` every client is counted under the
+    proxy's address. -/
+private def requestClientKey (st : ServeState) (req : Request Body.Stream) : IO String := do
+  let peer := peerAddress req
+  let forwarded := reqHeader req "x-forwarded-for"
+  if forwarded.isSome then
+    let p := peer.getD "unknown"
+    unless st.cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) do
+      unless ← st.forwardedWarned.swap true do
+        IO.eprintln s!"dashboard: a request from {Utils.escapeForLog p} carries X-Forwarded-For, \
+but {Utils.escapeForLog p} is not a trusted proxy; the header is ignored. Behind a reverse proxy, \
+name it with --trusted-proxy, or every client shares its address for the login limit"
+  return Oidc.clientKey peer forwarded st.cfg.trustedProxies
+
 /-- What `authenticate` found. -/
 private inductive AuthOutcome where
   /-- The principal, or `none` for a request without a valid credential. -/
@@ -2743,21 +2762,21 @@ private inductive AuthOutcome where
     comparison is constant-time.
 
     A bearer token that matches nothing counts as a failed attempt of the request's address
-    (`key`), as a wrong password on the login form does. The token is compared first and counted
-    after, so a correct token is never refused while the address is below its limit, however many
-    requests it has in flight; once the address is over it, a correct token is refused too, so
-    guessing on past the limit tells nothing. -/
+    (`key`), as a wrong password on the login form does: it is a guess at the operator password.
+    The operator password is refused while the address is over its limit, so guessing on past
+    the limit tells nothing. An API client's token is neither counted nor refused: behind a
+    reverse proxy that is not a trusted proxy, or on one host, every request shares one address,
+    and wrong tokens from anywhere must not lock out the clients that hold a correct one. -/
 private def authenticate (st : ServeState) (req : Request Body.Stream) (key : String) :
     IO AuthOutcome := do
   if let some auth := reqHeader req "authorization" then
     if auth.startsWith "Bearer " then
       let token := (auth.drop "Bearer ".length).trimAscii.toString
       let now ← Usage.nowEpoch
-      let principal ← if constantTimeEq token st.cfg.password then pure (some Principal.operator)
-        else (·.map Principal.client) <$> st.cfg.clientFor token
-      match principal with
-      | some p => return if ← loginLimited st key now then .limited else .found (some p)
-      | none => unless ← countLoginFailure st key now do return .limited
+      if constantTimeEq token st.cfg.password then
+        return if ← loginLimited st key now then .limited else .found (some .operator)
+      if let some c ← st.cfg.clientFor token then return .found (some (.client c))
+      unless ← countLoginFailure st key now do return .limited
   if let some sid := requestSession req then
     if ← sessionValid st sid then return .found (some .operator)
   return .found none
@@ -2869,7 +2888,7 @@ private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
     : Async (Response Body.Any) := do
   let some rt := st.oidc | return ← notFoundJsonResp
   let now ← Usage.nowEpoch
-  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for") st.cfg.trustedProxies
+  let key ← requestClientKey st req
   -- Not logged: a flood would otherwise write one line per request.
   unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
   let prov ← (try
@@ -3642,8 +3661,7 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
   let method := req.line.method
 
   let isSite := method == .get && !(path.startsWith "/api/") && !(path.startsWith "/sse/")
-  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for")
-    st.cfg.trustedProxies
+  let key ← requestClientKey st req
   let .found principal ← authenticate st req key | return ← tooManyLoginsResp
   unless publicPaths.contains path || isSite || principal.isSome do
     return ← unauthorizedResp
@@ -3787,7 +3805,8 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
   let sessions ← IO.mkRef (#[] : Array (String × Int))
   let oidc ← cfg.oidc.mapM Oidc.Runtime.new
   let loginFailures ← IO.mkRef #[]
-  let st : ServeState := { cfg, sessions, oidc, loginFailures }
+  let forwardedWarned ← IO.mkRef false
+  let st : ServeState := { cfg, sessions, oidc, loginFailures, forwardedWarned }
   let server ← Async.block do
     Std.Http.Server.serve (SocketAddress.v4 { addr := hostAddr, port := cfg.port })
       (Dashboard.mk st) httpConfig

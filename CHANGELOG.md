@@ -42,9 +42,12 @@
 
 - **Dashboard: failed password attempts are limited per address.** A wrong password on
   `POST /api/login` and a wrong `Authorization: Bearer` token both count. After ten failures from
-  one address within a minute, logins and bearer requests from it answer `429` until the minute is
-  over, also with the right password. A right token is never refused while the address is below
-  the limit, and is not counted. A script that keeps retrying a wrong token is limited too.
+  one address within a minute, the operator password from it, on the form or as a bearer token,
+  and every token that matches nothing answer `429` until the minute is over. The right password
+  is never refused while the address is below the limit, and is not counted. An API client's
+  token is neither counted nor refused. Behind a reverse proxy, name it with `--trusted-proxy`:
+  otherwise every client shares the proxy's address for the limit (the dashboard logs a warning
+  the first time it ignores an `X-Forwarded-For` header).
 - **Dashboard: a listener's detail shows `{{secret}}` placeholders** in its source, action and
   extras, as the stored file has them, instead of the substituted values.
 - **pi: the MCP configuration under `~/.pi/agent` is installed and restored without following
