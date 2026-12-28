@@ -1523,6 +1523,14 @@ structure ResidentsConfig where
   /-- The shortest a recurring wake-up may recur, and the soonest a one-shot may be due: what
       keeps a resident from waking itself in a loop. -/
   minScheduleIntervalSeconds : Nat := 300
+  /-- How often an awake resident's memory directory is copied back from its environment to the
+      daemon's disk (`Exec.Session.syncBack`), on top of every sleep, cycle and close: what bounds
+      how much it can lose if the daemon is killed before it is put to sleep. `0` is never. -/
+  memorySyncIntervalSeconds : Nat := 900
+  /-- The longest one session's memory copy may take when the daemon stops, before the drain: a
+      cluster that does not answer must not hold the stop, nor keep the other residents' copies
+      from being made. -/
+  memorySyncTimeoutSeconds : Nat := 120
 deriving Repr, Inhabited
 
 /-- A span of time as configuration writes it: a whole number of seconds, or a string with a
@@ -1566,8 +1574,17 @@ instance : FromJson ResidentsConfig where
     let minScheduleIntervalSeconds ← match j.getObjVal? "min_schedule_interval" with
       | .error _ | .ok .null => pure (nat "min_schedule_interval_seconds" d.minScheduleIntervalSeconds)
       | .ok v => (parseSpanSeconds v).mapError (s!"residents.min_schedule_interval: {·}")
+    let memorySyncIntervalSeconds ← match j.getObjVal? "memory_sync_interval" with
+      | .error _ | .ok .null => pure d.memorySyncIntervalSeconds
+      | .ok v => (parseSpanSeconds v).mapError (s!"residents.memory_sync_interval: {·}")
+    let memorySyncTimeoutSeconds ← match j.getObjVal? "memory_sync_timeout" with
+      | .error _ | .ok .null => pure d.memorySyncTimeoutSeconds
+      | .ok v => (parseSpanSeconds v).mapError (s!"residents.memory_sync_timeout: {·}")
+    if memorySyncTimeoutSeconds == 0 then
+      throw "residents.memory_sync_timeout must be at least 1"
     return {
       tokenRefreshMarginSeconds, turnTimeoutSeconds, minScheduleIntervalSeconds
+      memorySyncIntervalSeconds, memorySyncTimeoutSeconds
       maxSchedules := nat "max_schedules" d.maxSchedules
       enabled := j.getObjValAs? Bool "enabled" |>.toOption |>.getD d.enabled
       budgetPerDay
