@@ -1198,8 +1198,14 @@ private def actionJson (a : Listener.ActionConfig) : Json :=
 private def listenerDetailApi (name : String) : IO (Option Json) := do
   match ← Listener.loadListenerConfig name with
   | none => return none
-  | some c =>
+  | some expanded =>
     let st ← Listener.loadListenerState name
+    let raw ← Listener.loadListenerConfigRaw name
+    -- The fields below are for display, so they come from the file as stored, placeholders in
+    -- place of the secrets; `expanded` has the values filled in. Should the stored text not read
+    -- as a config on its own, the expanded one is shown with every secret value scrubbed out.
+    let c := (raw.bind Listener.displayListenerConfig?).getD expanded
+    let secretValues := (← loadSecrets).map (·.2)
     let (srcType, srcDetail) := sourceSummary c.source
     let extras := sourceExtras c.source
     let extrasJson : Array Json := (extras.filter (fun (_, value) => ! value.isEmpty)).map
@@ -1212,8 +1218,8 @@ private def listenerDetailApi (name : String) : IO (Option Json) := do
     -- and sends back to `PUT`. Everything above it is derived and is what a *display* wants; a
     -- round trip through those fields would lose whatever this version does not model and would
     -- write expanded secrets back into a config that deliberately does not carry any.
-    let config := (← Listener.loadListenerConfigRaw name).bind (Json.parse · |>.toOption)
-    return some (Json.mkObj [
+    let config := raw.bind (Json.parse · |>.toOption)
+    let derived := Redact.scrubJson secretValues (Json.mkObj [
       ("name",            name),
       ("enabled",         Json.bool st.enabled),
       ("intervalSeconds", ToJson.toJson c.intervalSeconds),
@@ -1225,9 +1231,9 @@ private def listenerDetailApi (name : String) : IO (Option Json) := do
       ("rateLimits",      ← rateLimitsJson c st),
       ("recentDispatches", Json.arr (recentDispatches.map normIso).toArray),
       ("action",          actionJson c.action),
-      ("recentEvents",    Json.arr (recent.map Json.str).toArray),
-      ("config",          config.getD Json.null)
+      ("recentEvents",    Json.arr (recent.map Json.str).toArray)
     ])
+    return some (derived.setObjVal! "config" (config.getD Json.null))
 
 /-! ### Skills
 

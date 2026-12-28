@@ -389,3 +389,36 @@ def unauthorizedListeners_namesTheOnesThatWouldAdmitNobody : Test := do
   TestM.assertEqual (unauthorizedListeners configs []) #["open-old-way", "empty"]
   TestM.assertEqual (unauthorizedListeners configs ["bob"]) #[]
     (msg := "the global list covers the listeners that name none")
+
+/-- A display of a listener reads the file as stored: the `{{secret}}` placeholder stays a
+    placeholder rather than becoming the value the daemon substitutes. -/
+@[test]
+def displayListenerConfigKeepsPlaceholders : Test := do
+  let raw := r#"
+    {"interval_seconds": 60,
+     "source": {"type": "shell", "command": "curl",
+                "args": ["-H", "Authorization: Bearer {{feed_token}}"]},
+     "action": {"upstream": "org/repo", "fork": "my-org/repo",
+                "prompt_template": "token {{feed_token}}"}}
+  "#
+  match displayListenerConfig? raw with
+  | none => TestM.fail "a stored shell listener should read as a config"
+  | some c =>
+    match c.source with
+    | .shell _ args =>
+      TestM.assertEqual args ["-H", "Authorization: Bearer {{feed_token}}"] (msg := "shell args")
+    | _ => TestM.fail "expected a shell source"
+    TestM.assertEqual c.action.promptTemplate "token {{feed_token}}" (msg := "prompt template")
+  TestM.assertEqual (displayListenerConfig? "not json").isNone true (msg := "invalid text")
+
+/-- `Redact.scrubJson` replaces a secret value wherever it sits in a JSON document. -/
+@[test]
+def scrubJsonReplacesNestedValues : Test := do
+  let secret := "s3cr3t-value-123"
+  let j := Json.mkObj [
+    ("detail", Json.str s!"curl -H Bearer {secret}"),
+    ("action", Json.mkObj [("promptTemplate", Json.str secret), ("priority", (3 : Nat))]),
+    ("extras", Json.arr #[Json.arr #[Json.str "k", Json.str s!"x{secret}y"]])]
+  let out := (Redact.scrubJson [secret] j).compress
+  TestM.assertEqual ((out.splitOn secret).length) 1 (msg := s!"secret left in {out}")
+  TestM.assertEqual ((out.splitOn Redact.marker).length) 4 (msg := s!"three markers in {out}")
