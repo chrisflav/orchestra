@@ -513,8 +513,10 @@ Disabled listeners count too: one enabled later would admit nobody."
   -- unpacked from a pod, its archive, a copy on its way into place. Each is removed holding the
   -- directory's `flock`, which a merge into it holds too.
   try
-    for dir in ← MemoryDir.existingDirs (← Dirs.dataBase) do
-      for p in ← Exec.Kubernetes.removeMergeLeftovers dir do
+    let base ← Dirs.dataBase
+    for dir in ← MemoryDir.existingDirs base do
+      for p in ← Exec.Kubernetes.removeMergeLeftovers dir
+          (fun p => MemoryDir.isMemoryDirPath base p.toString) do
         IO.println s!"Removed {p}, left by a memory merge that was cut off."
   catch e => IO.eprintln s!"Could not clean up after cut-off memory merges: {e}"
   -- Tasks the previous daemon handed over when it stopped (`Exec.tryHandOff`), still running in

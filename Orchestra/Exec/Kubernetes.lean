@@ -386,6 +386,11 @@ structure Config where
       all. A resident's pod has no `activeDeadlineSeconds`, so without this a pod the cluster
       never lets the daemon copy from would be kept for ever. `0` never keeps one. -/
   leftoverKeepSweeps : Nat := 3
+  /-- How long, in seconds, a leftover pod is kept at least (`keepLeftover`): since the first sweep
+      that kept it, and so many sweeps that come in quick succession do not use up
+      `leftoverKeepSweeps` in minutes; and, when the sweeps cannot be counted on the pod (no
+      `patch` on pods), since the pod was created, which then bounds it alone. -/
+  leftoverKeepSeconds : Nat := 21600
   /-- Paths not carried in either direction, as `tar --exclude` patterns. Build output is the usual
       candidate: `.lake`, `target`, `node_modules`. -/
   excludes : Array String := #[]
@@ -647,6 +652,7 @@ $HOME. Use task_volumes, which gives each task chain its own checkout and home"
     copyBytesPerSecond := max 1 (nat "copy_bytes_per_second" 262144)
     syncBack := j.getObjValAs? Bool "sync_back" |>.toOption |>.getD true
     leftoverKeepSweeps := nat "leftover_keep_sweeps" 3
+    leftoverKeepSeconds := nat "leftover_keep_seconds" 21600
     excludes
     homePath := (jsonStr? j "home_path").getD "/home/agent"
     taskVolumes
@@ -812,10 +818,14 @@ def markFiles (staged : Array StagedPath) : IO (Array StagedPath) :=
     if (← p.pathExists) && !(← p.isDir) then return { st with isFile := true }
     return st
 
+/-- Whether `st` is a memory directory: writable, a directory, and not the checkout. -/
+def StagedPath.isMemoryDir (st : StagedPath) : Bool :=
+  st.writable && !st.isFile && !st.isWorkspace
+
 /-- The staged paths that come back from the pod merged: the memory directories. Writable, a
     directory, and not the checkout. -/
 def memoryDirsOf (staged : Array StagedPath) : Array StagedPath :=
-  staged.filter fun st => st.writable && !st.isFile && !st.isWorkspace
+  staged.filter (·.isMemoryDir)
 
 /-- The pod annotation naming the pod's memory directories, where they are on the daemon's disk and
     in the pod: what lets the start-up sweep (`reclaim`) bring them back from a pod the daemon that
@@ -1081,39 +1091,65 @@ def excludeArgs (cfg : Config) : Array String :=
 
 /-- What a memory merge leaves behind when it is cut off — a daemon killed half way through
     (`syncOutReporting`, `installByRename`): the pod's tree unpacked beside the host directory
-    (`{dir}.orchestra-incoming-*`), the archive it came in (`{dir}.orchestra-*.tar`), and a copy
-    on its way into place (`{file}.orchestra-new-*`). A project's memory directory can sit inside
-    another one, so these can end up inside a memory tree, and would then be carried into every
-    pod staged from it. -/
+    (`{dir}.orchestra-incoming-{tag}`), the archive it came in (`{dir}.orchestra-{tag}.tar`), and a
+    copy on its way into place (`{file}.orchestra-new-{tag}`), each `tag` eight lowercase hex digits
+    (`randomHex 4`). The last is written inside the memory tree, and would be carried into every
+    pod staged from it; and a pod's tree may hold any of them, which must not come back. As
+    `tar --exclude` globs, of exactly those forms. -/
 def mergeLeftoverPatterns : Array String :=
-  #["*.orchestra-incoming-*", "*.orchestra-*.tar", "*.orchestra-new-*"]
+  let hex := String.join (List.replicate 8 "[0-9a-f]")
+  #[s!"*.orchestra-incoming-{hex}", s!"*.orchestra-{hex}.tar", s!"*.orchestra-new-{hex}"]
 
 /-- `mergeLeftoverPatterns` as `tar` flags: never carried in either direction. -/
 def mergeLeftoverExcludeArgs : Array String :=
   mergeLeftoverPatterns.flatMap fun p => #["--exclude", p]
 
-/-- Whether `name` is one of `mergeLeftoverPatterns`. -/
-def isMergeLeftover (name : String) : Bool :=
-  let has (part : String) := (name.splitOn part).length > 1
-  has ".orchestra-incoming-" || has ".orchestra-new-" || (has ".orchestra-" && name.endsWith ".tar")
+/-- Whether `s` is a merge's tag: eight lowercase hex digits. -/
+private def isMergeTag (s : String) : Bool :=
+  s.length == 8 && s.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
 
-/-- Remove every `isMergeLeftover` under `dir`, following no link; answers what went. -/
-private partial def removeMergeLeftoversUnder (dir : System.FilePath) :
-    IO (Array System.FilePath) := do
+/-- Whether `name` is `{stem}{part}{tag}{suffix}` for a non-empty `stem` and a merge tag. -/
+private def isTagged (name part suffix : String) : Bool :=
+  if !name.endsWith suffix then false
+  else
+    let body := (name.dropEnd suffix.length).toString
+    body.length > part.length + 8
+      && isMergeTag (body.drop (body.length - 8)).toString
+      && ((body.dropEnd 8).toString).endsWith part
+
+/-- Whether `name` is exactly one of the forms `mergeLeftoverPatterns` names. -/
+def isMergeLeftover (name : String) : Bool :=
+  isTagged name ".orchestra-incoming-" "" || isTagged name ".orchestra-" ".tar"
+    || isTagged name ".orchestra-new-" ""
+
+/-- Whether `path` is a directory `isMemoryDir` accepts, read without following a link. -/
+private def isMemoryDirAt (isMemoryDir : System.FilePath → Bool) (path : System.FilePath) :
+    IO Bool := do
+  return isMemoryDir path && (← Utils.pathKind path) == some .dir
+
+/-- Remove every `isMergeLeftover` under `dir`, following no link, except a directory
+    `isMemoryDir` accepts; answers what went. -/
+private partial def removeMergeLeftoversUnder (dir : System.FilePath)
+    (isMemoryDir : System.FilePath → Bool) : IO (Array System.FilePath) := do
   let mut gone := #[]
   for e in ← dir.readDir do
+    if ← isMemoryDirAt isMemoryDir e.path then continue
     if isMergeLeftover e.fileName then
       Utils.removeTree e.path
       gone := gone.push e.path
     else if (← Utils.pathKind e.path) == some .dir then
-      gone := gone ++ (← removeMergeLeftoversUnder e.path)
+      gone := gone ++ (← removeMergeLeftoversUnder e.path isMemoryDir)
   return gone
 
 /-- Remove what memory merges cut off half way left (`mergeLeftoverPatterns`) beside and under
     `dir`, one of the daemon's memory directories, holding the `flock` on it that a merge into it
-    holds (`syncOutReporting`). For the daemon's start, before any merge of its own. Answers what
-    it removed. -/
-def removeMergeLeftovers (dir : System.FilePath) : IO (Array System.FilePath) := do
+    holds (`syncOutReporting`). For the daemon's start, before any merge of its own. Never removes
+    a directory `isMemoryDir` accepts: a repository's name may contain dots, so a sibling
+    repository's memory directory can be spelt like a leftover. Which also means that what is
+    unpacked beside a repository's memory directory stays, as a directory no merge reads; the
+    archive, a file, still goes. Answers what it removed. -/
+def removeMergeLeftovers (dir : System.FilePath) (isMemoryDir : System.FilePath → Bool) :
+    IO (Array System.FilePath) := do
   unless (← Utils.pathKind dir) == some .dir do return #[]
   let h ← IO.FS.Handle.mk dir .read
   h.lock
@@ -1121,10 +1157,16 @@ def removeMergeLeftovers (dir : System.FilePath) : IO (Array System.FilePath) :=
     let mut gone := #[]
     if let (some parent, some name) := (dir.parent, dir.fileName) then
       for e in ← parent.readDir do
-        if e.fileName.startsWith s!"{name}.orchestra-" && isMergeLeftover e.fileName then
+        -- `{name}{pre}{tag}{suf}`, exactly.
+        let f := e.fileName
+        let tagged (pre suf : String) := f.startsWith s!"{name}{pre}" && f.endsWith suf
+          && f.length == name.length + pre.length + 8 + suf.length
+          && isMergeTag ((f.drop (name.length + pre.length)).take 8).toString
+        let beside := tagged ".orchestra-incoming-" "" || tagged ".orchestra-" ".tar"
+        if beside && !(← isMemoryDirAt isMemoryDir e.path) then
           Utils.removeTree e.path
           gone := gone.push e.path
-    return gone ++ (← removeMergeLeftoversUnder dir)
+    return gone ++ (← removeMergeLeftoversUnder dir isMemoryDir)
   finally
     h.unlock
 
@@ -1386,15 +1428,16 @@ def nestedUnder (hostPath : String) (paths : Array String) : Array String :=
     fails on the first thing it does. Nothing wants that member: the mount point already exists,
     and its mode is the kubelet's business rather than the daemon's. -/
 def stageIn (cfg : Config) (podName hostPath podPath : String)
-    (alsoStaged : Array String := #[]) : IO Unit := do
+    (alsoStaged : Array String := #[]) (memory : Bool := false) : IO Unit := do
   unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
   -- An empty directory has no entries to list, and `tar` refuses to create an empty archive.
   -- There is also nothing to carry: the mount point is already there.
   if (← (System.FilePath.mk hostPath).readDir).isEmpty then return ()
-  -- The configured excludes, plus any staged path nested under this one: see `nestedUnder`.
+  -- The configured excludes, plus any staged path nested under this one: see `nestedUnder`. And,
+  -- for a memory directory, what a cut-off merge left in it; a checkout's own files are its own.
   let nested := (nestedUnder hostPath alsoStaged).flatMap fun n => #["--exclude", shellEscape n]
-  let excludes := String.intercalate " "
-    ((excludeArgs cfg) ++ mergeLeftoverExcludeArgs.map shellEscape ++ nested).toList
+  let leftovers := if memory then mergeLeftoverExcludeArgs.map shellEscape else #[]
+  let excludes := String.intercalate " " ((excludeArgs cfg) ++ leftovers ++ nested).toList
   -- `--exclude` before `-T`, not after: it applies only to names that come after it on the
   -- command line, so the other order silently carries everything `excludes` names. The POSIX
   -- format keeps modification times to the nanosecond, which the memory merge compares on the
@@ -1748,8 +1791,9 @@ def syncOutReporting (cfg : Config) (podName hostPath podPath : String) (merge :
       (gone, gone.foldl (·.erase ·) s)
   let refusedKey := s!"refused {hostPath}"
   let nested := (nestedUnder podPath alsoStaged).flatMap fun n => #["--exclude", n]
-  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg
-    ++ mergeLeftoverExcludeArgs ++ nested
+  -- A merge is a memory directory's, and only there are merge leftovers not the tree's own files.
+  let excludes := (if merge then mergeLeftoverExcludeArgs else gitExcludeArgs) ++ excludeArgs cfg
+    ++ nested
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
 -- tar -C {shellEscape podPath} {String.intercalate " " (excludes.map shellEscape).toList} \
 --format=posix -cf - ."
@@ -3304,12 +3348,15 @@ execution.options.node_selector"
           -- copying the daemon's checkout over it would undo the very thing it was kept for.
           unless reused do
             stageIn cfg podName st.hostPath st.podPath (staged.map (·.hostPath))
+              (memory := st.isMemoryDir)
             if let some seedDir := spec.seedDir then
               stageSeeds cfg tv podName seedDir st.podPath
         else
           stageIn cfg podName st.hostPath st.podPath (staged.map (·.hostPath))
+            (memory := st.isMemoryDir)
       | none =>
         stageIn cfg podName st.hostPath st.podPath (staged.map (·.hostPath))
+          (memory := st.isMemoryDir)
   catch e =>
     failPod
     throw e
@@ -3413,6 +3460,14 @@ Always, IfNotPresent or Never"
     return .error s!"this daemon may not create pods in namespace '{cfg.ns}' \
 ({(out ++ err).trimAscii}). It needs create/get/list/watch/delete on pods, create on pods/exec, \
 and get on pods/log."
+  -- `patch` is only for counting the sweeps that keep a leftover pod (`keepLeftover`), which fall
+  -- back to the pod's age without it; worth a warning, not a refusal.
+  let (pc, pout, _) ← kube cfg #["auth", "can-i", "patch", "pods"]
+  if pc != 0 || pout.trimAscii.toString != "yes" then
+    IO.eprintln s!"  [k8s] warning: this daemon may not patch pods in namespace '{cfg.ns}'. \
+Without it a leftover pod that cannot be reached is kept until it is \
+{cfg.leftoverKeepSeconds}s old (leftover_keep_seconds) instead of for leftover_keep_sweeps \
+start-up sweeps; grant patch on pods to count them."
   -- Task volumes need their own verbs, and a Role written for the pods alone is the usual way to
   -- be missing them: every task would then fail at its first `kubectl create pvc`.
   if cfg.taskVolumes.isSome then
@@ -3424,15 +3479,22 @@ persistentvolumeclaims in namespace '{cfg.ns}' ({(out ++ err).trimAscii}). It ne
 get/list/create/patch/delete on persistentvolumeclaims as well as what pods need."
   return .ok ()
 
-/-- Pods as `reclaim` lists them: `<name>\t<orchestra.dev/task>` per line, the second empty for a
-    pod without the label. Lines that are neither are dropped. -/
-def parsePodTasks (out : String) : List (String × String) :=
+/-- Pods as `reclaim` lists them: `<name>\t<orchestra.dev/task>\t<creationTimestamp>` per line,
+    the second empty for a pod without the label; the third may be missing. Lines that are none of
+    these are dropped. -/
+def parsePodRows (out : String) : List (String × String × String) :=
   (out.splitOn "\n").filterMap fun line =>
-    match line.splitOn "\t" with
-    | [n, t] =>
+    let row (n t c : String) :=
       let n := n.trimAscii.toString
-      if n.isEmpty then none else some (n, t.trimAscii.toString)
+      if n.isEmpty then none else some (n, t.trimAscii.toString, c.trimAscii.toString)
+    match line.splitOn "\t" with
+    | [n, t] => row n t ""
+    | [n, t, c] => row n t c
     | _ => none
+
+/-- `parsePodRows` without the creation times. -/
+def parsePodTasks (out : String) : List (String × String) :=
+  (parsePodRows out).map fun (n, t, _) => (n, t)
 
 /-- How long `salvageMemory` gives each attempt to copy one memory directory out of a pod. -/
 def salvageSeconds : Nat := 120
@@ -3444,35 +3506,85 @@ def salvageBudgetSeconds : Nat := 600
 /-- The annotation counting the start-up sweeps that have kept a leftover pod (`keepLeftover`). -/
 def keptAnnotation : String := "orchestra.dev/kept-by-sweeps"
 
-/-- Keep `podName`, a leftover whose memory directories did not come back for `why`, to the next
-    start's sweep — unless `Config.leftoverKeepSweeps` sweeps have kept it already, counted in the
-    pod's own `keptAnnotation`: then it is given up, memory and all, and that is said. Nothing else
-    bounds a kept pod: a resident's has no `activeDeadlineSeconds`. Answers whether the pod may be
-    removed. Never throws. -/
-def keepLeftover (cfg : Config) (podName why : String) : IO Bool := do
+/-- The annotation holding when (epoch seconds) the first sweep kept a leftover pod
+    (`keepLeftover`). -/
+def keptSinceAnnotation : String := "orchestra.dev/kept-since"
+
+/-- A `metadata.creationTimestamp` (RFC 3339) in epoch seconds, by `date`; `none` when it is not
+    one. -/
+def epochOfTimestamp (stamp : String) : IO (Option Nat) := do
+  if stamp.isEmpty then return none
   try
-    let (code, out, _) ← kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
-      "jsonpath={.metadata.annotations.orchestra\\.dev/kept-by-sweeps}"]
-    let kept := if code == 0 then out.trimAscii.toString.toNat?.getD 0 else 0
-    if kept ≥ cfg.leftoverKeepSweeps then
-      IO.eprintln s!"  [k8s] WARNING: removing pod {podName}, left over from a previous daemon, \
-although {why}: {kept} start-up sweep(s) have kept it already (leftover_keep_sweeps is \
-{cfg.leftoverKeepSweeps}). The daemon keeps its older copy of its memory directories, and \
+    let out ← IO.Process.output { cmd := "date", args := #["-u", "-d", stamp, "+%s"] }
+    if out.exitCode != 0 then return none
+    return out.stdout.trimAscii.toString.toNat?
+  catch _ => return none
+
+/-- Keep `podName`, a leftover whose memory directories did not come back for `why`, to the next
+    start's sweep — unless it has been kept long enough already: then it is given up, memory and
+    all, and that is said. Nothing else bounds a kept pod: a resident's has no
+    `activeDeadlineSeconds`. Answers whether the pod may be removed. Never throws.
+
+    Long enough is both `Config.leftoverKeepSweeps` sweeps, counted in the pod's `keptAnnotation`,
+    and `Config.leftoverKeepSeconds` since the first of them (`keptSinceAnnotation`), so that
+    restarts in quick succession do not use the bound up in minutes. Counting needs `patch` on
+    pods, which a Role may not grant: when the count cannot be read or written, the pod's age
+    (`created`, from the listing, or its own `metadata.creationTimestamp`) against
+    `Config.leftoverKeepSeconds` decides instead, so a pod that cannot be reached is never kept
+    for ever. A count that could not be read is not written either, rather than started again from
+    nothing. -/
+def keepLeftover (cfg : Config) (podName why : String) (created : String := "") : IO Bool := do
+  let giveUp (because : String) : IO Bool := do
+    IO.eprintln s!"  [k8s] WARNING: removing pod {podName}, left over from a previous daemon, \
+although {why}: {because}. The daemon keeps its older copy of its memory directories, and \
 anything written there since the last sync is lost"
-      return true
-    let (ac, _, aerr) ← kube cfg #["--request-timeout=30s", "annotate", "--overwrite", "pod",
-      podName, s!"{keptAnnotation}={kept + 1}"]
-    if ac != 0 then
-      IO.eprintln s!"  [k8s] warning: could not count this sweep on pod {podName}: {aerr.trimAscii}"
+    return true
+  let keep (more : String) : IO Bool := do
     IO.eprintln s!"  [k8s] WARNING: keeping pod {podName}, left over from a previous daemon: \
-{why}. Its memory directories have not come back. The next start's sweep tries again; it is kept \
-by at most {cfg.leftoverKeepSweeps} sweep(s) (leftover_keep_sweeps), this is {kept + 1}, and \
-removed after that whether its memory came back or not"
+{why}. Its memory directories have not come back. The next start's sweep tries again; {more}"
     return false
+  -- The fallback: the pod's age alone.
+  let byAge (stamp : String) (because : String) : IO Bool := do
+    match ← epochOfTimestamp stamp with
+    | none => keep s!"{because}, and its age is not known either, so nothing bounds this"
+    | some born =>
+      let age := (← epochNow) - born
+      if age ≥ cfg.leftoverKeepSeconds then
+        giveUp s!"{because}, and it is {age}s old (leftover_keep_seconds is \
+{cfg.leftoverKeepSeconds})"
+      else
+        keep s!"{because}, so it is removed once it is {cfg.leftoverKeepSeconds}s old \
+(leftover_keep_seconds), whether its memory came back or not; it is {age}s old"
+  if cfg.leftoverKeepSweeps == 0 then
+    return ← giveUp "leftover_keep_sweeps is 0"
+  try
+    let (code, out, err) ← kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
+      "jsonpath={.metadata.creationTimestamp}{\"\\t\"}\
+{.metadata.annotations.orchestra\\.dev/kept-by-sweeps}{\"\\t\"}\
+{.metadata.annotations.orchestra\\.dev/kept-since}"]
+    let fields := (out.trimAscii.toString.splitOn "\t").map (·.trimAscii.toString)
+    let field (i : Nat) := fields.getD i ""
+    let count? : Option Nat := if field 1 == "" then some 0 else (field 1).toNat?
+    match code == 0, count? with
+    | true, some kept =>
+      let stamp := if field 0 == "" then created else field 0
+      let now ← epochNow
+      let since := (field 2).toNat?.getD now
+      if kept ≥ cfg.leftoverKeepSweeps && now - since ≥ cfg.leftoverKeepSeconds then
+        return ← giveUp s!"{kept} start-up sweep(s) have kept it already, over {now - since}s \
+(leftover_keep_sweeps is {cfg.leftoverKeepSweeps}, leftover_keep_seconds is \
+{cfg.leftoverKeepSeconds})"
+      let (ac, _, aerr) ← kube cfg #["--request-timeout=30s", "annotate", "--overwrite", "pod",
+        podName, s!"{keptAnnotation}={kept + 1}", s!"{keptSinceAnnotation}={since}"]
+      if ac != 0 then
+        return ← byAge stamp s!"this sweep could not be counted on it ({aerr.trimAscii})"
+      keep s!"it is kept by at least {cfg.leftoverKeepSweeps} sweep(s) (leftover_keep_sweeps) over \
+at least {cfg.leftoverKeepSeconds}s (leftover_keep_seconds), this is {kept + 1}, and removed after \
+that whether its memory came back or not"
+    | _, _ =>
+      byAge created s!"the sweeps that kept it could not be read ({(err ++ out).trimAscii})"
   catch e =>
-    IO.eprintln s!"  [k8s] WARNING: keeping pod {podName}, left over from a previous daemon: {why}; \
-could not count the sweeps that kept it: {e}"
-    return false
+    byAge created s!"the sweeps that kept it could not be read: {e}"
 
 /-- Bring the memory directories of `podName`, a pod a previous daemon left behind, back to the
     daemon's disk before `reclaim` removes it — merged, as `close` merges them (`syncOutReporting`),
@@ -3489,9 +3601,9 @@ could not count the sweeps that kept it: {e}"
     `retryOnConnection` makes, the pod is kept to the next start's sweep, by at most
     `Config.leftoverKeepSweeps` sweeps (`keepLeftover`), and that is said loudly too. Never
     throws. -/
-def salvageMemory (cfg : Config) (podName : String) (mayBringBack : String → IO Bool) :
-    IO Bool := do
-  let keepIt (why : String) : IO Bool := keepLeftover cfg podName why
+def salvageMemory (cfg : Config) (podName : String) (mayBringBack : String → IO Bool)
+    (created : String := "") : IO Bool := do
+  let keepIt (why : String) : IO Bool := keepLeftover cfg podName why created
   try
     let (code, out, err) ← retryOnConnection cfg s!"reading pod {podName}'s memory directories"
       fun _ => kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
@@ -3542,17 +3654,19 @@ removing it; the daemon keeps its older copy, and anything written there since t
 /-- Run `salvageMemory` for every pod in `pods` at once, and answer the ones that may be removed:
     those whose salvage said so within `budgetSeconds` all told. One still copying then is kept
     (`keepLeftover`, so by a bounded number of sweeps), with a warning; its copy carries on and
-    merges as any other would. -/
+    merges as any other would. `created` is each pod's `metadata.creationTimestamp`, as listed. -/
 def salvageAll (cfg : Config) (pods : Array String) (mayBringBack : String → IO Bool)
-    (budgetSeconds : Nat := salvageBudgetSeconds) : IO (Array String) := do
+    (budgetSeconds : Nat := salvageBudgetSeconds) (created : String → String := fun _ => "") :
+    IO (Array String) := do
   let deadline := (← IO.monoMsNow) + budgetSeconds * 1000
   let tasks ← pods.mapM fun pod => do
-    return (pod, ← IO.asTask (prio := .dedicated) (salvageMemory cfg pod mayBringBack))
+    return (pod, ← IO.asTask (prio := .dedicated) (salvageMemory cfg pod mayBringBack (created pod)))
   let mut removable := #[]
   for (pod, t) in tasks do
     while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do IO.sleep 100
     if !(← IO.hasFinished t) then
       if ← keepLeftover cfg pod s!"its memory directories did not come back within {budgetSeconds}s"
+        (created pod)
       then removable := removable.push pod
       continue
     match t.get with
@@ -3600,12 +3714,13 @@ def reclaim (cfg : Config) (isLeftover : String → IO Bool)
   try
     let (code, out, err) ← kube cfg #["--request-timeout=30s", "get", "pods", "-l",
       "app.kubernetes.io/managed-by=orchestra", "-o",
-      "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}{.metadata.labels.orchestra\\.dev/task}{\"\\n\"}{end}"]
+      "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}{.metadata.labels.orchestra\\.dev/task}{\"\\t\"}{.metadata.creationTimestamp}{\"\\n\"}{end}"]
     if code != 0 then
       IO.eprintln s!"  [k8s] could not list orchestra's pods: {err.trimAscii}"
       return
     let mut leftovers : Array (String × String) := #[]
-    for (pod, task) in parsePodTasks out do
+    let rows := parsePodRows out
+    for (pod, task, _) in rows do
       if task.isEmpty then continue
       if ← isLeftover task then leftovers := leftovers.push (pod, task)
     if leftovers.isEmpty then
@@ -3613,7 +3728,9 @@ def reclaim (cfg : Config) (isLeftover : String → IO Bool)
       return
     IO.println s!"  [k8s] found {leftovers.size} pod(s) left over from a previous daemon: \
 {String.intercalate ", " (leftovers.toList.map fun (p, t) => s!"{p} ({t})")}"
-    let removable ← salvageAll cfg (leftovers.map (·.1)) mayBringBack
+    let created (pod : String) : String :=
+      (rows.find? (·.1 == pod)).map (·.2.2) |>.getD ""
+    let removable ← salvageAll cfg (leftovers.map (·.1)) mayBringBack (created := created)
     if removable.isEmpty then return
     IO.println s!"  [k8s] removing {String.intercalate ", " removable.toList}"
     let waitArgs := if cfg.taskVolumes.isSome then #["--timeout=120s"]

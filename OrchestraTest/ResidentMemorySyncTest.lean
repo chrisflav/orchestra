@@ -416,11 +416,17 @@ def aMergeLeavesFifosOutAndRefusesADanglingLink : Test := do
 
 @[test]
 def leftoversOfACutOffMergeAreNeitherCarriedNorKept : Test := do
-  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-incoming-1a2b")
-  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-1a2b.tar")
-  TestM.assert (Exec.Kubernetes.isMergeLeftover "notes.md.orchestra-new-1a2b")
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-incoming-1a2b3c4d")
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "_global.orchestra-1a2b3c4d.tar")
+  TestM.assert (Exec.Kubernetes.isMergeLeftover "notes.md.orchestra-new-1a2b3c4d")
   TestM.assert (!Exec.Kubernetes.isMergeLeftover "notes.md")
   TestM.assert (!Exec.Kubernetes.isMergeLeftover "orchestra-notes.tar")
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover ".orchestra-new-1a2b3c4d") "a tag alone is no leftover"
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "notes.md.orchestra-new-1a2b")
+    "a tag is eight hex digits"
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "my.orchestra-new-ideas.md")
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "notes.orchestra-1A2B3C4D.tar")
+  TestM.assert (!Exec.Kubernetes.isMergeLeftover "release.orchestra-notes.tar")
   let (carried, gone, kept, found) ← withScratch "memsync-leftovers" fun root => do
     let kubectl ← localExecKubectl root
     -- Not brought back out of a pod.
@@ -428,14 +434,16 @@ def leftoversOfACutOffMergeAreNeitherCarriedNorKept : Test := do
     let pod := root / "pod"
     IO.FS.createDirAll host
     IO.FS.createDirAll pod
-    IO.FS.writeFile (pod / "a.md.orchestra-new-0000") "half\n"
-    IO.FS.createDirAll (pod / "acme.orchestra-incoming-0000")
-    IO.FS.writeFile (pod / "acme.orchestra-incoming-0000" / "x.md") "half\n"
+    IO.FS.writeFile (pod / "a.md.orchestra-new-00000000") "half\n"
+    IO.FS.createDirAll (pod / "acme.orchestra-incoming-00000000")
+    IO.FS.writeFile (pod / "acme.orchestra-incoming-00000000" / "x.md") "half\n"
     IO.FS.writeFile (pod / "real.md") "real\n"
+    IO.FS.writeFile (pod / "my.orchestra-new-ideas.md") "real\n"
     let _ ← mergeFrom kubectl host pod
-    let carried := (← (host / "a.md.orchestra-new-0000").pathExists)
-      || (← (host / "acme.orchestra-incoming-0000").pathExists)
+    let carried := (← (host / "a.md.orchestra-new-00000000").pathExists)
+      || (← (host / "acme.orchestra-incoming-00000000").pathExists)
       || !(← (host / "real.md").pathExists)
+      || !(← (host / "my.orchestra-new-ideas.md").pathExists)
     -- Removed at the start, beside and under each memory directory.
     let base := root / "data"
     let global := base / "memory" / "_global"
@@ -443,29 +451,77 @@ def leftoversOfACutOffMergeAreNeitherCarriedNorKept : Test := do
     let ident := base / "identities" / "pm" / "memory"
     for d in [global, repo, ident] do IO.FS.createDirAll d
     let leftovers := #[
-      base / "memory" / "_global.orchestra-incoming-1a2b",
-      base / "memory" / "_global.orchestra-1a2b.tar",
-      global / "notes.md.orchestra-new-1a2b",
-      global / "topics" / "deep.md.orchestra-new-1a2b",
-      base / "memory" / "acme" / "widgets.orchestra-incoming-3c4d",
-      repo / "inner.orchestra-9f9f.tar",
-      base / "identities" / "pm" / "memory.orchestra-incoming-5e6f"]
+      base / "memory" / "_global.orchestra-incoming-1a2b3c4d",
+      base / "memory" / "_global.orchestra-1a2b3c4d.tar",
+      global / "notes.md.orchestra-new-1a2b3c4d",
+      global / "topics" / "deep.md.orchestra-new-1a2b3c4d",
+      base / "memory" / "acme" / "widgets.orchestra-incoming-3c4d5e6f",
+      repo / "inner.orchestra-9f9f9f9f.tar",
+      base / "identities" / "pm" / "memory.orchestra-incoming-5e6f7a8b"]
     for l in leftovers do
       IO.FS.createDirAll l.parent.get!
       IO.FS.writeFile l "left\n"
+    -- Repositories whose memory directories are spelt like leftovers of `widgets`: a repository's
+    -- name may contain dots. And a note whose name only looks like one.
+    let lookalikes := #[base / "memory" / "acme" / "widgets.orchestra-new-ab12",
+      base / "memory" / "acme" / "widgets.orchestra-incoming-ab12cd34"]
+    for d in lookalikes do
+      IO.FS.createDirAll d
+      IO.FS.writeFile (d / "notes.md") "kept\n"
+    IO.FS.writeFile (global / "my.orchestra-new-ideas.md") "kept\n"
     IO.FS.writeFile (global / "notes.md") "kept\n"
     IO.FS.writeFile (ident / "who.md") "kept\n"
     let found ← MemoryDir.existingDirs base
-    for d in found do discard <| Exec.Kubernetes.removeMergeLeftovers d
+    for d in found do
+      discard <| Exec.Kubernetes.removeMergeLeftovers d
+        (fun p => MemoryDir.isMemoryDirPath base p.toString)
     let mut gone := true
     for l in leftovers do
       if (← Utils.pathKind l).isSome then gone := false
-    return (carried, gone, (← readOr (global / "notes.md")) ++ (← readOr (ident / "who.md")),
-      found.map (·.toString))
-  TestM.assert (!carried) "what a cut-off merge left in a pod does not come back"
-  TestM.assertEqual found.size 3 (msg := s!"the global, a repository's and an identity's: {found}")
+    let mut kept := ""
+    for f in [global / "notes.md", global / "my.orchestra-new-ideas.md", ident / "who.md",
+        lookalikes[0]! / "notes.md", lookalikes[1]! / "notes.md"] do
+      kept := kept ++ (← readOr f)
+    return (carried, gone, kept, found.map (·.toString))
+  TestM.assert (!carried) "what a cut-off merge left in a pod does not come back, and the rest does"
+  TestM.assertEqual found.size 5
+    (msg := s!"the global, three repositories' and an identity's: {found}")
   TestM.assert gone "every leftover beside or under a memory directory is removed"
-  TestM.assertEqual kept "kept\nkept\n" (msg := "and nothing else")
+  TestM.assertEqual kept "kept\nkept\nkept\nkept\nkept\n"
+    (msg := "and nothing else: not a lookalike note, not a repository's memory directory")
+
+/-- Only a memory directory is spared what looks like a merge leftover: in a checkout such a name
+    is the project's own file, and is copied both ways. -/
+@[test]
+def onlyAMemoryDirectoryLeavesMergeLeftoversOut : Test := do
+  let (memIn, memOut, checkoutIn, checkoutOut) ← withScratch "memsync-checkout" fun root => do
+    let kubectl ← localExecKubectl root
+    let cfg : Exec.Kubernetes.Config := { kubectl := kubectl.toString, mcpHost := "localhost" }
+    let name := "build.orchestra-1a2b3c4d.tar"
+    let host := root / "host"
+    IO.FS.createDirAll host
+    IO.FS.writeFile (host / name) "own\n"
+    let mut arrived := #[]
+    for memory in [true, false] do
+      let pod := root / s!"pod-{memory}"
+      IO.FS.createDirAll pod
+      Exec.Kubernetes.stageIn cfg "pod" host.toString pod.toString (memory := memory)
+      arrived := arrived.push (← (pod / name).pathExists)
+    -- Back out: a memory merge, and the checkout's wholesale copy.
+    let mut back := #[]
+    for merge in [true, false] do
+      let pod := root / s!"out-{merge}"
+      let dst := root / s!"dst-{merge}"
+      IO.FS.createDirAll pod
+      IO.FS.createDirAll dst
+      IO.FS.writeFile (pod / name) "own\n"
+      IO.FS.writeFile (pod / "other.md") "other\n"
+      discard <| Exec.Kubernetes.syncOutReporting cfg "pod" dst.toString pod.toString merge
+      back := back.push (← (dst / name).pathExists)
+    return (arrived[0]!, back[0]!, arrived[1]!, back[1]!)
+  TestM.assert (!memIn && !memOut) "a memory directory carries no merge leftover either way"
+  TestM.assert checkoutIn "a checkout's file of that name is copied in"
+  TestM.assert checkoutOut "and back out"
 
 /-! ## The start-up sweep -/
 
@@ -628,11 +684,28 @@ exit 0\n"
   TestM.assert (!log.any fun l => mentions l "delete" && mentions l "pod-a")
     s!"the pod that could not be reached is kept, with its memory: {log}"
 
-@[test]
-def theStartUpSweepKeepsAnUnreachablePodOnlySoManyTimes : Test := do
-  let run1 (kept : String) : IO (List String) := withScratch "memsync-kept" fun root => do
+/-- The wall clock in epoch seconds, and an epoch as a `metadata.creationTimestamp`. -/
+private def nowEpoch : IO Nat := do
+  return (← IO.Process.output { cmd := "date", args := #["+%s"] }).stdout.trimAscii.toString.toNat!
+
+private def stampOf (epoch : Nat) : IO String := do
+  return (← IO.Process.output
+    { cmd := "date", args := #["-u", "-d", s!"@{epoch}", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trimAscii.toString
+
+/-- One start-up sweep over one running, annotated pod that `exec` cannot reach, `ageSeconds` old,
+    kept `kept` times already, the first `sinceAgo` seconds ago. `annotate` refused unless
+    `mayPatch`; the count's own read refused unless `mayRead`. Answers the `kubectl` calls. -/
+private def sweepKept (kept : String) (sinceAgo : Option Nat) (ageSeconds : Nat)
+    (mayPatch : Bool := true) (mayRead : Bool := true) : IO (List String) :=
+  withScratch "memsync-kept" fun root => do
+    let now ← nowEpoch
+    let stamp ← stampOf (now - ageSeconds)
+    let since := (sinceAgo.map fun a => toString (now - a)).getD ""
     let kubectl := root / "kubectl"
-    -- One running, annotated pod that `exec` cannot reach, kept `kept` times already.
+    let readKept := if mayRead then s!"printf '{stamp}\\t{kept}\\t{since}'; exit 0"
+      else "echo 'Error from server (Forbidden)' >&2; exit 1"
+    let annotate := if mayPatch then "exit 0"
+      else "echo 'Error from server (Forbidden): pods \"pod-a\" is forbidden' >&2; exit 1"
     IO.FS.writeFile kubectl s!"#!/bin/sh\n\
 echo \"$*\" >> {root / "log"}\n\
 while [ \"$#\" -gt 0 ]; do\n\
@@ -644,12 +717,13 @@ while [ \"$#\" -gt 0 ]; do\n\
 done\n\
 case \"$1\" in\n\
   get)\n\
-    if [ \"$2\" = pods ]; then printf 'pod-a\\tresident-a\\n'; exit 0; fi\n\
+    if [ \"$2\" = pods ]; then printf 'pod-a\\tresident-a\\t{stamp}\\n'; exit 0; fi\n\
     case \"$*\" in\n\
-      *kept-by-sweeps*) echo {kept}; exit 0;;\n\
+      *kept-by-sweeps*) {readKept};;\n\
       *annotations*) cat {root}/ann; exit 0;;\n\
       *status.phase*) echo Running; exit 0;;\n\
     esac;;\n\
+  annotate) {annotate};;\n\
   exec) echo 'error dialing backend: dial tcp 10.0.0.7:10250: i/o timeout' >&2; exit 1;;\n\
 esac\n\
 exit 0\n"
@@ -661,19 +735,44 @@ exit 0\n"
           isWorkspace := false }]
     IO.FS.writeFile (root / "ann") ((Exec.Kubernetes.memoryAnnotationValue staged).getD "")
     let cfg : Exec.Kubernetes.Config :=
-      { kubectl := kubectl.toString, mcpHost := "localhost", connectionRetryMs := 10 }
+      { kubectl := kubectl.toString, mcpHost := "localhost", connectionRetryMs := 10
+        leftoverKeepSweeps := 3, leftoverKeepSeconds := 3600 }
     Exec.Kubernetes.reclaim cfg (fun _ => pure true) (fun _ => pure true)
     return (← IO.FS.readFile (root / "log")).splitOn "\n"
-  let once ← run1 "1"
-  TestM.assert (!once.any fun l => mentions l "delete") s!"kept by one sweep, it is kept: {once}"
+
+@[test]
+def theStartUpSweepKeepsAnUnreachablePodOnlySoManyTimes : Test := do
+  let deleted (log : List String) := log.any fun l => mentions l "delete pod pod-a"
+  let annotated (log : List String) := log.any fun l => mentions l "annotate"
+  let once ← sweepKept "1" (some 60) 7200
+  TestM.assert (!deleted once) s!"kept by one sweep, it is kept: {once}"
   TestM.assert (once.any fun l => mentions l "annotate --overwrite pod pod-a orchestra.dev/kept-by-sweeps=2")
     s!"and this sweep is counted on it: {once}"
-  let first ← run1 ""
-  TestM.assert (first.any fun l => mentions l "orchestra.dev/kept-by-sweeps=1")
-    "a pod no sweep has kept yet is counted from one"
-  let last ← run1 "3"
-  TestM.assert (last.any fun l => mentions l "delete pod pod-a")
-    s!"kept by leftover_keep_sweeps sweeps already, it is removed: {last}"
-  TestM.assert (!last.any fun l => mentions l "annotate") "without counting again"
+  let first ← sweepKept "" none 7200
+  TestM.assert (!deleted first) "a pod no sweep has kept yet is kept"
+  TestM.assert (first.any fun l => mentions l "orchestra.dev/kept-by-sweeps=1"
+      && mentions l "orchestra.dev/kept-since=")
+    s!"and counted from one, from now: {first}"
+  let last ← sweepKept "3" (some 7200) 7200
+  TestM.assert (deleted last) s!"kept by leftover_keep_sweeps sweeps over long enough, it is removed: {last}"
+  TestM.assert (!annotated last) "without counting again"
+  let quick ← sweepKept "5" (some 600) 7200
+  TestM.assert (!deleted quick)
+    s!"sweeps in quick succession do not use the bound up before leftover_keep_seconds: {quick}"
+
+@[test]
+def theStartUpSweepFallsBackToAPodsAgeWhenItCannotCount : Test := do
+  let deleted (log : List String) := log.any fun l => mentions l "delete pod pod-a"
+  let annotated (log : List String) := log.any fun l => mentions l "annotate"
+  let young ← sweepKept "" none 600 (mayPatch := false)
+  TestM.assert (!deleted young) s!"without patch on pods, a young pod is kept: {young}"
+  let old ← sweepKept "" none 7200 (mayPatch := false)
+  TestM.assert (deleted old) s!"and one older than leftover_keep_seconds is removed: {old}"
+  let unreadYoung ← sweepKept "2" (some 7200) 600 (mayRead := false)
+  TestM.assert (!deleted unreadYoung) s!"a count that cannot be read keeps a young pod: {unreadYoung}"
+  TestM.assert (!annotated unreadYoung) "and is not written either, rather than reset"
+  let unreadOld ← sweepKept "2" (some 7200) 7200 (mayRead := false)
+  TestM.assert (deleted unreadOld) s!"by its age as listed, an old one is removed: {unreadOld}"
+  TestM.assert (!annotated unreadOld) "without writing a count"
 
 end OrchestraTest.ResidentMemorySync
