@@ -109,6 +109,10 @@ private def piParseOutputLine (line : String) : Option Event :=
 /-- Where pi discovers its MCP configuration, relative to the home. -/
 def piMcpConfigRel : String := ".pi/agent/mcp.json"
 
+/-- How the backup of an existing `mcp.json` is named, beside it in `~/.pi/agent`: this prefix and
+    a random suffix. -/
+def piMcpBackupPrefix : String := ".mcp.json.orchestra-backup-"
+
 /-- Whether `path` is there and is a symbolic link. -/
 private def isSymlink (path : System.FilePath) : IO Bool := do
   match ← path.symlinkMetadata.toBaseIO with
@@ -116,31 +120,63 @@ private def isSymlink (path : System.FilePath) : IO Bool := do
   | .error _ => return false
 
 /-- Whether `~/.pi` or `~/.pi/agent` under `home` is a symbolic link. The agent can write both, so
-    either may point anywhere; the daemon reads and writes below them only when neither does. -/
+    either may point anywhere; the daemon works below them only when neither does. -/
 private def piDirLinked (home : System.FilePath) : IO Bool := do
   return (← isSymlink (home / ".pi")) || (← isSymlink (home / ".pi" / "agent"))
 
-/-- Put `content` at pi's MCP configuration under `home`, and return what was there before: the
-    text of a regular file, `none` for anything else. Nothing is read or written through a
-    symbolic link, since the agent can write `~/.pi` and everything below it. -/
+/-- Put `content` at pi's MCP configuration under `home`, and return the name of the backup that
+    `piRestoreMcpConfig` puts back, or `none` when nothing was there.
+
+    The agent can write `~/.pi` and everything below it, so the daemon never reads or writes
+    through what it finds there: an existing `mcp.json` (a file, a link, whatever it is) is renamed
+    to a backup in the same directory, and the new file is written beside it and renamed into
+    place. A rename moves the final name itself, never what a link there points to.
+
+    The directories `~/.pi` and `~/.pi/agent` are checked before use, and refused if either is a
+    symbolic link. Lean has no `openat`, so the check and the rename are two lookups of the path;
+    an agent that swaps a directory for a link in between redirects the rename to a directory of
+    its choosing. What moves is then a file named `mcp.json` there, never its contents. -/
 def piInstallMcpConfig (home : System.FilePath) (content : String) : IO (Option String) := do
+  if ← isSymlink (home / ".pi") then
+    throw (IO.userError s!"refusing to set up pi's MCP configuration: {home / ".pi"} is a \
+      symbolic link. The agent can write ~/.pi, so orchestra does not follow links there; make \
+      it a directory of its own (link files inside ~/.pi/agent instead, if you keep them in \
+      dotfiles)")
+  let dir := home / ".pi" / "agent"
   let path := home / piMcpConfigRel
   let backup ← if ← piDirLinked home then pure none else
     match ← path.symlinkMetadata.toBaseIO with
-    | .ok md => if md.type == .file then some <$> IO.FS.readFile path else pure none
     | .error _ => pure none
-  Exec.writeUnderHome home piMcpConfigRel 0o600 content
+    | .ok md =>
+      if md.type == .dir then
+        throw (IO.userError s!"refusing to set up pi's MCP configuration: {path} is a directory")
+      let bytes ← IO.getRandomBytes 8
+      let name := piMcpBackupPrefix ++ String.join (bytes.toList.map fun b =>
+        let h := Nat.toDigits 16 b.toNat
+        String.ofList (if h.length < 2 then '0' :: h else h))
+      IO.FS.rename path (dir / name)
+      pure (some name)
+  -- Refuses a linked `~/.pi/agent`, and replaces rather than follows whatever is at the file.
+  try Exec.writeUnderHome home piMcpConfigRel 0o600 content
+  catch e =>
+    if let some name := backup then
+      try IO.FS.rename (dir / name) path catch _ => pure ()
+    throw e
   return backup
 
-/-- Undo `piInstallMcpConfig`: put `backup` back, or remove the file when there was none. Like the
-    install, it refuses to go through a symbolic link below `home`. -/
+/-- Undo `piInstallMcpConfig`: rename the backup named `backup` back to `mcp.json`, or remove the
+    file when there was none (`""`). Nothing is done while `~/.pi` or `~/.pi/agent` is a symbolic
+    link; the same limitation as for the install applies to the check. -/
 def piRestoreMcpConfig (home : System.FilePath) (backup : String) : IO Unit := do
+  if ← piDirLinked home then return
+  let path := home / piMcpConfigRel
   if backup.isEmpty then
-    unless ← piDirLinked home do
-      -- `removeFile` unlinks a link itself rather than its target.
-      try IO.FS.removeFile (home / piMcpConfigRel) catch _ => pure ()
-  else
-    Exec.writeUnderHome home piMcpConfigRel 0o600 backup
+    -- `removeFile` unlinks a link itself rather than its target.
+    try IO.FS.removeFile path catch _ => pure ()
+  else if backup.startsWith piMcpBackupPrefix && !backup.contains '/' then
+    -- If the agent removed the backup, the run's file is removed instead.
+    try IO.FS.rename (home / ".pi" / "agent" / backup) path
+    catch _ => try IO.FS.removeFile path catch _ => pure ()
 
 /-- The pi coding agent backend (https://github.com/badlogic/pi-mono). -/
 def pi : AgentDef where
@@ -163,7 +199,7 @@ def pi : AgentDef where
   }
   -- Configure MCP connectivity via pi-mcp-adapter.  Writes ~/.pi/agent/mcp.json
   -- with a stdio MCP server pointing at the Orchestra MCP server on the given port.
-  -- Saves any existing mcp.json so cleanup can restore it.
+  -- Renames any existing mcp.json to a backup so cleanup can rename it back.
   setupMcp _agentHome mcp _model _systemPrompt := do
     let (cmd, cmdArgs) := mcp.stdioCommand
     let mcpConfig := Json.mkObj [("mcpServers", Json.mkObj [
@@ -210,7 +246,7 @@ def pi : AgentDef where
   -- The session UUID is captured from the "session" header line emitted to stdout,
   -- so there is nothing left to extract after the run.
   extractSessionId _ := pure none
-  -- Restore the previous mcp.json (or remove it if it did not exist before).
+  -- Rename the previous mcp.json back (or remove the run's if there was none before).
   cleanup backup := do
     match ← IO.getEnv "HOME" with
     | none => pure ()
