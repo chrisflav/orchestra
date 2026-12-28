@@ -2,6 +2,7 @@ import Orchestra.Effects.Process
 import Orchestra.Exec.Backend
 import Orchestra.Exec.Runner
 import Orchestra.Utils.Tree
+import Std.Data.HashSet
 
 /-!
 # The Kubernetes backend: one pod per task
@@ -380,6 +381,11 @@ structure Config where
       Memory directories are not covered by this and always come back: they are the record of what
       earlier tasks learned, and a memory that does not outlive its pod is not one. -/
   syncBack : Bool := true
+  /-- How many start-up sweeps may keep a leftover pod whose memory directories could not be
+      copied for a connection reason (`salvageMemory`) before one removes it anyway, memory and
+      all. A resident's pod has no `activeDeadlineSeconds`, so without this a pod the cluster
+      never lets the daemon copy from would be kept for ever. `0` never keeps one. -/
+  leftoverKeepSweeps : Nat := 3
   /-- Paths not carried in either direction, as `tar --exclude` patterns. Build output is the usual
       candidate: `.lake`, `target`, `node_modules`. -/
   excludes : Array String := #[]
@@ -640,6 +646,7 @@ $HOME. Use task_volumes, which gives each task chain its own checkout and home"
     kubectlTimeoutSeconds := max 1 (nat "kubectl_timeout_seconds" 60)
     copyBytesPerSecond := max 1 (nat "copy_bytes_per_second" 262144)
     syncBack := j.getObjValAs? Bool "sync_back" |>.toOption |>.getD true
+    leftoverKeepSweeps := nat "leftover_keep_sweeps" 3
     excludes
     homePath := (jsonStr? j "home_path").getD "/home/agent"
     taskVolumes
@@ -1072,6 +1079,55 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
 def excludeArgs (cfg : Config) : Array String :=
   cfg.excludes.flatMap fun p => #["--exclude", p]
 
+/-- What a memory merge leaves behind when it is cut off — a daemon killed half way through
+    (`syncOutReporting`, `installByRename`): the pod's tree unpacked beside the host directory
+    (`{dir}.orchestra-incoming-*`), the archive it came in (`{dir}.orchestra-*.tar`), and a copy
+    on its way into place (`{file}.orchestra-new-*`). A project's memory directory can sit inside
+    another one, so these can end up inside a memory tree, and would then be carried into every
+    pod staged from it. -/
+def mergeLeftoverPatterns : Array String :=
+  #["*.orchestra-incoming-*", "*.orchestra-*.tar", "*.orchestra-new-*"]
+
+/-- `mergeLeftoverPatterns` as `tar` flags: never carried in either direction. -/
+def mergeLeftoverExcludeArgs : Array String :=
+  mergeLeftoverPatterns.flatMap fun p => #["--exclude", p]
+
+/-- Whether `name` is one of `mergeLeftoverPatterns`. -/
+def isMergeLeftover (name : String) : Bool :=
+  let has (part : String) := (name.splitOn part).length > 1
+  has ".orchestra-incoming-" || has ".orchestra-new-" || (has ".orchestra-" && name.endsWith ".tar")
+
+/-- Remove every `isMergeLeftover` under `dir`, following no link; answers what went. -/
+private partial def removeMergeLeftoversUnder (dir : System.FilePath) :
+    IO (Array System.FilePath) := do
+  let mut gone := #[]
+  for e in ← dir.readDir do
+    if isMergeLeftover e.fileName then
+      Utils.removeTree e.path
+      gone := gone.push e.path
+    else if (← Utils.pathKind e.path) == some .dir then
+      gone := gone ++ (← removeMergeLeftoversUnder e.path)
+  return gone
+
+/-- Remove what memory merges cut off half way left (`mergeLeftoverPatterns`) beside and under
+    `dir`, one of the daemon's memory directories, holding the `flock` on it that a merge into it
+    holds (`syncOutReporting`). For the daemon's start, before any merge of its own. Answers what
+    it removed. -/
+def removeMergeLeftovers (dir : System.FilePath) : IO (Array System.FilePath) := do
+  unless (← Utils.pathKind dir) == some .dir do return #[]
+  let h ← IO.FS.Handle.mk dir .read
+  h.lock
+  try
+    let mut gone := #[]
+    if let (some parent, some name) := (dir.parent, dir.fileName) then
+      for e in ← parent.readDir do
+        if e.fileName.startsWith s!"{name}.orchestra-" && isMergeLeftover e.fileName then
+          Utils.removeTree e.path
+          gone := gone.push e.path
+    return gone ++ (← removeMergeLeftoversUnder dir)
+  finally
+    h.unlock
+
 /-- Where the environment for the command called `name` in a session is written inside the pod:
     the run id, for a detached run (`Exec.Runner`), so each run has a file of its own. -/
 def envFilePath (name : String) : String := s!"{controlPath}/env-{name}"
@@ -1337,7 +1393,8 @@ def stageIn (cfg : Config) (podName hostPath podPath : String)
   if (← (System.FilePath.mk hostPath).readDir).isEmpty then return ()
   -- The configured excludes, plus any staged path nested under this one: see `nestedUnder`.
   let nested := (nestedUnder hostPath alsoStaged).flatMap fun n => #["--exclude", shellEscape n]
-  let excludes := String.intercalate " " ((excludeArgs cfg) ++ nested).toList
+  let excludes := String.intercalate " "
+    ((excludeArgs cfg) ++ mergeLeftoverExcludeArgs.map shellEscape ++ nested).toList
   -- `--exclude` before `-T`, not after: it applies only to names that come after it on the
   -- command line, so the other order silently carries everything `excludes` names. The POSIX
   -- format keeps modification times to the nanosecond, which the memory merge compares on the
@@ -1470,6 +1527,27 @@ private def putHomeFileInPod (cfg : Config) (podName home rel mode content : Str
     which is the agent's to replace, so not what keeps `.git` out: `unpackFromPod` removes it. -/
 def gitExcludeArgs : Array String := #["--exclude=./.git"]
 
+/-- `unpackFromPod`, answering the links that make it refuse the tree rather than throwing for
+    them (`dest` is removed all the same), for a caller that says so its own way. -/
+def unpackFromPodChecked (archive dest : System.FilePath) (what : String)
+    (dropGit : Bool := false) : IO (Array System.FilePath) := do
+  Utils.removeTree dest
+  IO.FS.createDirAll dest
+  try
+    let out ← IO.Process.output {
+      cmd := "tar"
+      args := #["-C", dest.toString, "--no-same-owner", "-xf", archive.toString] }
+    unless out.exitCode == 0 do
+      throw (IO.userError s!"unpacking {what}: {out.stderr.trimAscii}")
+    -- `removeTree` follows no link: a `.git` that is one goes, and its target stays.
+    if dropGit then Utils.removeTree (dest / ".git")
+    let bad ← Utils.escapingSymlinks dest
+    unless bad.isEmpty do Utils.removeTree dest
+    return bad
+  catch e =>
+    try Utils.removeTree dest catch _ => pure ()
+    throw e
+
 /-- Unpack `archive`, a tree that came out of a pod, into `dest`, which is emptied first, and check
     what came out before anything uses it. With `dropGit`, a top-level `.git` is removed once it is
     unpacked — whichever way the archive spelt its members (`./.git/...`, `.git/...`,
@@ -1486,20 +1564,10 @@ def gitExcludeArgs : Array String := #["--exclude=./.git"]
     (`Utils.refuseEscapingSymlinks`), and `dest` removed. -/
 def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bool := false) :
     IO Unit := do
-  Utils.removeTree dest
-  IO.FS.createDirAll dest
-  try
-    let out ← IO.Process.output {
-      cmd := "tar"
-      args := #["-C", dest.toString, "--no-same-owner", "-xf", archive.toString] }
-    unless out.exitCode == 0 do
-      throw (IO.userError s!"unpacking {what}: {out.stderr.trimAscii}")
-    -- `removeTree` follows no link: a `.git` that is one goes, and its target stays.
-    if dropGit then Utils.removeTree (dest / ".git")
-    Utils.refuseEscapingSymlinks dest what
-  catch e =>
-    try Utils.removeTree dest catch _ => pure ()
-    throw e
+  let bad ← unpackFromPodChecked archive dest what dropGit
+  unless bad.isEmpty do
+    throw (.userError s!"{what} holds symlinks leading outside it, or nowhere: \
+{bad.toList.map (·.toString)}; refusing to use it")
 
 /-- Whether modification time `a` is later than `b`, to the nanosecond. -/
 def mtimeNewer (a b : IO.FS.SystemTime) : Bool := compare a b == .gt
@@ -1513,25 +1581,57 @@ private def sameContent (a b : System.FilePath) : IO Bool := do
     through it: a rename, so `dst` is at every moment either what it was or all of `src`, however
     the daemon is stopped, and a hard link or a symlink at `dst` is replaced rather than written
     into. `src` is on the same filesystem (`syncOutReporting` unpacks beside the host directory);
-    if a rename across filesystems is refused all the same, `src` is copied beside `dst` first,
-    with its modification time, and that copy renamed over it. -/
+    if a rename is refused all the same for crossing filesystems (`EXDEV`), `src` is copied beside
+    `dst` first, with its modification time, and that copy renamed over it — and removed again if
+    that fails. Any other failure of the rename is thrown as it is. -/
 private def installByRename (src dst : System.FilePath) : IO Unit := do
-  try IO.FS.rename src dst
-  catch _ =>
-    let tmp := System.FilePath.mk s!"{dst}.orchestra-new-{← randomHex 4}"
-    let out ← IO.Process.output { cmd := "cp", args := #["-R", "-P",
-      "--preserve=mode,timestamps", "--", src.toString, tmp.toString] }
-    unless out.exitCode == 0 do
-      try Utils.removeTree tmp catch _ => pure ()
-      throw (IO.userError s!"could not put {dst} in place: {out.stderr.trimAscii}")
-    IO.FS.rename tmp dst
+  match ← (IO.FS.rename src dst).toBaseIO with
+  | .ok () => return
+  -- `EXDEV` is 18 on Linux, which is where the daemon runs.
+  | .error (.unsupportedOperation 18 _) => pure ()
+  | .error e => throw e
+  let tmp := System.FilePath.mk s!"{dst}.orchestra-new-{← randomHex 4}"
+  let out ← IO.Process.output { cmd := "cp", args := #["-R", "-P",
+    "--preserve=mode,timestamps", "--", src.toString, tmp.toString] }
+  unless out.exitCode == 0 do
+    try Utils.removeTree tmp catch _ => pure ()
+    throw (IO.userError s!"could not put {dst} in place: {out.stderr.trimAscii}")
+  match ← (IO.FS.rename tmp dst).toBaseIO with
+  | .ok () => pure ()
+  | .error e =>
+    try Utils.removeTree tmp catch _ => pure ()
+    throw e
+
+/-- Remove everything under `root` that is neither a regular file, a directory nor a symlink — a
+    FIFO, a socket, a device — following no link. None of them is memory, and a directory the
+    merge renames into place whole (`mergeNewer`) would otherwise bring them along. -/
+partial def dropSpecialFiles (root : System.FilePath) : IO Unit := do
+  for e in ← root.readDir do
+    match ← Utils.pathKind e.path with
+    | some .dir => dropSpecialFiles e.path
+    | some .file | some .symlink | none => pure ()
+    | some _ => IO.FS.removeFile e.path
+
+/-- Remove every symlink under `dir` that leads outside it, or nowhere (`Utils.escapingSymlinks`),
+    each with a warning. Answers whether `dir` could be checked at all. -/
+private def removeEscapingLinks (dir : System.FilePath) : IO Bool := do
+  try
+    for l in ← Utils.escapingSymlinks dir do
+      IO.eprintln s!"  [k8s] warning: removing {l}, a symlink leading outside {dir}, or nowhere"
+      IO.FS.removeFile l
+    return true
+  catch e =>
+    IO.eprintln s!"  [k8s] warning: could not check {dir} for symlinks: {e}"
+    return false
 
 /-- Merge `incoming`, a checked tree unpacked from a pod (`unpackFromPod`), into `host` by the
     memory merge's rule (`syncOutReporting`), taking from `incoming` what it installs. Answers the
     paths that were left as the host has them because the two sides disagree on what they are.
 
     For each name, symlinks never followed on either side:
-    - not on the host: the pod's file, link or whole directory is renamed into place;
+    - not on the host: the pod's file, link or whole directory is renamed into place (the
+      caller has dropped FIFOs, sockets and devices from `incoming` first, `dropSpecialFiles`, so
+      a directory renamed whole holds none);
     - a directory on both sides: merged the same way, one level down;
     - a file or link on both sides: the pod's replaces the host's if its modification time is
       later, to the nanosecond, or if the times are equal and the contents differ — the agent
@@ -1576,8 +1676,12 @@ inductive SyncOutcome where
   /-- The pod could not be reached, or did not answer in time (`connectionFailure`): a later
       attempt may get through, and the pod still holds what it held. -/
   | unreachable
-  /-- Anything else: the pod's `tar` failed, the archive was refused, the host side could not be
-      written. Trying again is not expected to help. -/
+  /-- The pod's tree holds these symlinks, which lead outside it or nowhere, so none of it was
+      used (`unpackFromPod`). It stays refused at every attempt until the agent fixes or removes
+      them in the pod. -/
+  | refused (links : Array String)
+  /-- Anything else: the pod's `tar` failed, the host side could not be written. Trying again is
+      not expected to help. -/
   | failed
   deriving BEq, Repr, Inhabited
 
@@ -1621,12 +1725,31 @@ inductive SyncOutcome where
 
     `seconds` bounds each attempt to copy out of the pod; `none` leaves it unbounded, as it always
     was. With `retry`, the copy out is tried again while it fails for its connection
-    (`retryOnConnection`). Answers how it went (`SyncOutcome`), where `syncOut` only warns. -/
+    (`retryOnConnection`). Answers how it went (`SyncOutcome`), where `syncOut` only warns.
+
+    `noted`, for a caller that syncs the same directory again and again (`Session.syncBack`), is
+    what it has already been warned of: a tree refused for its links and a directory-against-file
+    conflict are then said once, when they appear, and once more when they are gone — not at every
+    sync while they last. -/
 def syncOutReporting (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
-    (alsoStaged : Array String := #[]) (seconds : Option Nat := none) (retry : Bool := false) :
-    IO SyncOutcome := do
+    (alsoStaged : Array String := #[]) (seconds : Option Nat := none) (retry : Bool := false)
+    (noted : Option (IO.Ref (Std.HashSet String)) := none) : IO SyncOutcome := do
+  -- `msg` for `key`, unless `noted` has it already.
+  let once (key msg : String) : IO Unit := do
+    match noted with
+    | none => IO.eprintln msg
+    | some r => unless ← r.modifyGet (fun s => (s.contains key, s.insert key)) do IO.eprintln msg
+  -- Forget the keys `drop` picks, and answer them: what is no longer the case.
+  let forget (drop : String → Bool) : IO (Array String) := do
+    match noted with
+    | none => return #[]
+    | some r => r.modifyGet fun s =>
+      let gone := s.toArray.filter drop
+      (gone, gone.foldl (·.erase ·) s)
+  let refusedKey := s!"refused {hostPath}"
   let nested := (nestedUnder podPath alsoStaged).flatMap fun n => #["--exclude", n]
-  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg ++ nested
+  let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg
+    ++ mergeLeftoverExcludeArgs ++ nested
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
 -- tar -C {shellEscape podPath} {String.intercalate " " (excludes.map shellEscape).toList} \
 --format=posix -cf - ."
@@ -1651,14 +1774,24 @@ def syncOutReporting (cfg : Config) (podName hostPath podPath : String) (merge :
 {hostPath} still holds what it held before: {err.trimAscii}"
         pure (if connectionFailure err then SyncOutcome.unreachable else .failed)
       else
-        unpackFromPod archive incoming s!"{podPath} from pod {podName}" (dropGit := !merge)
-        pure .done
+        let bad ← unpackFromPodChecked archive incoming
+          s!"{podPath} from pod {podName}" (dropGit := !merge)
+        if bad.isEmpty then pure .done
+        else
+          once refusedKey s!"  [k8s] WARNING: {podPath} in pod {podName} holds symlinks leading \
+outside it, or nowhere ({bad.toList.map (·.toString)}), so none of it is copied back and \
+{hostPath} keeps what it held. It stays refused, at every copy, until those links are fixed or \
+removed in the pod"
+          pure (SyncOutcome.refused (bad.map (·.toString)))
     catch e => do
       IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod, so {hostPath} \
 still holds what it held before: {e}"
       pure .failed
   try IO.FS.removeFile archive catch _ => pure ()
   unless fetched == .done do return fetched
+  unless (← forget (· == refusedKey)).isEmpty do
+    IO.eprintln s!"  [k8s] {podPath} in pod {podName} no longer holds a symlink leading out of \
+it, and comes back into {hostPath} again"
   if merge then
     let mut merged := SyncOutcome.failed
     -- Checked, then merged into: a link made in between would be followed. Only the daemon
@@ -1671,24 +1804,24 @@ still holds what it held before: {e}"
       let dir ← IO.FS.Handle.mk hostPath .read
       dir.lock
       try
-        let mut ok := true
-        try
-          for l in ← Utils.escapingSymlinks (System.FilePath.mk hostPath) do
-            IO.eprintln s!"  [k8s] warning: removing {l}, a symlink leading outside {hostPath}"
-            IO.FS.removeFile l
-        catch e =>
-          IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
-          ok := false
-        if ok then
+        if ← removeEscapingLinks (System.FilePath.mk hostPath) then
           -- Never older (see above). By hand rather than with `tar --keep-newer-files`, which
           -- GNU tar 1.35 fails on every directory that already exists ("Unexpected inconsistency
           -- when making directory"), and which extracts over a file in place.
           -- Matched rather than caught: a `catch` here would be taken for the outer `try`'s.
-          match ← (mergeNewer incoming (System.FilePath.mk hostPath)).toBaseIO with
+          let merging := do
+            dropSpecialFiles incoming
+            mergeNewer incoming (System.FilePath.mk hostPath)
+          match ← merging.toBaseIO with
           | .ok conflicts =>
-            for c in conflicts do
-              IO.eprintln s!"  [k8s] warning: {c} is a directory on one side and not on the \
-other; kept as it is here, and the pod's left out"
+            let keys := conflicts.map (s!"conflict {·}")
+            for (c, k) in conflicts.zip keys do
+              once k s!"  [k8s] warning: {c} is a directory on one side and not on the other; \
+kept as it is here, and the pod's left out (said once while it lasts)"
+            discard <| forget fun k => k.startsWith s!"conflict {hostPath}/" && !keys.contains k
+            -- Checked again now that it is merged: a link that resolved inside the pod's tree
+            -- can lead nowhere here, where a name it goes through stayed the host's.
+            discard <| removeEscapingLinks (System.FilePath.mk hostPath)
             merged := .done
           | .error e =>
             IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: {e}"
@@ -2796,6 +2929,9 @@ marked until it does"
     let path := envFilePath name
     putFile cfg podName path (envFileContents env)
     return path
+  -- What `syncBack` has warned of already, so a resident synced every few minutes says each
+  -- refused tree and each conflict once rather than at every sync.
+  let noted ← IO.mkRef ({} : Std.HashSet String)
   let snapshot : Snapshot := {
     pod := podName, image := ctx.image, created := ctx.createdEpoch
     claim := volume.map fun (_, c, reused) => (c, reused)
@@ -2908,7 +3044,7 @@ from the start ({n} bytes read before)"
         unless ← System.FilePath.pathExists (System.FilePath.mk st.hostPath) do continue
         let outcome ← try
             syncOutReporting cfg podName st.hostPath st.podPath (merge := true)
-              (alsoStaged := staged.map (·.podPath)) (seconds := seconds)
+              (alsoStaged := staged.map (·.podPath)) (seconds := seconds) (noted := some noted)
           catch e => do
             IO.eprintln s!"  [k8s] could not bring {st.hostPath} back from {podName}: {e}"
             pure .failed
@@ -3305,6 +3441,39 @@ def salvageSeconds : Nat := 120
     once: the daemon's start waits on them. A pod whose copy is not done by then is kept. -/
 def salvageBudgetSeconds : Nat := 600
 
+/-- The annotation counting the start-up sweeps that have kept a leftover pod (`keepLeftover`). -/
+def keptAnnotation : String := "orchestra.dev/kept-by-sweeps"
+
+/-- Keep `podName`, a leftover whose memory directories did not come back for `why`, to the next
+    start's sweep — unless `Config.leftoverKeepSweeps` sweeps have kept it already, counted in the
+    pod's own `keptAnnotation`: then it is given up, memory and all, and that is said. Nothing else
+    bounds a kept pod: a resident's has no `activeDeadlineSeconds`. Answers whether the pod may be
+    removed. Never throws. -/
+def keepLeftover (cfg : Config) (podName why : String) : IO Bool := do
+  try
+    let (code, out, _) ← kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
+      "jsonpath={.metadata.annotations.orchestra\\.dev/kept-by-sweeps}"]
+    let kept := if code == 0 then out.trimAscii.toString.toNat?.getD 0 else 0
+    if kept ≥ cfg.leftoverKeepSweeps then
+      IO.eprintln s!"  [k8s] WARNING: removing pod {podName}, left over from a previous daemon, \
+although {why}: {kept} start-up sweep(s) have kept it already (leftover_keep_sweeps is \
+{cfg.leftoverKeepSweeps}). The daemon keeps its older copy of its memory directories, and \
+anything written there since the last sync is lost"
+      return true
+    let (ac, _, aerr) ← kube cfg #["--request-timeout=30s", "annotate", "--overwrite", "pod",
+      podName, s!"{keptAnnotation}={kept + 1}"]
+    if ac != 0 then
+      IO.eprintln s!"  [k8s] warning: could not count this sweep on pod {podName}: {aerr.trimAscii}"
+    IO.eprintln s!"  [k8s] WARNING: keeping pod {podName}, left over from a previous daemon: \
+{why}. Its memory directories have not come back. The next start's sweep tries again; it is kept \
+by at most {cfg.leftoverKeepSweeps} sweep(s) (leftover_keep_sweeps), this is {kept + 1}, and \
+removed after that whether its memory came back or not"
+    return false
+  catch e =>
+    IO.eprintln s!"  [k8s] WARNING: keeping pod {podName}, left over from a previous daemon: {why}; \
+could not count the sweeps that kept it: {e}"
+    return false
+
 /-- Bring the memory directories of `podName`, a pod a previous daemon left behind, back to the
     daemon's disk before `reclaim` removes it — merged, as `close` merges them (`syncOutReporting`),
     so the host's copy is never made older by it. Answers whether the pod may be removed now.
@@ -3317,15 +3486,12 @@ def salvageBudgetSeconds : Nat := 600
     that is safe or hopeless: every directory came back, it has none, it is gone or no longer
     running, or the copy failed for a reason a second try would not change (said loudly: the
     daemon keeps its older copy). When the cluster could not be reached, even after the attempts
-    `retryOnConnection` makes, the pod is kept — to the next start's sweep, or its own
-    `activeDeadlineSeconds` — and that is said loudly too. Never throws. -/
+    `retryOnConnection` makes, the pod is kept to the next start's sweep, by at most
+    `Config.leftoverKeepSweeps` sweeps (`keepLeftover`), and that is said loudly too. Never
+    throws. -/
 def salvageMemory (cfg : Config) (podName : String) (mayBringBack : String → IO Bool) :
     IO Bool := do
-  let keepIt (why : String) : IO Bool := do
-    IO.eprintln s!"  [k8s] WARNING: keeping pod {podName}, left over from a previous daemon: \
-{why}. Its memory directories have not come back, and the next start tries again; the pod goes \
-at its deadline otherwise"
-    return false
+  let keepIt (why : String) : IO Bool := keepLeftover cfg podName why
   try
     let (code, out, err) ← retryOnConnection cfg s!"reading pod {podName}'s memory directories"
       fun _ => kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
@@ -3364,7 +3530,8 @@ is not one of this daemon's; not copied"
       match outcome with
       | .done => IO.println s!"  [k8s] brought {host} back from pod {podName} before removing it"
       | .unreachable => unreachable := unreachable.push host
-      | .failed =>
+      -- A refused tree was said already, with its links; no agent is left to fix them.
+      | .refused _ | .failed =>
         IO.eprintln s!"  [k8s] WARNING: could not bring {host} back from pod {podName} before \
 removing it; the daemon keeps its older copy, and anything written there since the last sync is lost"
     if unreachable.isEmpty then return true
@@ -3373,8 +3540,9 @@ removing it; the daemon keeps its older copy, and anything written there since t
     keepIt s!"bringing its memory directories back failed: {e}"
 
 /-- Run `salvageMemory` for every pod in `pods` at once, and answer the ones that may be removed:
-    those whose salvage said so within `budgetSeconds` all told. One still copying then is kept,
-    with a warning; its copy carries on and merges as any other would. -/
+    those whose salvage said so within `budgetSeconds` all told. One still copying then is kept
+    (`keepLeftover`, so by a bounded number of sweeps), with a warning; its copy carries on and
+    merges as any other would. -/
 def salvageAll (cfg : Config) (pods : Array String) (mayBringBack : String → IO Bool)
     (budgetSeconds : Nat := salvageBudgetSeconds) : IO (Array String) := do
   let deadline := (← IO.monoMsNow) + budgetSeconds * 1000
@@ -3384,8 +3552,8 @@ def salvageAll (cfg : Config) (pods : Array String) (mayBringBack : String → I
   for (pod, t) in tasks do
     while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do IO.sleep 100
     if !(← IO.hasFinished t) then
-      IO.eprintln s!"  [k8s] WARNING: keeping pod {pod}, left over from a previous daemon: its \
-memory directories did not come back within {budgetSeconds}s; the next start tries again"
+      if ← keepLeftover cfg pod s!"its memory directories did not come back within {budgetSeconds}s"
+      then removable := removable.push pod
       continue
     match t.get with
     | .ok true => removable := removable.push pod
@@ -3419,12 +3587,14 @@ memory directories did not come back within {budgetSeconds}s; the next start tri
     The listing carries a request timeout and the delete its own `--timeout` (or a request timeout,
     when it does not wait), so an API server that does not answer cannot hold the start for long.
     Best effort, like the retention sweep: a cluster that cannot be reached here
-    is logged, and the pods fall back to `activeDeadlineSeconds`.
+    is logged, and the pods fall back to `activeDeadlineSeconds` (a resident's has none: it waits
+    for the next start).
 
     Before a pod is removed its memory directories are brought back (`salvageMemory`, every pod at
     once within one budget, `salvageAll`), as `close` would have: a daemon killed at the end of its
     drain never closed its residents' pods, and without this whatever they had learned since their
-    last sync went with them. A pod whose copy could not reach it is kept for the next start. -/
+    last sync went with them. A pod whose copy could not reach it is kept for the next start, by
+    at most `Config.leftoverKeepSweeps` sweeps (`keepLeftover`). -/
 def reclaim (cfg : Config) (isLeftover : String → IO Bool)
     (mayBringBack : String → IO Bool := fun _ => pure false) : IO Unit := do
   try

@@ -508,6 +508,15 @@ Disabled listeners count too: one enabled later would admit nobody."
   -- task given memory fails on it with the same message until it is.
   try MemoryLayout.ensure
   catch e => IO.eprintln s!"Could not move the memory directory into the per-repository layout: {e}"
+  -- What memory merges cut off by the previous daemon's end left in and beside the memory
+  -- directories (`Kubernetes.mergeLeftoverPatterns`), before any task is staged from one: a tree
+  -- unpacked from a pod, its archive, a copy on its way into place. Each is removed holding the
+  -- directory's `flock`, which a merge into it holds too.
+  try
+    for dir in ← MemoryDir.existingDirs (← Dirs.dataBase) do
+      for p in ← Exec.Kubernetes.removeMergeLeftovers dir do
+        IO.println s!"Removed {p}, left by a memory merge that was cut off."
+  catch e => IO.eprintln s!"Could not clean up after cut-off memory merges: {e}"
   -- Tasks the previous daemon handed over when it stopped (`Exec.tryHandOff`), still running in
   -- their pods: decided before the sweep, which would otherwise mark them interrupted, and carried
   -- on below once the daemon is up (`findAdoptions`). Their MCP ports are set aside at once, so
