@@ -10,7 +10,7 @@
   the top-level list. The daemon refuses to start while a GitHub listener (issues, comments, PR
   reviews, labels) would admit nobody, and names each such listener. Fix them by listing the
   GitHub logins that may trigger them, or with `["*"]`.
-- **The PAT's own account no longer triggers issue, comment or PR-review listeners** unless
+- **The PAT's own account no longer triggers issue, comment, PR-review or label listeners** unless
   `authorized_users` names it explicitly; `["*"]` does not admit it. Agents post as that account,
   so before, anything an agent wrote could start another task. If you use your own account's PAT
   and trigger listeners yourself, add your login to `authorized_users`.
@@ -37,6 +37,16 @@
   `docker/README.md` to keep the old one.
 
 ### Other changes
+
+- **Dashboard: failed password logins are limited per address.** After ten failed
+  `POST /api/login` attempts from one address within a minute, logins from it answer `429` until
+  the minute is over. Bearer requests are not affected.
+- **Dashboard: a listener's detail shows `{{secret}}` placeholders** in its source, action and
+  extras, as the stored file has them, instead of the substituted values.
+- **pi: the MCP configuration under `~/.pi/agent` is installed and restored without following
+  symbolic links**, and the daemon no longer copies the JSON files of that directory into its
+  log.
+- **Dashboard login screen: an unknown `oidc_error` word shows the generic failure message.**
 
 - **Kubernetes: a task no longer hangs, or fails at once, when the connection to its pod stalls
   or drops while it starts.** The writes into a new pod (the run helper, environment files, kleis's
