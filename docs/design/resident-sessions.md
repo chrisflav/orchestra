@@ -384,6 +384,9 @@ the agent — tens of seconds, not seconds. So sleep has two stages:
   *As built:* a warm sleep also revokes the session's kleis tokens (the next process gets its
   own, §7) and copies the memory directory back from the pod (`Session.syncBack`), so what the
   resident learned reaches the daemon's disk at each sleep rather than only when the pod goes.
+  So does a cycle, and so does the reaper every `residents.memory_sync_interval` (default 15
+  minutes) while the resident is awake: one woken often enough is cycled and never sleeps. The
+  copy is a merge that never makes the daemon's copy older ([kubernetes.md](../kubernetes.md#memory-continuations-and-series)).
 * after `pod_idle_seconds` (default 21600): **cold** — the pod is deleted too. A wake from cold is a
   pod start; the first reply takes that long.
 
@@ -397,8 +400,11 @@ agent's own compaction; the memory directory is the durable part.
 
 ## 10. Restarts, failures and limits
 
-* **Daemon stop**: residents go to sleep (as sessions do today), cold on Kubernetes (pods are swept
-  at restart); feeds stop; their tokens are revoked. **Start**: tokens recorded by the previous run
+* **Daemon stop**: every live session's memory directory is copied back first, before the drain
+  (each copy bounded by `residents.memory_sync_timeout`); then residents go to sleep (as sessions
+  do today), cold on Kubernetes (pods are swept at restart, and the sweep copies a pod's memory
+  back before deleting it, for a daemon killed before its residents slept); feeds stop; their
+  tokens are revoked. **Start**: tokens recorded by the previous run
   are revoked; feeds reconnect and catch up (§5.2); residents with ready items are woken.
 * **Feed failure** (Zulip down, kleis refusing): backoff up to 5 minutes; the error on the
   dashboard; the inbox untouched.

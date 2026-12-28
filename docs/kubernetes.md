@@ -937,6 +937,25 @@ Two differences from a daemon that runs its agents locally, both consequences of
 - a file the agent *deletes* comes back, since a merge never deletes. Correcting a memory by adding
   a file that supersedes it — which is what the agent is told to do — works; deleting one does not.
 
+**A merge never makes the daemon's copy older.** It deletes nothing, and it replaces a file only
+with a copy from the pod that is newer by modification time (GNU `tar --keep-newer-files`; the
+times travel into the pod and back with the files). So a pod whose memory directory is empty, or
+was copied in days ago, brings back what its agent wrote and nothing else: a file written on the
+daemon's side since — by another task, or by an earlier sync of the same resident — is kept. Two
+copies of one file changed on both sides are settled by the later time; the convention of one new
+file per memory is what keeps that from happening. Clocks are trusted to agree to within the time
+between two writes of one file.
+
+**When memory comes back.** At the end of a task, and for an interactive session or a resident when
+its pod is closed. A resident's pod can live for days, so its memory also comes back at each warm
+sleep and each cycle, every `residents.memory_sync_interval` (`"15m"`) while it is awake, and for
+every live session as soon as the daemon is asked to stop, before the drain (each copy bounded by
+`residents.memory_sync_timeout`, `"2m"`). A daemon killed anyway leaves its pods to the next one,
+whose start-up sweep brings each pod's memory back before deleting it: every pod is annotated with
+`orchestra.dev/memory`, which names its memory directories, and the sweep writes only into paths
+that are this daemon's memory directories. A pod that cannot be reached any more is logged as a
+warning, and the daemon's own copy is kept.
+
 Memories are copied back even when `sync_back` is off. That setting is about the checkout, for the
 case where the agent pushes its work and nothing local reads the tree afterwards; it is not a
 statement about what the agent learned.

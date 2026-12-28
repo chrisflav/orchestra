@@ -687,8 +687,11 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
   -- does not have running. With task volumes it is also what lets the resumes queued next take
   -- their workspace back, which `acquireWorkspaceClaim` refuses while a holder's pod is alive.
   -- Best effort: a backend that cannot be reached here costs capacity until the pods' own
-  -- deadline, not a daemon that will not start.
-  try Exec.reclaim appConfig.execution isLeftover
+  -- deadline, not a daemon that will not start. A leftover's memory directories are brought back
+  -- before it goes, into the ones that are this daemon's (`Kubernetes.salvageMemory`): a daemon
+  -- killed at the end of its drain never put its residents to sleep, and their pods are the only
+  -- place what they learned since their last sync is.
+  try Exec.reclaim appConfig.execution isLeftover MemoryDir.isDaemonMemoryDir
   catch e => IO.eprintln s!"Could not clean up after the previous daemon: {e}"
   -- Tasks a restart interrupted, picked up again where they stopped (`Queue.resumeEntryFor`
   -- says which qualify). Only where the conversation and the tree it is about outlive the run —
@@ -1235,6 +1238,15 @@ holds it. Marked unfinished."
       finally Server.releasePort (UInt16.ofNat r.state.mcpPort))
   if !adopted.isEmpty then
     IO.println s!"Carrying on {adopted.size} task(s) the previous daemon handed over."
+  -- The memory of every live session — a resident's pod above all — is brought back as soon as a
+  -- stop is asked for, before the drain: a drain that runs out ends in a `SIGKILL`, and nothing
+  -- after that point runs. Each copy is bounded (`residents.memory_sync_timeout`), so a cluster
+  -- that does not answer holds neither the stop nor the other sessions' copies. The hand-off and
+  -- the close at the end of the drain wait for it, so a session is not closed under its own copy.
+  let memorySyncAtStop ← IO.asTask (prio := .dedicated) do
+    while !(← shutdownToken.isCancelled) do IO.sleep 500
+    try discard <| interactive.syncAllMemory appConfig.residents.memorySyncTimeoutSeconds
+    catch e => IO.eprintln s!"  Bringing the sessions' memory back failed: {e}"
   -- Hand-off: once the daemon has been asked to stop in a way that allows it — a termination
   -- signal, `queue shutdown --hand-off`; a plain `queue shutdown` drains as it always did — every
   -- task still running that can be carried on by the next daemon is left running rather than
@@ -1285,6 +1297,7 @@ pods keep running and it carries them on from where they are."
             if (← Server.toolCallsInFlight) == 0 then break
             IO.sleep 100
           IO.println "  Tool calls in flight are done; closing interactive sessions."
+          discard <| IO.wait memorySyncAtStop
           try interactive.closeAll catch e => IO.eprintln s!"  Closing sessions failed: {e}"
           -- The feeds' event queues and kleis tokens: the next daemon derives its own.
           try Resident.Zulip.stopAll appConfig.kleis catch _ => pure ()
@@ -1316,6 +1329,8 @@ or until they are done."
     -- Before the socket goes: a session outlives the worker loop, and a daemon that exited
     -- without closing one leaves an agent process holding a clone slot with nothing left to
     -- talk to it, and a record on disk that `reconcile` will have to close on the way back up.
+    -- After the memory copy the stop began with, which is bounded: closing copies it again.
+    if ← shutdownToken.isCancelled then discard <| IO.wait memorySyncAtStop
     try interactive.closeAll catch e => IO.eprintln s!"  Closing sessions failed: {e}"
     -- The feeds stop with the daemon, and their tokens are revoked (§10).
     try Resident.Zulip.stopAll appConfig.kleis catch e => IO.eprintln s!"  Stopping feeds failed: {e}"

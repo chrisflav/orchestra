@@ -40,6 +40,27 @@
 
 ### Other changes
 
+- **Residents no longer lose identity memory when the daemon restarts.** A resident's memory
+  directory used to be copied from its pod to the daemon's disk only when the resident went to
+  warm sleep or its pod was closed. A daemon stop that ran out its drain was SIGKILLed before
+  either happened, and the next daemon deleted the old pods, so the next pod started from an
+  older copy. Now the memory is copied back:
+  - for every live session when a stop begins, before the drain. Each copy has at most
+    `residents.memory_sync_timeout` (default `"2m"`). A failure is logged and the other
+    sessions are still copied;
+  - by the start-up sweep, from each pod a previous daemon left behind, before the pod is deleted.
+    Only into paths that are this daemon's memory directories. A pod that cannot be reached is
+    logged as a warning, and the daemon keeps its own copy;
+  - on every cycle (a token renewal or a new budget day), not only on warm sleep;
+  - every `residents.memory_sync_interval` (default `"15m"`, `0` turns it off) while a resident
+    is awake.
+
+  Copying memory back never makes the daemon's copy older. Nothing is deleted. A file is
+  replaced only by a pod copy with a newer modification time, so an empty or stale pod directory
+  changes nothing.
+  Pods now carry an `orchestra.dev/memory` annotation that tells the sweep where their memory
+  directories are; pods created by an older version have none and are deleted as before.
+  Refs: taxis #738.
 - **Dashboard: failed password attempts are limited per address.** A wrong password on
   `POST /api/login` and a wrong `Authorization: Bearer` token both count. After ten failures from
   one address within a minute, the operator password from it, on the form or as a bearer token,

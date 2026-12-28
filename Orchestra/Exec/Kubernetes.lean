@@ -805,6 +805,34 @@ def markFiles (staged : Array StagedPath) : IO (Array StagedPath) :=
     if (← p.pathExists) && !(← p.isDir) then return { st with isFile := true }
     return st
 
+/-- The staged paths that come back from the pod merged: the memory directories. Writable, a
+    directory, and not the checkout. -/
+def memoryDirsOf (staged : Array StagedPath) : Array StagedPath :=
+  staged.filter fun st => st.writable && !st.isFile && !st.isWorkspace
+
+/-- The pod annotation naming the pod's memory directories, where they are on the daemon's disk and
+    in the pod: what lets the start-up sweep (`reclaim`) bring them back from a pod the daemon that
+    opened it never closed. -/
+def memoryAnnotation : String := "orchestra.dev/memory"
+
+/-- `memoryAnnotation`'s value for a pod staged with `staged`, or `none` when it has no memory
+    directory: a JSON array of `{"host": ..., "pod": ...}`. -/
+def memoryAnnotationValue (staged : Array StagedPath) : Option String :=
+  let dirs := memoryDirsOf staged
+  if dirs.isEmpty then none
+  else some (Json.arr (dirs.map fun st =>
+    Json.mkObj [("host", .str st.hostPath), ("pod", .str st.podPath)])).compress
+
+/-- The memory directories `memoryAnnotation` names, as `(host, pod)` pairs. Anything that is not
+    one is dropped; what is kept is still only a claim, which `reclaim` checks before it writes. -/
+def parseMemoryAnnotation (value : String) : Array (String × String) :=
+  match Json.parse value.trimAscii.toString with
+  | .ok (.arr items) => items.filterMap fun j =>
+    match j.getObjValAs? String "host", j.getObjValAs? String "pod" with
+    | .ok h, .ok p => if h.isEmpty || p.isEmpty then none else some (h, p)
+    | _, _ => none
+  | _ => #[]
+
 /-- `path` as the pod sees it. The identity unless the checkout is on a task volume, where anything
     under the daemon's checkout is under `workspaceMount` instead — the agent's working directory,
     a hook's path, an argument naming a file in the tree. -/
@@ -1023,7 +1051,7 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
   Json.mkObj [
     ("apiVersion", .str "v1"),
     ("kind", .str "Pod"),
-    ("metadata", Json.mkObj [
+    ("metadata", Json.mkObj ([
       ("name", .str podName),
       ("namespace", .str cfg.ns),
       ("labels", Json.mkObj ([
@@ -1034,7 +1062,10 @@ def podManifest (cfg : Config) (spec : SessionSpec) (podName image : String)
         -- its own two-part names.
         ++ (match spec.repo with
             | some r => [("orchestra.dev/repo", Json.str (r.replace "/" "."))]
-            | none   => [])))]),
+            | none   => [])))]
+      ++ (match memoryAnnotationValue staged with
+          | some v => [("annotations", Json.mkObj [(memoryAnnotation, .str v)])]
+          | none   => []))),
     ("spec", podSpec)]
 
 /-- `tar` flags for the excluded paths, in the order they were configured. -/
@@ -1491,9 +1522,18 @@ def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bo
     `alsoStaged` are the pod paths of the other staged directories. One nested under `podPath`
     (a project's memory directory inside the global one) is left out of the archive, as `stageIn`
     leaves it out on the way in (`nestedUnder`): it comes back on its own, under its own lock, and
-    copying it twice would merge it into the same directory through two doors at once. -/
-def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
-    (alsoStaged : Array String := #[]) : IO Unit := do
+    copying it twice would merge it into the same directory through two doors at once.
+
+    A merge never makes the host's copy older. It deletes nothing — a file the pod lacks stays —
+    and it replaces a file only with a copy that is newer than the host's (`--keep-newer-files`,
+    by modification time, which `stageIn` carries into the pod and the pod's `tar` carries back).
+    So an empty pod directory changes nothing, and a pod that started from an old copy of the
+    memory brings back what its agent wrote without undoing what was written here since.
+
+    `seconds` bounds the copy out of the pod; `none` leaves it unbounded, as it always was.
+    Answers whether the directory came back, where `syncOut` only warns. -/
+def syncOutReporting (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
+    (alsoStaged : Array String := #[]) (seconds : Option Nat := none) : IO Bool := do
   let nested := (nestedUnder podPath alsoStaged).flatMap fun n => #["--exclude", n]
   let excludes := (if merge then #[] else gitExcludeArgs) ++ excludeArgs cfg ++ nested
   let kubectlTar := s!"{shellEscape cfg.kubectl} -n {shellEscape cfg.ns} exec {shellEscape podName} \
@@ -1504,10 +1544,10 @@ def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
   let incoming := System.FilePath.mk s!"{hostPath}.orchestra-incoming-{tag}"
   let archive := System.FilePath.mk s!"{hostPath}.orchestra-{tag}.tar"
   if merge then
-    unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
+    unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return false
   -- Fetched to a file and unpacked from there, so a stream that breaks half way installs nothing.
   let fetched ← try
-      let (code, _, err) ← shell s!"{kubectlTar} > {shellEscape archive.toString}"
+      let (code, _, err) ← shell s!"{kubectlTar} > {shellEscape archive.toString}" seconds
       if code != 0 then throw (IO.userError err.trimAscii.toString)
       unpackFromPod archive incoming s!"{podPath} from pod {podName}" (dropGit := !merge)
       pure true
@@ -1516,8 +1556,9 @@ def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
 still holds what it held before: {e}"
       pure false
   try IO.FS.removeFile archive catch _ => pure ()
-  unless fetched do return ()
+  unless fetched do return false
   if merge then
+    let mut merged := false
     -- Checked, then extracted over: a link made in between would be followed. Only the daemon
     -- writes the host's memory directories (no agent runs on this machine with this backend), so
     -- nothing makes one but another task's merge — which is why the check and the copy hold an
@@ -1537,17 +1578,20 @@ still holds what it held before: {e}"
           IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
           ok := false
         if ok then
+          -- Never older (see above): a host file at least as new as the pod's copy is kept, and
+          -- `tar`'s note about each one it kept is not news.
           let (code, _, err) ← shell s!"tar -C {shellEscape incoming.toString} -cf - . | \
-tar -C {shellEscape hostPath} --no-same-owner -xf -"
+tar -C {shellEscape hostPath} --no-same-owner --keep-newer-files --warning=no-ignore-newer -xf -"
           if code != 0 then
             IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: \
 {err.trimAscii}"
+          else merged := true
       finally
         dir.unlock
     catch e =>
       IO.eprintln s!"  [k8s] warning: could not lock {hostPath} to copy {podPath} back into it: {e}"
     try Utils.removeTree incoming catch _ => pure ()
-    return ()
+    return merged
   let previous := s!"{hostPath}.orchestra-previous-{tag}"
   -- `excludes` means "not carried in either direction". On a tree that is replaced wholesale that
   -- would read as "deleted here", which is the opposite of what the setting is for: what people
@@ -1593,6 +1637,13 @@ rm -rf {shellEscape incoming.toString} {shellEscape previous}\n"
       IO.eprintln s!"  [k8s] error: could not copy the checkout back out of the pod, and \
 {hostPath} could not be restored either — the slot has to be prepared again before it is used: \
 {err.trimAscii}"
+    return false
+  return true
+
+/-- `syncOutReporting`, for the callers that only need the warning it logs when it cannot. -/
+def syncOut (cfg : Config) (podName hostPath podPath : String) (merge : Bool)
+    (alsoStaged : Array String := #[]) (seconds : Option Nat := none) : IO Unit :=
+  discard <| syncOutReporting cfg podName hostPath podPath merge alsoStaged seconds
 
 /-- Why a pod never became ready, in as much detail as the cluster will give. What a person needs
     here is the image pull error or the unschedulable message, not "timed out". -/
@@ -2743,11 +2794,10 @@ from the start ({n} bytes read before)"
     -- The memory directories, as `close` brings them back, with the pod kept: for a resident whose
     -- pod outlives many agent processes, at each warm sleep. Never throws — `syncOut` warns.
     syncBack := do
-      for st in staged do
-        if st.writable && !st.isFile && !st.isWorkspace then
-          try syncOut cfg podName st.hostPath st.podPath (merge := true)
-                (alsoStaged := staged.map (·.podPath))
-          catch e => IO.eprintln s!"  [k8s] could not bring {st.hostPath} back from {podName}: {e}"
+      for st in memoryDirsOf staged do
+        try syncOut cfg podName st.hostPath st.podPath (merge := true)
+              (alsoStaged := staged.map (·.podPath))
+        catch e => IO.eprintln s!"  [k8s] could not bring {st.hostPath} back from {podName}: {e}"
     runScript := fun script => do
       -- The repository's own scripts, run where the agent works. `bash` because that is what the
       -- daemon used when it ran them itself, and repositories were written against it. Detached,
@@ -3132,6 +3182,59 @@ def parsePodTasks (out : String) : List (String × String) :=
       if n.isEmpty then none else some (n, t.trimAscii.toString)
     | _ => none
 
+/-- How long `salvageMemory` gives one memory directory to come out of a pod: the start waits on it. -/
+def salvageSeconds : Nat := 300
+
+/-- Bring the memory directories of `podName`, a pod a previous daemon left behind, back to the
+    daemon's disk before `reclaim` removes it — merged, as `close` merges them (`syncOutReporting`),
+    so the host's copy is never made older by it.
+
+    Where they are comes from the pod's `memoryAnnotation`, which the daemon wrote when it created
+    the pod; but anyone who may edit pods in the namespace may edit it too, so a host path is
+    written to only if `mayBringBack` says it is one of the daemon's memory directories. A pod
+    that cannot be reached, or whose copy fails, leaves the host's copy as it was, said loudly: it
+    is what the next pod starts from. Never throws. -/
+def salvageMemory (cfg : Config) (podName : String) (mayBringBack : String → IO Bool) :
+    IO Unit := do
+  try
+    let (code, out, err) ← kube cfg #["--request-timeout=30s", "get", "pod", podName, "-o",
+      "jsonpath={.metadata.annotations.orchestra\\.dev/memory}"]
+    if code != 0 then
+      IO.eprintln s!"  [k8s] WARNING: could not read which memory directories pod {podName} holds \
+({err.trimAscii}); removing it without bringing them back, so the daemon keeps its older copy"
+      return
+    let dirs := parseMemoryAnnotation out
+    if dirs.isEmpty then return
+    match ← podState cfg podName with
+    | .present "Running" | .unknown _ => pure ()
+    | state =>
+      let what := match state with
+        | .present phase => s!"is {phase}"
+        | _ => "is gone"
+      IO.eprintln s!"  [k8s] WARNING: pod {podName} {what}, so its memory directories \
+({String.intercalate ", " (dirs.toList.map (·.1))}) cannot be brought back; the daemon keeps its \
+older copy, and anything written there since the last sync is lost"
+      return
+    for (host, pod) in dirs do
+      unless ← mayBringBack host do
+        IO.eprintln s!"  [k8s] warning: pod {podName} names {host} as a memory directory, which \
+is not one of this daemon's; not copied"
+        continue
+      let ok ← try
+          syncOutReporting cfg podName host pod (merge := true)
+            (alsoStaged := dirs.map (·.2)) (seconds := some salvageSeconds)
+        catch e => do
+          IO.eprintln s!"  [k8s] warning: {e}"
+          pure false
+      if ok then
+        IO.println s!"  [k8s] brought {host} back from pod {podName} before removing it"
+      else
+        IO.eprintln s!"  [k8s] WARNING: could not bring {host} back from pod {podName} before \
+removing it; the daemon keeps its older copy, and anything written there since the last sync is lost"
+  catch e =>
+    IO.eprintln s!"  [k8s] WARNING: could not bring the memory directories back from pod \
+{podName}: {e}"
+
 /-- Remove every pod a previous daemon left behind (`Backend.reclaim`).
 
     Every pod `app.kubernetes.io/managed-by=orchestra` in the namespace is a candidate, whatever
@@ -3159,8 +3262,13 @@ def parsePodTasks (out : String) : List (String × String) :=
     The listing carries a request timeout and the delete its own `--timeout` (or a request timeout,
     when it does not wait), so an API server that does not answer cannot hold the start for long.
     Best effort, like the retention sweep: a cluster that cannot be reached here
-    is logged, and the pods fall back to `activeDeadlineSeconds`. -/
-def reclaim (cfg : Config) (isLeftover : String → IO Bool) : IO Unit := do
+    is logged, and the pods fall back to `activeDeadlineSeconds`.
+
+    Before a pod is removed its memory directories are brought back (`salvageMemory`), as `close`
+    would have: a daemon killed at the end of its drain never closed its residents' pods, and
+    without this whatever they had learned since their last sync went with them. -/
+def reclaim (cfg : Config) (isLeftover : String → IO Bool)
+    (mayBringBack : String → IO Bool := fun _ => pure false) : IO Unit := do
   try
     let (code, out, err) ← kube cfg #["--request-timeout=30s", "get", "pods", "-l",
       "app.kubernetes.io/managed-by=orchestra", "-o",
@@ -3177,6 +3285,8 @@ def reclaim (cfg : Config) (isLeftover : String → IO Bool) : IO Unit := do
       return
     IO.println s!"  [k8s] removing {leftovers.size} pod(s) left over from a previous daemon: \
 {String.intercalate ", " (leftovers.toList.map fun (p, t) => s!"{p} ({t})")}"
+    for (pod, _) in leftovers do
+      salvageMemory cfg pod mayBringBack
     let waitArgs := if cfg.taskVolumes.isSome then #["--timeout=120s"]
       else #["--wait=false", "--request-timeout=30s"]
     -- No `--request-timeout` on the waiting delete: it bounds every request kubectl makes, the
@@ -3226,7 +3336,7 @@ def factory : BackendFactory where
       mcpEndpoint := fun e => pure { e with host := cfg.mcpHost }
       preflight := preflight cfg
       persistentWorkspaces := cfg.taskVolumes.isSome
-      reclaim := reclaim cfg
+      reclaim := fun isLeftover mayBringBack => reclaim cfg isLeftover mayBringBack
       removeTask := removeTask cfg
       openSession := openSession cfg
       reattach := some (reopenSession cfg)

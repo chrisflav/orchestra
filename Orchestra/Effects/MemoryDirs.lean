@@ -110,6 +110,27 @@ def MemoryDir.ensureLayout (memBase : System.FilePath) : IO Unit := do
 start the daemon (or `orchestra run`), which migrates it")
   Utils.writeFileAtomically (memBase / MemoryDir.layoutMarker) MemoryDir.layoutVersion
 
+/-- Whether `path` is one of the memory directories under the data directory `base`, in the current
+    layout: the global one, a repository's (`<owner>/<name>`, lowercased, each half one GitHub
+    allows) or an identity's. Spelt exactly as `MemoryDir.relPath` spells it — no `.` or `..`
+    segment, no doubled or trailing separator — since what is checked here is a path read back from
+    outside the daemon (`Kubernetes.salvageMemory`) before anything is written into it. -/
+def MemoryDir.isMemoryDirPath (base : System.FilePath) (path : String) : Bool :=
+  let root := base.toString
+  let root := if root.endsWith "/" then (root.dropEnd 1).toString else root
+  if root.isEmpty || !path.startsWith (root ++ "/") then false
+  else match ((path.drop (root.length + 1)).toString.splitOn "/") with
+    | ["memory", g] => g == MemoryDir.globalName
+    | ["memory", owner, name] =>
+      Repository.validOwner owner && Repository.validName name
+        && owner == owner.toLower && name == name.toLower
+    | ["identities", name, "memory"] => Utils.validConfigName name
+    | _ => false
+
+/-- `MemoryDir.isMemoryDirPath` against this process's data directory. -/
+def MemoryDir.isDaemonMemoryDir (path : String) : IO Bool := do
+  return MemoryDir.isMemoryDirPath (← Dirs.dataBase) path
+
 /-- Creating the memory directories. -/
 class MonadMemoryDirs (m : Type → Type) where
   /-- Where `dir` is, created if this is the first task to be given it. Throws when it cannot be

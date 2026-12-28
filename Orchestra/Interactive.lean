@@ -151,6 +151,9 @@ structure LiveSession where
   /-- The turn in flight was abandoned on purpose — interrupted by a person, or by the turn
       timeout — so the error result it ends with is not counted as a failure of its own. -/
   abandoned : IO.Ref Bool
+  /-- When the memory directory was last brought back from the environment (`syncMemory`), epoch
+      seconds: for `residents.memory_sync_interval`. -/
+  memorySyncedAt : IO.Ref Int
 
 /-- The delivery loop's memory of one resident. `lock` serialises deliveries to it — the tick and a
     person's message can both want to hand it a turn, and two at once would wake it twice — and
@@ -528,22 +531,38 @@ private def teardown (mgr : Manager) (s : LiveSession) (status : SessionStatus)
   catch _ => pure ()
   s.detach
 
+/-- Bring what the agent wrote to its memory directory back from the session's environment to the
+    daemon's disk (`Exec.Session.syncBack`, a merge that never makes the daemon's copy older), and
+    note when. Never throws.
+
+    Done at every warm sleep and every cycle, every `residents.memory_sync_interval` while a
+    resident is awake (`Manager.reap`), for every live session when the daemon starts to stop
+    (`Manager.syncAllMemory`), and by the environment's own `close`. A resident's pod may live for
+    days, and a daemon killed before it closes the pod leaves the daemon's copy as old as the last
+    of these. -/
+def syncMemory (s : LiveSession) : IO Unit := do
+  try
+    s.exec.syncBack
+    s.memorySyncedAt.set (← Usage.nowEpoch)
+  catch e =>
+    try IO.eprintln s!"session {s.id}: could not bring its memory directory back: {e}"
+    catch _ => pure ()
+
 /-- Stop a resident's agent process and keep everything else: its environment, its MCP server,
     its credentials. The session is then `warm`, and the next delivery starts a process on the
     same environment (`Manager.relaunch`) — seconds, where a cold wake on Kubernetes is a pod.
 
     Asleep, the session holds no kleis token: they are revoked here, and the next process gets one
-    of its own. And what the agent wrote to its memory directory comes back now rather than when
-    the environment goes, which for a resident's pod may be hours later. A `cycle` — stopped to be
-    started again at once — keeps both: the tokens are revoked once the new process is up, and a
-    cycle is meant to take seconds. -/
-private def stopProcess (s : LiveSession) (cycle : Bool := false) : IO Unit := do
+    of its own. A `cycle` — stopped to be started again at once — keeps them: they are revoked
+    once the new process is up, and a cycle is meant to take seconds. What the agent wrote to its
+    memory directory comes back either way (`syncMemory`), rather than when the environment goes:
+    a resident woken often enough is cycled and never sleeps, and its pod may be days old. -/
+def stopProcess (s : LiveSession) (cycle : Bool := false) : IO Unit := do
   if let some st ← s.stream.modifyGet (fun st => (st, none)) then
     try st.shutdown catch _ => pure ()
   unless cycle do
     try s.releaseCreds catch e => IO.eprintln s!"session {s.id}: could not release its tokens: {e}"
-    try s.exec.syncBack catch e =>
-      IO.eprintln s!"session {s.id}: could not bring its memory directory back: {e}"
+  syncMemory s
   update s fun r =>
     if r.status.isTerminal || r.status == .paused then r else { r with status := .warm }
 
@@ -1119,6 +1138,8 @@ to you. Your memory directory and your watches (list_watches) are as they were."
       torn := ← IO.mkRef false
       turnStartedAt := ← IO.mkRef 0
       abandoned := ← IO.mkRef false
+      -- Staged into the environment just now, so there is nothing to bring back yet.
+      memorySyncedAt := ← IO.mkRef (← Usage.nowEpoch)
       -- Emptied before the revocation, so the file never names a revoked token.
       releaseCreds := do
         if let some loc := envFile then
@@ -2100,6 +2121,17 @@ sleep; what it carried is handed over again with the next turn")
   let _ ← mgr.modifyRuntime name fun rt => { rt with tokenExpires := none }
   mgr.noteFailure name s.id why
 
+/-- Whether a memory directory last brought back at `syncedAt` is due again at `now`, every
+    `interval` seconds (`residents.memory_sync_interval`); never when `interval` is `0`. -/
+def memorySyncDue (syncedAt now : Int) (interval : Nat) : Bool :=
+  interval > 0 && now - syncedAt ≥ Int.ofNat interval
+
+/-- `syncMemory`, if `s`'s memory is due (`memorySyncDue`); answers whether it was. -/
+def syncMemoryIfDue (s : LiveSession) (interval : Nat) : IO Bool := do
+  unless memorySyncDue (← s.memorySyncedAt.get) (← Usage.nowEpoch) interval do return false
+  syncMemory s
+  return true
+
 /-- What the reaper does about one resident's live session, holding its lock: release one that is
     over or paused, put one whose process died to sleep, abandon a turn past
     `residents.turn_timeout_seconds`, stop an idle process (warm) and release an idle environment
@@ -2120,6 +2152,8 @@ private def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : Strin
       teardown mgr s .dormant (some "the agent process exited")
       mgr.noteFailure name s.id "the agent process exited"
       return
+    -- Awake, its memory comes back on a clock too: one woken often enough never sleeps.
+    discard <| syncMemoryIfDue s mgr.cfg.residents.memorySyncIntervalSeconds
     if r.status == .running then
       let started ← s.turnStartedAt.get
       let now ← Usage.nowEpoch
@@ -2225,6 +2259,38 @@ def revokeLeftoverSessionTokensWith [Monad m] [MonadExceptOf IO.Error m] [MonadL
 def revokeLeftoverSessionTokens (kleis : Option KleisConfig) : IO Unit := do
   let some kc := kleis | return
   withKleis kc (revokeLeftoverSessionTokensWith fun l => (IO.println l : IO Unit))
+
+/-- Wait for `t` until the monotonic clock reads `deadlineMs`, and say whether it finished. -/
+private def finishesWithin (t : _root_.Task (Except IO.Error Unit)) (deadlineMs : Nat) : IO Bool := do
+  repeat
+    if ← IO.hasFinished t then return true
+    if (← IO.monoMsNow) ≥ deadlineMs then return false
+    IO.sleep 100
+  return false
+
+/-- Bring the memory directory of every session in `ss` back (`syncMemory`), all at once, each given
+    at most `seconds`. The first thing the daemon does when it is asked to stop, before the drain: a
+    stop whose drain runs out ends in a `SIGKILL` before any session is closed, and the next
+    daemon's start-up sweep is then the only other chance (`Kubernetes.salvageMemory`). A copy
+    that fails or runs out of time is logged and does not hold the others up; the session's own
+    `close`, later in the stop, tries again. Answers how many did not finish in time. -/
+def syncAllMemory (ss : Array LiveSession) (seconds : Nat) : IO Nat := do
+  if ss.isEmpty then return 0
+  IO.println s!"Bringing back the memory directories of {ss.size} session(s) before the drain."
+  let deadline := (← IO.monoMsNow) + seconds * 1000
+  let tasks ← ss.mapM fun s => do
+    return (s, ← IO.asTask (prio := .dedicated) (syncMemory s))
+  let mut late := 0
+  for (s, t) in tasks do
+    unless ← finishesWithin t deadline do
+      late := late + 1
+      IO.eprintln s!"session {s.id}: its memory directory did not come back within {seconds}s \
+(residents.memory_sync_timeout); carrying on, and its close tries again"
+  return late
+
+/-- `syncAllMemory` for every session in the table. -/
+def Manager.syncAllMemory (mgr : Manager) (seconds : Nat) : IO Nat := do
+  Interactive.syncAllMemory (← mgr.sessions.atomically get) seconds
 
 /-- Close every live session. The daemon's shutdown path. -/
 def Manager.closeAll (mgr : Manager) : IO Unit := do
