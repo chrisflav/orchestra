@@ -84,3 +84,4 @@ import OrchestraTest.ResidentReviewTest
 import OrchestraTest.ResidentScheduleTest
 import OrchestraTest.RemovedBackendTest
 import OrchestraTest.RemovedProjectsTest
+import OrchestraTest.PiMcpConfigTest

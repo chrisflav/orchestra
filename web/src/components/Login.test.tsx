@@ -4,7 +4,7 @@ import { AuthContext } from "../auth";
 import { ThemeProvider } from "../theme";
 import { checkSession } from "../api";
 import type { OidcProvider } from "../api";
-import { Login } from "./Login";
+import { Login, oidcErrorMessage } from "./Login";
 
 const provider: OidcProvider = { name: "pyle", loginUrl: "/api/oidc/login" };
 
@@ -47,6 +47,20 @@ describe("the login screen", () => {
     const html = render(null, true);
     expect(html).toContain('type="password"');
     expect(html).not.toContain("Log in with");
+  });
+});
+
+describe("oidcErrorMessage", () => {
+  it("names a known reason", () => {
+    expect(oidcErrorMessage("forbidden", true)).toContain("not allowed");
+  });
+
+  it("falls back to the generic failure for a word that is not a reason", () => {
+    const generic = oidcErrorMessage("no-such-reason", true);
+    for (const word of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      expect(oidcErrorMessage(word, true)).toBe(generic);
+      expect(typeof oidcErrorMessage(word, false)).toBe("string");
+    }
   });
 });
 

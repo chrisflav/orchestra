@@ -10,10 +10,12 @@
   the top-level list. The daemon refuses to start while a GitHub listener (issues, comments, PR
   reviews, labels) would admit nobody, and names each such listener. Fix them by listing the
   GitHub logins that may trigger them, or with `["*"]`.
-- **The PAT's own account no longer triggers issue, comment or PR-review listeners** unless
+- **The PAT's own account no longer triggers issue, comment, PR-review or label listeners** unless
   `authorized_users` names it explicitly; `["*"]` does not admit it. Agents post as that account,
   so before, anything an agent wrote could start another task. If you use your own account's PAT
-  and trigger listeners yourself, add your login to `authorized_users`.
+  and trigger listeners yourself, add your login to `authorized_users`. A label listener checks
+  the author of the labelled issue or pull request, not who added the label: anyone who can label
+  an item an authorized user opened can trigger it.
 - **Memory directory layout.** Global memory moves from `<data>/memory` to
   `<data>/memory/_global`, and a repository's memory from `<data>/memory/<owner>-<name>` to
   `<data>/memory/<owner>/<name>` (lowercased). No memory directory is inside another any more, so
@@ -37,6 +39,27 @@
   `docker/README.md` to keep the old one.
 
 ### Other changes
+
+- **Dashboard: failed password attempts are limited per address.** A wrong password on
+  `POST /api/login` and a wrong `Authorization: Bearer` token both count. After ten failures from
+  one address within a minute, the operator password from it, on the form or as a bearer token,
+  and every token that matches nothing answer `429` until the minute is over. The right password
+  is never refused while the address is below the limit, and is not counted. An API client's
+  token is neither counted nor refused. Behind a reverse proxy, name it with `--trusted-proxy`:
+  otherwise every client shares the proxy's address for the limit (the dashboard logs a warning
+  the first time it ignores an `X-Forwarded-For` header).
+- **Dashboard: a listener's detail shows `{{secret}}` placeholders** in its source, action and
+  extras, as the stored file has them, instead of the substituted values.
+- **pi: the MCP configuration under `~/.pi/agent` is installed and restored without following
+  symbolic links**, and the daemon no longer copies the JSON files of that directory into its
+  log. An existing `mcp.json` is no longer read: it is renamed to
+  `~/.pi/agent/.mcp.json.orchestra-backup-<random>` for the run and renamed back afterwards. A
+  pi task now fails at the start when `~/.pi` or `~/.pi/agent` is a symbolic link. If you link
+  `~/.pi` to your dotfiles, make it a real directory and link the files inside it instead.
+- **Listener validation errors show `{{secret}}` placeholders** instead of the values from
+  `secrets.json` when they quote a field, and so do the daemon's warnings about listener configs
+  it cannot load.
+- **Dashboard login screen: an unknown `oidc_error` word shows the generic failure message.**
 
 - **Kubernetes: a task no longer hangs, or fails at once, when the connection to its pod stalls
   or drops while it starts.** The writes into a new pod (the run helper, environment files, kleis's

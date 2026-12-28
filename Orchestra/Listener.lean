@@ -66,7 +66,8 @@ inductive SourceConfig where
       the configured `labels` (empty = any label).  Unlike `githubIssues`, this
       source covers **both** issues and pull requests.
       `kind` controls what is matched: `"issues"`, `"pulls"`, or `"all"` (default).
-      Only users in `authorizedUsers` may trigger (`isAuthorized`).
+      Only items whose author is in `authorizedUsers` fire (`isAuthorizedAuthor`: not the PAT's
+      own account unless listed).
       Template variables: `issue_number`, `title`, `body`, `url`, `author`,
       `labels` (all labels on the item, comma-separated),
       `matched_labels` (subset that matched the configured list),
@@ -731,6 +732,29 @@ def residentFeedListeners (identities : Identity.Dir := {}) :
 def listenerConfigFile (name : String) : IO System.FilePath := do
   return (← listenersConfigDir) / s!"{name}.json"
 
+/-- The forms in which a secret's value `v`, substituted into a JSON file, can show up in an
+    error about it: as it is, as it is written inside a JSON string (`"` and `\` escaped), and
+    as the JSON string it spells decodes to (when the file holds it inside quotes). -/
+private def secretForms (v : String) : List String :=
+  let c := (Json.str v).compress
+  let escaped := String.ofList (c.toList.drop 1).dropLast
+  let decoded := match Json.parse ("\"" ++ v ++ "\"") with
+    | .ok (.str d) => [d]
+    | _ => []
+  ([v, escaped] ++ decoded).filter (!·.isEmpty) |>.eraseDups
+
+/-- `msg`, an error about the listener config `raw` read through `applySecrets secrets`, with each
+    value substituted for a placeholder in `raw` put back as that placeholder, so an error that
+    quotes a field does not quote the secret in it. Each value is put back in every form of
+    `secretForms`, so one with `"` or `\` in it is caught as well. Longest form first, so a
+    value that contains another is put back whole. -/
+def unsubstituteSecrets (secrets : List (String × String)) (raw msg : String) : String :=
+  let used := secrets.filter fun (k, v) =>
+    !v.isEmpty && (raw.splitOn ("{{" ++ k ++ "}}")).length > 1
+  let forms := used.flatMap fun (k, v) => (secretForms v).map (k, ·)
+  (forms.mergeSort (·.2.length ≥ ·.2.length)).foldl (init := msg) fun acc (k, v) =>
+    acc.replace v ("{{" ++ k ++ "}}")
+
 def loadListenerConfig (name : String) (identities : Identity.Dir := {}) :
     IO (Option ListenerConfig) := do
   Utils.ensureConfigName "listener" name
@@ -779,12 +803,14 @@ def loadAllListenerConfigs (identities : Identity.Dir := {}) :
     match Utils.checkConfigName "listener" name with
     | .error e => IO.eprintln s!"Warning: ignoring listener config {file}: {e}"; continue
     | .ok _    => pure ()
-    let raw := applySecrets secrets (← IO.FS.readFile entry.path)
+    let stored ← IO.FS.readFile entry.path
+    let raw := applySecrets secrets stored
+    let scrub := unsubstituteSecrets secrets stored
     match Json.parse raw with
-    | .error e => IO.eprintln s!"Warning: failed to parse listener config {file}: {e}"
+    | .error e => IO.eprintln s!"Warning: failed to parse listener config {file}: {scrub e}"
     | .ok j    =>
       match FromJson.fromJson? j (α := ListenerConfig) with
-      | .error e => IO.eprintln s!"Warning: failed to load listener config {file}: {e}"
+      | .error e => IO.eprintln s!"Warning: failed to load listener config {file}: {scrub e}"
       | .ok cfg  => configs := configs.push (name, cfg)
   return configs ++ (← residentFeedListeners identities).filter fun (n, _) => !configs.any (·.1 == n)
 
@@ -808,17 +834,16 @@ def loadListenerConfigRaw (name : String) : IO (Option String) := do
   if !(← path.pathExists) then return none
   return some (← IO.FS.readFile path)
 
-/-- Whether `raw` is a listener config that can be stored under `name`.
+/-- `raw`, a listener config file as stored, read without substituting its secrets: the config a
+    display shows, `{{secret}}` placeholders in place of the values. `none` when the text only
+    makes a config once its secrets are filled in (a placeholder standing for a number, say). -/
+def displayListenerConfig? (raw : String) : Option ListenerConfig :=
+  (Json.parse raw >>= FromJson.fromJson?).toOption
 
-    Returns the config as the daemon would read it, so a caller can report what it accepted.
-    Everything that can be wrong is reported as a sentence naming the field, because the only
-    consumer of these is a person who has just typed something wrong. -/
-def validateListenerConfig (name : String) (raw : String) (identities : Identity.Dir := {}) :
-    IO (Except String ListenerConfig) := do
-  match Utils.checkConfigName "listener" name with
-  | .error e => return .error e
-  | .ok _    => pure ()
-  let secrets ← loadSecrets
+/-- `validateListenerConfig` once the name is known to be valid, with `secrets` loaded; its
+    messages may still quote substituted values. -/
+private def validateExpandedListenerConfig (name raw : String) (secrets : List (String × String))
+    (identities : Identity.Dir) : IO (Except String ListenerConfig) := do
   let j ← match Json.parse (applySecrets secrets raw) with
     | .error e => return .error s!"the body is not valid JSON: {e}"
     | .ok j    => pure j
@@ -855,6 +880,22 @@ to switch one off, use 'orchestra listener disable' instead"
     if let .error e := sp.validate knownTools then
       return .error e
   return .ok cfg
+
+/-- Whether `raw` is a listener config that can be stored under `name`.
+
+    Returns the config as the daemon would read it, so a caller can report what it accepted.
+    Everything that can be wrong is reported as a sentence naming the field, because the only
+    consumer of these is a person who has just typed something wrong. The config is checked with
+    its secrets substituted, but a message that quotes a field quotes it with the `{{secret}}`
+    placeholder the body has (`unsubstituteSecrets`), never the value. -/
+def validateListenerConfig (name : String) (raw : String) (identities : Identity.Dir := {}) :
+    IO (Except String ListenerConfig) := do
+  match Utils.checkConfigName "listener" name with
+  | .error e => return .error e
+  | .ok _    => pure ()
+  let secrets ← loadSecrets
+  return (← validateExpandedListenerConfig name raw secrets identities).mapError
+    (unsubstituteSecrets secrets raw)
 
 /-- Store a listener config verbatim. Validation is the caller's business — see
     `validateListenerConfig`, which the API and the CLI both run first. -/
@@ -1496,6 +1537,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     -- processedIds so that a label removal followed by re-application re-triggers).
     let mut currentIds : Array String := #[]
     for entry in repos do
+      let pat ← patLogin entry.upstream
       -- Collect candidate items. One query per label (OR logic); one unlabelled query if empty.
       let mut items : Array Json := #[]
       if labels.isEmpty then
@@ -1536,7 +1578,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
         let author := match item.getObjVal? "user" |>.toOption with
           | none   => ""
           | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
-        if !isAuthorized allowed author then continue
+        if !isAuthorizedAuthor allowed pat author then continue
         let title := item.getObjValAs? String "title"    |>.toOption |>.getD ""
         let body  := item.getObjValAs? String "body"     |>.toOption |>.getD ""
         let url   := item.getObjValAs? String "html_url" |>.toOption |>.getD ""

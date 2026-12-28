@@ -796,6 +796,10 @@ def rateLimitAllow (table : Array RateWindow) (key : String) (now : Int) :
     (true, if live.size > maxRateKeys then live.extract (live.size - maxRateKeys) live.size
            else live)
 
+/-- Whether `key` has used up its window in `table` at `now`, without counting anything. -/
+def rateLimitExhausted (table : Array RateWindow) (key : String) (now : Int) : Bool :=
+  table.any fun w => w.key == key && w.start + loginRateWindowSeconds > now && w.count ≥ loginRateLimit
+
 /-- A dotted IPv4 address as a number, or `none`. -/
 private def ipv4ToNat? (addr : String) : Option Nat :=
   match (addr.splitOn ".").mapM String.toNat? with

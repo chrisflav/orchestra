@@ -1198,8 +1198,14 @@ private def actionJson (a : Listener.ActionConfig) : Json :=
 private def listenerDetailApi (name : String) : IO (Option Json) := do
   match ← Listener.loadListenerConfig name with
   | none => return none
-  | some c =>
+  | some expanded =>
     let st ← Listener.loadListenerState name
+    let raw ← Listener.loadListenerConfigRaw name
+    -- The fields below are for display, so they come from the file as stored, placeholders in
+    -- place of the secrets; `expanded` has the values filled in. Should the stored text not read
+    -- as a config on its own, the expanded one is shown with every secret value scrubbed out.
+    let c := (raw.bind Listener.displayListenerConfig?).getD expanded
+    let secretValues := (← loadSecrets).map (·.2)
     let (srcType, srcDetail) := sourceSummary c.source
     let extras := sourceExtras c.source
     let extrasJson : Array Json := (extras.filter (fun (_, value) => ! value.isEmpty)).map
@@ -1212,8 +1218,8 @@ private def listenerDetailApi (name : String) : IO (Option Json) := do
     -- and sends back to `PUT`. Everything above it is derived and is what a *display* wants; a
     -- round trip through those fields would lose whatever this version does not model and would
     -- write expanded secrets back into a config that deliberately does not carry any.
-    let config := (← Listener.loadListenerConfigRaw name).bind (Json.parse · |>.toOption)
-    return some (Json.mkObj [
+    let config := raw.bind (Json.parse · |>.toOption)
+    let derived := Redact.scrubJson secretValues (Json.mkObj [
       ("name",            name),
       ("enabled",         Json.bool st.enabled),
       ("intervalSeconds", ToJson.toJson c.intervalSeconds),
@@ -1225,9 +1231,9 @@ private def listenerDetailApi (name : String) : IO (Option Json) := do
       ("rateLimits",      ← rateLimitsJson c st),
       ("recentDispatches", Json.arr (recentDispatches.map normIso).toArray),
       ("action",          actionJson c.action),
-      ("recentEvents",    Json.arr (recent.map Json.str).toArray),
-      ("config",          config.getD Json.null)
+      ("recentEvents",    Json.arr (recent.map Json.str).toArray)
     ])
+    return some (derived.setObjVal! "config" (config.getD Json.null))
 
 /-! ### Skills
 
@@ -2689,6 +2695,13 @@ private structure ServeState where
   /-- The provider's runtime state — its discovery document and the logins in flight — when one
       is configured. -/
   oidc : Option Oidc.Runtime := none
+  /-- Failed password attempts per client address in the current window (`Oidc.rateLimitAllow`),
+      through the login form or as an `Authorization: Bearer` token: an address that has used up
+      its window is refused until it closes. -/
+  loginFailures : IO.Ref (Array Oidc.RateWindow)
+  /-- Whether the warning about an `X-Forwarded-For` header from a peer that is not a trusted
+      proxy has been logged; it is logged once per server. -/
+  forwardedWarned : IO.Ref Bool
 
 def sessionCookieName : String := "orchestra_session"
 
@@ -2711,20 +2724,46 @@ private def revokeSession (st : ServeState) (id : String) : IO Unit := do
 private def requestSession (req : Request Body.Stream) : Option String :=
   (reqHeader req "cookie").bind (cookieValue · sessionCookieName)
 
+/-- Count a failed password attempt by `key` at `now`, and say whether it was still within the
+    address's limit. Checked and counted in one step, so concurrent attempts cannot all pass the
+    check before any of them is counted. -/
+private def countLoginFailure (st : ServeState) (key : String) (now : Int) : IO Bool :=
+  st.loginFailures.modifyGet (Oidc.rateLimitAllow · key now)
+
+/-- Whether `key` has used up its window of failed attempts at `now`. -/
+private def loginLimited (st : ServeState) (key : String) (now : Int) : IO Bool := do
+  return Oidc.rateLimitExhausted (← st.loginFailures.get) key now
+
+/-- What `authenticate` found. -/
+private inductive AuthOutcome where
+  /-- The principal, or `none` for a request without a valid credential. -/
+  | found (p : Option Principal)
+  /-- The request's address has used up its failed attempts; answered `429`. -/
+  | limited
+
 /-- Who a request is from: the operator, for a valid session cookie or the shared secret as a
     bearer token; an API client, for a bearer token one of them holds; or nobody. Every
-    comparison is constant-time. -/
-private def authenticate (st : ServeState) (req : Request Body.Stream) : IO (Option Principal) := do
+    comparison is constant-time.
+
+    A bearer token that matches nothing counts as a failed attempt of the request's address
+    (`key`), as a wrong password on the login form does: it is a guess at the operator password.
+    The operator password is refused while the address is over its limit, so guessing on past
+    the limit tells nothing. An API client's token is neither counted nor refused: behind a
+    reverse proxy that is not a trusted proxy, or on one host, every request shares one address,
+    and wrong tokens from anywhere must not lock out the clients that hold a correct one. -/
+private def authenticate (st : ServeState) (req : Request Body.Stream) (key : String) :
+    IO AuthOutcome := do
   if let some auth := reqHeader req "authorization" then
     if auth.startsWith "Bearer " then
       let token := (auth.drop "Bearer ".length).trimAscii.toString
+      let now ← Usage.nowEpoch
       if constantTimeEq token st.cfg.password then
-        return some .operator
-      if let some c ← st.cfg.clientFor token then
-        return some (.client c)
+        return if ← loginLimited st key now then .limited else .found (some .operator)
+      if let some c ← st.cfg.clientFor token then return .found (some (.client c))
+      unless ← countLoginFailure st key now do return .limited
   if let some sid := requestSession req then
-    if ← sessionValid st sid then return some .operator
-  return none
+    if ← sessionValid st sid then return .found (some .operator)
+  return .found none
 
 private def cookieHeader (st : ServeState) (value : String) (maxAge : Nat) : String :=
   let attrs := s!"{sessionCookieName}={value}; HttpOnly; SameSite=Strict; Path=/; \
@@ -2737,20 +2776,31 @@ Max-Age={maxAge}"
     an attempt to sit on memory; `Std.Http.Config` bounds everything else about a request. -/
 private def maxLoginBytes : UInt64 := 8192
 
-private def loginHandler (st : ServeState) (body : String) : Async (Response Body.Any) := do
+private def tooManyLoginsResp : Async (Response Body.Any) :=
+  errorResp "too many failed logins from this address; wait a minute and try again"
+    .tooManyRequests
+
+private def loginHandler (st : ServeState) (key : String) (body : String) :
+    Async (Response Body.Any) := do
   -- Refused before the body is looked at, so that the answer is the same whatever was sent: a
   -- correct password learns nothing here that a wrong one does not.
   unless st.cfg.passwordLogin do
     return ← errorResp "password login is switched off on this server; log in through the \
 OpenID Connect provider (GET /api/oidc/login)" .forbidden
+  let now ← Usage.nowEpoch
   let supplied := match Json.parse body with
     | .ok j    => (j.getObjValAs? String "password").toOption
     | .error _ => none
   match supplied with
   | none => errorResp "expected a JSON body of the form {\"password\": \"…\"}" .badRequest
   | some p =>
+    -- Compared first, then counted and checked in one step (`countLoginFailure`): once an address
+    -- is over its limit, the right password is refused as a wrong one is, so guessing on past it
+    -- tells nothing.
     unless constantTimeEq p st.cfg.password do
+      unless ← countLoginFailure st key now do return ← tooManyLoginsResp
       return ← errorResp "invalid password" .unauthorized
+    if ← loginLimited st key now then return ← tooManyLoginsResp
     let sid ← issueSession st
     jsonResp (Json.mkObj [("authenticated", Json.bool true)])
       (setCookie := cookieHeader st sid st.cfg.sessionTtlSeconds)
@@ -2764,11 +2814,11 @@ private def logoutHandler (st : ServeState) (req : Request Body.Stream)
 /-- Whether the caller is already authenticated. Deliberately reachable without credentials:
     it is what the front-end asks on load to decide between the login screen and the app, and
     it discloses nothing but a boolean the caller could learn by trying any other endpoint. -/
-private def sessionHandler (st : ServeState) (req : Request Body.Stream)
+private def sessionHandler (st : ServeState) (principal : Option Principal)
     : Async (Response Body.Any) := do
   -- The operator's question: the front-end asks it, and an API client's token opens nothing the
   -- front-end could show.
-  let isOperator := match ← authenticate st req with
+  let isOperator := match principal with
     | some .operator => true
     | _              => false
   -- Whether there is a provider to offer, and what to call it. Answered here rather than by a
@@ -2813,6 +2863,22 @@ private def peerAddress (req : Request Body.Stream) : Option String :=
     | .v4 a => toString a.addr
     | .v6 a => toString a.addr
 
+/-- The address a request is counted under (`Oidc.clientKey`). An `X-Forwarded-For` header from
+    a peer that is not a trusted proxy is ignored; the first one is logged, since behind a
+    reverse proxy that is not named with `--trusted-proxy` every client is counted under the
+    proxy's address. -/
+private def requestClientKey (st : ServeState) (req : Request Body.Stream) : IO String := do
+  let peer := peerAddress req
+  let forwarded := reqHeader req "x-forwarded-for"
+  if forwarded.isSome then
+    let p := peer.getD "unknown"
+    unless st.cfg.trustedProxies.any (Oidc.proxyEntryMatches · p) do
+      unless ← st.forwardedWarned.swap true do
+        IO.eprintln s!"dashboard: a request from {Utils.escapeForLog p} carries X-Forwarded-For, \
+but {Utils.escapeForLog p} is not a trusted proxy; the header is ignored. Behind a reverse proxy, \
+name it with --trusted-proxy, or every client shares its address for the login limit"
+  return Oidc.clientKey peer forwarded st.cfg.trustedProxies
+
 /-- `GET /api/oidc/login`: start a flow and send the browser to the provider.
 
     The address is counted before anything else is done, so a request over the limit costs
@@ -2822,7 +2888,7 @@ private def oidcLoginHandler (st : ServeState) (req : Request Body.Stream)
     : Async (Response Body.Any) := do
   let some rt := st.oidc | return ← notFoundJsonResp
   let now ← Usage.nowEpoch
-  let key := Oidc.clientKey (peerAddress req) (reqHeader req "x-forwarded-for") st.cfg.trustedProxies
+  let key ← requestClientKey st req
   -- Not logged: a flood would otherwise write one line per request.
   unless ← rt.allowStart key now do return ← redirectResp "/?oidc_error=busy"
   let prov ← (try
@@ -3595,7 +3661,8 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
   let method := req.line.method
 
   let isSite := method == .get && !(path.startsWith "/api/") && !(path.startsWith "/sse/")
-  let principal ← authenticate st req
+  let key ← requestClientKey st req
+  let .found principal ← authenticate st req key | return ← tooManyLoginsResp
   unless publicPaths.contains path || isSite || principal.isSome do
     return ← unauthorizedResp
   -- An API client reaches its few routes and nothing else, besides what needs no credential at
@@ -3612,6 +3679,7 @@ private def route (st : ServeState) (req : Request Body.Stream) : Async (Respons
         return ← errorResp "an API client may only queue tasks and read and cancel its own, and \
 a resident's client its resident's watches" .forbidden
       | .ownEntry _ => return ← notFoundJsonResp
+  let session := principal
   let principal := principal.getD .operator
   -- Who a read is for: a client's `queue` is its own entries (`clientQueueApi`), its entries'
   -- `continuedBy` only ever names its own, and its resident's state leaves out the inbox.
@@ -3622,13 +3690,13 @@ a resident's client its resident's watches" .forbidden
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
     let body : String ← req.body.readAll (maximumSize := some maxLoginBytes)
-    return ← loginHandler st body
+    return ← loginHandler st key body
   if path == "/api/logout" then
     unless method == .post do return ← methodNotAllowedResp
     return ← logoutHandler st req
   if path == "/api/session" then
     unless method == .get do return ← methodNotAllowedResp
-    return ← sessionHandler st req
+    return ← sessionHandler st session
   if path == "/api/oidc/login" then
     unless method == .get do return ← methodNotAllowedResp
     return ← oidcLoginHandler st req
@@ -3736,7 +3804,9 @@ def serve (cfg : ServeConfig) : IO (UInt16 × IO Unit) := do
     | throw (.userError s!"dashboard: '{cfg.host}' is not an IPv4 address")
   let sessions ← IO.mkRef (#[] : Array (String × Int))
   let oidc ← cfg.oidc.mapM Oidc.Runtime.new
-  let st : ServeState := { cfg, sessions, oidc }
+  let loginFailures ← IO.mkRef #[]
+  let forwardedWarned ← IO.mkRef false
+  let st : ServeState := { cfg, sessions, oidc, loginFailures, forwardedWarned }
   let server ← Async.block do
     Std.Http.Server.serve (SocketAddress.v4 { addr := hostAddr, port := cfg.port })
       (Dashboard.mk st) httpConfig

@@ -389,3 +389,64 @@ def unauthorizedListeners_namesTheOnesThatWouldAdmitNobody : Test := do
   TestM.assertEqual (unauthorizedListeners configs []) #["open-old-way", "empty"]
   TestM.assertEqual (unauthorizedListeners configs ["bob"]) #[]
     (msg := "the global list covers the listeners that name none")
+
+/-- A display of a listener reads the file as stored: the `{{secret}}` placeholder stays a
+    placeholder rather than becoming the value the daemon substitutes. -/
+@[test]
+def displayListenerConfigKeepsPlaceholders : Test := do
+  let raw := r#"
+    {"interval_seconds": 60,
+     "source": {"type": "shell", "command": "curl",
+                "args": ["-H", "Authorization: Bearer {{feed_token}}"]},
+     "action": {"upstream": "org/repo", "fork": "my-org/repo",
+                "prompt_template": "token {{feed_token}}"}}
+  "#
+  match displayListenerConfig? raw with
+  | none => TestM.fail "a stored shell listener should read as a config"
+  | some c =>
+    match c.source with
+    | .shell _ args =>
+      TestM.assertEqual args ["-H", "Authorization: Bearer {{feed_token}}"] (msg := "shell args")
+    | _ => TestM.fail "expected a shell source"
+    TestM.assertEqual c.action.promptTemplate "token {{feed_token}}" (msg := "prompt template")
+  TestM.assertEqual (displayListenerConfig? "not json").isNone true (msg := "invalid text")
+
+/-- `Redact.scrubJson` replaces a secret value wherever it sits in a JSON document. -/
+@[test]
+def scrubJsonReplacesNestedValues : Test := do
+  let secret := "s3cr3t-value-123"
+  let j := Json.mkObj [
+    ("detail", Json.str s!"curl -H Bearer {secret}"),
+    ("action", Json.mkObj [("promptTemplate", Json.str secret), ("priority", (3 : Nat))]),
+    ("extras", Json.arr #[Json.arr #[Json.str "k", Json.str s!"x{secret}y"]])]
+  let out := (Redact.scrubJson [secret] j).compress
+  TestM.assertEqual ((out.splitOn secret).length) 1 (msg := s!"secret left in {out}")
+  TestM.assertEqual ((out.splitOn Redact.marker).length) 4 (msg := s!"three markers in {out}")
+
+/-- An error about a config read with its secrets substituted quotes the placeholders again, not
+    the values: here the unknown source type that a secret's value filled in. -/
+@[test]
+def unsubstituteSecretsPutsPlaceholdersBack : Test := do
+  let secrets := [("short", "abc"), ("feed_token", "tok-abcdef-123"), ("unused", "hi")]
+  let raw := r#"{"interval_seconds": 60, "source": {"type": "{{feed_token}}"},
+    "action": {"prompt_template": "{{short}}"}}"#
+  let err := match Json.parse (applySecrets secrets raw) >>=
+      (FromJson.fromJson? · : Json → Except String ListenerConfig) with
+    | .error e => e
+    | .ok _ => ""
+  TestM.assert ((err.splitOn "tok-abcdef-123").length > 1) s!"the error quotes the value: {err}"
+  let out := unsubstituteSecrets secrets raw err
+  TestM.assertEqual ((out.splitOn "tok-abcdef-123").length) 1 (msg := s!"value left in {out}")
+  TestM.assert ((out.splitOn "{{feed_token}}").length > 1) s!"placeholder in {out}"
+  TestM.assertEqual (unsubstituteSecrets secrets raw "hi there") "hi there"
+    (msg := "a secret the config does not reference is not replaced")
+  -- A value with `"` or `\` in it is caught as written inside a JSON string, and as decoded.
+  let quoted := [("pw", "q\"r\\s")]
+  let qraw := r#"{"action": {"prompt_template": "{{pw}}"}}"#
+  TestM.assertEqual (unsubstituteSecrets quoted qraw "got \"q\\\"r\\\\s\"")
+    "got \"{{pw}}\"" (msg := "the JSON-escaped form is put back")
+  TestM.assertEqual (unsubstituteSecrets quoted qraw "got q\"r\\s") "got {{pw}}"
+    (msg := "the value as it is is put back")
+  let escaped := [("pw", "a\\\"b")]
+  TestM.assertEqual (unsubstituteSecrets escaped qraw "got a\"b") "got {{pw}}"
+    (msg := "a value written escaped is put back as the JSON string decodes it")

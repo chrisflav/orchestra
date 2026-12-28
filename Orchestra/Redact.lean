@@ -92,6 +92,13 @@ def scrubValues (secrets : List String) (s : String) : String :=
   let secrets := (secrets.filter (·.length ≥ minSecretLength)).mergeSort (·.length ≥ ·.length)
   secrets.foldl (init := s) fun acc v => if (acc.splitOn v).length > 1 then acc.replace v marker else acc
 
+/-- `scrubValues` over every string in `j`, keys left as they are. -/
+partial def scrubJson (secrets : List String) : Lean.Json → Lean.Json
+  | .str s   => .str (scrubValues secrets s)
+  | .arr xs  => .arr (xs.map (scrubJson secrets))
+  | .obj kvs => .obj (kvs.map fun _ v => scrubJson secrets v)
+  | j        => j
+
 /-! ## Shapes -/
 
 private def isWordChar (c : Char) : Bool := c.isAlphanum || c == '_'
