@@ -938,7 +938,7 @@ Two differences from a daemon that runs its agents locally, both consequences of
   a file that supersedes it — which is what the agent is told to do — works; deleting one does not.
 
 **A merge never makes the daemon's copy older.** It deletes nothing, and it replaces a file only
-with a copy from the pod that is newer by modification time (GNU `tar --keep-newer-files`; the
+with a copy from the pod that is newer by modification time (a copy exactly as old is not; the
 times travel into the pod and back with the files). So a pod whose memory directory is empty, or
 was copied in days ago, brings back what its agent wrote and nothing else: a file written on the
 daemon's side since — by another task, or by an earlier sync of the same resident — is kept. Two

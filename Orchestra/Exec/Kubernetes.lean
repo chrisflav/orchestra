@@ -1525,8 +1525,9 @@ def unpackFromPod (archive dest : System.FilePath) (what : String) (dropGit : Bo
     copying it twice would merge it into the same directory through two doors at once.
 
     A merge never makes the host's copy older. It deletes nothing — a file the pod lacks stays —
-    and it replaces a file only with a copy that is newer than the host's (`--keep-newer-files`,
-    by modification time, which `stageIn` carries into the pod and the pod's `tar` carries back).
+    and it replaces a file only with a copy that is newer than the host's (by modification time,
+    which `stageIn` carries into the pod and the pod's `tar` carries back; a copy exactly as old as
+    the host's does not replace it).
     So an empty pod directory changes nothing, and a pod that started from an old copy of the
     memory brings back what its agent wrote without undoing what was written here since.
 
@@ -1578,10 +1579,16 @@ still holds what it held before: {e}"
           IO.eprintln s!"  [k8s] warning: could not check {hostPath} for symlinks: {e}"
           ok := false
         if ok then
-          -- Never older (see above): a host file at least as new as the pod's copy is kept, and
-          -- `tar`'s note about each one it kept is not news.
-          let (code, _, err) ← shell s!"tar -C {shellEscape incoming.toString} -cf - . | \
-tar -C {shellEscape hostPath} --no-same-owner --keep-newer-files --warning=no-ignore-newer -xf -"
+          -- Never older (see above): every file of the pod's that is not newer than the host's
+          -- copy is dropped from what is copied over, so the host's is kept. By hand rather than
+          -- with `tar --keep-newer-files`, which GNU tar 1.35 fails on every directory that
+          -- already exists ("Unexpected inconsistency when making directory").
+          let (code, _, err) ← shell s!"cd {shellEscape incoming.toString} && \
+find . ! -type d -exec sh -c 'for f; do h=\"$0/$f\"; \
+if [ -e \"$h\" ] || [ -L \"$h\" ]; then [ \"$f\" -nt \"$h\" ] || rm -f \"$f\"; fi; done' \
+{shellEscape hostPath} '\{}' + && \
+tar -C {shellEscape incoming.toString} -cf - . | \
+tar -C {shellEscape hostPath} --no-same-owner -xf -"
           if code != 0 then
             IO.eprintln s!"  [k8s] warning: could not copy {podPath} back out of the pod: \
 {err.trimAscii}"
