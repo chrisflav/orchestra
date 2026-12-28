@@ -401,26 +401,36 @@ private def askServer (cfg : ServeConfig) :
         let session ← curl port #[] "/api/session"
         pure (login, bearer, session)) stop
 
-/-- Ten wrong passwords from one address use up its window: the eleventh attempt is refused even
-    with the right password, and a correct login before that is not counted against it. -/
+/-- Ten wrong passwords from one address, on the login form or as bearer tokens, use up its
+    window: past it even the right password is refused, on the form and as a bearer token. Right
+    ones before that are never refused and not counted against it. -/
 @[test]
 def passwordLogin_failuresFromOneAddressAreLimited : Test := do
   let cfg : ServeConfig := { password, port := 0 }
-  let (first, refused, wrong, right) ← Orchestra.withTempData "login-limit" do
-    let (port, stop) ← Dashboard.serve cfg
-    tryFinally (do
-        let first ← curl port (loginArgs password) "/api/login"
-        let mut wrong := #[]
-        for _ in [0:Oidc.loginRateLimit] do
-          wrong := wrong.push (← curl port (loginArgs "wrong-password") "/api/login").1
-        let refused ← curl port (loginArgs password) "/api/login"
-        let bearer ← curl port #["-o", "/dev/null", "-H", s!"Authorization: Bearer {password}"]
-          "/api/v1/overview"
-        pure (first.1, refused.1, wrong, bearer.1)) stop
+  let bearer (pw : String) := #["-o", "/dev/null", "-H", s!"Authorization: Bearer {pw}"]
+  let (first, rights, wrong, refused, rightBearer, wrongBearer) ←
+    Orchestra.withTempData "login-limit" do
+      let (port, stop) ← Dashboard.serve cfg
+      tryFinally (do
+          let first ← curl port (loginArgs password) "/api/login"
+          let mut rights := #[]
+          for _ in [0:Oidc.loginRateLimit + 2] do
+            rights := rights.push (← curl port (bearer password) "/api/v1/overview").1
+          let mut wrong := #[]
+          for i in [0:Oidc.loginRateLimit] do
+            let r ← if i % 2 == 0 then curl port (loginArgs "wrong-password") "/api/login"
+              else curl port (bearer "wrong-password") "/api/v1/overview"
+            wrong := wrong.push r.1
+          let refused ← curl port (loginArgs password) "/api/login"
+          let rightBearer ← curl port (bearer password) "/api/v1/overview"
+          let wrongBearer ← curl port (bearer "wrong-password") "/api/v1/overview"
+          pure (first.1, rights, wrong, refused.1, rightBearer.1, wrongBearer.1)) stop
   TestM.assertEqual first "200" (msg := "the right password logs in")
+  TestM.assert (rights.all (· == "200")) s!"right bearer tokens are not counted: {rights}"
   TestM.assert (wrong.all (· == "401")) s!"each wrong one is refused as such: {wrong}"
   TestM.assertEqual refused "429" (msg := "past the limit even the right password is refused")
-  TestM.assertEqual right "200" (msg := "the bearer token is not affected")
+  TestM.assertEqual rightBearer "429" (msg := "and the right bearer token")
+  TestM.assertEqual wrongBearer "429" (msg := "and a wrong one")
   let t := (Oidc.rateLimitAllow #[] "a" 0).2
   TestM.assert (!Oidc.rateLimitExhausted t "a" 0) "one failure is not the limit"
   let full := (List.range Oidc.loginRateLimit).foldl (fun t _ => (Oidc.rateLimitAllow t "a" 0).2) #[]
