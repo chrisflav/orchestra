@@ -327,9 +327,16 @@ admitting nobody, naming it.
 Agents post on GitHub as the account their PAT belongs to. The issue, comment and PR-review
 listeners do not take anything that account wrote as a trigger unless `authorized_users` names it
 explicitly — `["*"]` does not admit it — so text an agent posts, by the `comment` tool or any other
-way its token allows, does not start another task. If the PAT is your own account and you trigger
-listeners yourself, list your login. Comments posted through the `comment` tool also carry an
-invisible marker, and listeners skip anything carrying it whoever wrote it.
+way its token allows, does not start another task. Comments posted through the `comment` tool also
+carry an invisible marker, and listeners skip anything carrying it whoever wrote it.
+
+Do not list the PAT's login in `authorized_users` if you can avoid it. Trigger listeners from an
+account of your own instead. An agent that reaches GitHub through kleis posts with `gh api`, so
+nothing it writes carries the marker. If the PAT is your own account and you do list your login,
+listeners only take what that account wrote while no task on the same upstream was running: an
+issue, comment or review the PAT's account created between a task's queueing and its last status
+change (two minutes either side) on that upstream is never a trigger. Your own comments in that
+window are skipped as well.
 The account excluded is the one the listener's own PAT for the repository belongs to (`gh api
 user`). An agent that reaches GitHub through kleis with a different PAT posts as that token's
 account, which is not excluded; name it out of `authorized_users` by listing logins rather than
