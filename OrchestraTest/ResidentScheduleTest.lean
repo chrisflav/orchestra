@@ -342,6 +342,36 @@ def schedulesOutliveADaemonRestart : Test := do
   TestM.assert notConfigured.isEmpty
   TestM.assertEqual fired.size 2 (msg := s!"{fired}")
 
+/-- Schedules written before `0024_resident_schedule_trust` have no `trusted`. The migration
+    backfills them: the operator's stay trusted, the resident's own are not, since the turn that
+    made them was never recorded. Run here on rows written as the build before it wrote them, with
+    the migration's own statement. -/
+@[test]
+def theTrustMigrationKeepsOnlyTheOperatorsExistingSchedulesTrusted : Test := do
+  let now := iso "2030-01-07T10:00:00Z"
+  let (byOperator, byResident, items) ← withTempData "schedule-trust-migration" do
+    let row (who prompt : String) : Store.ResidentScheduleRow :=
+      { id := 0, resident := "secretary", kind := "at", spec := "2030-01-07T11:00:00Z",
+        timezone := "UTC", prompt, created_by := who, created_at := "2030-01-07T10:00:00Z",
+        next_fire := some (now + 3600), last_fired := none, enabled := true, missed := "once",
+        trusted := none }
+    Store.run do
+      HasModel.insert (row "operator" "from the operator")
+      HasModel.insert (row "resident" "from the resident")
+    for step in Store.Migrations.migration_0024_resident_schedule_trust.steps do
+      if let .rawSql stmt := step then
+        Store.run <| PostgreSQL.execIgnoring (stmt .postgres)
+    let listed ← listSchedules "secretary"
+    let _ ← fireDue ["secretary"] (now + 3600 + 5)
+    let find (p : String) := listed.find? (·.prompt == p) |>.map (·.trusted)
+    pure (find "from the operator", find "from the resident", ← scheduleItems "secretary")
+  TestM.assertEqual byOperator (some true)
+  TestM.assertEqual byResident (some false)
+  let trustOf (p : String) := items.find? (fun i =>
+    (i.payload.getObjValAs? String "text").toOption == some p) |>.map (·.trusted)
+  TestM.assertEqual (trustOf "from the operator") (some true)
+  TestM.assertEqual (trustOf "from the resident") (some false)
+
 @[test]
 def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
   let now := iso "2030-01-07T10:00:00Z"

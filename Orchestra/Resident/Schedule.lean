@@ -273,7 +273,7 @@ private def ofRow (r : Store.ResidentScheduleRow) : Schedule :=
   { id := r.id.toNat, resident := r.resident, kind := r.kind, spec := r.spec
     timezone := r.timezone, prompt := r.prompt, createdBy := r.created_by
     createdAt := r.created_at, nextFire := r.next_fire, lastFired := r.last_fired
-    enabled := r.enabled, missed := r.missed, trusted := r.trusted.getD true }
+    enabled := r.enabled, missed := r.missed, trusted := r.trusted.getD false }
 
 /-- Every schedule of `resident`, by id. -/
 def listSchedules [Monad m] [MonadResidentStore m] (resident : String) : m (Array Schedule) := do

@@ -541,7 +541,10 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
    recording), with the prompt as its text. It is **trusted** as the schedule is
    (`resident_schedule.trusted`): a schedule the resident made in a turn whose items were all
    trusted, or one the operator made over the API, is; one made in a turn that carried an
-   untrusted item, or by the resident's own API client, is not.
+   untrusted item, or by the resident's own API client, is not. Trust is tracked per turn only:
+   a turn that carried no untrusted item makes trusted schedules even if an earlier turn's
+   untrusted item shaped what the resident remembers. Schedules from before the column were
+   backfilled by `0024_resident_schedule_trust` as trusted when the operator made them.
    Then `next_fire` is advanced (a one-shot is disabled and kept, as done, for a week).
 
 From the inbox the item takes the path every other item takes: the delivery loop wakes the

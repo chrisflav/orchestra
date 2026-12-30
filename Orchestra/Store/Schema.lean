@@ -417,7 +417,8 @@ structure ResidentWatchRow where
     `NULL` once a one-shot has fired — and `last_fired` when it last was. `missed` is what is done
     with a run nobody was there for: `once` (delivered late, once) or `skip`. `trusted` is whether
     its deliveries are trusted inbox items: `false` for one made in a turn that carried an
-    untrusted item, `NULL` (trusted) on rows written before the column. -/
+    untrusted item. Rows written before the column were backfilled by migration
+    `0024_resident_schedule_trust` (trusted when the operator made them); `NULL` reads as untrusted. -/
 @[model (dbName := "resident_schedule") orchestra]
 structure ResidentScheduleRow where
   id : AutoKey
