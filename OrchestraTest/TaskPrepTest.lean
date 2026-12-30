@@ -475,10 +475,13 @@ def enqueueTask_checksTheNameAsGivenWhenThePatCannotSeeIt : Test := do
       (msg := "under the name as given")
     TestM.assert (w.log.any fun l => mentions l s!"GitHub answers {status} for acme/{name}" &&
       mentions l "as given") (msg := s!"the fallback is logged: {w.log}")
-  -- Excluded by the name as given: refused before GitHub is asked, as ever.
-  let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn ["acme/*", "!acme/secrets"]
-    (acme "secrets")) "parent") world
-  TestM.assert (match r with | some (.error _) => true | _ => false) "an excluded name is refused"
+  -- Excluded by the name as given, and not visible: still held to the exclusion. (`resolve`
+  -- refuses such a name first; here it reaches the check with the policy it was resolved under.)
+  let excluded := { namedSpawn ["acme/*", "!acme/secrets"] (acme "tools") with
+    repo := some (acme "secrets") }
+  let (r, w) ← runFake (enqueueTaskWith cfg excluded "parent") world
+  TestM.assert (match r with | some (.error e) => mentions e "acme/secrets is not one" | _ => false)
+    s!"an excluded name is refused: {repr r}"
   TestM.assertEqual w.queueEntries.size 0
   -- A rename the lookup shows onto an excluded name is still refused.
   let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn ["acme/*", "!acme/secrets"]
