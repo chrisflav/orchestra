@@ -796,6 +796,10 @@ without a repository ({e}); starting it without one"
     let seedDir ← match keepsWorkspaces, fork with
       | true, some f => some <$> Repo.seedPath f
       | _, _         => pure none
+    -- What the per-task checkout made above borrows (`Exec.SessionSpec.borrowedObjects`).
+    let borrowedObjects ← match keepsWorkspaces, repoPair with
+      | true, some p => some <$> Repo.cacheObjectsDir p.fork
+      | _, _         => pure none
     -- The tools a session without a repository can use: the repository-scoped ones need one.
     let allowedTools ← Server.withoutRepoScopedTools repoPair (record.tools.getD allOptionalTools)
       (warn := false)
@@ -863,6 +867,7 @@ without a repository ({e}); starting it without one"
           (if isResident then some record.id else workspaceOf.map (·.1)) else none
       continuationOptional := isResident || (workspaceOf.map (·.2) |>.getD false)
       seedDir
+      borrowedObjects
       -- Someone is waiting on the other end: a full cluster is said at once, not after minutes.
       roomWaitSeconds := 0
       grants  := Sandbox.grantsFor agentDef.sandboxPaths appConfig.additionalSandboxPaths

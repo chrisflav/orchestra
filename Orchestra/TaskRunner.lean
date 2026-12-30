@@ -1224,6 +1224,13 @@ toolchain file say runs as the daemon's user."
   let seedDir ← if persistent && !isolated then
       guardCheckout (ioTask.repo.mapM (seedPath ·.fork))
     else pure none
+  -- The cache's object store a per-task checkout was cloned `--shared` to borrow (and only that
+  -- checkout: a commit's checkout and a workspace without a repository borrow nothing). The
+  -- backend copies this store into the task's environment, and refuses a checkout whose
+  -- `alternates` names any other (`Exec.SessionSpec.borrowedObjects`).
+  let borrowedObjects ← if taskCheckout && checkout.isNone then
+      guardCheckout (ioTask.repo.mapM (cacheObjectsDir ·.fork))
+    else pure none
   -- Resolve allowed tools: prefer explicit `tools` list, fall back to `mode` for backwards compat.
   -- Here rather than beside the MCP server that serves them, because they are part of what the
   -- task's kleis token says, and that token is derived before the session is opened (below).
@@ -1268,6 +1275,7 @@ toolchain file say runs as the daemon's user."
     workspaceFallback := if persistent && p.predecessorOver && p.sessionOwnerId != continuesFrom
       then p.sessionOwnerId else none
     seedDir
+    borrowedObjects
     cancelled := match cancelToken with
       | some t => t.isCancelled
       | none   => pure false

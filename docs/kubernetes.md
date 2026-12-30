@@ -79,11 +79,30 @@ With `task_volumes` each task's checkout is prepared on the daemon's machine in 
 own before it is copied into the pod. That checkout borrows the repository's cache clone's objects
 (`git clone --shared`, recorded in `.git/objects/info/alternates`) rather than holding a copy, so a
 large repository's pack is on the daemon's disk once however many tasks run (measured on a 512 MiB
-pack: 172 KiB per checkout against 512 MiB). The copy into the pod carries the borrowed objects
-along and leaves the `alternates` file out, so the repository in the pod is complete and borrows
-nothing. This is safe because no agent runs on the daemon's machine with this backend and nothing
-under `.git` is copied back out of a pod: only the daemon's own git touches the cache and the
-checkout's `.git`, and git never writes into an object store it borrows from.
+pack: 172 KiB per checkout against 512 MiB). The `alternates` entry is the cache's real path,
+links resolved, so a data directory reached through a symlink works too.
+
+The copy into the pod carries the borrowed objects along and leaves the `alternates` file out, so
+the repository in the pod is complete and borrows nothing. Which store is copied is never read from
+the staged tree: the daemon names the one the checkout was made to borrow, and the copy fails if
+the checkout's `alternates` names anything else. Every other staged directory — seeds exported from
+an earlier pod, memory, plugin directories — is copied without any `alternates` file at any depth,
+and none of them is read for one, so a repository an agent left in a seed cannot point the daemon at
+another repository's objects.
+
+This is safe because no agent runs on the daemon's machine with this backend and nothing under
+`.git` is copied back out of a pod: the daemon's own git is all that writes the checkout's `.git`,
+and git never writes into an object store it borrows from. The cache clone is the exception to
+watch: `orchestra interactive` and `orchestra run` on the daemon's machine work in it locally, so
+on a host where those are used an agent may have written into the cache that later checkouts
+borrow. Check it with `git -C <cache clone> fsck --full`, or remove it to have it cloned again.
+
+The cache clone is not fetched again once it exists. A per-task checkout is brought up to the
+upstream's default branch by its own fetch, which stores what is newer than the cache in the
+checkout's own objects, so a cache that is months old makes each checkout fetch, and the pod
+receive, months of history again. Not fetching keeps the cache's objects still: a fetch can
+repack or prune the store while checkouts borrow from it. To refresh it, remove the cache clone
+while no task is being prepared on that repository; the next task clones it again.
 
 ## what you need
 

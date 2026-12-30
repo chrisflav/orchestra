@@ -693,6 +693,15 @@ its session refers to."
 def cacheObjectsPath (mainPath : System.FilePath) : System.FilePath :=
   mainPath / ".git" / "objects"
 
+/-- The object store of `fork`'s cache clone by its real path, with every link resolved: what a
+    per-task checkout's `objects/info/alternates` names (`ensureTaskCheckout`), and what the task
+    runner tells the backend the checkout borrows (`Exec.SessionSpec.borrowedObjects`). The real
+    path, so that a data directory reached through a symlink names the same store in both. As
+    configured when the store is not there to resolve. -/
+def cacheObjectsDir (fork : Repository) : IO System.FilePath := do
+  let objects := cacheObjectsPath (← clonePath fork)
+  try IO.FS.realPath objects catch _ => pure objects
+
 /-- Where a single task's checkout is prepared, for a backend that keeps the workspace itself
     (`Exec.Backend.persistentWorkspaces`). One directory per task rather than a pooled slot: the
     tree is only what the task's own workspace is filled from, and is removed when the task ends. -/
@@ -703,6 +712,16 @@ def taskCheckoutPath (fork : Repository) (taskId : String) : IO System.FilePath 
     same backends (`TaskVolumes.seedPaths` in the kubernetes backend). -/
 def seedPath (fork : Repository) : IO System.FilePath := do
   return (← workDir) / fork.owner / s!"{fork.name}-seed"
+
+/-- Clone the cache clone at `mainPath` into `path` borrowing its objects (`git clone --shared`),
+    and point the clone at `fork` and `upstream` (`configureClone`). `resetLocalConfig` removes
+    every `alternates` it finds, and writes back only the cache's object store, by its real path:
+    the one the backend staging the checkout expects (`cacheObjectsDir`), even when the data
+    directory is reached through a symlink. -/
+def cloneBorrowing (fork upstream : Repository) (mainPath path : System.FilePath) : IO Unit := do
+  runGit' #["clone", "--local", "--shared", mainPath.toString, path.toString]
+  configureClone fork upstream path
+    (alternates := some (← IO.FS.realPath (cacheObjectsPath mainPath)))
 
 /-- A fresh checkout of `fork` for task `taskId`, on an up-to-date default branch: what `ensureSlot`
     produces for a reset slot, without the pool. A leftover directory of the same name — a task
@@ -720,8 +739,11 @@ def seedPath (fork : Repository) : IO System.FilePath := do
     a checkout, and no agent ever runs on this machine with it: the checkout is copied into the
     pod (`Exec.Kubernetes.stageIn`, which copies the borrowed objects in as well, so the pod's
     repository is whole and borrows nothing), and what comes back out never includes `.git`
-    (`unpackFromPod` with `dropGit`). The cache and the checkout's `.git` are written by the
-    daemon's own git alone, which reads an alternate and never writes one. A pooled slot is
+    (`unpackFromPod` with `dropGit`). The checkout's `.git` is written by the daemon's own git
+    alone, which reads an alternate and never writes one; so is the cache, except on a host where
+    `orchestra interactive` or `orchestra run` works in it locally. The cache is not fetched again
+    once it exists (`ensureCacheClone`): what is newer lands in each checkout's own objects, and a
+    fetch of the daemon's never repacks or prunes the store under its borrowers. A pooled slot is
     granted to an agent on this machine read-write, by path; one that borrowed from the cache
     would need the cache's object store granted to the agent too, and so slots keep copies
     (`ensureSlot`). -/
@@ -732,9 +754,7 @@ def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
   removeTree path
   if let some parent := path.parent then IO.FS.createDirAll parent
   IO.println s!"  Preparing a checkout for {taskId} at {path}..."
-  runGit' #["clone", "--local", "--shared", mainPath.toString, path.toString]
-  -- `resetLocalConfig` removes every `alternates` it finds, and writes back only this one.
-  configureClone fork upstream path (alternates := some (cacheObjectsPath mainPath))
+  cloneBorrowing fork upstream mainPath path
   resetSlot path (githubUrl upstream) token
   return path
 

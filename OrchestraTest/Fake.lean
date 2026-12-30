@@ -1504,6 +1504,7 @@ instance : MonadWorkspace M where
     if (← dirAt? p).isNone then setDir p {}
     return p
   seedPath fork := return s!"repos/{fork.owner}/{fork.name}-seed"
+  cacheObjectsDir fork := return s!"repos/{fork.owner}/{fork.name}/.git/objects"
   ensureTaskWorkspace taskId := do
     wsCall s!"ensureTaskWorkspace {taskId}"
     emptyDir s!"workspaces/task-{taskId}"
