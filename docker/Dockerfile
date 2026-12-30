@@ -3,11 +3,17 @@
 #
 # The dependency set here mirrors container/configuration.nix, which is the existing NixOS/Incus
 # packaging of the same thing — keep the two in sync when either changes.
+#
+# Everything fetched from outside is pinned: base images by digest (the tag beside each says what
+# the digest was when it was taken), elan by release with its tarball's sha256, Node by the image
+# it is copied from, Claude Code by version. A bump is a commit that changes one of these, never a
+# rebuild that happened to fetch something new. To move an image, take the digest of the tag's
+# current index: `docker buildx imagetools inspect <tag>`.
 
 # ---- landrun ----
 # Orchestra launches every agent through landrun (Orchestra/Sandbox.lean); there is no bypass, so
 # this is a hard runtime dependency rather than an optional hardening step.
-FROM golang:1.24-bookworm AS landrun
+FROM golang:1.24-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS landrun
 ARG LANDRUN_VERSION=v0.1.15
 RUN GOBIN=/out go install github.com/zouuup/landrun/cmd/landrun@${LANDRUN_VERSION}
 
@@ -15,8 +21,9 @@ RUN GOBIN=/out go install github.com/zouuup/landrun/cmd/landrun@${LANDRUN_VERSIO
 # The dashboard's UI is a React/TypeScript app built by Vite. It is a build artifact, not a
 # tracked file (see .gitignore), so it is compiled here rather than copied in. Node appears
 # again in the runtime stage below, but only for the Claude Code CLI — nothing at run time
-# needs this toolchain, so it stays confined to its own stage.
-FROM node:22-bookworm-slim AS web
+# needs this toolchain, so it stays confined to its own stage. The runtime's Node is copied from this
+# stage too, so the two cannot differ (Node 22.24.0 at this digest).
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 WORKDIR /web
 # Dependencies first: this layer is keyed on the lockfile alone, so editing a component does
 # not re-run `npm ci`.
@@ -29,7 +36,7 @@ RUN npm run build
 # elan is installed directly rather than using a Lean base image, so the toolchain pinned by
 # lean-toolchain is fetched exactly as `lake` would locally. `build-essential` provides the `cc`
 # that ffi/UnixSocket.c (the daemon's Unix-socket shim) and leansqlite's amalgamation need.
-FROM debian:bookworm-slim AS build
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS build
 # libpq-dev and pkg-config are for the record store, which is PostgreSQL (see
 # Orchestra/Store/Connection.lean). libpq-dev carries the header the FFI shim in `db` compiles
 # against and the `libpq.so` symlink the executables link by absolute path; pkg-config is how
@@ -38,10 +45,19 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git build-essential libpq-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
+# elan's release tarball, checked against its sha256 (the digest GitHub records for the release
+# asset), rather than whatever `elan-init.sh` on elan's default branch says to fetch today. The same
+# version as docker/agent.Dockerfile's.
+ARG ELAN_VERSION=v4.2.4
+ARG ELAN_SHA256=42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63
 ENV ELAN_HOME=/root/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
-RUN curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-      | sh -s -- -y --no-modify-path --default-toolchain none
+RUN curl -fsSL -o /tmp/elan.tar.gz \
+      "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum --check --status \
+ && tar -xzf /tmp/elan.tar.gz -C /tmp elan-init \
+ && /tmp/elan-init -y --no-modify-path --default-toolchain none \
+ && rm -f /tmp/elan.tar.gz /tmp/elan-init
 WORKDIR /src
 COPY lean-toolchain lakefile.lean lake-manifest.json Orchestra.lean ./
 COPY Main.lean Orchestrad.lean ./
@@ -61,7 +77,7 @@ COPY MigrateSqlite.lean ./
 RUN lake build orchestra orchestrad orchestra-migrate-sqlite
 
 # ---- runtime ----
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 # git/gh: repo and PR operations. openssl: signs the GitHub App JWT (Orchestra/GitHub.lean).
 # jq: used by the entrypoint to emit config.json. build-essential + elan (below): agent tasks
@@ -90,9 +106,18 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
          > /etc/apt/sources.list.d/github-cli.list \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends gh nodejs \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
+
+# Node, for the Claude Code CLI: copied from the pinned image the front-end is built in, not
+# installed by a NodeSource setup script piped into a shell. `npm` and `npx` are the links the
+# official image makes.
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
+COPY --from=web /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && node --version && npm --version
 
 # kubectl, for the `kubernetes` execution backend: the daemon creates each task's pod, stages the
 # checkout and runs every command in it through `kubectl` (docs/kubernetes.md). Without it here an
@@ -109,7 +134,11 @@ RUN curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin
  && rm -f /tmp/kubectl /tmp/kubectl.sha256 \
  && kubectl version --client=true --output=yaml >/dev/null
 
-RUN npm install -g @anthropic-ai/claude-code
+# An exact version, so the image's agent CLI changes only in a commit that changes this. Pass
+# `--build-arg CLAUDE_CODE_VERSION=...` to build another.
+ARG CLAUDE_CODE_VERSION=2.1.352
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+ && npm cache clean --force
 
 # Skills shipped with orchestra, seeded into /config on first start by the entrypoint. Baked in
 # at a fixed path because /config is a bind mount and starts empty.
@@ -146,8 +175,15 @@ ENV HOME=/home/orchestra \
     XDG_DATA_HOME=/data \
     ELAN_HOME=/home/orchestra/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
-RUN curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-      | sh -s -- -y --no-modify-path --default-toolchain none
+# The build stage's ARGs do not reach this one; declared again, with the same values.
+ARG ELAN_VERSION=v4.2.4
+ARG ELAN_SHA256=42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63
+RUN curl -fsSL -o /tmp/elan.tar.gz \
+      "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum --check --status \
+ && tar -xzf /tmp/elan.tar.gz -C /tmp elan-init \
+ && /tmp/elan-init -y --no-modify-path --default-toolchain none \
+ && rm -f /tmp/elan.tar.gz /tmp/elan-init
 
 # Pre-create every $HOME path the agent sandbox grants access to.
 #

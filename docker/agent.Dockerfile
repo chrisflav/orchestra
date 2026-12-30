@@ -33,16 +33,21 @@
 # a claim makes it persist and `init.sh` gets cheap from the second task onward. It is also where
 # `Sandbox.grantsFor` already expects it: `.elan` and `.cache` are home-relative writable grants.
 
-FROM node:22-slim
+# Pinned by digest; the tag is what the digest was when it was taken (Node 22.24.0, Debian
+# bookworm). Move it with `docker buildx imagetools inspect node:22-slim`.
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
-# Resolved to exact versions by CI before the build (.github/workflows/docker-agent.yml), so the
-# image is reproducible and its tag says what is in it. `latest` is the default for a local
-# `docker build`, where nobody has resolved it.
-ARG CLAUDE_CODE_VERSION=latest
+# Resolved to an exact version by CI before the build (.github/workflows/docker-agent.yml), so the
+# image is reproducible and its tag says what is in it. A local `docker build` gets this exact
+# version rather than whatever `latest` is that day.
+ARG CLAUDE_CODE_VERSION=2.1.352
 # Pinned rather than resolved: these move slowly, and a bump should be a commit somebody made
-# rather than something a Monday build did.
+# rather than something a Monday build did. Each tarball is checked against its sha256 — the digest
+# GitHub records for the release asset — so a bump changes both lines.
 ARG ELAN_VERSION=v4.2.4
+ARG ELAN_SHA256=42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63
 ARG UV_VERSION=0.12.7
+ARG UV_SHA256=788f18abea7c5f55d6216e4f5613fd89d4d59b631efeec117b2b07fe72f1da21
 # The kubectl the *agent* runs, which is a different thing from the one the daemon drives this pod
 # with — that one is on the daemon and never enters the image. Kubernetes supports a client one
 # minor version either side of the server, so this does not have to track any particular cluster;
@@ -117,8 +122,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
 # so a task stops downloading 7.5 GB and every pod on a node shares one copy of the oleans. See
 # docker/lean-cache-shim.sh and "a shared Lean cache" in docs/kubernetes.md. `lean-cache-warm` is
 # the other half -- what fills that cache -- and lives here so the two cannot drift apart.
-RUN curl -fsSL "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" \
-      | tar -xz -C /tmp \
+RUN curl -fsSL -o /tmp/elan.tar.gz \
+      "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum --check --status \
+ && tar -xzf /tmp/elan.tar.gz -C /tmp \
+ && rm -f /tmp/elan.tar.gz \
  && install -m 0755 /tmp/elan-init /usr/local/bin/elan \
  && ELAN_HOME=/tmp/elan-probe /tmp/elan-init -y --no-modify-path --default-toolchain none >/dev/null \
  && for shim in /tmp/elan-probe/bin/*; do \
@@ -163,8 +171,11 @@ RUN curl --version | head -1 && curl -fsS -o /dev/null https://github.com
 
 # uv, the Python package and version manager. A static binary plus its `uvx` runner; the Pythons
 # and virtualenvs it installs go under $HOME.
-RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" \
-      | tar -xz -C /tmp \
+RUN curl -fsSL -o /tmp/uv.tar.gz \
+      "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "${UV_SHA256}  /tmp/uv.tar.gz" | sha256sum --check --status \
+ && tar -xzf /tmp/uv.tar.gz -C /tmp \
+ && rm -f /tmp/uv.tar.gz \
  && install -m 0755 /tmp/uv-x86_64-unknown-linux-gnu/uv /tmp/uv-x86_64-unknown-linux-gnu/uvx /usr/local/bin/ \
  && rm -rf /tmp/uv-x86_64-unknown-linux-gnu \
  && uv --version
