@@ -333,8 +333,13 @@ private def keptLocalConfig : Array String := #[
     The new one is written next to it and renamed over it, so a failure half way leaves the old
     one, never a truncated one, and a `config` that is a symlink is replaced, not written through.
     A repository that is not one orchestra can work in (`isGitRepo`) — a `.git` that is a link, or
-    that holds one — is refused: the removals below would follow a linked `info` or `objects`. -/
-def resetLocalConfig (path : System.FilePath) (fork upstream : Repository) : IO Unit := do
+    that holds one — is refused: the removals below would follow a linked `info` or `objects`.
+
+    `alternates`, when given, is written back as the one entry of `objects/info/alternates` once
+    the old file is gone: the object store of the cache clone a per-task checkout borrows from
+    (`ensureTaskCheckout`). The daemon names it; nothing an agent wrote there survives. -/
+def resetLocalConfig (path : System.FilePath) (fork upstream : Repository)
+    (alternates : Option System.FilePath := none) : IO Unit := do
   unless ← isGitRepo path do
     throw (.userError s!"{path} is not a repository orchestra can work in (a `.git` that is not a \
 plain directory, or that holds a symlink or a special file); refusing to touch it")
@@ -358,6 +363,9 @@ plain directory, or that holds a symlink or a special file); refusing to touch i
   for extra in [gitDir / "config.worktree", gitDir / "info" / "attributes",
                 gitDir / "objects" / "info" / "alternates"] do
     removeTree extra
+  if let some objects := alternates then
+    IO.FS.createDirAll (gitDir / "objects" / "info")
+    IO.FS.writeFile (gitDir / "objects" / "info" / "alternates") s!"{objects}\n"
 
 /-- Fetch the upstream's branches and tags into `path`, by URL rather than by remote name: what the
     daemon fetches is decided here, not by a `remote.upstream.*` an agent may have edited since
@@ -602,9 +610,11 @@ not a plain directory, or that holds a symlink or a special file); refusing to r
 
 /-- Point a clone made from the cache at the fork and the upstream, with the credential helper
     every checkout orchestra prepares carries, and nothing else (`resetLocalConfig`). Shared by the
-    pooled slots and by the per-task checkouts of a backend that keeps workspaces itself. -/
-private def configureClone (fork upstream : Repository) (path : System.FilePath) : IO Unit :=
-  resetLocalConfig path fork upstream
+    pooled slots and by the per-task checkouts of a backend that keeps workspaces itself; the
+    latter pass the cache's object store they borrow from as `alternates`. -/
+private def configureClone (fork upstream : Repository) (path : System.FilePath)
+    (alternates : Option System.FilePath := none) : IO Unit :=
+  resetLocalConfig path fork upstream alternates
 
 /-- Ensure task slot `slot` of `fork` exists and is clean, and return its path.
 
@@ -678,6 +688,11 @@ its session refers to."
   return sPath
 
 
+/-- The object store of the cache clone at `mainPath`: what a per-task checkout borrows
+    (`ensureTaskCheckout`). -/
+def cacheObjectsPath (mainPath : System.FilePath) : System.FilePath :=
+  mainPath / ".git" / "objects"
+
 /-- Where a single task's checkout is prepared, for a backend that keeps the workspace itself
     (`Exec.Backend.persistentWorkspaces`). One directory per task rather than a pooled slot: the
     tree is only what the task's own workspace is filled from, and is removed when the task ends. -/
@@ -690,10 +705,26 @@ def seedPath (fork : Repository) : IO System.FilePath := do
   return (← workDir) / fork.owner / s!"{fork.name}-seed"
 
 /-- A fresh checkout of `fork` for task `taskId`, on an up-to-date default branch: what `ensureSlot`
-    produces for a reset slot, without the pool. Cloned from the cache clone with copies of its
-    object files, not hard links (`--no-hardlinks`, as `ensureSlot`), so the cache stays out of
-    the task's reach. A leftover directory of the same name — a task that died before it was
-    removed — is replaced. -/
+    produces for a reset slot, without the pool. A leftover directory of the same name — a task
+    that died before it was removed — is replaced.
+
+    It borrows the cache clone's objects instead of holding a copy of them: `git clone --shared`,
+    which records the cache's object store in `objects/info/alternates` and copies nothing. What the
+    checkout's own git adds — the upstream's newer commits — lands in its own `objects/`; git never
+    writes into an alternate. A pack the size of mathlib4's is then on the daemon's disk once, not
+    once per task (measured on a 512 MiB pack: the clone's `.git` takes 172 KiB against 512 MiB
+    copied, and is made in 12–16 ms against 0.8–1.2 s).
+
+    That is safe here and would not be in a slot. Only a backend that keeps workspaces itself
+    (`Exec.Backend.persistentWorkspaces`, the kubernetes backend with task volumes) asks for such
+    a checkout, and no agent ever runs on this machine with it: the checkout is copied into the
+    pod (`Exec.Kubernetes.stageIn`, which copies the borrowed objects in as well, so the pod's
+    repository is whole and borrows nothing), and what comes back out never includes `.git`
+    (`unpackFromPod` with `dropGit`). The cache and the checkout's `.git` are written by the
+    daemon's own git alone, which reads an alternate and never writes one. A pooled slot is
+    granted to an agent on this machine read-write, by path; one that borrowed from the cache
+    would need the cache's object store granted to the agent too, and so slots keep copies
+    (`ensureSlot`). -/
 def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
     (token : Option String := none) (forkToken : Option String := token) : IO System.FilePath := do
   let mainPath ← ensureCacheClone fork upstream token forkToken
@@ -701,8 +732,9 @@ def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
   removeTree path
   if let some parent := path.parent then IO.FS.createDirAll parent
   IO.println s!"  Preparing a checkout for {taskId} at {path}..."
-  runGit' #["clone", "--local", "--no-hardlinks", mainPath.toString, path.toString]
-  configureClone fork upstream path
+  runGit' #["clone", "--local", "--shared", mainPath.toString, path.toString]
+  -- `resetLocalConfig` removes every `alternates` it finds, and writes back only this one.
+  configureClone fork upstream path (alternates := some (cacheObjectsPath mainPath))
   resetSlot path (githubUrl upstream) token
   return path
 

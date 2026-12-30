@@ -1419,6 +1419,40 @@ def nestedUnder (hostPath : String) (paths : Array String) : Array String :=
   paths.filterMap fun p =>
     if p.startsWith (root ++ "/") then some ("." ++ p.drop root.length) else none
 
+/-- Create a directory in the pod, and everything above it. Tried again when the connection
+    fails: `mkdir -p` of what is there already is nothing. -/
+def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
+  let (code, _, err) ← retryOnConnection cfg s!"creating {dir} in pod {podName}"
+    fun _ => kube cfg #["exec", podName, "--", "mkdir", "-p", dir]
+  if code != 0 then
+    throw (IO.userError s!"kubernetes: could not create {dir} in the pod: {err.trimAscii}")
+
+/-- The object stores a checkout at `hostPath` borrows (`objects/info/alternates`), which its copy
+    in the pod has to be given: a per-task checkout is cloned `--shared` from the cache clone
+    (`Repo.ensureTaskCheckout`), and the cache's path means nothing in the pod.
+
+    Only an entry that is an absolute path to a real directory named `objects` directly inside a
+    `.git` directory is taken, which is what the daemon writes; anything else is left out, and the
+    pod's repository then lacks what it named, which its git reports. The file is the daemon's own
+    on this backend — nothing in `.git` is ever copied back out of a pod (`unpackFromPod` with
+    `dropGit`) — so this is a check of form, not a defence. -/
+def borrowedObjectDirs (hostPath : System.FilePath) : IO (Array System.FilePath) := do
+  let file := hostPath / ".git" / "objects" / "info" / "alternates"
+  unless (← Utils.pathKind file) == some .file do return #[]
+  let mut dirs := #[]
+  for line in (← IO.FS.readFile file).splitOn "\n" do
+    let entry := line.trimAscii.toString
+    if entry.isEmpty || entry.startsWith "#" || !entry.startsWith "/" then continue
+    let dir := System.FilePath.mk entry
+    unless (← Utils.pathKind dir) == some .dir do continue
+    let real ← try IO.FS.realPath dir catch _ => continue
+    unless real.normalize == dir.normalize do continue
+    unless dir.fileName == some "objects" do continue
+    let some parent := dir.parent | continue
+    unless parent.fileName == some ".git" && (← Utils.pathKind parent) == some .dir do continue
+    dirs := dirs.push dir
+  return dirs
+
 /-- Copy a directory into the pod. Skipped, not failed, when the source is not there: an agent
     backend may declare a plugin directory this machine does not have, exactly as with landrun.
 
@@ -1426,18 +1460,36 @@ def nestedUnder (hostPath : String) (paths : Array String) : Array String :=
     `./` member, and restoring that member means `chmod` and `utime` on the extraction root — which
     here is a mount point owned by root, under a `tar` that is not root, so the whole extraction
     fails on the first thing it does. Nothing wants that member: the mount point already exists,
-    and its mode is the kubelet's business rather than the daemon's. -/
-def stageIn (cfg : Config) (podName hostPath podPath : String)
-    (alsoStaged : Array String := #[]) (memory : Bool := false) : IO Unit := do
+    and its mode is the kubelet's business rather than the daemon's.
+
+    A checkout that borrows objects (`borrowedObjectDirs`) has them copied in first, into its
+    `.git/objects` in the pod, and its `alternates` file left out: the pod's repository holds every
+    object itself, as a copied checkout's would, while the daemon's disk holds them once.
+    `excludes` (the configured ones) are not applied to the borrowed objects, which are git's. -/
+partial def stageIn (cfg : Config) (podName hostPath podPath : String)
+    (alsoStaged : Array String := #[]) (memory : Bool := false) (objects : Bool := false) :
+    IO Unit := do
   unless ← System.FilePath.pathExists (System.FilePath.mk hostPath) do return ()
   -- An empty directory has no entries to list, and `tar` refuses to create an empty archive.
   -- There is also nothing to carry: the mount point is already there.
   if (← (System.FilePath.mk hostPath).readDir).isEmpty then return ()
+  let borrowed ← if memory || objects then pure #[]
+    else borrowedObjectDirs (System.FilePath.mk hostPath)
+  unless borrowed.isEmpty do
+    let into := s!"{podPath}/.git/objects"
+    mkdirInPod cfg podName into
+    for dir in borrowed do
+      stageIn cfg podName dir.toString into (objects := true)
   -- The configured excludes, plus any staged path nested under this one: see `nestedUnder`. And,
   -- for a memory directory, what a cut-off merge left in it; a checkout's own files are its own.
+  -- A borrowed object store's own `info/alternates`, if it has one, is left out as well: the
+  -- pod's repository is to borrow nothing.
   let nested := (nestedUnder hostPath alsoStaged).flatMap fun n => #["--exclude", shellEscape n]
   let leftovers := if memory then mergeLeftoverExcludeArgs.map shellEscape else #[]
-  let excludes := String.intercalate " " ((excludeArgs cfg) ++ leftovers ++ nested).toList
+  let unborrow := if !borrowed.isEmpty then #["--exclude", "./.git/objects/info/alternates"]
+    else if objects then #["--exclude", "./info/alternates"] else #[]
+  let configured := if objects then #[] else excludeArgs cfg
+  let excludes := String.intercalate " " (configured ++ leftovers ++ nested ++ unborrow).toList
   -- `--exclude` before `-T`, not after: it applies only to names that come after it on the
   -- command line, so the other order silently carries everything `excludes` names. The POSIX
   -- format keeps modification times to the nanosecond, which the memory merge compares on the
@@ -1454,7 +1506,7 @@ tar {excludes} --null -T - --format=posix -cf - | \
   -- attempt before left, and adds nothing else — once that attempt's `tar` in the pod is stopped,
   -- which `supersedeScript` sees to: one left running could go on after this one, over its files.
   let (bytes, entries) ← treeSize (System.FilePath.mk hostPath)
-    (cfg.excludes ++ nestedUnder hostPath alsoStaged)
+    ((if objects then #[] else cfg.excludes) ++ nestedUnder hostPath alsoStaged)
   let seconds := copyBoundSeconds cfg bytes entries
   let (code, _, err) ← retryOnConnection cfg s!"copying {hostPath} into pod {podName}"
     fun n => shell (script n) seconds
@@ -1485,14 +1537,6 @@ def putFile (cfg : Config) (podName path contents : String) : IO Unit := do
       try IO.FS.removeDirAll dir catch _ => pure ()
   if code != 0 then
     throw (IO.userError s!"kubernetes: could not write {path} in the pod: {err.trimAscii}")
-
-/-- Create a directory in the pod, and everything above it. Tried again when the connection
-    fails: `mkdir -p` of what is there already is nothing. -/
-def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
-  let (code, _, err) ← retryOnConnection cfg s!"creating {dir} in pod {podName}"
-    fun _ => kube cfg #["exec", podName, "--", "mkdir", "-p", dir]
-  if code != 0 then
-    throw (IO.userError s!"kubernetes: could not create {dir} in the pod: {err.trimAscii}")
 
 /-- Carry one path into a pod that is already running, whether it is a file or a directory.
 

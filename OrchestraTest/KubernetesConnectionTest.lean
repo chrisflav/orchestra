@@ -339,4 +339,72 @@ def openSessionWhoseCreateStallsDeletesThePod : Test := do
   | none => TestM.fail "a session whose pod create stalled opened"
   TestM.assert deleted "and the pod it may have made is deleted by name"
 
+/-! ## A checkout that borrows its objects -/
+
+/-- `git args` in `cwd`, with an identity, failing the test on an error; its output, trimmed. -/
+private def git (cwd : System.FilePath) (args : Array String) : IO String := do
+  let out ← IO.Process.output { cmd := "git", cwd := cwd, args := #["-c", "user.name=t", "-c", "user.email=t@example.invalid"] ++ args }
+  unless out.exitCode == 0 do throw (.userError s!"git {args}: {out.stderr}")
+  return out.stdout.trimAscii.toString
+
+/-- A per-task checkout cloned `--shared` from a cache (`Repo.ensureTaskCheckout`), with a commit
+    of its own on top, is copied into the pod whole: the cache's objects are copied in beside the
+    checkout's own, and the pod's repository borrows nothing — its `alternates` is not there, and
+    `git fsck` finds every object. On the host the checkout holds only its own new objects. -/
+@[test]
+def stageInGivesABorrowingCheckoutItsObjects : Test := do
+  let (alternatesInPod, fsckOk, log, borrowed, hostObjects, cacheObjects) ←
+      withScratch "k8s-stage-borrowed" fun root => do
+    let kubectl ← fakeKubectl root "plain"
+    let cache := root / "cache"
+    IO.FS.createDirAll cache
+    discard <| git cache #["init", "-q"]
+    -- Random, so the pack is as large as the file: what is copied is then plain to measure.
+    let random := "head -c 300000 /dev/urandom > big"
+    discard <| IO.Process.output { cmd := "sh", cwd := cache, args := #["-c", random] }
+    discard <| git cache #["add", "big"]
+    discard <| git cache #["commit", "-q", "-m", "in the cache"]
+    discard <| git cache #["gc", "-q"]
+    let src := root / "src"
+    discard <| git root #["clone", "-q", "--local", "--shared", cache.toString, src.toString]
+    IO.FS.writeFile (src / "new") "the task's own\n"
+    discard <| git src #["add", "new"]
+    discard <| git src #["commit", "-q", "-m", "in the checkout"]
+    let borrowed ← borrowedObjectDirs src
+    IO.FS.createDirAll (root / "pod")
+    stageIn (configFor kubectl) "pod" src.toString (root / "pod").toString
+    let pod := root / "pod"
+    let fsck ← IO.Process.output { cmd := "git", args := #["fsck", "--full"], cwd := pod }
+    let du (d : System.FilePath) : IO Nat := do
+      let out ← IO.Process.output { cmd := "du", args := #["-sk", d.toString] }
+      return ((out.stdout.splitOn "\t").headD "0").trimAscii.toString.toNat!
+    return (← (pod / ".git" / "objects" / "info" / "alternates").pathExists,
+      fsck.exitCode == 0, ← git pod #["log", "--format=%s"], borrowed,
+      ← du (src / ".git" / "objects"), ← du (cache / ".git" / "objects"))
+  TestM.assertEqual borrowed.size 1 (msg := "the cache's object store is what the checkout borrows")
+  TestM.assert (!alternatesInPod) "the pod's repository borrows nothing"
+  TestM.assert fsckOk "and holds every object it needs"
+  TestM.assertEqual log "in the checkout\nin the cache"
+  TestM.assert (hostObjects < cacheObjects)
+    s!"on the host the checkout holds its own objects only ({hostObjects} KiB, the cache {cacheObjects} KiB)"
+
+/-- Only what the daemon writes is taken from an `alternates` file: an absolute path to a real
+    `objects` directory directly inside a `.git`. -/
+@[test]
+def onlyAGitObjectStoreIsBorrowed : Test := do
+  let dirs ← withScratch "k8s-borrowed-form" fun root => do
+    let good := root / "cache" / ".git" / "objects"
+    let notGit := root / "elsewhere" / "objects"
+    let notObjects := root / "cache" / ".git" / "refs"
+    for d in [good, notGit, notObjects] do IO.FS.createDirAll d
+    let link := root / "link"
+    discard <| IO.Process.output { cmd := "ln", args := #["-s", (root / "cache").toString, link.toString] }
+    let co := root / "co"
+    IO.FS.createDirAll (co / ".git" / "objects" / "info")
+    IO.FS.writeFile (co / ".git" / "objects" / "info" / "alternates") (String.intercalate "\n" [
+      good.toString, "# a comment", "../cache/.git/objects", notGit.toString, notObjects.toString,
+      (link / ".git" / "objects").toString, (root / "missing" / ".git" / "objects").toString, ""])
+    return (← borrowedObjectDirs co).map (·.toString.drop root.toString.length |>.toString)
+  TestM.assertEqual dirs.toList ["/cache/.git/objects"]
+
 end OrchestraTest.KubernetesConnection
