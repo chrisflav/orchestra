@@ -339,4 +339,176 @@ def openSessionWhoseCreateStallsDeletesThePod : Test := do
   | none => TestM.fail "a session whose pod create stalled opened"
   TestM.assert deleted "and the pod it may have made is deleted by name"
 
+/-! ## A checkout that borrows its objects -/
+
+/-- `git args` in `cwd`, with an identity, failing the test on an error; its output, trimmed. -/
+private def git (cwd : System.FilePath) (args : Array String) : IO String := do
+  let out ← IO.Process.output { cmd := "git", cwd := cwd, args := #["-c", "user.name=t", "-c", "user.email=t@example.invalid"] ++ args }
+  unless out.exitCode == 0 do throw (.userError s!"git {args}: {out.stderr}")
+  return out.stdout.trimAscii.toString
+
+private def mentions (hay needle : String) : Bool := (hay.splitOn needle).length > 1
+
+/-- A repository at `dir` with one commit holding `size` random bytes, packed: its objects are then
+    as large as the file, and plain to measure. -/
+private def repoWithPack (dir : System.FilePath) (size : Nat) (subject : String) : IO Unit := do
+  IO.FS.createDirAll dir
+  discard <| git dir #["init", "-q"]
+  let random := s!"head -c {size} /dev/urandom > big"
+  discard <| IO.Process.output { cmd := "sh", cwd := dir, args := #["-c", random] }
+  discard <| git dir #["add", "big"]
+  discard <| git dir #["commit", "-q", "-m", subject]
+  discard <| git dir #["gc", "-q"]
+
+/-- The pack files under `objects`, by name. -/
+private def packsIn (objects : System.FilePath) : IO (List String) := do
+  let dir := objects / "pack"
+  unless ← dir.pathExists do return []
+  return ((← dir.readDir).map (·.fileName)).toList.filter (·.endsWith ".pack")
+
+/-- `act` with `Dirs.dataBase` at `root`. -/
+private def withDataAt (root : System.FilePath) (act : IO α) : IO α := do
+  let previous ← Dirs.dataBaseOverride.get
+  Dirs.setDataBaseOverride (some root)
+  try act finally Dirs.setDataBaseOverride previous
+
+/-- A per-task checkout cloned from the cache (`Repo.cloneBorrowing`), with a commit of its own on
+    top, is copied into the pod whole: the cache's objects are copied in beside the checkout's
+    own, and the pod's repository borrows nothing — its `alternates` is not there, and `git fsck`
+    finds every object. On the host the checkout holds only its own new objects.
+
+    The data directory is reached through a symlink, as an operator's may be. The checkout's
+    `alternates` names the cache's real path, which is the one the task runner passes
+    (`Repo.cacheObjectsDir`), so the history arrives; told to expect the linked spelling instead,
+    the staging fails rather than leaving the pod a checkout without it. -/
+@[test]
+def stageInGivesABorrowingCheckoutItsObjects : Test := do
+  let fork : Repository := { owner := "acme", name := "widgets" }
+  let (alternatesInPod, fsckOk, log, written, hostObjects, cacheObjects, linkedRefused) ←
+      withScratch "k8s-stage-borrowed" fun root => do
+    let kubectl ← fakeKubectl root "plain"
+    let realData := root / "real-data"
+    IO.FS.createDirAll realData
+    let data := root / "data"
+    discard <| IO.Process.output { cmd := "ln", args := #["-s", realData.toString, data.toString] }
+    withDataAt data do
+      let cache ← Repo.clonePath fork
+      repoWithPack cache 300000 "in the cache"
+      let src := root / "src"
+      Repo.cloneBorrowing fork fork cache src
+      IO.FS.writeFile (src / "new") "the task's own\n"
+      discard <| git src #["add", "new"]
+      discard <| git src #["commit", "-q", "-m", "in the checkout"]
+      let expected ← Repo.cacheObjectsDir fork
+      let written ← IO.FS.readFile (src / ".git" / "objects" / "info" / "alternates")
+      let pod := root / "pod"
+      IO.FS.createDirAll pod
+      stageIn (configFor kubectl) "pod" src.toString pod.toString (workspace := true)
+        (borrow := some expected)
+      let fsck ← IO.Process.output { cmd := "git", args := #["fsck", "--full"], cwd := pod }
+      let du (d : System.FilePath) : IO Nat := do
+        let out ← IO.Process.output { cmd := "du", args := #["-sk", d.toString] }
+        return ((out.stdout.splitOn "\t").headD "0").trimAscii.toString.toNat!
+      let pod2 := root / "pod2"
+      IO.FS.createDirAll pod2
+      let linkedRefused ← try
+          stageIn (configFor kubectl) "pod" src.toString pod2.toString (workspace := true)
+            (borrow := some (Repo.cacheObjectsPath cache))
+          pure false
+        catch e => pure (mentions (toString e) "refusing to stage")
+      return (← (pod / ".git" / "objects" / "info" / "alternates").pathExists,
+        fsck.exitCode == 0, ← git pod #["log", "--format=%s"],
+        written.trimAscii.toString == (realData / "repos" / "acme" / "widgets" / ".git" /
+          "objects").toString,
+        ← du (src / ".git" / "objects"), ← du (cache / ".git" / "objects"), linkedRefused)
+  TestM.assert written "the checkout's alternates names the cache's real path"
+  TestM.assert (!alternatesInPod) "the pod's repository borrows nothing"
+  TestM.assert fsckOk "and holds every object it needs"
+  TestM.assertEqual log "in the checkout\nin the cache"
+  TestM.assert (hostObjects < cacheObjects)
+    s!"on the host the checkout holds its own objects only ({hostObjects} KiB, the cache {cacheObjects} KiB)"
+  TestM.assert linkedRefused "an entry other than the expected spelling fails the staging"
+
+/-- A workspace checkout's `alternates` must name exactly the store the daemon says it borrows. Any
+    other entry — another store, a relative or linked spelling of the same one, an entry when
+    none is expected — fails, as does an `alternates` that is not a regular file. -/
+@[test]
+def onlyTheExpectedObjectStoreIsBorrowed : Test := do
+  let results ← withScratch "k8s-borrowed-form" fun root => do
+    let good := root / "cache" / ".git" / "objects"
+    let other := root / "other" / ".git" / "objects"
+    for d in [good, other] do IO.FS.createDirAll d
+    let link := root / "link"
+    discard <| IO.Process.output { cmd := "ln", args := #["-s", (root / "cache").toString, link.toString] }
+    let co := root / "co"
+    let file := co / ".git" / "objects" / "info" / "alternates"
+    IO.FS.createDirAll (co / ".git" / "objects" / "info")
+    let attempt (contents : String) (expected : Option System.FilePath) :
+        IO (Except String (List String)) := do
+      Utils.removeTree file
+      IO.FS.writeFile file contents
+      try
+        let dirs ← borrowedObjectDirs co expected
+        return .ok (dirs.map (·.toString.drop root.toString.length |>.toString)).toList
+      catch e => return .error (toString e)
+    let ok ← attempt s!"# the cache\n{good}\n\n" (some good)
+    let another ← attempt s!"{good}\n{other}\n" (some good)
+    let relative ← attempt "../../../cache/.git/objects\n" (some good)
+    let linked ← attempt s!"{link / ".git" / "objects"}\n" (some good)
+    let unexpected ← attempt s!"{good}\n" none
+    let comments ← attempt "# nothing\n" none
+    Utils.removeTree file
+    let none_ ← (borrowedObjectDirs co (some good)).toBaseIO
+    discard <| IO.Process.output { cmd := "ln", args := #["-s", (root / "x").toString, file.toString] }
+    let linkFile ← (borrowedObjectDirs co (some good)).toBaseIO
+    return (ok, another, relative, linked, unexpected, comments,
+      none_.toOption.map (·.size), linkFile.toOption.isNone)
+  let (ok, another, relative, linked, unexpected, comments, missing, linkRefused) := results
+  TestM.assert (ok.toOption == some ["/cache/.git/objects"]) s!"the expected store: {repr ok}"
+  for (what, r) in [("another store", another), ("a relative path", relative),
+                    ("a linked spelling", linked), ("an unexpected entry", unexpected)] do
+    TestM.assert (match r with | .error e => mentions e "refusing to stage" | _ => false)
+      s!"{what} fails the staging: {repr r}"
+  TestM.assert (comments.toOption == some []) "comments alone borrow nothing"
+  TestM.assert (missing == some 0) "no alternates, nothing borrowed"
+  TestM.assert linkRefused "an alternates that is a link fails"
+
+/-- A staged tree that is not the workspace — a seed exported from a pod, a memory directory — is
+    never read for borrowed objects, and carries no `alternates` file into the pod, at any depth:
+    a repository an agent left in a seed, pointing at another repository's object store on this
+    machine, gets none of that store copied in. The workspace's own nested repositories (a
+    submodule's store) lose theirs as well. -/
+@[test]
+def aSeedsAlternatesAreNeverFollowedNorCarried : Test := do
+  let (inPod, otherPacks, podPacks, wsNested, wsTop) ← withScratch "k8s-seed-alternates" fun root => do
+    let kubectl ← fakeKubectl root "plain"
+    let other := root / "other"
+    repoWithPack other 100000 "someone else's"
+    let otherObjects := other / ".git" / "objects"
+    let seed := root / "seed"
+    repoWithPack (seed / "deep" / "repo") 1000 "the seed's"
+    IO.FS.createDirAll (seed / ".git" / "objects" / "info")
+    for d in [seed / ".git", seed / "deep" / "repo" / ".git"] do
+      IO.FS.writeFile (d / "objects" / "info" / "alternates") s!"{otherObjects}\n"
+    let pod := root / "pod"
+    IO.FS.createDirAll pod
+    stageIn (configFor kubectl) "pod" seed.toString pod.toString
+    -- A workspace whose nested repository names the other store; its own names nothing.
+    let ws := root / "ws"
+    repoWithPack ws 1000 "the workspace's"
+    IO.FS.createDirAll (ws / "sub" / ".git" / "objects" / "info")
+    IO.FS.writeFile (ws / "sub" / ".git" / "objects" / "info" / "alternates") s!"{otherObjects}\n"
+    let wsPod := root / "ws-pod"
+    IO.FS.createDirAll wsPod
+    stageIn (configFor kubectl) "pod" ws.toString wsPod.toString (workspace := true)
+    let any (dirs : List System.FilePath) : IO Bool :=
+      dirs.anyM fun d => (d / "objects" / "info" / "alternates").pathExists
+    return (← any [pod / ".git", pod / "deep" / "repo" / ".git"], ← packsIn otherObjects,
+      (← packsIn (pod / ".git" / "objects")) ++ (← packsIn (pod / "deep" / "repo" / ".git" / "objects")),
+      ← any [wsPod / "sub" / ".git"], ← git wsPod #["log", "--format=%s"])
+  TestM.assert (!inPod) "no alternates file reaches the pod"
+  TestM.assert (podPacks.all (!otherPacks.contains ·)) s!"none of the other store is copied: {podPacks}"
+  TestM.assert (!wsNested) "a nested repository's alternates is left out of the workspace"
+  TestM.assertEqual wsTop "the workspace's"
+
 end OrchestraTest.KubernetesConnection

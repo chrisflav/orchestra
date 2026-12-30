@@ -151,8 +151,11 @@ structure LiveSession where
   /-- The turn in flight was abandoned on purpose — interrupted by a person, or by the turn
       timeout — so the error result it ends with is not counted as a failure of its own. -/
   abandoned : IO.Ref Bool
-  /-- Whether every item of the last turn handed over was trusted: what a schedule the resident
-      makes in it inherits (`Resident.scheduleTool`). `true` before the first. -/
+  /-- Whether the last turn handed over is trusted for scheduling (`Resident.turnTrust`): what a
+      schedule the resident makes in it inherits (`Resident.scheduleTool`). `false` before the
+      first: a resident's turns all reach the agent through `Manager.handTurn`, which sets this
+      before writing the turn, so before then the agent has been given nothing to act on, and a
+      schedule call that came anyway is not one a trusted party asked for. -/
   turnTrusted : IO.Ref Bool
   /-- When the memory directory was last brought back from the environment (`syncMemory`), epoch
       seconds: for `residents.memory_sync_interval`. -/
@@ -795,6 +798,10 @@ without a repository ({e}); starting it without one"
     let seedDir ← match keepsWorkspaces, fork with
       | true, some f => some <$> Repo.seedPath f
       | _, _         => pure none
+    -- What the per-task checkout made above borrows (`Exec.SessionSpec.borrowedObjects`).
+    let borrowedObjects ← match keepsWorkspaces, repoPair with
+      | true, some p => some <$> Repo.cacheObjectsDir p.fork
+      | _, _         => pure none
     -- The tools a session without a repository can use: the repository-scoped ones need one.
     let allowedTools ← Server.withoutRepoScopedTools repoPair (record.tools.getD allOptionalTools)
       (warn := false)
@@ -862,6 +869,7 @@ without a repository ({e}); starting it without one"
           (if isResident then some record.id else workspaceOf.map (·.1)) else none
       continuationOptional := isResident || (workspaceOf.map (·.2) |>.getD false)
       seedDir
+      borrowedObjects
       -- Someone is waiting on the other end: a full cluster is said at once, not after minutes.
       roomWaitSeconds := 0
       grants  := Sandbox.grantsFor agentDef.sandboxPaths appConfig.additionalSandboxPaths
@@ -993,8 +1001,8 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
         IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
 spawn_policy is not used: it queues through the client, under the client's queue_policy"
     -- The trust of the turn in flight, set as each is handed over (`Manager.handTurn`), for the
-    -- schedule tools: a wake-up made while handling an untrusted item is delivered untrusted.
-    let turnTrusted ← IO.mkRef true
+    -- schedule tools (`Resident.turnTrust`). Untrusted until the first turn is handed over.
+    let turnTrusted ← IO.mkRef false
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools
@@ -1799,7 +1807,7 @@ private def Manager.handTurn (mgr : Manager) (name : String) (s : LiveSession)
   let _ ← append s (.turnStarted turn)
   Resident.markSent ids turn seq
   s.abandoned.set false
-  s.turnTrusted.set (items.all (·.trusted))
+  s.turnTrusted.set (Resident.turnTrust items)
   s.turnStartedAt.set (← Usage.nowEpoch)
   try
     stream.sendLine (Wire.userTurn text)

@@ -179,15 +179,80 @@ def resolve_successIsRememberedAndFailureIsNot : Test := do
 
 -- Orchestra.GitHub.canonicalRepoDecision
 
-/-- The name GitHub answers after the redirects of a rename, `none` on a refusal or a body that
-    names nothing. -/
+/-- The name GitHub answers after the redirects of a rename; `notVisible` for a `404` or a `403`,
+    which the PAT gets for a repository it cannot see; `unknown` for any other refusal or a body
+    that names nothing. -/
 @[test]
 def canonical_theFullNameOfA2xxIsTheName : Test := do
-  let name (status : Nat) (body : String) := (GitHub.canonicalRepoDecision status body).map toString
-  TestM.assertEqual (name 200 "{\"full_name\":\"acme/new-name\"}") (some "acme/new-name")
-  TestM.assertEqual (name 404 "{\"full_name\":\"acme/new-name\"}") none
-  TestM.assertEqual (name 200 "{\"message\":\"Moved\"}") none
-  TestM.assertEqual (name 200 "not json") none
+  let name (status : Nat) (body : String) := GitHub.canonicalRepoDecision status body
+  TestM.assert (name 200 "{\"full_name\":\"acme/new-name\"}"
+    == (CanonicalName.named { owner := "acme", name := "new-name" })) "200"
+  TestM.assert (name 404 "{\"full_name\":\"acme/new-name\"}" == (CanonicalName.notVisible 404)) "404"
+  TestM.assert (name 403 "{\"message\":\"Forbidden\"}" == (CanonicalName.notVisible 403)) "403"
+  TestM.assert (name 500 "{\"full_name\":\"acme/new-name\"}" == CanonicalName.unknown) "500"
+  TestM.assert (name 401 "{\"message\":\"Bad credentials\"}" == CanonicalName.unknown) "401"
+  TestM.assert (name 200 "{\"message\":\"Moved\"}" == CanonicalName.unknown) "200"
+  TestM.assert (name 200 "not json" == CanonicalName.unknown) "200"
+
+/-- A rate limit is no answer about the repository: a `403` carrying `x-ratelimit-remaining: 0`,
+    a `retry-after`, or a message about a rate limit is `unknown`, as is a `429`; a plain `403`
+    still says the token cannot see it. -/
+@[test]
+def canonical_aRateLimitIsUnknownNotInvisible : Test := do
+  let name (status : Nat) (headers : Array (String × String)) (body : String) :=
+    GitHub.canonicalRepoDecision status body headers
+  TestM.assert (name 403 #[("x-ratelimit-remaining", "0")] "{\"message\":\"Forbidden\"}"
+    == CanonicalName.unknown) "remaining 0"
+  TestM.assert (name 403 #[("retry-after", "60")] "{}" == CanonicalName.unknown) "retry-after"
+  TestM.assert (name 403 #[] "{\"message\":\"You have exceeded a secondary Rate Limit.\"}"
+    == CanonicalName.unknown) "a message about the rate limit"
+  TestM.assert (name 429 #[] "{}" == CanonicalName.unknown) "429"
+  TestM.assert (name 403 #[("x-ratelimit-remaining", "4999")] "{\"message\":\"Forbidden\"}"
+    == CanonicalName.notVisible 403) "a 403 with requests to spare"
+  TestM.assert (name 404 #[("x-ratelimit-remaining", "0")] "{}" == CanonicalName.notVisible 404)
+    "a 404 is not a rate limit"
+
+/-- What `canonicalRepository` reads for a renamed repository: with `-L` curl's `-D -` dump holds
+    the `301`'s header block (no body) and then the final response's. The final block's headers
+    and body are what is decided on, so the rename resolves to the new name, and a rate limit is
+    read from the final block, not from the redirect's. -/
+@[test]
+def canonical_aRedirectIsFollowedToTheFinalResponse : Test := do
+  let redirect := "HTTP/2 301\r\nlocation: https://api.github.com/repositories/42\r\n\
+x-ratelimit-remaining: 4999\r\n\r\n"
+  let decide (dump : String) (status : Nat) :=
+    let (headers, body) := Utils.Http.splitHeaders dump (followedRedirects := true)
+    GitHub.canonicalRepoDecision status body headers
+  TestM.assert (decide (redirect ++ "HTTP/2 200\r\ncontent-type: application/json\r\n\r\n\
+{\"full_name\":\"acme/new-name\"}") 200
+    == CanonicalName.named { owner := "acme", name := "new-name" }) "301 then 200"
+  TestM.assert (decide ("HTTP/1.1 200 Connection established\r\n\r\n" ++ redirect ++
+      "HTTP/2 200\r\n\r\n{\"full_name\":\"acme/new-name\"}") 200
+    == CanonicalName.named { owner := "acme", name := "new-name" }) "through a proxy"
+  TestM.assert (decide (redirect ++ "HTTP/2 403\r\nx-ratelimit-remaining: 0\r\n\r\n\
+{\"message\":\"Forbidden\"}") 403 == CanonicalName.unknown)
+    "the final block's rate limit, not the redirect's remaining requests"
+  -- Without `-L` a 3xx is the response, and what follows it is its body.
+  let (headers, _) := Utils.Http.splitHeaders (redirect ++ "HTTP/2 200\r\n\r\n{}")
+  TestM.assertEqual (Utils.Http.header? headers "location")
+    (some "https://api.github.com/repositories/42") (msg := "a 3xx is kept when not followed")
+
+/-- When the PAT cannot see a repository, the App's installation on its owner is asked: what it
+    names is the answer, a rename included; what it cannot see either stays not visible; a failed
+    second lookup is `unknown`. An answer the PAT gave is kept without asking. -/
+@[test]
+def canonical_theInstallationIsAskedWhenThePatCannotSee : Test := do
+  let acme (n : String) : Repository := { owner := "acme", name := n }
+  let after := GitHub.canonicalAfterInstallation
+  TestM.assert (after (.notVisible 404) (some (.named (acme "new"))) == .named (acme "new"))
+    "the installation's name"
+  TestM.assert (after (.notVisible 403) (some (.notVisible 404)) == .notVisible 403)
+    "neither sees it: the PAT's status"
+  TestM.assert (after (.notVisible 404) none == .notVisible 404) "no installation on the owner"
+  TestM.assert (after (.notVisible 404) (some .unknown) == .unknown) "a failed second lookup"
+  TestM.assert (after (.named (acme "x")) (some (.named (acme "y"))) == .named (acme "x"))
+    "the PAT's answer stands"
+  TestM.assert (after .unknown none == .unknown)
 
 -- Orchestra.GitHub.existingForkDecision
 

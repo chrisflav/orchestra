@@ -358,8 +358,11 @@ structure World where
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
   /-- What GitHub calls a repository now (`MonadGitHubApp.canonicalName`): its name as asked
-      unless listed here, and `none` for every one while `gitHubFailure` is set. -/
+      unless listed here or in `invisibleRepos`, and `unknown` for every one while
+      `gitHubFailure` is set. -/
   canonicalNames : List (Repository × Repository) := []
+  /-- Repositories the PAT cannot see, with the status GitHub answers for them (`notVisible`). -/
+  invisibleRepos : List (Repository × Nat) := []
   /-- Every repository the App was asked whether it can push to, oldest first. -/
   pushProbes : Array Repository := #[]
   /-- Every fork asked for, oldest first: the repository and the organisation. A fork is
@@ -624,8 +627,9 @@ instance : MonadGitHubApp M where
     return ((← get).installations.lookup login).isSome
   canonicalName target := do
     let w ← get
-    if w.gitHubFailure.isSome then return none
-    return some ((w.canonicalNames.lookup target).getD target)
+    if w.gitHubFailure.isSome then return .unknown
+    if let some status := w.invisibleRepos.lookup target then return .notVisible status
+    return .named ((w.canonicalNames.lookup target).getD target)
   installationFor lookup := do
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push lookup }
@@ -973,6 +977,10 @@ instance : MonadResidentStore M where
   deleteScheduleRow resident id := modifyGet fun w =>
     let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
     ((w.schedules.filter hit).size, { w with schedules := w.schedules.filter (!hit ·) })
+  setScheduleTrustRow resident id trusted := modifyGet fun w =>
+    let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
+    ((w.schedules.filter hit).size,
+      { w with schedules := w.schedules.map fun r => if hit r then { r with trusted := some trusted } else r })
   recordScheduleFire id due next enabled fired := modify fun w =>
     { w with schedules := w.schedules.map fun r =>
         if scheduleId r == Int.ofNat id && r.next_fire == some due then
@@ -1496,6 +1504,7 @@ instance : MonadWorkspace M where
     if (← dirAt? p).isNone then setDir p {}
     return p
   seedPath fork := return s!"repos/{fork.owner}/{fork.name}-seed"
+  cacheObjectsDir fork := return s!"repos/{fork.owner}/{fork.name}/.git/objects"
   ensureTaskWorkspace taskId := do
     wsCall s!"ensureTaskWorkspace {taskId}"
     emptyDir s!"workspaces/task-{taskId}"

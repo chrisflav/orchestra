@@ -323,23 +323,52 @@ holds itself" else String.intercalate ", " p.tools}"
          , maxTasks := p.maxTasks
          , repoPolicy := r.repo.map fun _ => p.repos }
 
-/-- `r` once GitHub has said what its named repository is called now (`canonical`, `none` when it
-    could not say): the policy's `repos` are checked against that name as well, and the entry is
-    queued under it. `resolve` compares names as written, and GitHub answers a renamed or
-    transferred repository's old name with the new one, so `!acme/secrets` would not hold against
-    the name `acme/secrets` had before a rename, nor `acme/*` keep out a repository moved out of
-    acme. A name GitHub cannot confirm is refused: what the check would have decided is not
-    known. A repository that was inherited, not named, is left as it is. -/
-def ResolvedSpawn.withCanonicalRepo (r : ResolvedSpawn) (canonical : Option Repository) :
+/-- What GitHub answered when asked what a repository is called now
+    (`GitHub.canonicalRepository`). -/
+inductive CanonicalName where
+  /-- Its current name: the `full_name` of a 2xx, after the redirects of a rename or a transfer. -/
+  | named (repo : Repository)
+  /-- A `404` or a `403`: the PAT asked with cannot see the repository. Not an answer about the
+      name. A repository reached only through kleis grants, or a private one of an owner the PAT
+      has no access to, answers this however it is spelt. -/
+  | notVisible (status : Nat)
+  /-- Anything else: GitHub could not be asked, failed, or gave no name. -/
+  | unknown
+deriving Repr, Inhabited, BEq
+
+/-- `r` once GitHub has said what its named repository is called now (`canonical`): the policy's
+    `repos` are checked against that name as well, and the entry is queued under it. `resolve`
+    compares names as written, and GitHub answers a renamed or transferred repository's old name
+    with the new one, so `!acme/secrets` would not hold against the name `acme/secrets` had before
+    a rename, nor `acme/*` keep out a repository moved out of acme.
+
+    When the PAT cannot see the repository (`notVisible`), GitHub has said nothing about its name,
+    and refusing would refuse every repository the PAT is not the way to: one reached only through
+    kleis grants, a private one of another owner. The name as given is checked against the policy
+    instead, exclusions included, and queued as it is; the caller logs that it fell back. A
+    rename past the policy is then not seen — what GitHub would show about the name, the PAT is not
+    allowed to see. Any other failure (`unknown`) is refused: whether the name is the repository's
+    is not known, and asking again later may tell. A repository that was inherited, not named, is
+    left as it is. -/
+def ResolvedSpawn.withCanonicalRepo (r : ResolvedSpawn) (canonical : CanonicalName) :
     Except String ResolvedSpawn :=
   match r.repo, r.repoPolicy with
   | some asked, some policy =>
+    let refused (shown : String) := s!"repository {asked}{shown} is not one this task may queue onto; the spawn policy allows {RepoPattern.describe policy}"
     match canonical with
-    | none => .error s!"could not find out from GitHub what repository {asked} is, to check it against the spawn policy"
-    | some canon =>
+    | .unknown => .error s!"could not find out from GitHub what repository {asked} is, to check it against the spawn policy"
+    | .notVisible _ =>
+      if RepoPattern.admits policy asked then .ok r else .error (refused "")
+    | .named canon =>
       if RepoPattern.admits policy canon then .ok { r with repo := some canon }
-      else .error s!"repository {asked} is {canon} on GitHub, which is not one this task may queue onto; the spawn policy allows {RepoPattern.describe policy}"
+      else .error (refused s!" is {canon} on GitHub, which")
   | _, _ => .ok r
+
+/-- The line logged when `withCanonicalRepo` checks the name as given because GitHub would not
+    show the repository to the PAT (`CanonicalName.notVisible`). -/
+def CanonicalName.fallbackLine (asked : Repository) (status : Nat) : String :=
+  s!"[spawn] GitHub answers {status} for {asked} to the PAT configured for it, so its current \
+name cannot be read; checking {asked} against the spawn policy as given"
 
 
 end Orchestra

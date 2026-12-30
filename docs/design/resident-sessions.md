@@ -539,12 +539,23 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
 3. Otherwise the run becomes an inbox item: source `schedule`, event id `<schedule id>@<due>` (so
    the unique key of §4.1 makes the insert idempotent if the loop dies between inserting and
    recording), with the prompt as its text. It is **trusted** as the schedule is
-   (`resident_schedule.trusted`): a schedule the resident made in a turn whose items were all
-   trusted, or one the operator made over the API, is; one made in a turn that carried an
-   untrusted item, or by the resident's own API client, is not. Trust is tracked per turn only:
-   a turn that carried no untrusted item makes trusted schedules even if an earlier turn's
-   untrusted item shaped what the resident remembers. Schedules from before the column were
-   backfilled by `0024_resident_schedule_trust` as trusted when the operator made them.
+   (`resident_schedule.trusted`): one the operator made over the API is; one the resident made is
+   when its turn carried at least one trusted item and every other item is trusted or a queue
+   notice that carries status alone (`Resident.turnTrust`, `InboxItem.statusOnlyNotice`). A
+   message from outside `allow_senders`, an untrusted listener event, an untrusted schedule's
+   wake-up, and a queue notice (source `queue`) that quotes its run's prompt or the end of its
+   answer — text the task wrote — all make it untrusted; a queue notice with neither carries only
+   what the daemon knows and does not. Every other schedule, and one made by the resident's own
+   API client, is not trusted. The instruction that asked for a schedule cannot be found in the
+   turn — the items reach the agent as one text and the tool call names none of them, and a name
+   the agent supplied would come from the model the untrusted text may be steering — so the rule
+   looks at everything the turn carried. The cost: a schedule a trusted sender asked for in a turn
+   that also carried a quoting notice comes out untrusted, and the operator re-marks it with
+   `orchestra resident schedule-trust NAME ID trusted`. Trust is tracked per turn only: a turn that carried a trusted item
+   makes trusted schedules even if an earlier turn's untrusted item shaped what the resident
+   remembers. Schedules from before the column were backfilled by
+   `0024_resident_schedule_trust` as trusted when the operator made them; the operator re-marks
+   any schedule with `orchestra resident schedule-trust` (`PUT …/schedules/{id}/trust`).
    Then `next_fire` is advanced (a one-shot is disabled and kept, as done, for a week).
 
 From the inbox the item takes the path every other item takes: the delivery loop wakes the

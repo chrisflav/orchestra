@@ -47,13 +47,15 @@ private def blockStatus (block : String) : Option Nat :=
 
 /-- Is this block only a preamble to the real response?
 
-    curl emits more than one header block in exactly two cases: an informational `1xx`, and a
-    proxy's answer to the `CONNECT` that precedes a tunnelled request. Everything else is the
-    response itself, and what follows it is body — even in the unlikely event that the body
-    starts with something that reads like a status line. -/
-private def blockIsPreamble (block : String) : Bool :=
+    Without `-L` curl emits more than one header block in exactly two cases: an informational
+    `1xx`, and a proxy's answer to the `CONNECT` that precedes a tunnelled request. With `-L`
+    (`followedRedirects`) every redirect it followed adds its `3xx` block too, and curl writes no
+    body for it. Everything else is the response itself, and what follows it is body — even in
+    the unlikely event that the body starts with something that reads like a status line. -/
+private def blockIsPreamble (block : String) (followedRedirects : Bool) : Bool :=
   match blockStatus block with
   | some c => c < 200 || (c == 200 && (block.splitOn "Connection established").length > 1)
+      || (followedRedirects && 300 ≤ c && c < 400)
   | none   => false
 
 /-- Split a `-D -` header dump from the body that follows it.
@@ -61,8 +63,11 @@ private def blockIsPreamble (block : String) : Bool :=
     curl writes a status line, the headers, a blank line, and then the body. Preamble blocks are
     consumed until the real response is reached, so the headers returned are the ones the server
     that answered actually sent. Splitting only where a block begins with `HTTP/` is what keeps a
-    body containing a blank line intact. -/
-partial def splitHeaders (out : String) : Array (String × String) × String :=
+    body containing a blank line intact. `followedRedirects` is for a request made with `-L`:
+    the redirects' `3xx` blocks come first and are skipped too, so a `301` to a renamed
+    repository yields the final `200`'s headers and body (`blockIsPreamble`). -/
+partial def splitHeaders (out : String) (followedRedirects : Bool := false) :
+    Array (String × String) × String :=
   if !out.startsWith "HTTP/" then (#[], out)
   else
     -- `\r\n\r\n` is what the wire uses; the bare `\n\n` fallback covers a curl built to
@@ -78,7 +83,8 @@ partial def splitHeaders (out : String) : Array (String × String) × String :=
     -- error response looks like.
     | none => (parseHeaderBlock out, "")
     | some (block, rest) =>
-      if blockIsPreamble block && rest.startsWith "HTTP/" then splitHeaders rest
+      if blockIsPreamble block followedRedirects && rest.startsWith "HTTP/" then
+        splitHeaders rest followedRedirects
       else (parseHeaderBlock block, rest)
 
 /-- Look up a header by name, case-insensitively. -/
@@ -133,7 +139,9 @@ private def curlFailure (code : UInt32) (stdout stderr : String) : String :=
     transport failures (DNS, refused connection) that produce no body at all.
 
     The headers come from `-D -`, which prepends them to the same stream; a server that answers
-    a request with `retry-after` is telling us something we would otherwise have to guess. -/
+    a request with `retry-after` is telling us something we would otherwise have to guess. When
+    `args` follow redirects (`-L`, `--location`), the headers and body are the final response's
+    (`splitHeaders`). -/
 def curlFull (args : Array String) (connectTimeout : Nat := 10) (maxTime : Nat := 30)
     (bearer : Option String := none)
     -- A request body that must not be an argument either (`dataConfig`); sent as `--data-raw`.
@@ -163,6 +171,7 @@ def curlFull (args : Array String) (connectTimeout : Nat := 10) (maxTime : Nat :
   match splitStatus stdout with
   | some (status, rest) =>
     let (headers, body) := splitHeaders rest
+      (followedRedirects := args.contains "-L" || args.contains "--location")
     return (status, headers, body)
   | none => throw (.userError s!"curl wrote no status line; its output was:\n{stdout}")
 

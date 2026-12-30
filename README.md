@@ -497,7 +497,9 @@ repository each need their own clone — a *slot* — so that two agents can cre
 the same branch name without git refusing. Raising it costs one working tree per
 slot plus a copy of the git history: a slot is cloned from a shared cache clone
 with `--no-hardlinks`, so nothing written in one slot reaches the cache the others
-are cloned from. Run
+are cloned from. (The Kubernetes backend's per-task checkouts, which no agent works
+in on the daemon's machine, borrow the cache's objects instead; see
+[docs/kubernetes.md](docs/kubernetes.md).) Run
 
 ```sh
 orchestra prepare <upstream> <fork> --slots 2

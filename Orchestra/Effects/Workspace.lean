@@ -52,6 +52,9 @@ class MonadWorkspace (m : Type → Type) where
   ensureCheckoutTmp : (fork : Repository) → (taskId : String) → m System.FilePath
   /-- Where build output carried between a repository's task chains is kept (`Repo.seedPath`). -/
   seedPath : (fork : Repository) → m System.FilePath
+  /-- The object store a per-task checkout of `fork` borrows, by its real path
+      (`Repo.cacheObjectsDir`). -/
+  cacheObjectsDir : (fork : Repository) → m System.FilePath
   /-- An empty workspace of task `taskId`'s own, for a task without a repository. -/
   ensureTaskWorkspace : (taskId : String) → m System.FilePath
   /-- Pooled workspace slot `assign.slot`, for a task without a repository (`Repo.ensureWorkspace`). -/
@@ -77,7 +80,7 @@ class MonadWorkspace (m : Type → Type) where
   removeCheckoutDirs : (fork : Repository) → (taskId : String) → m Unit
 
 export MonadWorkspace (ensureCloned ensureSlot ensureTaskCheckout prepareCheckout prepareScripts
-  checkoutConfigPath ensureCheckoutTmp seedPath ensureTaskWorkspace ensureWorkspace
+  checkoutConfigPath ensureCheckoutTmp seedPath cacheObjectsDir ensureTaskWorkspace ensureWorkspace
   ensureAdhocWorkspace poolOccupant workspacePathExists readWorkspaceFile writeWorkspaceFile
   removeTaskDir removeCheckoutDirs)
 
@@ -96,6 +99,7 @@ instance : MonadWorkspace IO where
     IO.FS.createDirAll p
     return p
   seedPath := Repo.seedPath
+  cacheObjectsDir := Repo.cacheObjectsDir
   ensureTaskWorkspace taskId := Repo.ensureTaskWorkspace taskId
   ensureWorkspace assign := Repo.ensureWorkspace assign
   ensureAdhocWorkspace occupant resumeFrom := Repo.ensureAdhocWorkspace occupant resumeFrom
@@ -122,6 +126,7 @@ instance (priority := low) (m n) [MonadLift m n] [MonadWorkspace m] : MonadWorks
   checkoutConfigPath fork taskId := liftM (checkoutConfigPath fork taskId : m System.FilePath)
   ensureCheckoutTmp fork taskId := liftM (ensureCheckoutTmp fork taskId : m System.FilePath)
   seedPath fork := liftM (seedPath fork : m System.FilePath)
+  cacheObjectsDir fork := liftM (cacheObjectsDir fork : m System.FilePath)
   ensureTaskWorkspace taskId := liftM (ensureTaskWorkspace taskId : m System.FilePath)
   ensureWorkspace assign := liftM (ensureWorkspace assign : m System.FilePath)
   ensureAdhocWorkspace occupant resumeFrom :=

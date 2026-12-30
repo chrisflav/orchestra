@@ -212,6 +212,30 @@ def aClonesOwnConfigurationIsRewrittenFromScratch : Test := do
   TestM.assert (!cfg.contains "Agent Smith") "but not an identity the agent chose"
   TestM.assert gone "config.worktree and info/attributes are removed"
 
+/-- A per-task checkout borrows the cache's objects (`Repo.ensureTaskCheckout`). Rewriting its
+    configuration removes whatever `alternates` it had — one an agent could have pointed anywhere —
+    and writes back only the one the daemon names, after which the clone still reads every
+    object. Without one, none is left. -/
+@[test]
+def aCheckoutBorrowsOnlyTheObjectStoreTheDaemonNames : Test := do
+  let (written, fsckOk, without) ← withScratch "git-alternates" fun root => do
+    discard <| makeUpstreamAndSlot root
+    let cache := root / "slot"
+    let co := root / "co"
+    discard <| git root #["clone", "-q", "--local", "--shared", cache.toString, co.toString]
+    let alternates := co / ".git" / "objects" / "info" / "alternates"
+    IO.FS.writeFile alternates s!"{root / "evil" / ".git" / "objects"}\n"
+    Repo.resetLocalConfig co fork { owner := "upstream-org", name := "widgets" }
+      (alternates := some (Repo.cacheObjectsPath cache))
+    let written ← IO.FS.readFile alternates
+    let fsck ← IO.Process.output { cmd := "git", args := #["fsck", "--full"], cwd := co }
+    Repo.resetLocalConfig co fork { owner := "upstream-org", name := "widgets" }
+    return (written.trimAscii.toString == (cache / ".git" / "objects").toString,
+      fsck.exitCode == 0, !(← alternates.pathExists))
+  TestM.assert written "the cache's object store is the one entry"
+  TestM.assert fsckOk "and the checkout reads every object through it"
+  TestM.assert without "rewritten without one, no alternates are left"
+
 @[test]
 def aGitDirectoryThatPointsElsewhereIsNotReused : Test := do
   let r ← withScratch "git-own" fun root => do

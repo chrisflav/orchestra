@@ -2199,9 +2199,14 @@ private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen 
     | some asked, some _ =>
       let canonical ← match ← askDaemon (Json.mkObj [
           ("type", Json.str "canonical_repo"), ("upstream", Json.str asked.toString)]) with
-        | .error _ => pure none
+        | .error _ => pure CanonicalName.unknown
         | .ok reply =>
-          pure ((reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption))
+          match (reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption),
+              (reply.getObjValAs? Nat "notVisible").toOption with
+          | some r, _ => pure (.named r)
+          | none, some status => pure (.notVisible status)
+          | none, none => pure .unknown
+      if let .notVisible status := canonical then logLine (CanonicalName.fallbackLine asked status)
       match resolved.withCanonicalRepo canonical with
       | .ok x => pure x
       | .error e => return .badRequest (c.reword e)
@@ -2499,6 +2504,24 @@ private def residentUnschedule [Monad m] [MonadLogger m] [MonadInteractiveStore 
       ("message", Json.str s!"Schedule {id} removed.")])
   return .notFound
 
+/-- Mark schedule `id` of `name` trusted or untrusted: the body is `{"trusted": true|false}`. The
+    operator's alone — a resident's own client is not let through to this route
+    (`clientResidentRoute?`), since a resident that could mark its own wake-ups trusted would undo
+    what `Resident.turnTrust` decided. -/
+private def residentScheduleTrust [Monad m] [MonadLogger m] [MonadInteractiveStore m]
+    [MonadResidentStore m] (name idStr body : String) : m WriteResult := do
+  let trusted ← match Json.parse body >>= (·.getObjValAs? Bool "trusted") with
+    | .ok t => pure t
+    | .error _ => return .badRequest "the body must be a JSON object {\"trusted\": true|false}"
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  let some id := idStr.toNat? | return .notFound
+  unless ← Resident.setScheduleTrust name id trusted do return .notFound
+  let word := if trusted then "trusted" else "untrusted"
+  logLine s!"[resident {name}] the operator marked schedule {id} {word}"
+  return .ok (Json.mkObj [("name", Json.str name), ("id", ToJson.toJson id),
+    ("trusted", Json.bool trusted),
+    ("message", Json.str s!"Schedule {id} is now delivered {word}.")])
+
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
 private def interruptInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
     [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) : m WriteResult := do
@@ -2579,6 +2602,11 @@ its client file; queue as the operator with `orchestra queue add`")
     let createdBy := match principal with | .operator => "operator" | .client _ => "resident"
     return some (← residentSchedule configPath name body createdBy)
   | ["residents", name, "schedules", id], .delete => return some (← residentUnschedule name id)
+  -- Re-marking a schedule's trust is the operator's alone (`residentScheduleTrust`).
+  | ["residents", name, "schedules", id, "trust"], .put =>
+    match principal with
+    | .operator => return some (← residentScheduleTrust name id body)
+    | .client _ => return some (.forbidden "only the operator re-marks a schedule's trust")
   | _, _ => return none
 
 /-- The lock `queueForClient` counts and queues under. -/
@@ -3551,6 +3579,7 @@ def apiRoutes : Array (String × Array String) :=
     ("residents/{name}/unwatch", #["post"]),
     ("residents/{name}/schedules", #["get", "post"]),
     ("residents/{name}/schedules/{id}", #["delete"]),
+    ("residents/{name}/schedules/{id}/trust", #["put"]),
     ("tasks",                    #["get"]),
     ("tasks/{id}",               #["get"]),
     ("concerts",                 #["get"]),

@@ -416,8 +416,9 @@ structure ResidentWatchRow where
     five-field expression, read in `timezone`). `next_fire` is the epoch second it is next due —
     `NULL` once a one-shot has fired — and `last_fired` when it last was. `missed` is what is done
     with a run nobody was there for: `once` (delivered late, once) or `skip`. `trusted` is whether
-    its deliveries are trusted inbox items: `false` for one made in a turn that carried an
-    untrusted item. Rows written before the column were backfilled by migration
+    its deliveries are trusted inbox items: `false` for one made in a turn that carried no
+    trusted item (`Resident.turnTrust`), and whatever the operator last set it to
+    (`Resident.setScheduleTrust`). Rows written before the column were backfilled by migration
     `0024_resident_schedule_trust` (trusted when the operator made them); `NULL` reads as untrusted. -/
 @[model (dbName := "resident_schedule") orchestra]
 structure ResidentScheduleRow where

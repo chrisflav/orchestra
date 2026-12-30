@@ -560,6 +560,12 @@ structure SessionSpec where
   /-- Where the daemon keeps build output carried from one task chain to the next, for this
       repository. Read when a fresh workspace is filled, written when a task ends. -/
   seedDir : Option System.FilePath := none
+  /-- The object store the workspace checkout borrows (`objects/info/alternates`), as the daemon
+      wrote it there: the cache clone's, for a per-task checkout cloned `--shared`
+      (`Repo.ensureTaskCheckout`). A backend that copies the checkout elsewhere copies this store
+      with it (`Exec.Kubernetes.stageIn`), and refuses a checkout whose `alternates` names anything
+      else. `none`: the checkout borrows nothing. -/
+  borrowedObjects : Option System.FilePath := none
   /-- Whether the run has been called off. For a backend that may wait before the environment
       exists — for room on a cluster — so that a cancelled task stops waiting. -/
   cancelled : IO Bool := pure false
