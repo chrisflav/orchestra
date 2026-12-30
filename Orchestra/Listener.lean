@@ -1243,9 +1243,13 @@ def isPatAccount (patLogin : Option String) (author : String) : Bool :=
     comment can land a little after its run is recorded as over. -/
 def taskWindowMargin : Int := 120
 
-/-- How long before an item was created `wroteDuringTask` looks for the queueing of a task that
-    had ended by then. A task still pending or running is found however old it is. -/
+/-- How long after an item was written `wroteDuringTask` looks for the last status change of a
+    task that had ended by then. A task still pending or running is found however old it is. -/
 def taskWindowLookback : Int := 2 * 86400
+
+/-- How long after an item was created a later `updated_at` counts as an edit (`editedLater`).
+    GitHub stamps the creation itself, and the labels or assignees set with it, a moment apart. -/
+def editGrace : Int := 120
 
 /-- The status column of an entry not yet over, whose window is still open. -/
 private def isOpenStatus (status : String) : Bool :=
@@ -1265,24 +1269,39 @@ def entrySpans (row : Store.QueueEntryRow) (lastChange : Option String) (t : Int
       let ended := (lastChange.bind Time.parseIso8601).getD queued
       t ≤ ended + taskWindowMargin
 
-/-- Whether an item created at `createdAt` (GitHub's timestamp) on `upstream` was created while a
+/-- Whether entry `row` is on `upstream` (compared as GitHub does, ignoring case). -/
+private def onUpstream (upstream : Repository) (row : Store.QueueEntryRow) : Bool :=
+  let slug := upstream.toString.toLower
+  row.upstream.any (·.toLower == slug)
+
+/-- Whether something written at `at_` (GitHub's timestamp) on `upstream` was written while a
     task on that upstream was queued or running (`entrySpans`). Agents that reach GitHub through
     kleis post with `gh api`, without `GitHub.agentCommentMarker`, as the account the PAT belongs
     to; when `authorized_users` names that account, this is what keeps their comments from being
-    triggers. A timestamp that cannot be read counts as during a task. -/
-def wroteDuringTask [Monad m] [MonadQueueRead m] (upstream : Repository) (createdAt : String) :
+    triggers. A timestamp that cannot be read counts as during a task.
+
+    The entries looked at are those pending or running now, and those with a status change
+    recorded from `taskWindowMargin` before `at_` to `taskWindowLookback` after it: an entry that
+    is over spans `at_` only if its last change came at or after that, however long it waited on
+    the queue before it ran. -/
+def wroteDuringTask [Monad m] [MonadQueueRead m] (upstream : Repository) (at_ : String) :
     m Bool := do
-  let some t := Time.parseIso8601 createdAt | return true
-  let slug := upstream.toString.toLower
-  let bound := Time.secsToIso8601 (t - taskWindowMargin - taskWindowLookback)
-  let recent ← queueEntryRows (.since bound none)
+  let some t := Time.parseIso8601 at_ | return true
   let open_ ← queueEntryRows (.statusEither "pending" "running")
-  for row in open_ ++ recent do
-    unless row.upstream.any (·.toLower == slug) do continue
+  for row in open_ do
+    if onUpstream upstream row && entrySpans row none t then return true
+  let changes ← queueEventRowsBetween (Time.secsToIso8601 (t - taskWindowMargin))
+    (Time.secsToIso8601 (t + taskWindowLookback))
+  let mut seen : Array String := open_.map (·.id)
+  for change in changes do
+    if seen.contains change.entry_id then continue
+    seen := seen.push change.entry_id
+    let some row := (← queueEntryRows (.byId change.entry_id))[0]? | continue
+    if !onUpstream upstream row then continue
     if isOpenStatus row.status then
       if entrySpans row none t then return true
       continue
-    -- Only an entry over by now needs its history read, and only one queued early enough.
+    -- Only one queued early enough needs its whole history read.
     if !entrySpans { row with status := "running" } none t then continue
     let events ← queueEntryEventRows row.id
     let last := events.foldl (init := (none : Option (Int × String))) fun acc e =>
@@ -1293,13 +1312,86 @@ def wroteDuringTask [Monad m] [MonadQueueRead m] (upstream : Repository) (create
     if entrySpans row (last.map (·.2)) t then return true
   return false
 
-/-- When the PAT's own account wrote an item that `authorized_users` lets through, whether it
-    must still not be a trigger because it was written while a task on `upstream` was running
-    (`wroteDuringTask`). Anyone else's item is never held back here. -/
-def heldBackAsTaskAuthored [Monad m] [MonadQueueRead m] (upstream : Repository)
-    (patLogin : Option String) (author createdAt : String) : m Bool := do
-  if !isPatAccount patLogin author then return false
-  wroteDuringTask upstream createdAt
+/-- Whether a task on `upstream` is pending or running now. -/
+def taskOpenOn [Monad m] [MonadQueueRead m] (upstream : Repository) : m Bool := do
+  return (← queueEntryRows (.statusEither "pending" "running")).any (onUpstream upstream)
+
+/-- Whether an item GitHub stamps `createdAt` and `updatedAt` was changed after it was written:
+    `updatedAt` more than `editGrace` after `createdAt`. An `updatedAt` GitHub did not send (`""`)
+    is no edit; one that, or a `createdAt` that, cannot be read counts as one. -/
+def editedLater (createdAt updatedAt : String) : Bool :=
+  if updatedAt.isEmpty then false
+  else match Time.parseIso8601 createdAt, Time.parseIso8601 updatedAt with
+    | some c, some u => u > c + editGrace
+    | _, _ => true
+
+/-- Why a listener does not take an item that it otherwise would (`holdBack`). -/
+inductive HoldBack where
+  /-- The PAT's account wrote it, edited it or applied its label while a task on the upstream
+      was queued or running (`wroteDuringTask`). It is never a trigger. -/
+  | duringTask
+  /-- It was edited after it was written, and a task on the upstream is pending or running. It
+      is not a trigger while that lasts. -/
+  | editedWhileTaskOpen
+  /-- The labelling events of a labelled item could not be read. Decided on a later tick. -/
+  | labelEventUnread
+deriving Repr, BEq
+
+/-- Whether a later tick needs to look at a held-back item again: never for `duringTask`. -/
+def HoldBack.isFinal : HoldBack → Bool
+  | .duringTask => true
+  | _ => false
+
+/-- What the log says about an item held back. -/
+def HoldBack.describe (upstream : Repository) : HoldBack → String
+  | .duringTask =>
+    s!"written by the PAT's account while a task on {upstream} was queued or running"
+  | .editedWhileTaskOpen => s!"edited after it was written, while a task on {upstream} is open"
+  | .labelEventUnread => "its labelling events could not be read"
+
+/-- Whether a listener must not take an item that its source, trigger and `authorized_users`
+    would let through, and why (`HoldBack`). Agents that reach GitHub through kleis write as the
+    PAT's account and without the agent marker, so the time matters, not only the author:
+
+    - the PAT's account (`patLogin`) wrote it at `createdAt`, or last changed it at `updatedAt`,
+      inside a task's window on `upstream` (`wroteDuringTask`);
+    - its label was applied at `labelled`'s time by `labelled`'s account, and that is the PAT's
+      account inside a task's window;
+    - anyone edited it (`editedLater`) and a task on `upstream` is pending or running now: an
+      edit carries no author of its own, and one made during a task may be the agent's.
+
+    `updatedAt` is `""` where GitHub sends none, or where it says nothing about the trigger (a
+    labelled item, decided by its labelling event).
+
+    What this does not cover: tasks on other upstreams that post here, tasks with no repository,
+    and resident and interactive sessions, none of which open a window on `upstream`. -/
+def holdBack [Monad m] [MonadQueueRead m] (upstream : Repository) (patLogin : Option String)
+    (author createdAt : String) (updatedAt : String := "")
+    (labelled : Option (String × String) := none) : m (Option HoldBack) := do
+  if isPatAccount patLogin author then
+    if ← wroteDuringTask upstream createdAt then return some .duringTask
+    if !updatedAt.isEmpty then
+      if ← wroteDuringTask upstream updatedAt then return some .duringTask
+  if let some (actor, at_) := labelled then
+    if isPatAccount patLogin actor then
+      if ← wroteDuringTask upstream at_ then return some .duringTask
+  if editedLater createdAt updatedAt then
+    if ← taskOpenOn upstream then return some .editedWhileTaskOpen
+  return none
+
+/-- Who applied one of `labels` to an item last, and when, from its `events` as
+    `/issues/{n}/events` answers them, oldest first. With `labels` empty, any label. `none` when
+    no labelling event of one is among them. -/
+def lastLabelling (labels : List String) (events : Array Json) : Option (String × String) :=
+  events.foldl (init := none) fun acc e =>
+    let isLabelled := (e.getObjValAs? String "event" |>.toOption) == some "labeled"
+    let name := e.getObjVal? "label" |>.toOption |>.bind (·.getObjValAs? String "name" |>.toOption)
+    if !isLabelled || !(labels.isEmpty || name.any labels.contains) then acc
+    else
+      let actor := e.getObjVal? "actor" |>.toOption
+        |>.bind (·.getObjValAs? String "login" |>.toOption) |>.getD ""
+      let at_ := e.getObjValAs? String "created_at" |>.toOption |>.getD ""
+      some (actor, at_)
 
 /-- The `authorized_users` of a source that filters on who triggered it, `none` for one that does
     not (`shell`, `githubLabelCount`, Zulip). -/
@@ -1326,6 +1418,12 @@ def unauthorizedListeners (configs : Array (String × ListenerConfig))
 section Poll
 
 variable {m : Type → Type}
+
+/-- The `processedIds` replacement of a source that otherwise appends what it found: `none`
+    when nothing was held back for good, else the ids so far, the new ones and `settled`. -/
+private def withSettled (state : ListenerState) (events : Array (String × List (String × String)))
+    (settled : Array String) : Option (Array String) :=
+  if settled.isEmpty then none else some (state.processedIds ++ events.map (·.1) ++ settled)
 
 -- Source polling
 
@@ -1360,6 +1458,8 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let labelParam := if labels.isEmpty then "" else "&labels=" ++ ",".intercalate labels
     let mut allEvents : Array (String × List (String × String)) := #[]
+    -- Held back for good (`HoldBack.isFinal`): marked processed, not looked at every tick.
+    let mut settled : Array String := #[]
     for entry in repos do
       let pat ← patLogin entry.upstream
       let endpoint := s!"/repos/{entry.upstream}/issues?state=open&per_page=100{labelParam}"
@@ -1380,13 +1480,17 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
           if !isAuthorizedAuthor allowed pat author then continue
-          let createdAt := item.getObjValAs? String "created_at" |>.toOption |>.getD ""
-          if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then continue
           let title  := item.getObjValAs? String "title"    |>.toOption |>.getD ""
           let body   := item.getObjValAs? String "body"     |>.toOption |>.getD ""
           if GitHub.isAgentComment body then continue
           -- If a trigger is set, skip issues whose body does not contain it
           if !trigger.isEmpty && !(body.splitOn trigger).length > 1 then continue
+          let createdAt := item.getObjValAs? String "created_at" |>.toOption |>.getD ""
+          let updatedAt := item.getObjValAs? String "updated_at" |>.toOption |>.getD ""
+          if let some why ← holdBack entry.upstream pat author createdAt updatedAt then
+            logLine s!"[listener] not taking {eventId}: {why.describe entry.upstream}"
+            if why.isFinal then settled := settled.push eventId
+            continue
           let url    := item.getObjValAs? String "html_url" |>.toOption |>.getD ""
           let vars   := [("issue_number", numStr), ("title", title), ("body", body),
                          ("url", url), ("author", author),
@@ -1394,11 +1498,12 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
                          ("upstream_escaped", entry.upstream.toString.replace "/" "_"),
                          ("fork_escaped", entry.fork.toString.replace "/" "_")]
           allEvents := allEvents.push (eventId, vars)
-    return (allEvents, none)
+    return (allEvents, withSettled state allEvents settled)
 
   | .githubPrReviews repos labels trigger sourceAuthorizedUsers => do
     let allowed := effectiveAllowed sourceAuthorizedUsers globalAuthorizedUsers
     let mut allEvents : Array (String × List (String × String)) := #[]
+    let mut settled : Array String := #[]
     for entry in repos do
       let pat ← patLogin entry.upstream
       -- Fetch open PRs
@@ -1438,13 +1543,17 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
           if !isAuthorizedAuthor allowed pat reviewer then continue
-          let submittedAt := review.getObjValAs? String "submitted_at" |>.toOption |>.getD ""
-          if ← heldBackAsTaskAuthored entry.upstream pat reviewer submittedAt then continue
           let body := review.getObjValAs? String "body" |>.toOption |>.getD ""
           -- An agent's own review (`GitHub.markAgentComment`) never triggers a task.
           if GitHub.isAgentComment body then continue
           -- If a trigger is set, skip reviews whose body does not contain it
           if !trigger.isEmpty && !(body.splitOn trigger).length > 1 then continue
+          -- A review has no `updated_at`; its body is fixed once it is submitted.
+          let submittedAt := review.getObjValAs? String "submitted_at" |>.toOption |>.getD ""
+          if let some why ← holdBack entry.upstream pat reviewer submittedAt then
+            logLine s!"[listener] not taking {eventId}: {why.describe entry.upstream}"
+            if why.isFinal then settled := settled.push eventId
+            continue
           let url  := review.getObjValAs? String "html_url" |>.toOption |>.getD ""
           let vars := [
             ("pr_number",  toString prNum),
@@ -1458,7 +1567,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             ("fork_escaped",     entry.fork.toString.replace "/" "_")
           ]
           allEvents := allEvents.push (eventId, vars)
-    return (allEvents, none)
+    return (allEvents, withSettled state allEvents settled)
 
   | .githubComments repos labels trigger sourceAuthorizedUsers => do
     -- On the first run lastChecked is empty: initialise state and return nothing,
@@ -1489,9 +1598,14 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           -- Authorization check: skip unauthorized users (no reaction either), and the PAT's own
           -- account unless it is listed (`isAuthorizedAuthor`)
           if !isAuthorizedAuthor allowed pat author then return none
-          -- Nor what that account wrote while a task on this upstream ran (`wroteDuringTask`)
+          -- Nor what that account wrote or edited while a task on this upstream ran, nor an
+          -- edited comment while one is open (`holdBack`). `since` pages by `updated_at`, so an
+          -- edit brings an old comment back; held back here, it is not offered again.
           let createdAt := comment.getObjValAs? String "created_at" |>.toOption |>.getD ""
-          if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then return none
+          let updatedAt := comment.getObjValAs? String "updated_at" |>.toOption |>.getD ""
+          if let some why ← holdBack entry.upstream pat author createdAt updatedAt then
+            logLine s!"[listener] not taking {eventId}: {why.describe entry.upstream}"
+            return none
           -- React with a rocket emoji (best-effort; ignore failures)
           try reactRocket entry.upstream idNum inline catch _ : IO.Error => pure ()
           let url           := comment.getObjValAs? String "html_url" |>.toOption |>.getD ""
@@ -1610,6 +1724,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     -- currentIds: all kind-matching labeled items visible this tick (used to prune
     -- processedIds so that a label removal followed by re-application re-triggers).
     let mut currentIds : Array String := #[]
+    let mut settled : Array String := #[]
     for entry in repos do
       let pat ← patLogin entry.upstream
       -- Collect candidate items. One query per label (OR logic); one unlabelled query if empty.
@@ -1653,8 +1768,32 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           | none   => ""
           | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
         if !isAuthorizedAuthor allowed pat author then continue
+        -- What triggers is the label, so its time is the labelling event's, and who applied it
+        -- counts as well as who wrote the item (`holdBack`). Read only when there is a PAT
+        -- account to hold back.
         let createdAt := item.getObjValAs? String "created_at" |>.toOption |>.getD ""
-        if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then continue
+        let updatedAt := item.getObjValAs? String "updated_at" |>.toOption |>.getD ""
+        let mut labelled : Option (String × String) := none
+        if let some login := pat then
+          match ← gitHubGet entry.upstream
+              s!"/repos/{entry.upstream}/issues/{numStr}/events?per_page=100" with
+          | none =>
+            logLine s!"[listener] not taking {eventId}: \
+{HoldBack.labelEventUnread.describe entry.upstream}"
+            continue
+          | some j =>
+            let events := j.getArr?.toOption |>.getD #[]
+            -- Events come oldest first, so a full page may not hold the newest. The item's
+            -- `updated_at`, which a labelling moves, then stands in as a labelling by the PAT's
+            -- account; so it does when no labelling event is found.
+            labelled := match lastLabelling matchedLabels events with
+              | some l => if events.size < 100 then some l
+                          else some (login, if l.2 < updatedAt then updatedAt else l.2)
+              | none => some (login, updatedAt)
+        if let some why ← holdBack entry.upstream pat author createdAt (labelled := labelled) then
+          logLine s!"[listener] not taking {eventId}: {why.describe entry.upstream}"
+          if why.isFinal then settled := settled.push eventId
+          continue
         let title := item.getObjValAs? String "title"    |>.toOption |>.getD ""
         let body  := item.getObjValAs? String "body"     |>.toOption |>.getD ""
         let url   := item.getObjValAs? String "html_url" |>.toOption |>.getD ""
@@ -1676,7 +1815,7 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
     -- Prune processedIds to only currently-visible items so that a label removal
     -- followed by re-application causes the listener to fire again.
     let prunedProcessed := state.processedIds.filter currentIds.contains
-    return (allEvents, some (prunedProcessed ++ allEvents.map (·.1)))
+    return (allEvents, some (prunedProcessed ++ allEvents.map (·.1) ++ settled))
 
   -- Not polled: the daemon runs a long-poll source in a fiber of its own
   -- (`Orchestra.Resident.Zulip.runFeed`), which delivers into an inbox itself.

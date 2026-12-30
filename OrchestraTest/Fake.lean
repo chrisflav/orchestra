@@ -772,6 +772,8 @@ instance : MonadQueueStore M where
     return (rows.qsort (·.id.toNat < ·.id.toNat)).extract 0 limit
   latestQueueEventRows n := do
     return ((← get).queueEvents.qsort (·.id.toNat > ·.id.toNat)).extract 0 n
+  queueEventRowsBetween lo hi :=
+    return (← get).queueEvents.filter fun r => decide (lo ≤ r.changed_at) && decide (r.changed_at ≤ hi)
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
     let (row, w) := numbered w "queue_entry" row.id (prev.bind (·.number)) row.number

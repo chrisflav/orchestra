@@ -92,6 +92,9 @@ class MonadQueueRead (m : Type → Type) where
   queueEventRowsAfter : (after limit : Nat) → m (Array Store.QueueEntryEventRow)
   /-- The newest recorded status changes of every entry, newest first (by `id`), at most `n`. -/
   latestQueueEventRows : (n : Nat) → m (Array Store.QueueEntryEventRow)
+  /-- The recorded status changes of every entry stamped from `lo` to `hi` (ISO 8601 instants,
+      compared as text), both included, in no particular order. -/
+  queueEventRowsBetween : (lo hi : String) → m (Array Store.QueueEntryEventRow)
 
 /-- Writing the queue's records, and reading them. -/
 class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
@@ -116,7 +119,7 @@ class MonadQueueStore (m : Type → Type) extends MonadQueueRead m where
 export MonadQueueRead
   (queueEntryRows countQueueEntries queueEntryPage queueEntryEventRows concertRunRowsWithId
    concertRunRows concertRunPage concertRunCount interruptedEntryIds queueEventRowsAfter
-   latestQueueEventRows)
+   latestQueueEventRows queueEventRowsBetween)
 export MonadQueueStore
   (saveQueueEntryRow saveConcertRunRow appendInterruptedEntryIds writeInterruptedEntryIds
    clearInterruptedEntryIds)
@@ -252,6 +255,13 @@ private def latestQueueEventRowsIO (n : Nat) : IO (Array Store.QueueEntryEventRo
       select ev
       order_by_desc ev.id).limit n
 
+private def queueEventRowsBetweenIO (lo hi : String) : IO (Array Store.QueueEntryEventRow) :=
+  Store.run <| HasModel.fetch <| query% do
+      let ev ← from Store.QueueEntryEventRow
+      guard ev.changed_at ≥ lo
+      guard ev.changed_at ≤ hi
+      select ev
+
 private def queueEntryRowsIO (q : QueueEntryQuery) : IO (Array Store.QueueEntryRow) :=
   Store.run <| HasModel.fetch q.querySet
 
@@ -351,6 +361,7 @@ end
 instance : MonadQueueStore IO where
   queueEventRowsAfter := queueEventRowsAfterIO
   latestQueueEventRows := latestQueueEventRowsIO
+  queueEventRowsBetween := queueEventRowsBetweenIO
   queueEntryRows := queueEntryRowsIO
   countQueueEntries := countQueueEntriesIO
   queueEntryPage := queueEntryPageIO
@@ -378,6 +389,7 @@ instance (priority := low) (m n) [MonadLift m n] [MonadQueueRead m] : MonadQueue
   interruptedEntryIds := liftM (interruptedEntryIds : m _)
   queueEventRowsAfter a l := liftM (queueEventRowsAfter a l : m _)
   latestQueueEventRows n := liftM (latestQueueEventRows n : m _)
+  queueEventRowsBetween lo hi := liftM (queueEventRowsBetween lo hi : m _)
 
 instance (priority := low) (m n) [MonadLift m n] [MonadQueueStore m] : MonadQueueStore n where
   saveQueueEntryRow r c := liftM (saveQueueEntryRow r c : m Unit)

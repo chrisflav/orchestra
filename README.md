@@ -334,9 +334,17 @@ Do not list the PAT's login in `authorized_users` if you can avoid it. Trigger l
 account of your own instead. An agent that reaches GitHub through kleis posts with `gh api`, so
 nothing it writes carries the marker. If the PAT is your own account and you do list your login,
 listeners only take what that account wrote while no task on the same upstream was running: an
-issue, comment or review the PAT's account created between a task's queueing and its last status
-change (two minutes either side) on that upstream is never a trigger. Your own comments in that
-window are skipped as well.
+issue, comment or review the PAT's account created or last edited between a task's queueing and
+its last status change (two minutes either side) on that upstream is never a trigger, nor is a
+label that account applied in such a window (a label listener reads the item's events for this).
+Your own comments in that window are skipped as well. While a task on the upstream is pending or
+running, an edited issue or comment — `updated_at` more than two minutes after `created_at` — is
+not taken from anyone: an edit names no author of its own. Each item held back is logged as
+`[listener] not taking …`.
+
+The windows only come from tasks on the listener's own upstream. A task on another upstream that
+can post here, a task with no repository, and resident and interactive sessions are not seen, so
+nothing they post as the PAT's account is held back.
 The account excluded is the one the listener's own PAT for the repository belongs to (`gh api
 user`). An agent that reaches GitHub through kleis with a different PAT posts as that token's
 account, which is not excluded; name it out of `authorized_users` by listing logins rather than
