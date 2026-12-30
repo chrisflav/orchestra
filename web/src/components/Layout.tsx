@@ -1,4 +1,4 @@
-import { NavLink, Outlet } from "react-router-dom";
+import { NavLink, Outlet } from "react-router";
 import { useAuth } from "../auth";
 import { useOverview } from "../overview";
 import { ThemeToggle } from "../theme";

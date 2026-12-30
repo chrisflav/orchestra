@@ -8,7 +8,7 @@ const backend = process.env.ORCHESTRA_DASHBOARD_URL ?? "http://127.0.0.1:8080";
 /**
  * Fail the build on a regex lookbehind, `(?<=` or `(?<!`, anywhere in the emitted JavaScript.
  * Safari before 16.4 cannot parse one, and a syntax error anywhere fails the whole bundle there;
- * esbuild does not lower it, so it would pass the build and leave those browsers a blank page.
+ * the bundler does not lower it, so it would pass the build and leave those browsers a blank page.
  */
 function noLookbehind(): Plugin {
   return {
