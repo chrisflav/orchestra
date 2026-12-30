@@ -4,10 +4,10 @@ import Db
 # `0024_resident_schedule_trust`
 
 Adds `resident_schedule.trusted`: whether a schedule's deliveries reach its resident as trusted
-inbox items. A schedule the resident makes in a turn that carried no trusted item — only messages
-from senders outside `allow_senders`, queue notices, listener events marked untrusted — is not, so
-what such a sender asked for does not come back later as the resident's own trusted wake-up
-(`Resident.turnTrust`).
+inbox items. A schedule the resident makes in a turn that carried no trusted item, or that
+carried an untrusted item from outside — a message from a sender outside `allow_senders`, a
+listener event or a schedule's wake-up marked untrusted — is not, so what such a sender asked for
+does not come back later as the resident's own trusted wake-up (`Resident.turnTrust`).
 
 Existing rows are backfilled with `trusted = (created_by = 'operator')`: what the turn that made
 one of the resident's own schedules carried was never recorded, so only the ones the operator made

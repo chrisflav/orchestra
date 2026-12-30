@@ -326,22 +326,33 @@ def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore 
   | .added r => return .ok (ofRow r)
   | .unreadable => return .error "the schedule could not be read back"
 
-/-- The trust a schedule the resident makes in a turn carrying `items` gets: trusted when at
-    least one of them is trusted — a message from a sender in `allow_senders`, a trusted listener
-    event, a trusted schedule's wake-up — and untrusted when none is.
+/-- Whether an untrusted `item` speaks for someone outside orchestra, and so counts against the
+    trust of its turn (`turnTrust`): anything but a queue notice (`source` `"queue"`), which the
+    daemon writes itself when a run the resident queued ends (`QueueNotify`). Messages (the
+    dashboard's or a chat's), listener events and untrusted schedules' wake-ups count — the last
+    because their prompt was written in a turn that was itself untrusted. -/
+def InboxItem.fromOutside (i : InboxItem) : Bool :=
+  i.source != "queue"
+
+/-- The trust a schedule the resident makes in a turn carrying `items` gets: trusted when the turn
+    carried at least one trusted item — a message from a sender in `allow_senders`, a trusted
+    listener event, a trusted schedule's wake-up — and no untrusted item from outside
+    (`InboxItem.fromOutside`): a message from a sender not in `allow_senders`, an untrusted
+    listener event, an untrusted schedule's wake-up. Queue notices the daemon writes itself (a run
+    the resident queued has ended) are untrusted but do not count against it. A turn without a
+    trusted item is untrusted.
 
     Trust is meant to follow the instruction that asked for the schedule, but which item that was
     cannot be read off the turn. The items reach the agent as one text, and the `schedule` call
     carries no link back to any of them; a link the agent supplied would be chosen by the same
-    model the untrusted text may be steering, so it would prove nothing. The rule therefore asks
-    only whether a trusted party spoke in the turn at all. A turn that also carries queue
-    notices, bot messages or other untrusted items keeps a trusted item's trust; one that carries
-    nothing but untrusted items does not lend it. What this leaves open: an untrusted item that
-    arrives in the same turn as a trusted one could still ask for a schedule that is then
-    trusted. The operator sees every schedule's trust (`orchestra resident schedules`) and can
-    re-mark it (`setScheduleTrust`). -/
+    model the untrusted text may be steering, so it would prove nothing. So a trusted party must
+    have spoken in the turn, and nobody untrusted from outside may have. What this leaves open: a
+    queue notice quotes the run's prompt and the end of its agent's answer, so text in it that
+    reads like an instruction and arrives in the same turn as a trusted item could still ask for
+    a schedule that is then trusted. The operator sees every schedule's trust
+    (`orchestra resident schedules`) and can re-mark it (`setScheduleTrust`). -/
 def turnTrust (items : Array InboxItem) : Bool :=
-  items.any (·.trusted)
+  items.any (·.trusted) && !items.any fun i => !i.trusted && i.fromOutside
 
 /-- Set whether schedule `id` of `resident` is delivered trusted, for the operator to repair one
     marked the wrong way. Only `resident`'s: another resident's schedule with that id is not
@@ -446,7 +457,7 @@ def describeNew [Monad m] [MonadTimeZones m] (s : Schedule) : m String := do
 /-- One of a resident's schedule tools (`schedule`, `unschedule`, `list_schedules`), or the API
     routes that do the same. Answers the text the agent is shown, or why the call was refused.
     `trusted` is the trust of the turn the call is made in (`turnTrust`): a schedule it makes is
-    trusted only when that turn carried a trusted item. -/
+    trusted only when that turn carried a trusted item and no untrusted item from outside. -/
 def scheduleTool [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
     (resident : String) (limits : ScheduleLimits) (createdBy : String) (trusted : Bool)
     (tool : String) (args : Json) : m (Except String String) := do

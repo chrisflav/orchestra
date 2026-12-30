@@ -399,16 +399,25 @@ private def item (id : Nat) (source : String) (trusted : Bool) : InboxItem :=
   { id, resident := "secretary", source, eventId := toString id, trusted,
     receivedAt := "2030-01-07T10:00:00Z", payload := Json.mkObj [] }
 
-/-- A schedule made in a turn is trusted when a trusted party spoke in it, whatever untrusted
-    items came along: queue notices and bot messages do not taint a person's request. A turn of
-    untrusted items alone lends no trust. -/
+/-- A schedule made in a turn is trusted when the turn carried a trusted item and no untrusted
+    item from outside: a queue notice, which the daemon writes, does not count against it; a
+    message from an outside sender, an untrusted listener event or an untrusted schedule's
+    wake-up does. A turn of untrusted items alone lends no trust. -/
 @[test]
-def aTurnIsTrustedForSchedulingWhenItCarriesATrustedItem : Test := do
+def aTurnIsTrustedForSchedulingWhenItCarriesATrustedItemAndNoOutsideUntrustedOne : Test := do
   TestM.assert (turnTrust #[item 1 "human" true])
-  TestM.assert (turnTrust #[item 1 "queue" false, item 2 "human" true, item 3 "zulip:z#f" false])
-    (msg := "a person's message beside a queue notice and a bot's message")
+  TestM.assert (turnTrust #[item 1 "queue" false, item 2 "human" true, item 3 "queue" false])
+    (msg := "a person's message beside queue notices")
   TestM.assert (turnTrust #[item 1 "schedule" true, item 2 "queue" false])
     (msg := "a trusted schedule's wake-up beside a queue notice")
+  TestM.assert (turnTrust #[item 1 "listener:ci" true, item 2 "zulip:z#f" true])
+    (msg := "a trusted listener event and a trusted sender's message")
+  TestM.assert (!turnTrust #[item 1 "schedule" true, item 2 "zulip:z#f" false])
+    (msg := "a trusted cron wake-up beside an outside sender's untrusted message")
+  TestM.assert (!turnTrust #[item 1 "human" true, item 2 "listener:issues" false])
+    (msg := "a person's message beside an untrusted listener event")
+  TestM.assert (!turnTrust #[item 1 "human" true, item 2 "schedule" false])
+    (msg := "a person's message beside an untrusted schedule's wake-up")
   TestM.assert (!turnTrust #[item 1 "queue" false])
     (msg := "a queue notice alone")
   TestM.assert (!turnTrust #[item 1 "zulip:z#f" false, item 2 "schedule" false])

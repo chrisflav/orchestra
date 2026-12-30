@@ -530,11 +530,15 @@ daemon restarts, and they wake a sleeping resident: when one is due the daemon p
 the inbox as a trusted item, which the turn heads "Scheduled wake-up (schedule 3, cron "0 9 * * *"
 in Europe/Berlin, due 2026-12-10 09:00 Europe/Berlin)", and delivers it like anything else — within
 `max_awake`, `max_turns_per_hour`, the day's budget and any pause. The item is trusted when the
-schedule is: one the resident made in a turn that carried at least one trusted item, or one the
-operator made. One made in a turn that carried only untrusted items — messages from outside
-`allow_senders`, queue notices, untrusted listener events — or by the resident's own API client
-is delivered untrusted. Which item asked for a schedule cannot be told from the turn, so a trusted
-item in the turn is what counts. `orchestra resident schedules` marks the untrusted ones, and
+schedule is: one the operator made, or one the resident made in a turn that carried at least one
+trusted item and no untrusted item from outside — no message from a sender outside
+`allow_senders`, no untrusted listener event, no untrusted schedule's wake-up. Queue notices (an
+entry the resident queued has ended) are written by the daemon and do not count against it. Any
+other schedule — one made in such a turn, in a turn of untrusted items alone, or by the
+resident's own API client — is delivered untrusted. Which item asked for a schedule cannot be told
+from the turn, so the rule looks at everything the turn carried; a queue notice quotes the run's
+prompt and answer, and text in it is the one untrusted thing that can share a turn with a trusted
+item and still end in a trusted schedule. `orchestra resident schedules` marks the untrusted ones, and
 `orchestra resident schedule-trust <name> <id> trusted|untrusted` (operator only) re-marks one;
 schedules a resident made before `resident_schedule.trusted` existed start untrusted. A run missed while the daemon
 was down is delivered **once** on the next start, marked "late by 3h" (with how many later runs it
