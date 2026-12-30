@@ -196,6 +196,15 @@ def queue_aNamedRepositoryIsCheckedUnderTheNameGitHubGives : Test := do
   TestM.assertEqual (sentTypes w) ["canonical_repo", "add_task"]
   TestM.assert (w.daemonRequests.toList.getLast?.any fun j => mentions j.compress "acme/new-name")
     (msg := "queued under the name GitHub gives it")
+  -- The PAT cannot see it: the name as given is checked, and queued, and the fallback logged.
+  let (r, w) ← runFake (write (.client c) .post "queue" body)
+    { queueWorld with daemonAnswers := [.ok "{\"notVisible\": 404}", ok] }
+  TestM.assertEqual (status r.join) "201" (msg := answer r.join)
+  TestM.assertEqual (sentTypes w) ["canonical_repo", "add_task"]
+  TestM.assert (w.daemonRequests.toList.getLast?.any fun j => mentions j.compress "acme/old-name")
+    (msg := "queued under the name as given")
+  TestM.assert (w.log.any fun l => mentions l "GitHub answers 404 for acme/old-name")
+    (msg := s!"the fallback is logged: {w.log}")
 
 /-! ## Cancelling -/
 

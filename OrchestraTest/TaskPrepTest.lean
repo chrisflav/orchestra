@@ -456,6 +456,52 @@ def enqueueTask_checksThePolicyAgainstTheNameGitHubGives : Test := do
   let (r, _) ← runFake (enqueueTaskWith cfg (spawn (some (acme "old-name"))) "parent") renamed
   TestM.assert ((r.bind (·.toOption)).isSome) "an inherited repository is queued as it is"
 
+/-- A repository the PAT cannot see — reached only through kleis grants, or private to another
+    owner — answers the lookup with a `404` or a `403`. That says nothing about its name, so the
+    name as given is checked against the policy, exclusions included, and the fallback is logged;
+    a rename GitHub does show still keeps a repository out. -/
+@[test]
+def enqueueTask_checksTheNameAsGivenWhenThePatCannotSeeIt : Test := do
+  let cfg := { appConfig with defaultOrganization := some "chrisflav-agents" }
+  let world : Fake.World := {
+    epoch := 1765500000
+    invisibleRepos := [(acme "granted", 404), (acme "private", 403), (acme "secrets", 404)]
+    canonicalNames := [(acme "old-name", acme "secrets")] }
+  for (name, status) in [("granted", 404), ("private", 403)] do
+    let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn ["acme/*", "!acme/secrets"] (acme name))
+      "parent") world
+    TestM.assert ((r.bind (·.toOption)).isSome) s!"acme/{name} is queued: {repr r}"
+    TestM.assertEqual (w.queueEntries.toList.map (·.upstream)) [some s!"acme/{name}"]
+      (msg := "under the name as given")
+    TestM.assert (w.log.any fun l => mentions l s!"GitHub answers {status} for acme/{name}" &&
+      mentions l "as given") (msg := s!"the fallback is logged: {w.log}")
+  -- Excluded by the name as given: refused before GitHub is asked, as ever.
+  let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn ["acme/*", "!acme/secrets"]
+    (acme "secrets")) "parent") world
+  TestM.assert (match r with | some (.error _) => true | _ => false) "an excluded name is refused"
+  TestM.assertEqual w.queueEntries.size 0
+  -- A rename the lookup shows onto an excluded name is still refused.
+  let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn ["acme/*", "!acme/secrets"]
+    (acme "old-name")) "parent") world
+  TestM.assert (match r with | some (.error e) => mentions e "is acme/secrets on GitHub" | _ => false)
+    s!"a rename onto an excluded name is refused: {repr r}"
+  TestM.assertEqual w.queueEntries.size 0
+
+/-- The decision alone: a name GitHub does not show is checked as given against the policy. -/
+@[test]
+def withCanonicalRepo_fallsBackToTheNameAsGivenOnlyWhenNotVisible : Test := do
+  let r := namedSpawn ["acme/*", "!acme/secrets"] (acme "tools")
+  TestM.assert ((r.withCanonicalRepo (.notVisible 404)).toOption.bind (·.repo) == some (acme "tools"))
+    "the name as given is queued"
+  TestM.assert ((r.withCanonicalRepo .unknown).toOption.isNone) "an unknown answer is refused"
+  TestM.assert ((r.withCanonicalRepo (.named (acme "secrets"))).toOption.isNone)
+    "a rename onto an excluded name is refused"
+  -- A policy that would not admit the name as given (as a stale `ResolvedSpawn` might carry).
+  let stale := { r with repoPolicy := some (["!acme/tools", "acme/*"].filterMap
+    (RepoPattern.parse · |>.toOption)) }
+  TestM.assert ((stale.withCanonicalRepo (.notVisible 403)).toOption.isNone)
+    "the name as given is still held to the policy's exclusions"
+
 /-! ## A Zulip feed's token -/
 
 private def feedWorld (answers : List Fake.ProbeAnswer) : Fake.World :=

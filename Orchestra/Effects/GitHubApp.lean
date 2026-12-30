@@ -111,9 +111,9 @@ class MonadGitHubApp (m : Type → Type) where
       `false` when GitHub says it is not. Throws when GitHub cannot be asked. -/
   isInstalledOn : (login : String) → m Bool
   /-- What GitHub calls `target` now, redirects for a rename or a transfer followed
-      (`GitHub.canonicalRepository`, asked with the PAT configured for it): `none` when that
-      cannot be found out. -/
-  canonicalName : (target : Repository) → m (Option Repository)
+      (`GitHub.canonicalRepository`, asked with the PAT configured for it): `notVisible` when the
+      PAT cannot see it, `unknown` when that cannot be found out. -/
+  canonicalName : (target : Repository) → m CanonicalName
 
 export MonadGitHubApp (installationToken scopedInstallationToken openPullRequestAsApp createRepository canPush forkInto
   rememberedFork rememberFork installationFor isInstalledOn canonicalName)
@@ -191,6 +191,6 @@ instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHu
   rememberFork t f := liftM (rememberFork t f : m Unit)
   installationFor l := liftM (installationFor l : m (Option (Nat × String)))
   isInstalledOn l := liftM (isInstalledOn l : m Bool)
-  canonicalName t := liftM (canonicalName t : m (Option Repository))
+  canonicalName t := liftM (canonicalName t : m CanonicalName)
 
 end Orchestra

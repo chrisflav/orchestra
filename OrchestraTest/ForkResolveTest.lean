@@ -179,15 +179,20 @@ def resolve_successIsRememberedAndFailureIsNot : Test := do
 
 -- Orchestra.GitHub.canonicalRepoDecision
 
-/-- The name GitHub answers after the redirects of a rename, `none` on a refusal or a body that
-    names nothing. -/
+/-- The name GitHub answers after the redirects of a rename; `notVisible` for a `404` or a `403`,
+    which the PAT gets for a repository it cannot see; `unknown` for any other refusal or a body
+    that names nothing. -/
 @[test]
 def canonical_theFullNameOfA2xxIsTheName : Test := do
-  let name (status : Nat) (body : String) := (GitHub.canonicalRepoDecision status body).map toString
-  TestM.assertEqual (name 200 "{\"full_name\":\"acme/new-name\"}") (some "acme/new-name")
-  TestM.assertEqual (name 404 "{\"full_name\":\"acme/new-name\"}") none
-  TestM.assertEqual (name 200 "{\"message\":\"Moved\"}") none
-  TestM.assertEqual (name 200 "not json") none
+  let name (status : Nat) (body : String) := GitHub.canonicalRepoDecision status body
+  TestM.assert (name 200 "{\"full_name\":\"acme/new-name\"}"
+    == (CanonicalName.named { owner := "acme", name := "new-name" })) "200"
+  TestM.assert (name 404 "{\"full_name\":\"acme/new-name\"}" == (CanonicalName.notVisible 404)) "404"
+  TestM.assert (name 403 "{\"message\":\"Forbidden\"}" == (CanonicalName.notVisible 403)) "403"
+  TestM.assert (name 500 "{\"full_name\":\"acme/new-name\"}" == CanonicalName.unknown) "500"
+  TestM.assert (name 401 "{\"message\":\"Bad credentials\"}" == CanonicalName.unknown) "401"
+  TestM.assert (name 200 "{\"message\":\"Moved\"}" == CanonicalName.unknown) "200"
+  TestM.assert (name 200 "not json" == CanonicalName.unknown) "200"
 
 -- Orchestra.GitHub.existingForkDecision
 

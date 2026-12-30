@@ -165,6 +165,9 @@ inductive DaemonResponse where
   | error   (message : String)
   /-- A message went into a resident's inbox as `item` and could not be handed over yet, and why. -/
   | queued  (item : Nat) (why : String)
+  /-- GitHub answered `status` (a `404` or a `403`) when asked what a repository is called: the
+      PAT cannot see it (`CanonicalName.notVisible`). -/
+  | notVisible (status : Nat)
 
 instance : ToJson DaemonResponse where
   toJson
@@ -172,5 +175,6 @@ instance : ToJson DaemonResponse where
     | .withId id  => Json.mkObj [("id",    Json.str  id)]
     | .error msg  => Json.mkObj [("error", Json.str  msg)]
     | .queued i w => Json.mkObj [("queued", Lean.toJson i), ("why", Json.str w)]
+    | .notVisible s => Json.mkObj [("notVisible", Lean.toJson s)]
 
 end Orchestra.DaemonRequest

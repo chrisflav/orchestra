@@ -48,7 +48,9 @@ def enqueueTaskWith [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadId
     -- The named repository by the name GitHub gives it now, checked against the policy again.
     let resolved ← match resolved.repo, resolved.repoPolicy with
       | some asked, some _ =>
-        match resolved.withCanonicalRepo (← canonicalName asked) with
+        let canonical ← canonicalName asked
+        if let .notVisible status := canonical then logLine (CanonicalName.fallbackLine asked status)
+        match resolved.withCanonicalRepo canonical with
         | .ok r => pure r
         | .error e => return .error s!"no task was queued: {e}"
       | _, _ => pure resolved

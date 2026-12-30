@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Orchestra.Config
 import Orchestra.Utils.Labels
 import Orchestra.Utils.Http
+import Orchestra.Spawn
 
 open Lean (Json FromJson ToJson)
 
@@ -424,21 +425,24 @@ def orgInstallationToken (appId : Nat) (privateKeyPath : String) (org : String)
   createInstallationToken jwt instId
 
 /-- The name GitHub gives a repository now, read out of a `GET /repos/{owner}/{name}` response
-    whose redirects were followed: its `full_name`, or `none` for anything but a 2xx carrying
-    one. A renamed or transferred repository answers its old name with a redirect to its new
-    one, so the name asked for and the name answered may differ in more than case. -/
-def canonicalRepoDecision (status : Nat) (body : String) : Option Repository :=
-  if status < 200 || status >= 300 then none
+    whose redirects were followed: its `full_name` for a 2xx carrying one, `notVisible` for a
+    `404` or a `403` — the PAT cannot see it — and `unknown` for anything else. A renamed or
+    transferred repository answers its old name with a redirect to its new one, so the name asked
+    for and the name answered may differ in more than case. -/
+def canonicalRepoDecision (status : Nat) (body : String) : CanonicalName :=
+  if status == 404 || status == 403 then .notVisible status
+  else if status < 200 || status >= 300 then .unknown
   else match Json.parse body with
-    | .error _ => none
-    | .ok j => do
-      let fullName ← (j.getObjValAs? String "full_name").toOption
-      (Repository.parse fullName).toOption
+    | .error _ => .unknown
+    | .ok j =>
+      match (j.getObjValAs? String "full_name").toOption.bind (Repository.parse · |>.toOption) with
+      | some r => .named r
+      | none => .unknown
 
 /-- What GitHub calls `target` now (`canonicalRepoDecision`), asked with `pat` — the PAT
     configured for it, which can read the private repositories a task may name — or without
-    credentials when it is empty. `none` when GitHub could not be asked or gave no name. -/
-def canonicalRepository (pat : String) (target : Repository) : IO (Option Repository) := do
+    credentials when it is empty. `unknown` when GitHub could not be asked. -/
+def canonicalRepository (pat : String) (target : Repository) : IO CanonicalName := do
   let args := #["-L", "--max-redirs", "3", "-X", "GET",
     "-H", "Accept: application/vnd.github+json",
     s!"https://api.github.com/repos/{target.owner}/{target.name}"]
@@ -449,7 +453,7 @@ def canonicalRepository (pat : String) (target : Repository) : IO (Option Reposi
     return canonicalRepoDecision status body
   catch e =>
     IO.eprintln s!"[spawn] could not read what GitHub calls {target}: {e}"
-    return none
+    return .unknown
 
 /-- The fork `org` already holds for `target`, read out of a `GET /repos/{org}/{name}` response,
     or `none` when that response does not identify one.

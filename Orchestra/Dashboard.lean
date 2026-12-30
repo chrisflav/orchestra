@@ -2199,9 +2199,14 @@ private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen 
     | some asked, some _ =>
       let canonical ← match ← askDaemon (Json.mkObj [
           ("type", Json.str "canonical_repo"), ("upstream", Json.str asked.toString)]) with
-        | .error _ => pure none
+        | .error _ => pure CanonicalName.unknown
         | .ok reply =>
-          pure ((reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption))
+          match (reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption),
+              (reply.getObjValAs? Nat "notVisible").toOption with
+          | some r, _ => pure (.named r)
+          | none, some status => pure (.notVisible status)
+          | none, none => pure .unknown
+      if let .notVisible status := canonical then logLine (CanonicalName.fallbackLine asked status)
       match resolved.withCanonicalRepo canonical with
       | .ok x => pure x
       | .error e => return .badRequest (c.reword e)

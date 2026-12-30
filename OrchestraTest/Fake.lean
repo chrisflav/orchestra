@@ -358,8 +358,11 @@ structure World where
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
   /-- What GitHub calls a repository now (`MonadGitHubApp.canonicalName`): its name as asked
-      unless listed here, and `none` for every one while `gitHubFailure` is set. -/
+      unless listed here or in `invisibleRepos`, and `unknown` for every one while
+      `gitHubFailure` is set. -/
   canonicalNames : List (Repository × Repository) := []
+  /-- Repositories the PAT cannot see, with the status GitHub answers for them (`notVisible`). -/
+  invisibleRepos : List (Repository × Nat) := []
   /-- Every repository the App was asked whether it can push to, oldest first. -/
   pushProbes : Array Repository := #[]
   /-- Every fork asked for, oldest first: the repository and the organisation. A fork is
@@ -624,8 +627,9 @@ instance : MonadGitHubApp M where
     return ((← get).installations.lookup login).isSome
   canonicalName target := do
     let w ← get
-    if w.gitHubFailure.isSome then return none
-    return some ((w.canonicalNames.lookup target).getD target)
+    if w.gitHubFailure.isSome then return .unknown
+    if let some status := w.invisibleRepos.lookup target then return .notVisible status
+    return .named ((w.canonicalNames.lookup target).getD target)
   installationFor lookup := do
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push lookup }
