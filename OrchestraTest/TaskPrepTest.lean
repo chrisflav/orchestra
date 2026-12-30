@@ -107,6 +107,24 @@ def mintRetrying_givesUpAfterFourAttemptsWithTheLastError : Test := do
   TestM.assert (mentions e "no installation found for owner") s!"refused: {e}"
   TestM.assertEqual w.installationLookups.size 4
 
+/-- A read-only task runs with a token narrowed to reading its fork's contents, and the daemon's
+    own git keeps the installation's token; a task that writes runs with the installation's. -/
+@[test]
+def mint_aReadOnlyTaskRunsWithATokenThatReadsItsForkOnly : Test := do
+  let w : Fake.World := { installations := [("chrisflav-agents", 7)] }
+  let (a, w') ← runFake (TaskGitHubAuth.mint appConfig (some { upstream, fork }) true none none) w
+  TestM.assertEqual (a.map (·.appToken)) (some "ghs-scoped-7-2")
+  TestM.assertEqual (a.map (·.forkToken)) (some "ghs-fake-7-1")
+  TestM.assertEqual w'.scopedTokens #[(7, TokenScope.readContents fork)]
+  TestM.assertEqual (TokenScope.readContents fork).repositories ["orchestra"]
+  let (a, w') ← runFake mint w
+  TestM.assertEqual (a.map (·.appToken)) (some "ghs-fake-7-1")
+  TestM.assertEqual w'.scopedTokens.size 0
+  -- Triage writes labels, however read-only its entry says it is.
+  let (_, w') ← runFake
+    (TaskGitHubAuth.mint appConfig (some { upstream, fork }) true (some "triage") none) w
+  TestM.assertEqual w'.scopedTokens.size 0
+
 /-! ## The memory directories -/
 
 @[test]

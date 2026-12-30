@@ -608,6 +608,12 @@ def TaskGitHubAuth.lookup (appConfig : AppConfig) (repo : Option RepoPair) : Ins
       | some org => .organisation org
       | none     => .noLookup
 
+/-- What the token a task runs with is narrowed to: for one that writes nothing (`writes`) on a
+    repository, reading its fork's contents (`TokenScope.readContents`); `none`, the installation's
+    whole scope, for any other. The MCP server's `refresh_token` mints within the same scope. -/
+def TaskGitHubAuth.runScope (writes : Bool) (repo : Option RepoPair) : Option TokenScope :=
+  if writes then none else repo.map (TokenScope.readContents ·.fork)
+
 /-- Find a task's GitHub credentials (`TaskGitHubAuth.decide`): the installation `lookup` names,
     with a token minted from it, and whether the PAT is vouched for the task's upstream, by the
     configuration or by the API client that queued it (`patVouchedFor`). -/
@@ -640,7 +646,12 @@ def TaskGitHubAuth.mint [Monad m] [MonadExceptOf IO.Error m] [MonadGitHubApp m]
     | _, _ => pure false
   match TaskGitHubAuth.decide repoOwner writes pat installation (patVouched := patVouched)
       (upstreamOwner := upstreamOwner) (upstreamInstalled := upstreamInstalled) with
-  | .ok auth => pure auth
+  | .ok auth =>
+    -- A task that writes nothing runs with a token that reads its fork's contents and nothing
+    -- else (`TaskGitHubAuth.runScope`); the daemon's own git keeps the installation's token.
+    match TaskGitHubAuth.runScope writes repo, auth.installationId with
+    | some scope, some id => pure { auth with appToken := ← scopedInstallationToken id scope }
+    | _, _ => pure auth
   | .error e => throwThe IO.Error (.userError e)
 
 /-- `mint`, tried up to four times, 5, 10 and 15 seconds apart, each failure logged; the last one
@@ -1366,6 +1377,8 @@ of its own.")
     appId := appConfig.appId
     privateKeyPath := appConfig.privateKeyPath
     installationId := p.auth.installationId
+    tokenScope := TaskGitHubAuth.runScope (TaskGitHubAuth.writes ioTask.readOnly ioTask.backend)
+      ioTask.repo
     -- Resolved once, here, because the server serves one task and the task one repository. A
     -- repository-independent task falls back to `github.pat`, which no tool it is granted can
     -- spend: `withoutRepoScopedTools` above has already withheld every one that takes a PAT.

@@ -293,9 +293,14 @@ def getInstallationId (jwt : String) (owner : String) : IO Nat := do
     this process: `create_repository` hands one to the agent, and a token good for the whole fork
     organisation would reach every other task's fork sitting in it. -/
 def createInstallationToken (jwt : String) (installationId : Nat)
-    (repositories : List String := []) : IO String := do
-  let reqBody := if repositories.isEmpty then none else
-    some (Json.mkObj [("repositories", Json.arr (repositories.toArray.map Json.str))]).compress
+    (repositories : List String := []) (permissions : List (String × String) := []) :
+    IO String := do
+  let fields :=
+    (if repositories.isEmpty then [] else
+      [("repositories", Json.arr (repositories.toArray.map Json.str))]) ++
+    (if permissions.isEmpty then [] else
+      [("permissions", Json.mkObj (permissions.map fun (k, v) => (k, Json.str v)))])
+  let reqBody := if fields.isEmpty then none else some (Json.mkObj fields).compress
   let result ← githubAppApi s!"minting an installation token for installation {installationId}"
     jwt "POST" s!"https://api.github.com/app/installations/{installationId}/access_tokens"
     reqBody

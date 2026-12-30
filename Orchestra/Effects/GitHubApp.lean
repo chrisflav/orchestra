@@ -61,10 +61,24 @@ inductive InstallationLookup where
   | noLookup
 deriving DecidableEq, Repr
 
+/-- What an installation token is narrowed to: the repositories of the installation it reaches, by
+    name, and the permissions it carries (`("contents", "read")`). -/
+structure TokenScope where
+  repositories : List String
+  permissions : List (String × String)
+deriving DecidableEq, Repr, Inhabited
+
+/-- The scope of a read-only task's token: its fork, and reading its contents. GitHub adds
+    `metadata: read`, which every token has. -/
+def TokenScope.readContents (fork : Repository) : TokenScope :=
+  { repositories := [fork.name], permissions := [("contents", "read")] }
+
 /-- Acting on GitHub as orchestra's GitHub App. -/
 class MonadGitHubApp (m : Type → Type) where
   /-- A fresh installation token for `installationId`. Valid for an hour. -/
   installationToken : (installationId : Nat) → m String
+  /-- A fresh installation token for `installationId`, narrowed to `scope`. Valid for an hour. -/
+  scopedInstallationToken : (installationId : Nat) → (scope : TokenScope) → m String
   /-- Open a pull request within `repo` (`head` a bare branch name), authenticated by a fresh
       token of `installationId`, so it is attributed to the App. Labels `repo` lacks are created
       first. Returns `gh`'s output, the pull request's URL. -/
@@ -101,7 +115,7 @@ class MonadGitHubApp (m : Type → Type) where
       cannot be found out. -/
   canonicalName : (target : Repository) → m (Option Repository)
 
-export MonadGitHubApp (installationToken openPullRequestAsApp createRepository canPush forkInto
+export MonadGitHubApp (installationToken scopedInstallationToken openPullRequestAsApp createRepository canPush forkInto
   rememberedFork rememberFork installationFor isInstalledOn canonicalName)
 
 /-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
@@ -123,6 +137,10 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
     let app ← read
     let jwt ← GitHub.createJWT app.appId app.privateKeyPath
     GitHub.createInstallationToken jwt installationId
+  scopedInstallationToken installationId scope := do
+    let app ← read
+    let jwt ← GitHub.createJWT app.appId app.privateKeyPath
+    GitHub.createInstallationToken jwt installationId scope.repositories scope.permissions
   openPullRequestAsApp installationId repo head base title body labels := do
     let app ← read
     let jwt ← GitHub.createJWT app.appId app.privateKeyPath
@@ -163,6 +181,7 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHubApp n where
   installationToken i := liftM (installationToken i : m String)
+  scopedInstallationToken i s := liftM (scopedInstallationToken i s : m String)
   openPullRequestAsApp i r h b t bd l := liftM (openPullRequestAsApp i r h b t bd l : m String)
   createRepository o n d p a :=
     liftM (createRepository o n d p a : m (Repository × Except String String))

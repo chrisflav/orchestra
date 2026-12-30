@@ -312,6 +312,9 @@ structure World where
   comments : Array Comment := #[]
   /-- The installation of every token minted, oldest first; one per `installationToken`. -/
   tokensMinted : Array Nat := #[]
+  /-- The scope of every narrowed token minted (`scopedInstallationToken`), oldest first; each is
+      in `tokensMinted` as well. -/
+  scopedTokens : Array (Nat × TokenScope) := #[]
   /-- Every repository created, oldest first. -/
   reposCreated : Array CreatedRepo := #[]
   /-- The `queue_entry` table, in insertion order. -/
@@ -589,6 +592,11 @@ instance : MonadGitHubApp M where
     gitHubRequest
     modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
     return s!"ghs-fake-{installationId}-{(← get).tokensMinted.size}"
+  scopedInstallationToken installationId scope := do
+    gitHubRequest
+    modify fun w => { w with tokensMinted := w.tokensMinted.push installationId
+                             scopedTokens := w.scopedTokens.push (installationId, scope) }
+    return s!"ghs-scoped-{installationId}-{(← get).tokensMinted.size}"
   openPullRequestAsApp installationId repo head base title body labels := do
     gitHubRequest
     modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
