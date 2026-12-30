@@ -268,7 +268,7 @@ private def residentWorld : Fake.World :=
         { id := s!"resident-{name}", createdAt := "2026-07-23T10:00:00Z"
           lastActivityAt := "2026-07-23T10:05:00Z", status := .dormant, resident := name }
     let _ ← Resident.addSchedule "librarian" { kind := "cron", spec := "0 9 * * *", prompt := "p" }
-      "operator" (Resident.scheduleLimits {} "UTC")
+      "operator" (Resident.scheduleLimits {} "UTC") true
   (Fake.run x w).2
 
 private def watchBody : String :=

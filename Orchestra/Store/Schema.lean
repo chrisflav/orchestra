@@ -20,6 +20,7 @@ import Orchestra.Store.Migrations.QueueNotifyCursor
 import Orchestra.Store.Migrations.RecordNumbers
 import Orchestra.Store.Migrations.RecordNumberUnique
 import Orchestra.Store.Migrations.ConcertRunStatus
+import Orchestra.Store.Migrations.ResidentScheduleTrust
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -414,7 +415,9 @@ structure ResidentWatchRow where
     one-shot (`kind` `at`, `spec` the instant, ISO 8601) or recurring (`kind` `cron`, `spec` the
     five-field expression, read in `timezone`). `next_fire` is the epoch second it is next due —
     `NULL` once a one-shot has fired — and `last_fired` when it last was. `missed` is what is done
-    with a run nobody was there for: `once` (delivered late, once) or `skip`. -/
+    with a run nobody was there for: `once` (delivered late, once) or `skip`. `trusted` is whether
+    its deliveries are trusted inbox items: `false` for one made in a turn that carried an
+    untrusted item, `NULL` (trusted) on rows written before the column. -/
 @[model (dbName := "resident_schedule") orchestra]
 structure ResidentScheduleRow where
   id : AutoKey
@@ -429,6 +432,7 @@ structure ResidentScheduleRow where
   last_fired : Option Int
   enabled : Bool
   missed : String
+  trusted : Option Bool
   deriving Repr
 
 /-- One store the legacy JSON import has carried over. The row is the marker that says so: it is
@@ -532,6 +536,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0020_queue_notify_cursor,
    Orchestra.Store.Migrations.migration_0021_record_numbers,
    Orchestra.Store.Migrations.migration_0022_record_number_unique,
-   Orchestra.Store.Migrations.migration_0023_concert_run_status]
+   Orchestra.Store.Migrations.migration_0023_concert_run_status,
+   Orchestra.Store.Migrations.migration_0024_resident_schedule_trust]
 
 end Orchestra.Store

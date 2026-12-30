@@ -24,8 +24,11 @@ day's budget and any pause.
 
 The daemon's resident loop calls `fireDue` every few seconds. A schedule that is due:
 
-* is delivered as an inbox item (source `schedule`, event `<id>@<due>`, trusted: the resident or
-  its operator wrote it), which reads in the turn as "Scheduled wake-up (schedule 3, cron …)";
+* is delivered as an inbox item (source `schedule`, event `<id>@<due>`), which reads in the turn
+  as "Scheduled wake-up (schedule 3, cron …)". It is trusted as the turn that made it was: one
+  the resident made while handling an item that was not trusted is delivered untrusted, so a
+  sender outside `allow_senders` cannot turn a request into a later trusted wake-up. One made
+  over the API is trusted when the operator made it;
 * when it is more than `lateGraceSeconds` late — the daemon was down, or the resident's loop was —
   is delivered **once**, marked late by how much and with how many runs were missed, or not at
   all under the `skip` policy. Its next run is computed from *now*, so missed recurrences never
@@ -62,6 +65,9 @@ structure Schedule where
   enabled : Bool := true
   /-- What becomes of a run nobody was there for: `once` (delivered late, once) or `skip`. -/
   missed : String := "once"
+  /-- Whether its deliveries are trusted inbox items: the trust of the turn that made it, or, made
+      over the API, whether the operator made it. -/
+  trusted : Bool := true
 deriving Repr, Inhabited, BEq
 
 /-- How late a run may be and still count as on time: a tick or two of the loop, a slow wake. -/
@@ -86,7 +92,8 @@ instance : ToJson Schedule where
     ("spec", .str s.spec), ("timezone", .str s.timezone), ("prompt", .str s.prompt),
     ("createdBy", .str s.createdBy), ("createdAt", .str s.createdAt),
     ("nextFire", optIso s.nextFire), ("lastFired", optIso s.lastFired),
-    ("enabled", .bool s.enabled), ("missed", .str s.missed), ("state", .str s.state)]
+    ("enabled", .bool s.enabled), ("missed", .str s.missed), ("state", .str s.state),
+    ("trusted", .bool s.trusted)]
 
 /-! ## What a `schedule` call asks for -/
 
@@ -266,7 +273,7 @@ private def ofRow (r : Store.ResidentScheduleRow) : Schedule :=
   { id := r.id.toNat, resident := r.resident, kind := r.kind, spec := r.spec
     timezone := r.timezone, prompt := r.prompt, createdBy := r.created_by
     createdAt := r.created_at, nextFire := r.next_fire, lastFired := r.last_fired
-    enabled := r.enabled, missed := r.missed }
+    enabled := r.enabled, missed := r.missed, trusted := r.trusted.getD true }
 
 /-- Every schedule of `resident`, by id. -/
 def listSchedules [Monad m] [MonadResidentStore m] (resident : String) : m (Array Schedule) := do
@@ -291,11 +298,12 @@ def scheduleLimits (cfg : ResidentsConfig) (timezone : String) : ScheduleLimits 
     defaultTimezone := timezone }
 
 /-- Add a schedule for `resident`, checked: the zone exists, the time or expression reads and
-    keeps to the minimum interval, and the resident has fewer than `maxSchedules` on. `now?` is
-    the clock, for a test. -/
+    keeps to the minimum interval, and the resident has fewer than `maxSchedules` on. `trusted` is
+    whether its deliveries will be trusted (`Schedule.trusted`). `now?` is the clock, for a test. -/
 def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
     (resident : String) (req : ScheduleRequest) (createdBy : String)
-    (limits : ScheduleLimits) (now? : Option Int := none) : m (Except String Schedule) := do
+    (limits : ScheduleLimits) (trusted : Bool) (now? : Option Int := none) :
+    m (Except String Schedule) := do
   let tzName := req.timezone.getD limits.defaultTimezone
   let z ← match ← zoneNamed tzName with
     | .ok z => pure z
@@ -307,7 +315,7 @@ def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore 
   let row : Store.ResidentScheduleRow := {
     id := 0, resident, kind := req.kind, spec, timezone := z.name, prompt := req.prompt
     created_by := createdBy, created_at := "", next_fire := some first, last_fired := none
-    enabled := true, missed := req.missed }
+    enabled := true, missed := req.missed, trusted := some trusted }
   match ← addScheduleRow row limits.maxSchedules with
   | .full on =>
     return .error s!"{resident} already has {on} schedules, the most it may \
@@ -362,7 +370,7 @@ def fireDue [Monad m] [MonadTimeZones m] [MonadResidentStore m] (residents : Lis
     match plan.action with
     | .deliver late missedRuns =>
       let (eventId, payload) := scheduleItem s z due late missedRuns
-      let item ← insert s.resident "schedule" eventId true payload
+      let item ← insert s.resident "schedule" eventId s.trusted payload
       recordFire s.id due plan (some now)
       let lateNote := (late.map fun l => s!", late by {humanSpan l}").getD ""
       log := log.push s!"schedule {s.id} of {s.resident} fired{lateNote}\
@@ -409,16 +417,18 @@ def describeNew [Monad m] [MonadTimeZones m] (s : Schedule) : m String := do
   return s!"Scheduled wake-up {s.id} ({what}); next {when}."
 
 /-- One of a resident's schedule tools (`schedule`, `unschedule`, `list_schedules`), or the API
-    routes that do the same. Answers the text the agent is shown, or why the call was refused. -/
+    routes that do the same. Answers the text the agent is shown, or why the call was refused.
+    `trusted` is the trust of the turn the call is made in: a schedule it makes is trusted only
+    when that turn was. -/
 def scheduleTool [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
-    (resident : String) (limits : ScheduleLimits) (createdBy : String) (tool : String)
-    (args : Json) : m (Except String String) := do
+    (resident : String) (limits : ScheduleLimits) (createdBy : String) (trusted : Bool)
+    (tool : String) (args : Json) : m (Except String String) := do
   match tool with
   | "schedule" =>
     let req ← match parseScheduleArgs args with
       | .ok r => pure r
       | .error e => return .error e
-    match ← addSchedule resident req createdBy limits with
+    match ← addSchedule resident req createdBy limits trusted with
     | .ok s => return .ok (← describeNew s)
     | .error e => return .error e
   | "unschedule" =>

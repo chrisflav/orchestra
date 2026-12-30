@@ -151,6 +151,9 @@ structure LiveSession where
   /-- The turn in flight was abandoned on purpose — interrupted by a person, or by the turn
       timeout — so the error result it ends with is not counted as a failure of its own. -/
   abandoned : IO.Ref Bool
+  /-- Whether every item of the last turn handed over was trusted: what a schedule the resident
+      makes in it inherits (`Resident.scheduleTool`). `true` before the first. -/
+  turnTrusted : IO.Ref Bool
   /-- When the memory directory was last brought back from the environment (`syncMemory`), epoch
       seconds: for `residents.memory_sync_interval`. -/
   memorySyncedAt : IO.Ref Int
@@ -989,6 +992,9 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
       if spec.spawnPolicy.isSome then
         IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
 spawn_policy is not used: it queues through the client, under the client's queue_policy"
+    -- The trust of the turn in flight, set as each is handed over (`Manager.handTurn`), for the
+    -- schedule tools: a wake-up made while handling an untrusted item is delivered untrusted.
+    let turnTrusted ← IO.mkRef true
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools
@@ -1001,7 +1007,8 @@ spawn_policy is not used: it queues through the client, under the client's queue
       residentTools := resident.map fun (name, settings) => (name, fun tool args =>
         if tool == "refresh_kleis_token" then refreshKleisToken
         else if Server.scheduleToolNames.contains tool then
-          Resident.scheduleTool name (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" tool args
+          turnTrusted.get >>= fun trusted => Resident.scheduleTool name
+            (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" trusted tool args
         else Resident.Zulip.residentTool name tool args (identities := mgr.identities))
       -- A resident may queue tasks when its block has a policy (`Identity.ResidentSpec`). What
       -- it queues is not the resident: no identity — its memory, tracker token and kleis spec
@@ -1159,6 +1166,7 @@ to you. Your memory directory and your watches (list_watches) are as they were."
       torn := ← IO.mkRef false
       turnStartedAt := ← IO.mkRef 0
       abandoned := ← IO.mkRef false
+      turnTrusted
       -- Staged into the environment just now, so there is nothing to bring back yet.
       memorySyncedAt := ← IO.mkRef (← Usage.nowEpoch)
       memorySyncFailures := ← IO.mkRef 0
@@ -1791,6 +1799,7 @@ private def Manager.handTurn (mgr : Manager) (name : String) (s : LiveSession)
   let _ ← append s (.turnStarted turn)
   Resident.markSent ids turn seq
   s.abandoned.set false
+  s.turnTrusted.set (items.all (·.trusted))
   s.turnStartedAt.set (← Usage.nowEpoch)
   try
     stream.sendLine (Wire.userTurn text)

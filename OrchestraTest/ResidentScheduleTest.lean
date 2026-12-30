@@ -260,7 +260,7 @@ private def limits : ScheduleLimits := { maxSchedules := 3, minIntervalSeconds :
 private def mustAdd (resident : String) (args : String) (now : Int) (who := "resident") :
     IO Schedule := do
   let req ← IO.ofExcept (parseScheduleArgs (← IO.ofExcept (Json.parse args)))
-  match ← addSchedule resident req who limits (some now) with
+  match ← addSchedule resident req who limits true (some now) with
   | .ok s => pure s
   | .error e => throw (IO.userError e)
 
@@ -352,13 +352,13 @@ def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
     let _ ← mustAdd "secretary" "{\"cron\": \"@weekly\", \"prompt\": \"c\"}" now
     let other ← mustAdd "planner" "{\"cron\": \"@hourly\", \"prompt\": \"theirs\"}" now
     let req : ScheduleRequest := { kind := "cron", spec := "@monthly", prompt := "d" }
-    let fourth ← addSchedule "secretary" req "resident" limits (some now)
+    let fourth ← addSchedule "secretary" req "resident" limits true (some now)
     -- A one-shot that fired no longer counts.
     let _ ← fireDue ["secretary"] (now + 3601)
-    let afterDone ← addSchedule "secretary" req "resident" limits (some now)
+    let afterDone ← addSchedule "secretary" req "resident" limits true (some now)
     -- The secretary cannot remove the planner's schedule, by the API's path or its tool.
     let othersRemoved ← removeSchedule "secretary" other.id
-    let toolRefused ← scheduleTool "secretary" limits "resident" "unschedule"
+    let toolRefused ← scheduleTool "secretary" limits "resident" true "unschedule"
       (Json.mkObj [("id", ToJson.toJson other.id)])
     let mineRemoved ← removeSchedule "secretary" a.id
     pure (fourth, afterDone, mineRemoved, othersRemoved, ← listSchedules "planner", toolRefused)
@@ -374,12 +374,12 @@ def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
 @[test]
 def theScheduleToolsAnswerInSentences : Test := do
   let (made, listed, removed, bad) ← withTempData "schedule-tools" do
-    let made ← scheduleTool "secretary" limits "resident" "schedule"
+    let made ← scheduleTool "secretary" limits "resident" true "schedule"
       (Json.mkObj [("cron", "0 9 * * 1-5"), ("prompt", "Morning digest"), ("tz", "UTC")])
-    let listed ← scheduleTool "secretary" limits "resident" "list_schedules" (Json.mkObj [])
+    let listed ← scheduleTool "secretary" limits "resident" true "list_schedules" (Json.mkObj [])
     let id := (← listSchedules "secretary")[0]!.id
-    let removed ← scheduleTool "secretary" limits "resident" "unschedule" (Json.mkObj [("id", ToJson.toJson id)])
-    let bad ← scheduleTool "secretary" limits "resident" "schedule"
+    let removed ← scheduleTool "secretary" limits "resident" true "unschedule" (Json.mkObj [("id", ToJson.toJson id)])
+    let bad ← scheduleTool "secretary" limits "resident" true "schedule"
       (Json.mkObj [("cron", "* * * * *"), ("prompt", "spin")])
     pure (made, listed, removed, bad)
   TestM.assert (match made with | .ok t => mentions t "Scheduled wake-up" && mentions t "cron \"0 9 * * 1-5\" in UTC" | _ => false)

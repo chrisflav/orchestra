@@ -2466,7 +2466,10 @@ private def residentSchedule [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     | .error e => return .badRequest e
   let (cfg, settings) ← residentSettingsFor configPath name
   let tz := (settings.map (·.timezone)).getD cfg.timezone
-  match ← Resident.addSchedule name req createdBy (Resident.scheduleLimits cfg tz) with
+  -- No turn to inherit trust from here: the operator's schedule is trusted, the resident's own
+  -- client's is not, since the turn it was made in may have carried an untrusted item.
+  match ← Resident.addSchedule name req createdBy (Resident.scheduleLimits cfg tz)
+      (trusted := createdBy == "operator") with
   | .error e => return .badRequest e
   | .ok sched =>
     return .created ((ToJson.toJson sched).setObjVal! "message"
