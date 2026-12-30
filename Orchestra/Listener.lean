@@ -1234,6 +1234,73 @@ def isAuthorizedAuthor (allowed : List String) (patLogin : Option String) (autho
     | some l => author.toLower != l.toLower || allowed.contains author
     | none => true
 
+/-- Whether `author` is the account the repository's PAT belongs to (`patLogin`). -/
+def isPatAccount (patLogin : Option String) (author : String) : Bool :=
+  patLogin.any fun l => !author.isEmpty && author.toLower == l.toLower
+
+/-- How far either side of a task's queueing and its last status change `wroteDuringTask` counts
+    as the task's: GitHub's clock and the daemon's are not the same clock, and an agent's last
+    comment can land a little after its run is recorded as over. -/
+def taskWindowMargin : Int := 120
+
+/-- How long before an item was created `wroteDuringTask` looks for the queueing of a task that
+    had ended by then. A task still pending or running is found however old it is. -/
+def taskWindowLookback : Int := 2 * 86400
+
+/-- The status column of an entry not yet over, whose window is still open. -/
+private def isOpenStatus (status : String) : Bool :=
+  status == "pending" || status == "running"
+
+/-- Whether queue entry `row`'s window covers instant `t` (epoch seconds): from its queueing to
+    `lastChange`, its last recorded status change, `taskWindowMargin` either side, and to no end
+    while it is pending or running. An entry whose times cannot be read, or that is over with no
+    change on record, is taken to span its queueing only, never nothing. -/
+def entrySpans (row : Store.QueueEntryRow) (lastChange : Option String) (t : Int) : Bool :=
+  match Time.parseIso8601 row.created_at with
+  | none => true
+  | some queued =>
+    if t < queued - taskWindowMargin then false
+    else if isOpenStatus row.status then true
+    else
+      let ended := (lastChange.bind Time.parseIso8601).getD queued
+      t ≤ ended + taskWindowMargin
+
+/-- Whether an item created at `createdAt` (GitHub's timestamp) on `upstream` was created while a
+    task on that upstream was queued or running (`entrySpans`). Agents that reach GitHub through
+    kleis post with `gh api`, without `GitHub.agentCommentMarker`, as the account the PAT belongs
+    to; when `authorized_users` names that account, this is what keeps their comments from being
+    triggers. A timestamp that cannot be read counts as during a task. -/
+def wroteDuringTask [Monad m] [MonadQueueRead m] (upstream : Repository) (createdAt : String) :
+    m Bool := do
+  let some t := Time.parseIso8601 createdAt | return true
+  let slug := upstream.toString.toLower
+  let bound := Time.secsToIso8601 (t - taskWindowMargin - taskWindowLookback)
+  let recent ← queueEntryRows (.since bound none)
+  let open_ ← queueEntryRows (.statusEither "pending" "running")
+  for row in open_ ++ recent do
+    unless row.upstream.any (·.toLower == slug) do continue
+    if isOpenStatus row.status then
+      if entrySpans row none t then return true
+      continue
+    -- Only an entry over by now needs its history read, and only one queued early enough.
+    if !entrySpans { row with status := "running" } none t then continue
+    let events ← queueEntryEventRows row.id
+    let last := events.foldl (init := (none : Option (Int × String))) fun acc e =>
+      match Time.parseIso8601 e.changed_at, acc with
+      | some s, some (s', _) => if s > s' then some (s, e.changed_at) else acc
+      | some s, none => some (s, e.changed_at)
+      | none, _ => acc
+    if entrySpans row (last.map (·.2)) t then return true
+  return false
+
+/-- When the PAT's own account wrote an item that `authorized_users` lets through, whether it
+    must still not be a trigger because it was written while a task on `upstream` was running
+    (`wroteDuringTask`). Anyone else's item is never held back here. -/
+def heldBackAsTaskAuthored [Monad m] [MonadQueueRead m] (upstream : Repository)
+    (patLogin : Option String) (author createdAt : String) : m Bool := do
+  if !isPatAccount patLogin author then return false
+  wroteDuringTask upstream createdAt
+
 /-- The `authorized_users` of a source that filters on who triggered it, `none` for one that does
     not (`shell`, `githubLabelCount`, Zulip). -/
 def SourceConfig.authorizedUsers? : SourceConfig → Option (List String)
@@ -1313,6 +1380,8 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
           if !isAuthorizedAuthor allowed pat author then continue
+          let createdAt := item.getObjValAs? String "created_at" |>.toOption |>.getD ""
+          if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then continue
           let title  := item.getObjValAs? String "title"    |>.toOption |>.getD ""
           let body   := item.getObjValAs? String "body"     |>.toOption |>.getD ""
           if GitHub.isAgentComment body then continue
@@ -1369,6 +1438,8 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
             | none   => ""
             | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
           if !isAuthorizedAuthor allowed pat reviewer then continue
+          let submittedAt := review.getObjValAs? String "submitted_at" |>.toOption |>.getD ""
+          if ← heldBackAsTaskAuthored entry.upstream pat reviewer submittedAt then continue
           let body := review.getObjValAs? String "body" |>.toOption |>.getD ""
           -- An agent's own review (`GitHub.markAgentComment`) never triggers a task.
           if GitHub.isAgentComment body then continue
@@ -1418,6 +1489,9 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           -- Authorization check: skip unauthorized users (no reaction either), and the PAT's own
           -- account unless it is listed (`isAuthorizedAuthor`)
           if !isAuthorizedAuthor allowed pat author then return none
+          -- Nor what that account wrote while a task on this upstream ran (`wroteDuringTask`)
+          let createdAt := comment.getObjValAs? String "created_at" |>.toOption |>.getD ""
+          if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then return none
           -- React with a rocket emoji (best-effort; ignore failures)
           try reactRocket entry.upstream idNum inline catch _ : IO.Error => pure ()
           let url           := comment.getObjValAs? String "html_url" |>.toOption |>.getD ""
@@ -1579,6 +1653,8 @@ def pollSource [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadGitHub
           | none   => ""
           | some u => u.getObjValAs? String "login" |>.toOption |>.getD ""
         if !isAuthorizedAuthor allowed pat author then continue
+        let createdAt := item.getObjValAs? String "created_at" |>.toOption |>.getD ""
+        if ← heldBackAsTaskAuthored entry.upstream pat author createdAt then continue
         let title := item.getObjValAs? String "title"    |>.toOption |>.getD ""
         let body  := item.getObjValAs? String "body"     |>.toOption |>.getD ""
         let url   := item.getObjValAs? String "html_url" |>.toOption |>.getD ""
