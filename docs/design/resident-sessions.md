@@ -540,16 +540,18 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
    the unique key of §4.1 makes the insert idempotent if the loop dies between inserting and
    recording), with the prompt as its text. It is **trusted** as the schedule is
    (`resident_schedule.trusted`): one the operator made over the API is; one the resident made is
-   when its turn carried at least one trusted item and no untrusted item from an outside sender —
-   a message from outside `allow_senders`, an untrusted listener event, an untrusted schedule's
-   wake-up (`Resident.turnTrust`, `InboxItem.fromOutside`). Queue notices (source `queue`) are
-   written by the daemon when an entry ends and do not count against it. Every other schedule,
-   and one made by the resident's own API client, is not. The instruction that asked for a
-   schedule cannot be found in the turn — the items reach the agent as one text and the tool call
-   names none of them, and a name the agent supplied would come from the model the untrusted text
-   may be steering — so the rule looks at everything the turn carried. What it leaves open: a
-   queue notice quotes the run's prompt and the end of its answer, and text there that shares a
-   turn with a trusted item can still ask for a trusted schedule. Trust is tracked per turn only: a turn that carried a trusted item
+   when its turn carried at least one trusted item and every other item is trusted or a queue
+   notice that carries status alone (`Resident.turnTrust`, `InboxItem.statusOnlyNotice`). A
+   message from outside `allow_senders`, an untrusted listener event, an untrusted schedule's
+   wake-up, and a queue notice (source `queue`) that quotes its run's prompt or the end of its
+   answer — text the task wrote — all make it untrusted; a queue notice with neither carries only
+   what the daemon knows and does not. Every other schedule, and one made by the resident's own
+   API client, is not trusted. The instruction that asked for a schedule cannot be found in the
+   turn — the items reach the agent as one text and the tool call names none of them, and a name
+   the agent supplied would come from the model the untrusted text may be steering — so the rule
+   looks at everything the turn carried. The cost: a schedule a trusted sender asked for in a turn
+   that also carried a quoting notice comes out untrusted, and the operator re-marks it with
+   `orchestra resident schedule-trust NAME ID trusted`. Trust is tracked per turn only: a turn that carried a trusted item
    makes trusted schedules even if an earlier turn's untrusted item shaped what the resident
    remembers. Schedules from before the column were backfilled by
    `0024_resident_schedule_trust` as trusted when the operator made them; the operator re-marks

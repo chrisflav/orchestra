@@ -151,10 +151,11 @@ structure LiveSession where
   /-- The turn in flight was abandoned on purpose — interrupted by a person, or by the turn
       timeout — so the error result it ends with is not counted as a failure of its own. -/
   abandoned : IO.Ref Bool
-  /-- Whether the last turn handed over carried a trusted item and no untrusted one from outside
-      (`Resident.turnTrust`): what a
-      schedule the resident makes in it inherits (`Resident.scheduleTool`). `true` before the
-      first. -/
+  /-- Whether the last turn handed over is trusted for scheduling (`Resident.turnTrust`): what a
+      schedule the resident makes in it inherits (`Resident.scheduleTool`). `false` before the
+      first: a resident's turns all reach the agent through `Manager.handTurn`, which sets this
+      before writing the turn, so before then the agent has been given nothing to act on, and a
+      schedule call that came anyway is not one a trusted party asked for. -/
   turnTrusted : IO.Ref Bool
   /-- When the memory directory was last brought back from the environment (`syncMemory`), epoch
       seconds: for `residents.memory_sync_interval`. -/
@@ -1000,9 +1001,8 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
         IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
 spawn_policy is not used: it queues through the client, under the client's queue_policy"
     -- The trust of the turn in flight, set as each is handed over (`Manager.handTurn`), for the
-    -- schedule tools: a wake-up made in a turn that carried no trusted item, or an untrusted one
-    -- from outside, is delivered untrusted (`Resident.turnTrust`).
-    let turnTrusted ← IO.mkRef true
+    -- schedule tools (`Resident.turnTrust`). Untrusted until the first turn is handed over.
+    let turnTrusted ← IO.mkRef false
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools

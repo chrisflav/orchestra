@@ -72,11 +72,13 @@
 ### Other changes
 
 - **A resident's schedule is trusted only when the turn that made it carried a trusted item and
-  no untrusted item from outside.** A schedule the resident makes is delivered as an untrusted
-  item when its turn carried no trusted item, or carried an untrusted message (a sender outside
-  `allow_senders`), an untrusted listener event or an untrusted schedule's wake-up beside the
-  trusted one: which item asked for a schedule cannot be told from the turn. Queue notices, which
-  the daemon writes when an entry the resident queued ends, do not count against it. One made
+  every other item in it is trusted or a queue notice that carries status alone.** A schedule the
+  resident makes is delivered as an untrusted item when its turn carried no trusted item, or
+  carried an untrusted message (a sender outside `allow_senders`), an untrusted listener event,
+  an untrusted schedule's wake-up or a queue notice that quotes its run's prompt or answer beside
+  the trusted one: which item asked for a schedule cannot be told from the turn. Only a queue
+  notice with neither prompt nor answer in it does not count against it. A schedule made in such
+  a mixed turn is fixed with `orchestra resident schedule-trust NAME ID trusted`. One made
   over the API is trusted when the operator made it. Migration
   `0024_resident_schedule_trust` keeps the operator's existing schedules trusted and makes the
   resident's own untrusted, since the turns that made them were not recorded. Trust is taken from

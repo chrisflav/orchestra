@@ -531,15 +531,17 @@ the inbox as a trusted item, which the turn heads "Scheduled wake-up (schedule 3
 in Europe/Berlin, due 2026-12-10 09:00 Europe/Berlin)", and delivers it like anything else — within
 `max_awake`, `max_turns_per_hour`, the day's budget and any pause. The item is trusted when the
 schedule is: one the operator made, or one the resident made in a turn that carried at least one
-trusted item and no untrusted item from outside — no message from a sender outside
-`allow_senders`, no untrusted listener event, no untrusted schedule's wake-up. Queue notices (an
-entry the resident queued has ended) are written by the daemon and do not count against it. Any
-other schedule — one made in such a turn, in a turn of untrusted items alone, or by the
-resident's own API client — is delivered untrusted. Which item asked for a schedule cannot be told
-from the turn, so the rule looks at everything the turn carried; a queue notice quotes the run's
-prompt and answer, and text in it is the one untrusted thing that can share a turn with a trusted
-item and still end in a trusted schedule. `orchestra resident schedules` marks the untrusted ones, and
-`orchestra resident schedule-trust <name> <id> trusted|untrusted` (operator only) re-marks one;
+trusted item and in which every other item is trusted too or is a queue notice that carries status
+alone. So a message from a sender outside `allow_senders`, an untrusted listener event, an
+untrusted schedule's wake-up, or a queue notice (an entry the resident queued has ended) that
+quotes the run's prompt or the end of its answer — text the task wrote — makes it untrusted; a
+queue notice with neither is orchestra's own and does not. Any other schedule — one made in such
+a turn, in a turn of untrusted items alone, or by the resident's own API client — is delivered
+untrusted. Which item asked for a schedule cannot be told from the turn, so the rule looks at
+everything the turn carried, and a schedule a trusted sender asked for in a turn that also
+carried a notice or another untrusted item comes out untrusted. `orchestra resident schedules`
+marks the untrusted ones, and `orchestra resident schedule-trust <name> <id> trusted|untrusted`
+(operator only) re-marks one — the way to fix a schedule made in such a mixed turn;
 schedules a resident made before `resident_schedule.trusted` existed start untrusted. A run missed while the daemon
 was down is delivered **once** on the next start, marked "late by 3h" (with how many later runs it
 stands for), never as a burst; `missed: "skip"` drops missed runs instead. A run whose previous
