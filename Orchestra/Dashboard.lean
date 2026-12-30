@@ -2193,6 +2193,19 @@ private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen 
   let resolved ← match c.resolve r with
     | .error e => return .badRequest e
     | .ok x    => pure x
+  -- A named repository by the name GitHub gives it now, checked against the policy again
+  -- (`ResolvedSpawn.withCanonicalRepo`). Asked of the daemon, which holds the PATs.
+  let resolved ← match resolved.repo, resolved.repoPolicy with
+    | some asked, some _ =>
+      let canonical ← match ← askDaemon (Json.mkObj [
+          ("type", Json.str "canonical_repo"), ("upstream", Json.str asked.toString)]) with
+        | .error _ => pure none
+        | .ok reply =>
+          pure ((reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption))
+      match resolved.withCanonicalRepo canonical with
+      | .ok x => pure x
+      | .error e => return .badRequest (c.reword e)
+    | _, _ => pure resolved
   -- Refused here as well as when it runs: a client should hear it now, not from a failed task.
   if resolved.checkout.isSome then
     let appConfig ← loadConfigOrDefault configPath

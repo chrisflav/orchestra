@@ -58,6 +58,11 @@ inductive DaemonRequest where
       daemon's because it holds the App's key; the dashboard, which queues for API clients, does
       not, and should not. Answered as the fork's `owner/name`. -/
   | resolveFork (upstream : Repository)
+  /-- What GitHub calls `upstream` now, a rename or a transfer followed
+      (`GitHub.canonicalRepository`, with the PAT configured for it), answered as `owner/name`:
+      what the dashboard checks an API client's `queue_policy.repos` against once more. The
+      daemon's because it holds the PATs. -/
+  | canonicalRepo (upstream : Repository)
 
 /-- Who a request acts as, from its optional `actor` and `reason` fields: `none` without an
     `actor`. Whatever sends these is already trusted with the socket, which is the operator's. -/
@@ -143,6 +148,10 @@ instance : FromJson DaemonRequest where
       let s ← j.getObjValAs? String "upstream"
       let r ← Repository.parse s |>.mapError (fun _ => s!"invalid upstream '{s}', expected 'owner/repo'")
       return .resolveFork r
+    | "canonical_repo" =>
+      let s ← j.getObjValAs? String "upstream"
+      let r ← Repository.parse s |>.mapError (fun _ => s!"invalid upstream '{s}', expected 'owner/repo'")
+      return .canonicalRepo r
     | "claim_issue" => throw (projectsRemoved "the 'claim_issue' request")
     | t => throw s!"unknown request type: {t}"
 

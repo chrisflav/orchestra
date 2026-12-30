@@ -45,6 +45,13 @@ def enqueueTaskWith [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadId
     -- Counted over the queue rather than kept in memory: entries outlive the daemon, and an
     -- allowance that reset on restart is not an allowance. Terminal entries count too — the
     -- ceiling is on how much work a task may create, not on how much of it is still running.
+    -- The named repository by the name GitHub gives it now, checked against the policy again.
+    let resolved ← match resolved.repo, resolved.repoPolicy with
+      | some asked, some _ =>
+        match resolved.withCanonicalRepo (← canonicalName asked) with
+        | .ok r => pure r
+        | .error e => return .error s!"no task was queued: {e}"
+      | _, _ => pure resolved
     let spawned ← Queue.countSpawnedBy spawnerTaskId
     if spawned ≥ resolved.maxTasks then
       return .error s!"this task has already queued {spawned} task(s), which is all its \

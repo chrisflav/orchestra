@@ -190,6 +190,10 @@ structure ResolvedSpawn where
   /-- Carried through so the enqueuing side can report the ceiling it enforced with the number
       in it, rather than saying "too many" and leaving the agent to guess. -/
   maxTasks  : Nat
+  /-- The policy's `repos`, when the request named the repository (`repo` was admitted by them
+      rather than inherited): what the enqueuing side checks GitHub's current name for it against
+      once more (`ResolvedSpawn.withCanonicalRepo`). -/
+  repoPolicy : Option (List RepoPattern) := none
 deriving Repr, Inhabited
 
 /-- `r` with the mode its `authSources` are chosen between: the backend's `default_auth_mode`
@@ -316,7 +320,26 @@ holds itself" else String.intercalate ", " p.tools}"
          , checkout := r.checkout
          , nodeSelector, authSources := r.authSources.eraseDups
          , notify := r.notify
-         , maxTasks := p.maxTasks }
+         , maxTasks := p.maxTasks
+         , repoPolicy := r.repo.map fun _ => p.repos }
+
+/-- `r` once GitHub has said what its named repository is called now (`canonical`, `none` when it
+    could not say): the policy's `repos` are checked against that name as well, and the entry is
+    queued under it. `resolve` compares names as written, and GitHub answers a renamed or
+    transferred repository's old name with the new one, so `!acme/secrets` would not hold against
+    the name `acme/secrets` had before a rename, nor `acme/*` keep out a repository moved out of
+    acme. A name GitHub cannot confirm is refused: what the check would have decided is not
+    known. A repository that was inherited, not named, is left as it is. -/
+def ResolvedSpawn.withCanonicalRepo (r : ResolvedSpawn) (canonical : Option Repository) :
+    Except String ResolvedSpawn :=
+  match r.repo, r.repoPolicy with
+  | some asked, some policy =>
+    match canonical with
+    | none => .error s!"could not find out from GitHub what repository {asked} is, to check it against the spawn policy"
+    | some canon =>
+      if RepoPattern.admits policy canon then .ok { r with repo := some canon }
+      else .error s!"repository {asked} is {canon} on GitHub, which is not one this task may queue onto; the spawn policy allows {RepoPattern.describe policy}"
+  | _, _ => .ok r
 
 
 end Orchestra

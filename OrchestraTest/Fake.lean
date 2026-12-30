@@ -354,6 +354,9 @@ structure World where
   /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
+  /-- What GitHub calls a repository now (`MonadGitHubApp.canonicalName`): its name as asked
+      unless listed here, and `none` for every one while `gitHubFailure` is set. -/
+  canonicalNames : List (Repository × Repository) := []
   /-- Every repository the App was asked whether it can push to, oldest first. -/
   pushProbes : Array Repository := #[]
   /-- Every fork asked for, oldest first: the repository and the organisation. A fork is
@@ -611,6 +614,10 @@ instance : MonadGitHubApp M where
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push (.owner login) }
     return ((← get).installations.lookup login).isSome
+  canonicalName target := do
+    let w ← get
+    if w.gitHubFailure.isSome then return none
+    return some ((w.canonicalNames.lookup target).getD target)
   installationFor lookup := do
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push lookup }

@@ -241,6 +241,10 @@ Marked unfinished.")
           match ← GitHub.resolveFork appConfig upstream with
           | some fork => pure (.withId fork.toString)
           | none => pure (.error s!"the GitHub App cannot push to {upstream} and could not fork it")
+        | .canonicalRepo upstream =>
+          match ← GitHub.canonicalRepository (appConfig.patFor upstream) upstream with
+          | some r => pure (.withId r.toString)
+          | none => pure (.error s!"GitHub did not say what repository {upstream} is")
         | .interactiveInterrupt id =>
           match ← interactive.interrupt id with
           | .ok ()   => pure (.withId id)

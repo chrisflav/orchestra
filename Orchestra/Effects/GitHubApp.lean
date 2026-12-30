@@ -96,9 +96,13 @@ class MonadGitHubApp (m : Type → Type) where
   /-- Whether the App is installed on `login`, asked without minting a token of the installation:
       `false` when GitHub says it is not. Throws when GitHub cannot be asked. -/
   isInstalledOn : (login : String) → m Bool
+  /-- What GitHub calls `target` now, redirects for a rename or a transfer followed
+      (`GitHub.canonicalRepository`, asked with the PAT configured for it): `none` when that
+      cannot be found out. -/
+  canonicalName : (target : Repository) → m (Option Repository)
 
 export MonadGitHubApp (installationToken openPullRequestAsApp createRepository canPush forkInto
-  rememberedFork rememberFork installationFor isInstalledOn)
+  rememberedFork rememberFork installationFor isInstalledOn canonicalName)
 
 /-- Fork resolutions already reached in this process, as `(target, fork)` pairs.
 
@@ -153,6 +157,9 @@ instance [Monad m] [MonadLiftT IO m] : MonadGitHubApp (AppT m) where
     let app ← read
     let jwt ← GitHub.createJWT app.appId app.privateKeyPath
     Option.isSome <$> GitHub.getInstallationId? jwt login
+  canonicalName target := do
+    let app ← read
+    GitHub.canonicalRepository (app.forkPat target) target
 
 instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHubApp n where
   installationToken i := liftM (installationToken i : m String)
@@ -165,5 +172,6 @@ instance (priority := low) (m n) [MonadLift m n] [MonadGitHubApp m] : MonadGitHu
   rememberFork t f := liftM (rememberFork t f : m Unit)
   installationFor l := liftM (installationFor l : m (Option (Nat × String)))
   isInstalledOn l := liftM (isInstalledOn l : m Bool)
+  canonicalName t := liftM (canonicalName t : m (Option Repository))
 
 end Orchestra
