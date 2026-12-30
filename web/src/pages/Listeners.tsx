@@ -1,4 +1,4 @@
-import { useParams } from "react-router-dom";
+import { useParams } from "react-router";
 import type { RateLimitStatus } from "../api";
 import { Empty, List, Row } from "../components/List";
 import { Facts, LivePage, Section } from "../components/Page";

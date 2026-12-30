@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "react-router";
 import { controlResident } from "../api";
 import type { ResidentAction, ResidentSummary } from "../api";
 import { Empty, List, Row } from "../components/List";
