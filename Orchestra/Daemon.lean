@@ -242,7 +242,8 @@ Marked unfinished.")
           | some fork => pure (.withId fork.toString)
           | none => pure (.error s!"the GitHub App cannot push to {upstream} and could not fork it")
         | .canonicalRepo upstream =>
-          match ← GitHub.canonicalRepository (appConfig.patFor upstream) upstream with
+          match ← GitHub.canonicalRepositoryFor (appConfig.patFor upstream) appConfig.appId
+              appConfig.privateKeyPath upstream with
           | .named r => pure (.withId r.toString)
           | .notVisible status => pure (.notVisible status)
           | .unknown => pure (.error s!"GitHub did not say what repository {upstream} is")

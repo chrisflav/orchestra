@@ -424,13 +424,25 @@ def orgInstallationToken (appId : Nat) (privateKeyPath : String) (org : String)
   let (jwt, instId) ← orgInstallation appId privateKeyPath org what
   createInstallationToken jwt instId
 
+/-- Whether a refusal is GitHub's rate limit rather than an answer about the repository: a `429`,
+    or a `403` that says so — `x-ratelimit-remaining: 0`, a `retry-after`, or a message about a
+    rate limit (the secondary limits answer with only that). -/
+def rateLimited (status : Nat) (headers : Array (String × String)) (body : String) : Bool :=
+  status == 429 || (status == 403 &&
+    (Utils.Http.header? headers "x-ratelimit-remaining" == some "0"
+      || (Utils.Http.header? headers "retry-after").isSome
+      || ((body.toLower.splitOn "rate limit").length > 1)))
+
 /-- The name GitHub gives a repository now, read out of a `GET /repos/{owner}/{name}` response
     whose redirects were followed: its `full_name` for a 2xx carrying one, `notVisible` for a
-    `404` or a `403` — the PAT cannot see it — and `unknown` for anything else. A renamed or
-    transferred repository answers its old name with a redirect to its new one, so the name asked
-    for and the name answered may differ in more than case. -/
-def canonicalRepoDecision (status : Nat) (body : String) : CanonicalName :=
-  if status == 404 || status == 403 then .notVisible status
+    `404` or a `403` — the token cannot see it — and `unknown` for anything else, a rate limit
+    included (`rateLimited`): that says nothing about the repository, and asking later may. A
+    renamed or transferred repository answers its old name with a redirect to its new one, so the
+    name asked for and the name answered may differ in more than case. -/
+def canonicalRepoDecision (status : Nat) (body : String)
+    (headers : Array (String × String) := #[]) : CanonicalName :=
+  if rateLimited status headers body then .unknown
+  else if status == 404 || status == 403 then .notVisible status
   else if status < 200 || status >= 300 then .unknown
   else match Json.parse body with
     | .error _ => .unknown
@@ -439,21 +451,57 @@ def canonicalRepoDecision (status : Nat) (body : String) : CanonicalName :=
       | some r => .named r
       | none => .unknown
 
-/-- What GitHub calls `target` now (`canonicalRepoDecision`), asked with `pat` — the PAT
-    configured for it, which can read the private repositories a task may name — or without
-    credentials when it is empty. `unknown` when GitHub could not be asked. -/
-def canonicalRepository (pat : String) (target : Repository) : IO CanonicalName := do
+/-- What GitHub calls `target` now (`canonicalRepoDecision`), asked with `token` — the PAT
+    configured for it, which can read the private repositories a task may name, or an
+    installation token — or without credentials when it is empty. `unknown` when GitHub could not
+    be asked. -/
+def canonicalRepository (token : String) (target : Repository) : IO CanonicalName := do
   let args := #["-L", "--max-redirs", "3", "-X", "GET",
     "-H", "Accept: application/vnd.github+json",
     s!"https://api.github.com/repos/{target.owner}/{target.name}"]
   try
-    let (status, body) ←
-      if pat.isEmpty then curlWithStatus args
-      else curlWithStatus (#["-K", "-"] ++ args) (input := some (Utils.Http.bearerConfig pat))
-    return canonicalRepoDecision status body
+    let (status, headers, body) ←
+      Utils.Http.curlFull args (bearer := if token.isEmpty then none else some token)
+    return canonicalRepoDecision status body headers
   catch e =>
     IO.eprintln s!"[spawn] could not read what GitHub calls {target}: {e}"
     return .unknown
+
+/-- The combined answer of the two lookups `canonicalRepositoryFor` makes: `pat` with the PAT,
+    and `installation` with the App's installation on the owner, asked only when the first is
+    `notVisible` (`none` when it was not asked, or the App is not installed there). A name the
+    installation sees is the answer; one it cannot see either stays `notVisible` with the PAT's
+    status; a failed second lookup is `unknown`, since it might have shown a rename. -/
+def canonicalAfterInstallation (pat : CanonicalName) (installation : Option CanonicalName) :
+    CanonicalName :=
+  match pat, installation with
+  | .notVisible status, some (.notVisible _) => .notVisible status
+  | .notVisible _, some other => other
+  | other, _ => other
+
+/-- What GitHub calls `target` now, asked first with `pat` and then — when the PAT cannot see it
+    — with a token of the App's installation on `target`'s owner, the token a task on it is
+    cloned with (`canonicalAfterInstallation`). A repository private to an owner the App is
+    installed on is then named as GitHub names it, renames included, rather than taken as given.
+
+    What remains: a repository neither token can see — reached only through kleis grants, or
+    private to an owner the App is not installed on — is checked by the name as given
+    (`ResolvedSpawn.withCanonicalRepo`). If that is an old name GitHub redirects, the redirect is
+    not seen, and a policy written against the new name does not catch it. -/
+def canonicalRepositoryFor (pat : String) (appId : Nat) (privateKeyPath : String)
+    (target : Repository) : IO CanonicalName := do
+  let first ← canonicalRepository pat target
+  let .notVisible _ := first | return first
+  let second ← try
+      let jwt ← createJWT appId privateKeyPath
+      match ← getInstallationId? jwt target.owner with
+      | none => pure none
+      | some id => some <$> canonicalRepository (← createInstallationToken jwt id) target
+    catch e =>
+      IO.eprintln s!"[spawn] could not ask the App's installation on {target.owner} about \
+{target}: {e}"
+      pure (some .unknown)
+  return canonicalAfterInstallation first second
 
 /-- The fork `org` already holds for `target`, read out of a `GET /repos/{org}/{name}` response,
     or `none` when that response does not identify one.

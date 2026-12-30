@@ -194,6 +194,41 @@ def canonical_theFullNameOfA2xxIsTheName : Test := do
   TestM.assert (name 200 "{\"message\":\"Moved\"}" == CanonicalName.unknown) "200"
   TestM.assert (name 200 "not json" == CanonicalName.unknown) "200"
 
+/-- A rate limit is no answer about the repository: a `403` carrying `x-ratelimit-remaining: 0`,
+    a `retry-after`, or a message about a rate limit is `unknown`, as is a `429`; a plain `403`
+    still says the token cannot see it. -/
+@[test]
+def canonical_aRateLimitIsUnknownNotInvisible : Test := do
+  let name (status : Nat) (headers : Array (String × String)) (body : String) :=
+    GitHub.canonicalRepoDecision status body headers
+  TestM.assert (name 403 #[("x-ratelimit-remaining", "0")] "{\"message\":\"Forbidden\"}"
+    == CanonicalName.unknown) "remaining 0"
+  TestM.assert (name 403 #[("retry-after", "60")] "{}" == CanonicalName.unknown) "retry-after"
+  TestM.assert (name 403 #[] "{\"message\":\"You have exceeded a secondary Rate Limit.\"}"
+    == CanonicalName.unknown) "a message about the rate limit"
+  TestM.assert (name 429 #[] "{}" == CanonicalName.unknown) "429"
+  TestM.assert (name 403 #[("x-ratelimit-remaining", "4999")] "{\"message\":\"Forbidden\"}"
+    == CanonicalName.notVisible 403) "a 403 with requests to spare"
+  TestM.assert (name 404 #[("x-ratelimit-remaining", "0")] "{}" == CanonicalName.notVisible 404)
+    "a 404 is not a rate limit"
+
+/-- When the PAT cannot see a repository, the App's installation on its owner is asked: what it
+    names is the answer, a rename included; what it cannot see either stays not visible; a failed
+    second lookup is `unknown`. An answer the PAT gave is kept without asking. -/
+@[test]
+def canonical_theInstallationIsAskedWhenThePatCannotSee : Test := do
+  let acme (n : String) : Repository := { owner := "acme", name := n }
+  let after := GitHub.canonicalAfterInstallation
+  TestM.assert (after (.notVisible 404) (some (.named (acme "new"))) == .named (acme "new"))
+    "the installation's name"
+  TestM.assert (after (.notVisible 403) (some (.notVisible 404)) == .notVisible 403)
+    "neither sees it: the PAT's status"
+  TestM.assert (after (.notVisible 404) none == .notVisible 404) "no installation on the owner"
+  TestM.assert (after (.notVisible 404) (some .unknown) == .unknown) "a failed second lookup"
+  TestM.assert (after (.named (acme "x")) (some (.named (acme "y"))) == .named (acme "x"))
+    "the PAT's answer stands"
+  TestM.assert (after .unknown none == .unknown)
+
 -- Orchestra.GitHub.existingForkDecision
 
 /-- The lookup is a `GET` on `org`'s own side, so these bodies are what that request answers with;
