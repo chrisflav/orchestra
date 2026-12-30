@@ -344,6 +344,32 @@ def residents_aScheduleSaysWhoCreatedItAndIsRemovedOnlyByItsResident : Test := d
   TestM.assert (mentions (answer byClient) "\"createdBy\":\"resident\"") (msg := answer byClient)
 
 @[test]
+def residents_onlyTheOperatorReMarksAScheduleTrust : Test := do
+  let (r, w) ← runFake (do
+    return (← write (.client secretaryClient) .post "residents/secretary/schedules"
+        "{\"cron\": \"0 9 * * *\", \"prompt\": \"digest\"}",
+      ← write (.client secretaryClient) .put "residents/secretary/schedules/2/trust"
+        "{\"trusted\": true}",
+      ← write .operator .put "residents/secretary/schedules/1/trust" "{\"trusted\": false}",
+      ← write .operator .put "residents/secretary/schedules/2/trust" "{\"trusted\": \"yes\"}",
+      ← write .operator .put "residents/secretary/schedules/2/trust" "{\"trusted\": true}",
+      ← write .operator .post "residents/secretary/schedules/2/trust" "{\"trusted\": true}"))
+    residentWorld
+  let some (made, byClient, othersId, badBody, byOperator, wrongVerb) := r | return
+  TestM.assertEqual (status made) "201" (msg := answer made)
+  TestM.assert (mentions (answer made) "\"trusted\":false")
+    (msg := "the resident's own client's schedule starts untrusted")
+  TestM.assertEqual (status byClient) "403" (msg := "the resident cannot mark its own trusted")
+  TestM.assertEqual (status othersId) "404"
+    (msg := "schedule 1 is the librarian's, so it is not found among the secretary's")
+  TestM.assertEqual (status badBody) "400" (msg := answer badBody)
+  TestM.assertEqual (status byOperator) "200" (msg := answer byOperator)
+  TestM.assertEqual (status wrongVerb) "405"
+  TestM.assertEqual (w.schedules.toList.map fun s => (s.resident, s.trusted))
+    [("librarian", some true), ("secretary", some true)]
+    (msg := "the operator's mark is stored, and the librarian's schedule is untouched")
+
+@[test]
 def residents_aWatchOnAFeedItDoesNotHaveIsRefusedBeforeTheDaemon : Test := do
   let (r, w) ← runFake (write .operator .post "residents/secretary/watches"
     "{\"feed\": \"irc\", \"key\": {\"stream\": \"general\", \"topic\": \"deploys\"}}") residentWorld

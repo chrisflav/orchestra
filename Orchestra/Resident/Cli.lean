@@ -33,12 +33,14 @@ inductive Command where
   | schedule (name : String)
   /-- Remove a scheduled wake-up, by id. -/
   | unschedule (name : String) (id : Nat)
+  /-- Mark a scheduled wake-up's deliveries trusted or untrusted (the operator's alone). -/
+  | scheduleTrust (name : String) (id : Nat) (trusted : Bool)
 deriving Repr, BEq, DecidableEq
 
 /-- The verbs, in the order the usage line names them. -/
 def verbs : List String :=
   ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch",
-   "schedules", "schedule", "unschedule"]
+   "schedules", "schedule", "unschedule", "schedule-trust"]
 
 /-- A stream and, when words follow it, the topic they spell (a topic may have spaces in it). A
     leading `#` on the stream is dropped, as the tool drops it. -/
@@ -90,6 +92,16 @@ def parseCommand (args : List String) : Except String Command := do
     | some i => pure (.unschedule name i)
     | none => throw s!"'{id}' is not a schedule id (orchestra resident schedules {name} lists them)"
   | "unschedule" :: _ => throw "usage: orchestra resident unschedule <name> <id>"
+  | "schedule-trust" :: [name, id, trust] => do
+    Utils.checkConfigName "resident" name
+    let some i := id.toNat?
+      | throw s!"'{id}' is not a schedule id (orchestra resident schedules {name} lists them)"
+    match trust with
+    | "trusted" => pure (.scheduleTrust name i true)
+    | "untrusted" => pure (.scheduleTrust name i false)
+    | other => throw s!"'{other}' is neither trusted nor untrusted"
+  | "schedule-trust" :: _ =>
+    throw "usage: orchestra resident schedule-trust <name> <id> trusted|untrusted"
   | verb :: _ => throw s!"unknown resident command '{verb}'; {usage}"
 
 /-- The API path a command reads or writes, and whether it is a write. -/
@@ -107,6 +119,7 @@ def Command.route : Command → String × Bool
   | .schedules n   => (s!"/api/v1/residents/{n}/schedules", false)
   | .schedule n    => (s!"/api/v1/residents/{n}/schedules", true)
   | .unschedule n i => (s!"/api/v1/residents/{n}/schedules/{i}", true)
+  | .scheduleTrust n i _ => (s!"/api/v1/residents/{n}/schedules/{i}/trust", true)
 
 /-- The body of `orchestra resident schedule`: the `schedule` tool's arguments, from the flags.
     Exactly one of `at` and `cron`; the prompt from `--prompt`, or read from `--prompt-file` by the

@@ -25,10 +25,12 @@ day's budget and any pause.
 The daemon's resident loop calls `fireDue` every few seconds. A schedule that is due:
 
 * is delivered as an inbox item (source `schedule`, event `<id>@<due>`), which reads in the turn
-  as "Scheduled wake-up (schedule 3, cron …)". It is trusted as the turn that made it was: one
-  the resident made while handling an item that was not trusted is delivered untrusted, so a
-  sender outside `allow_senders` cannot turn a request into a later trusted wake-up. One made
-  over the API is trusted when the operator made it;
+  as "Scheduled wake-up (schedule 3, cron …)". It is trusted when the turn that made it carried
+  a trusted item (`turnTrust`): one the resident made in a turn that carried only items from
+  senders outside `allow_senders`, queue notices and other untrusted items is delivered
+  untrusted, so such a sender cannot turn a request into a later trusted wake-up. One made over
+  the API is trusted when the operator made it. The operator can re-mark one either way
+  (`setScheduleTrust`; `orchestra resident schedule-trust`);
 * when it is more than `lateGraceSeconds` late — the daemon was down, or the resident's loop was —
   is delivered **once**, marked late by how much and with how many runs were missed, or not at
   all under the `skip` policy. Its next run is computed from *now*, so missed recurrences never
@@ -65,8 +67,9 @@ structure Schedule where
   enabled : Bool := true
   /-- What becomes of a run nobody was there for: `once` (delivered late, once) or `skip`. -/
   missed : String := "once"
-  /-- Whether its deliveries are trusted inbox items: the trust of the turn that made it, or, made
-      over the API, whether the operator made it. -/
+  /-- Whether its deliveries are trusted inbox items: whether the turn that made it carried a
+      trusted item (`turnTrust`), or, made over the API, whether the operator made it — until the
+      operator re-marks it (`setScheduleTrust`). -/
   trusted : Bool := true
 deriving Repr, Inhabited, BEq
 
@@ -323,6 +326,30 @@ def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore 
   | .added r => return .ok (ofRow r)
   | .unreadable => return .error "the schedule could not be read back"
 
+/-- The trust a schedule the resident makes in a turn carrying `items` gets: trusted when at
+    least one of them is trusted — a message from a sender in `allow_senders`, a trusted listener
+    event, a trusted schedule's wake-up — and untrusted when none is.
+
+    Trust is meant to follow the instruction that asked for the schedule, but which item that was
+    cannot be read off the turn. The items reach the agent as one text, and the `schedule` call
+    carries no link back to any of them; a link the agent supplied would be chosen by the same
+    model the untrusted text may be steering, so it would prove nothing. The rule therefore asks
+    only whether a trusted party spoke in the turn at all. A turn that also carries queue
+    notices, bot messages or other untrusted items keeps a trusted item's trust; one that carries
+    nothing but untrusted items does not lend it. What this leaves open: an untrusted item that
+    arrives in the same turn as a trusted one could still ask for a schedule that is then
+    trusted. The operator sees every schedule's trust (`orchestra resident schedules`) and can
+    re-mark it (`setScheduleTrust`). -/
+def turnTrust (items : Array InboxItem) : Bool :=
+  items.any (·.trusted)
+
+/-- Set whether schedule `id` of `resident` is delivered trusted, for the operator to repair one
+    marked the wrong way. Only `resident`'s: another resident's schedule with that id is not
+    found. Answers whether there was one. -/
+def setScheduleTrust [Monad m] [MonadResidentStore m] (resident : String) (id : Nat)
+    (trusted : Bool) : m Bool := do
+  return (← setScheduleTrustRow resident id trusted) > 0
+
 /-- Remove schedule `id` of `resident` — only `resident`'s: another resident's schedule with that
     id is not found. Answers whether there was one. -/
 def removeSchedule [Monad m] [MonadResidentStore m] (resident : String) (id : Nat) : m Bool := do
@@ -418,8 +445,8 @@ def describeNew [Monad m] [MonadTimeZones m] (s : Schedule) : m String := do
 
 /-- One of a resident's schedule tools (`schedule`, `unschedule`, `list_schedules`), or the API
     routes that do the same. Answers the text the agent is shown, or why the call was refused.
-    `trusted` is the trust of the turn the call is made in: a schedule it makes is trusted only
-    when that turn was. -/
+    `trusted` is the trust of the turn the call is made in (`turnTrust`): a schedule it makes is
+    trusted only when that turn carried a trusted item. -/
 def scheduleTool [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore m]
     (resident : String) (limits : ScheduleLimits) (createdBy : String) (trusted : Bool)
     (tool : String) (args : Json) : m (Except String String) := do

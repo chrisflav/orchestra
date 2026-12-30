@@ -372,6 +372,49 @@ def theTrustMigrationKeepsOnlyTheOperatorsExistingSchedulesTrusted : Test := do
   TestM.assertEqual (trustOf "from the operator") (some true)
   TestM.assertEqual (trustOf "from the resident") (some false)
 
+/-- A resident-made schedule the migration left untrusted is re-marked by the operator, and its
+    next delivery follows the mark. Another resident's schedule of that id is not touched. -/
+@[test]
+def theOperatorReMarksAScheduleAndItsDeliveriesFollow : Test := do
+  let now := iso "2030-01-07T10:00:00Z"
+  let (marked, othersMarked, listed, items, othersListed) ← withTempData "schedule-trust-remark" do
+    let req ← IO.ofExcept (parseScheduleArgs (← IO.ofExcept
+      (Json.parse "{\"at\": \"1h\", \"prompt\": \"wanted\"}")))
+    let s ← match ← addSchedule "secretary" req "resident" limits false (some now) with
+      | .ok s => pure s
+      | .error e => throw (IO.userError e)
+    let other ← mustAdd "planner" "{\"at\": \"1h\", \"prompt\": \"theirs\"}" now
+    let marked ← setScheduleTrust "secretary" s.id true
+    let othersMarked ← setScheduleTrust "secretary" other.id false
+    let listed ← listSchedules "secretary"
+    let _ ← fireDue ["secretary"] (now + 3600 + 5)
+    pure (marked, othersMarked, listed, ← scheduleItems "secretary", ← listSchedules "planner")
+  TestM.assert marked
+  TestM.assert (!othersMarked) (msg := "another resident's schedule is not found")
+  TestM.assertEqual (listed.map (·.trusted)).toList [true]
+  TestM.assertEqual (items.map (·.trusted)).toList [true] (msg := "delivered as now marked")
+  TestM.assertEqual (othersListed.map (·.trusted)).toList [true]
+
+private def item (id : Nat) (source : String) (trusted : Bool) : InboxItem :=
+  { id, resident := "secretary", source, eventId := toString id, trusted,
+    receivedAt := "2030-01-07T10:00:00Z", payload := Json.mkObj [] }
+
+/-- A schedule made in a turn is trusted when a trusted party spoke in it, whatever untrusted
+    items came along: queue notices and bot messages do not taint a person's request. A turn of
+    untrusted items alone lends no trust. -/
+@[test]
+def aTurnIsTrustedForSchedulingWhenItCarriesATrustedItem : Test := do
+  TestM.assert (turnTrust #[item 1 "human" true])
+  TestM.assert (turnTrust #[item 1 "queue" false, item 2 "human" true, item 3 "zulip:z#f" false])
+    (msg := "a person's message beside a queue notice and a bot's message")
+  TestM.assert (turnTrust #[item 1 "schedule" true, item 2 "queue" false])
+    (msg := "a trusted schedule's wake-up beside a queue notice")
+  TestM.assert (!turnTrust #[item 1 "queue" false])
+    (msg := "a queue notice alone")
+  TestM.assert (!turnTrust #[item 1 "zulip:z#f" false, item 2 "schedule" false])
+    (msg := "an outside sender's message and an untrusted schedule's wake-up")
+  TestM.assert (!turnTrust #[])
+
 @[test]
 def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
   let now := iso "2030-01-07T10:00:00Z"
@@ -434,6 +477,15 @@ def theScheduleCommandsParse : Test := do
   TestM.assertEqual (Command.unschedule "secretary" 12).route
     ("/api/v1/residents/secretary/schedules/12", true)
   TestM.assertEqual (Command.schedules "secretary").route ("/api/v1/residents/secretary/schedules", false)
+  TestM.assertEqual (parseCommand ["schedule-trust", "secretary", "12", "trusted"]).toOption
+    (some (.scheduleTrust "secretary" 12 true))
+  TestM.assertEqual (parseCommand ["schedule-trust", "secretary", "12", "untrusted"]).toOption
+    (some (.scheduleTrust "secretary" 12 false))
+  TestM.assert (parseCommand ["schedule-trust", "secretary", "12", "yes"] |>.toOption |>.isNone)
+  TestM.assert (parseCommand ["schedule-trust", "secretary", "x", "trusted"] |>.toOption |>.isNone)
+  TestM.assert (parseCommand ["schedule-trust", "secretary", "12"] |>.toOption |>.isNone)
+  TestM.assertEqual (Command.scheduleTrust "secretary" 12 true).route
+    ("/api/v1/residents/secretary/schedules/12/trust", true)
   TestM.assertEqual ((scheduleBody none (some "0 9 * * *") (some "Europe/Berlin") (some "digest") none).toOption.map (·.compress))
     (some "{\"cron\":\"0 9 * * *\",\"prompt\":\"digest\",\"tz\":\"Europe/Berlin\"}")
   TestM.assert (scheduleBody (some "1h") (some "@daily") none (some "p") none |>.toOption |>.isNone)
@@ -453,5 +505,7 @@ def aClientReachesOnlyItsOwnResidentsSchedules : Test := do
   TestM.assertEqual (Dashboard.clientGate mine .delete s!"{path}/4") .allow
   TestM.assertEqual (Dashboard.clientGate other .delete s!"{path}/4") .notFound
   TestM.assertEqual (Dashboard.clientGate mine .get "/sse/v1/residents/planner/schedules") .forbidden
+  TestM.assertEqual (Dashboard.clientGate mine .put s!"{path}/4/trust") .forbidden
+    (msg := "re-marking a schedule's trust is the operator's alone")
 
 end OrchestraTest.ResidentSchedules

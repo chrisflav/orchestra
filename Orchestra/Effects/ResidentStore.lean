@@ -81,6 +81,9 @@ class MonadResidentStore (m : Type → Type) where
   addScheduleRow : (row : Store.ResidentScheduleRow) → (limit : Nat) → m ScheduleAdd
   /-- Remove schedule `id` if it is `resident`'s; answers how many rows went. -/
   deleteScheduleRow : (resident : String) → (id : Nat) → m Nat
+  /-- Set whether schedule `id`, if it is `resident`'s, is delivered trusted; answers how many rows
+      changed. -/
+  setScheduleTrustRow : (resident : String) → (id : Nat) → (trusted : Bool) → m Nat
   /-- Set schedule `id`'s next run, whether it is on, and (when `fired` is given) when it last
       fired — only if it is still due at `due`. One statement. -/
   recordScheduleFire : (id : Nat) → (due : Int) → (next : Option Int) → (enabled : Bool) →
@@ -99,7 +102,7 @@ class MonadResidentStore (m : Type → Type) where
 
 export MonadResidentStore (insertInboxRow inboxRows recentInboxRows markInboxRowsSent
   confirmInboxRows deleteInboxRows spendRows addSpendRow runtimeRows saveRuntimeRow scheduleRows
-  addScheduleRow deleteScheduleRow recordScheduleFire deleteScheduleRows watchRows saveWatchRow
+  addScheduleRow deleteScheduleRow setScheduleTrustRow recordScheduleFire deleteScheduleRows watchRows saveWatchRow
   deleteWatchRow deleteWatchRows)
 
 open Db.Query.DSL in
@@ -258,6 +261,14 @@ private def deleteScheduleRowIO (resident : String) (id : Nat) : IO Nat :=
     (.and (.eq (.var Store.ResidentScheduleRowIndex.resident .text) (.text resident))
           (.eq (.var Store.ResidentScheduleRowIndex.id .int) (.int (Int.ofNat id))))
 
+private def setScheduleTrustRowIO (resident : String) (id : Nat) (trusted : Bool) : IO Nat :=
+  Store.run <| HasModel.update (α := Store.ResidentScheduleRow)
+    { value
+        | .trusted => some (if trusted then .true else .false)
+        | _        => none
+      condition := .and (.eq (.var Store.ResidentScheduleRowIndex.resident .text) (.text resident))
+        (.eq (.var Store.ResidentScheduleRowIndex.id .int) (.int (Int.ofNat id))) }
+
 private def recordScheduleFireIO (id : Nat) (due : Int) (next : Option Int) (enabled : Bool)
     (fired : Option Int) : IO Unit := do
   let _ ← Store.run <| HasModel.update (α := Store.ResidentScheduleRow)
@@ -322,6 +333,7 @@ instance : MonadResidentStore IO where
   scheduleRows := scheduleRowsIO
   addScheduleRow := addScheduleRowIO
   deleteScheduleRow := deleteScheduleRowIO
+  setScheduleTrustRow := setScheduleTrustRowIO
   recordScheduleFire := recordScheduleFireIO
   deleteScheduleRows := deleteScheduleRowsIO
   watchRows := watchRowsIO
@@ -343,6 +355,7 @@ instance (priority := low) (m n) [MonadLift m n] [MonadResidentStore m] : MonadR
   scheduleRows q := liftM (scheduleRows q : m _)
   addScheduleRow row k := liftM (addScheduleRow row k : m _)
   deleteScheduleRow r i := liftM (deleteScheduleRow r i : m Nat)
+  setScheduleTrustRow r i t := liftM (setScheduleTrustRow r i t : m Nat)
   recordScheduleFire i d n e f := liftM (recordScheduleFire i d n e f : m Unit)
   deleteScheduleRows ids := liftM (deleteScheduleRows ids : m Unit)
   watchRows r := liftM (watchRows r : m _)

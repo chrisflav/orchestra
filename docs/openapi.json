@@ -715,6 +715,29 @@
         }
       }
     },
+    "/api/v1/residents/{name}/schedules/{id}/trust": {
+      "put": {
+        "tags": ["residents"],
+        "summary": "Mark a scheduled wake-up trusted or untrusted",
+        "description": "Whether the schedule's deliveries reach the resident as trusted inbox items. A schedule the resident made in a turn that carried no trusted item is untrusted, and rows from before the `trusted` column were backfilled as trusted only when the operator made them; this is how the operator re-marks one either way. `orchestra resident schedule-trust NAME ID trusted|untrusted` does the same.\n\nThe operator's alone: an API client, the resident's own included, is answered `403`.",
+        "operationId": "setResidentScheduleTrust",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } },
+          { "name": "id", "in": "path", "required": true, "description": "The schedule's id.", "schema": { "type": "integer" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["trusted"], "properties": { "trusted": { "type": "boolean" } } } } }
+        },
+        "responses": {
+          "200": { "description": "Re-marked.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "id": { "type": "integer" }, "trusted": { "type": "boolean" }, "message": { "type": "string" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": ["session"],

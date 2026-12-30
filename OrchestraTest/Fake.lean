@@ -973,6 +973,10 @@ instance : MonadResidentStore M where
   deleteScheduleRow resident id := modifyGet fun w =>
     let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
     ((w.schedules.filter hit).size, { w with schedules := w.schedules.filter (!hit ·) })
+  setScheduleTrustRow resident id trusted := modifyGet fun w =>
+    let hit (r : Store.ResidentScheduleRow) := r.resident == resident && scheduleId r == Int.ofNat id
+    ((w.schedules.filter hit).size,
+      { w with schedules := w.schedules.map fun r => if hit r then { r with trusted := some trusted } else r })
   recordScheduleFire id due next enabled fired := modify fun w =>
     { w with schedules := w.schedules.map fun r =>
         if scheduleId r == Int.ofNat id && r.next_fire == some due then
