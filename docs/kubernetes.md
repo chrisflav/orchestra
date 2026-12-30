@@ -88,7 +88,9 @@ the staged tree: the daemon names the one the checkout was made to borrow, and t
 the checkout's `alternates` names anything else. Every other staged directory — seeds exported from
 an earlier pod, memory, plugin directories — is copied without any `alternates` file at any depth,
 and none of them is read for one, so a repository an agent left in a seed cannot point the daemon at
-another repository's objects.
+another repository's objects. The exclusion goes by path: any file whose path ends in
+`objects/info/alternates` is left out, so a file of that name committed in a repository's work
+tree, at any depth, does not reach the pod either.
 
 This is safe because no agent runs on the daemon's machine with this backend and nothing under
 `.git` is copied back out of a pod: the daemon's own git is all that writes the checkout's `.git`,

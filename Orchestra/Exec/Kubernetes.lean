@@ -1431,7 +1431,9 @@ def mkdirInPod (cfg : Config) (podName dir : String) : IO Unit := do
     (an unanchored `--exclude` matches after any `/`). No staged tree carries one into a pod: a
     seed exported from a pod, a memory directory or a plugin directory may hold a repository an
     agent made, and its `alternates` could name any object store on this machine. The one store a
-    workspace checkout borrows is copied in by `stageIn` instead, from the path the daemon names. -/
+    workspace checkout borrows is copied in by `stageIn` instead, from the path the daemon names.
+    The pattern matches by path, not by what the file is: a file a repository's tree holds at
+    `objects/info/alternates` (at any depth of the work tree too) is left out of the pod as well. -/
 def alternatesPattern : String := "objects/info/alternates"
 
 /-- The object store the workspace checkout at `hostPath` borrows, checked against `expected`: the
