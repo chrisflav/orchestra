@@ -219,6 +219,15 @@ def refreshToken_mintsFromTheTasksInstallation : Test := do
   TestM.assertEqual w.tokensMinted #[42]
   TestM.assert (!w.log.any (·.contains text)) "and it is never logged"
 
+/-- A read-only task's refresh is narrowed as its first token was (`GitHubToolScope.tokenScope`). -/
+@[test]
+def refreshToken_keepsAReadOnlyTasksScope : Test := do
+  let s : TokenScope := { repositories := ["widget"], permissions := [("contents", "read")] }
+  let (text, err, w) ← call { scope [] with tokenScope := some s } .refreshToken
+  TestM.assert (!err) "minted"
+  TestM.assertEqual text "ghs-scoped-42-1"
+  TestM.assertEqual w.scopedTokens #[(42, s)]
+
 @[test]
 def createRepository_createsInTheConfiguredOrgOnly : Test := do
   let (text, err, w) ← call (scope ["create_repository"]) (.createRepository "lib" "d" true false)

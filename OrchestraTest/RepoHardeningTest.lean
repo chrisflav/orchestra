@@ -329,6 +329,24 @@ def aHardLinkInGitIsNotReused : Test := do
   TestM.assert (!linked) "a .git with a hard-linked logs/HEAD is not, and its reset refuses"
   TestM.assert victimKept "the file the link names is untouched"
 
+/-- A slot is asked whole (`objects`): one whose object files are hard links into the repository
+    it was cloned from — what an older orchestra's `git clone --local` made — is cloned again, and
+    one cloned with `--no-hardlinks`, as slots now are, is reused. The cache clone itself is still
+    asked without `objects`, so the old slots' links do not make it look tampered with. -/
+@[test]
+def aSlotSharingObjectFilesIsNotReused : Test := do
+  let (linkedAsSlot, linkedAsCache, copied) ← withScratch "git-shared-objects" fun root => do
+    let (bare, _) ← makeUpstreamAndSlot root
+    let linked := root / "linked"
+    let copied := root / "copied"
+    discard <| git root #["clone", "-q", "--local", bare, linked.toString]
+    discard <| git root #["clone", "-q", "--local", "--no-hardlinks", bare, copied.toString]
+    return (← Repo.isGitRepo linked (objects := true), ← Repo.isGitRepo linked,
+      ← Repo.isGitRepo copied (objects := true))
+  TestM.assert (!linkedAsSlot) "a slot whose objects are hard links is not reused"
+  TestM.assert linkedAsCache "the same repository is still one the daemon works in"
+  TestM.assert copied "a clone with copies of the objects is reused"
+
 /-- An agent's `chmod 000` on a directory in `.git` makes the slot one to clone afresh, not a
     throw; and the removal that comes before the clone gets through it. -/
 @[test]

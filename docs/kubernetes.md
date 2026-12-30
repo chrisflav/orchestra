@@ -724,7 +724,7 @@ the agent's `$HOME`, and keeps it after the pod is gone:
 ```
 
 - **A task that starts fresh** gets a new claim. The daemon makes a checkout for that task alone
-  (a `git clone --local` from its cache clone, on the up-to-date default branch), copies it onto
+  (a `git clone --local --no-hardlinks` from its cache clone, on the up-to-date default branch), copies it onto
   the claim, and removes it again when the task ends. No clone slot is ever prepared.
 - **A task that continues another one** — `continues_from`, a series, a retry of either — is handed
   the claim its predecessor used, untouched, in a new pod: the tree with the edits and the branch,

@@ -293,9 +293,14 @@ def getInstallationId (jwt : String) (owner : String) : IO Nat := do
     this process: `create_repository` hands one to the agent, and a token good for the whole fork
     organisation would reach every other task's fork sitting in it. -/
 def createInstallationToken (jwt : String) (installationId : Nat)
-    (repositories : List String := []) : IO String := do
-  let reqBody := if repositories.isEmpty then none else
-    some (Json.mkObj [("repositories", Json.arr (repositories.toArray.map Json.str))]).compress
+    (repositories : List String := []) (permissions : List (String × String) := []) :
+    IO String := do
+  let fields :=
+    (if repositories.isEmpty then [] else
+      [("repositories", Json.arr (repositories.toArray.map Json.str))]) ++
+    (if permissions.isEmpty then [] else
+      [("permissions", Json.mkObj (permissions.map fun (k, v) => (k, Json.str v)))])
+  let reqBody := if fields.isEmpty then none else some (Json.mkObj fields).compress
   let result ← githubAppApi s!"minting an installation token for installation {installationId}"
     jwt "POST" s!"https://api.github.com/app/installations/{installationId}/access_tokens"
     reqBody
@@ -417,6 +422,34 @@ def orgInstallationToken (appId : Nat) (privateKeyPath : String) (org : String)
     (what : String) : IO String := do
   let (jwt, instId) ← orgInstallation appId privateKeyPath org what
   createInstallationToken jwt instId
+
+/-- The name GitHub gives a repository now, read out of a `GET /repos/{owner}/{name}` response
+    whose redirects were followed: its `full_name`, or `none` for anything but a 2xx carrying
+    one. A renamed or transferred repository answers its old name with a redirect to its new
+    one, so the name asked for and the name answered may differ in more than case. -/
+def canonicalRepoDecision (status : Nat) (body : String) : Option Repository :=
+  if status < 200 || status >= 300 then none
+  else match Json.parse body with
+    | .error _ => none
+    | .ok j => do
+      let fullName ← (j.getObjValAs? String "full_name").toOption
+      (Repository.parse fullName).toOption
+
+/-- What GitHub calls `target` now (`canonicalRepoDecision`), asked with `pat` — the PAT
+    configured for it, which can read the private repositories a task may name — or without
+    credentials when it is empty. `none` when GitHub could not be asked or gave no name. -/
+def canonicalRepository (pat : String) (target : Repository) : IO (Option Repository) := do
+  let args := #["-L", "--max-redirs", "3", "-X", "GET",
+    "-H", "Accept: application/vnd.github+json",
+    s!"https://api.github.com/repos/{target.owner}/{target.name}"]
+  try
+    let (status, body) ←
+      if pat.isEmpty then curlWithStatus args
+      else curlWithStatus (#["-K", "-"] ++ args) (input := some (Utils.Http.bearerConfig pat))
+    return canonicalRepoDecision status body
+  catch e =>
+    IO.eprintln s!"[spawn] could not read what GitHub calls {target}: {e}"
+    return none
 
 /-- The fork `org` already holds for `target`, read out of a `GET /repos/{org}/{name}` response,
     or `none` when that response does not identify one.

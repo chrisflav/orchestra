@@ -252,28 +252,31 @@ partial def onlyFilesAndDirs (dir : System.FilePath) : IO Bool := do
     | _ => return false
   return true
 
-/-- True when a file under `gitDir`, outside `objects/`, has more than one hard link — or when that
-    cannot be found out. A hard link is a second name for a file that may live anywhere on the same
-    filesystem, and git appending a reflog line to `logs/HEAD`, or truncating `FETCH_HEAD`, writes
-    into that file as surely as through a symlink. `objects/` is left out: `git clone --local` hard
-    links every object file with the cache clone's on purpose, and git never writes into an object
-    file it has — a new object is a new file renamed into place.
+/-- True when a file under `gitDir` has more than one hard link — or when that cannot be found
+    out. A hard link is a second name for a file that may live anywhere on the same filesystem,
+    and git appending a reflog line to `logs/HEAD`, or truncating `FETCH_HEAD`, writes into that
+    file as surely as through a symlink. `objects/` is only looked at with `objects`: git never
+    writes into an object file it has — a new object is a new file renamed into place — and the
+    cache clone's object files are still linked from slots an older orchestra cloned with hard
+    links, which must not make the cache look tampered with. A slot is looked at whole
+    (`ensureSlot`).
 
     Lean's `IO.FS.Metadata` has no link count, so this asks `find`. -/
-def hasHardLinks (gitDir : System.FilePath) : IO Bool := do
+def hasHardLinks (gitDir : System.FilePath) (objects : Bool := false) : IO Bool := do
+  let prune := if objects then #[] else #["-path", (gitDir / "objects").toString, "-prune", "-o"]
   let out ← try
       IO.Process.output {
         cmd := "find"
-        args := #[gitDir.toString, "-path", (gitDir / "objects").toString, "-prune", "-o",
-                  "-type", "f", "-links", "+1", "-print", "-quit"] }
+        args := #[gitDir.toString] ++ prune ++ #["-type", "f", "-links", "+1", "-print", "-quit"] }
     catch _ => return true
   return out.exitCode != 0 || !out.stdout.trimAscii.isEmpty
 
 /-- A git directory the daemon's git may write in: nothing in it but plain files and directories
-    (`onlyFilesAndDirs`), none of them a second name for a file elsewhere (`hasHardLinks`). -/
-def cleanGitDir (gitDir : System.FilePath) : IO Bool := do
+    (`onlyFilesAndDirs`), none of them a second name for a file elsewhere (`hasHardLinks`, which
+    looks in `objects/` too with `objects`). -/
+def cleanGitDir (gitDir : System.FilePath) (objects : Bool := false) : IO Bool := do
   unless ← onlyFilesAndDirs gitDir do return false
-  return !(← hasHardLinks gitDir)
+  return !(← hasHardLinks gitDir objects)
 
 /-- Return true if `path` is a git repository orchestra can work in: a real `.git` directory (not
     a symlink, not a `gitdir:` file), with a real `config` file in it, that is not a linked
@@ -290,14 +293,15 @@ def cleanGitDir (gitDir : System.FilePath) : IO Bool := do
     stops that (git appends to a reflog that exists whatever `core.logAllRefUpdates` says), so
     such a repository is not used at all. A hard link does the same as a symlink; a FIFO would
     hang the daemon's git instead; a directory the daemon cannot read is one it cannot vouch for.
-    Git itself never puts a symlink, a FIFO or a device in `.git`, and hard links only objects. -/
-def isGitRepo (path : System.FilePath) : IO Bool := do
+    Git itself never puts a symlink, a FIFO or a device in `.git`, and hard links only objects.
+    With `objects`, an object file with a second name is refused as well (`hasHardLinks`). -/
+def isGitRepo (path : System.FilePath) (objects : Bool := false) : IO Bool := do
   let gitDir := path / ".git"
   -- One step at a time: a `(← …)` inside `&&` runs whether or not the left side held.
   unless (← pathKind gitDir) == some .dir do return false
   unless (← pathKind (gitDir / "config")) == some .file do return false
   unless (← pathKind (gitDir / "commondir")).isNone do return false
-  cleanGitDir gitDir
+  cleanGitDir gitDir objects
 
 /-- Keys of a repository's own configuration that `resetLocalConfig` carries over. None of them
     names a program, a path git would read or write, or a place to fetch from; everything else in
@@ -607,8 +611,8 @@ private def configureClone (fork upstream : Repository) (path : System.FilePath)
     A slot is an independent clone with its own `.git`, and therefore its own ref
     namespace: two concurrent tasks on one repository can create identically named
     branches without git refusing, which is what a shared worktree layout cannot offer.
-    `git clone --local` hardlinks the object store from the cache clone, so a slot costs a
-    working tree rather than a second copy of the history.
+    Its objects are copies of the cache clone's, not hard links to them (`--no-hardlinks`), so
+    nothing written in a slot can change the cache every later task is cloned from.
 
     Slots are reused across tasks rather than created per task so that gitignored build
     output survives; see `resetSlot`.
@@ -623,27 +627,25 @@ def ensureSlot (fork upstream : Repository) (assign : SlotAssignment)
   let slot := assign.slot
   let mainPath ← ensureCacheClone fork upstream token forkToken
   let sPath ← slotPath fork slot
-  if ← isGitRepo sPath then
+  -- `objects`: a slot whose object files are hard links into the cache — one an older orchestra
+  -- cloned — is cloned again, once, so that it stops sharing them.
+  if ← isGitRepo sPath (objects := true) then
     IO.println s!"  Reusing slot {slot} at {sPath}"
   else
-    -- A directory that is not a repository is debris from an interrupted clone; it cannot
-    -- be reused and `git clone` refuses to write into it.
+    -- A directory that is not a repository is debris from an interrupted clone, or a slot that
+    -- shares files with another; it cannot be reused and `git clone` refuses to write into it.
     if ← sPath.pathExists then
-      IO.println s!"  Removing incomplete slot directory {sPath}..."
+      IO.println s!"  Removing slot directory {sPath}, which cannot be reused..."
       removeTree sPath
     IO.println s!"  Creating slot {slot} at {sPath}..."
-    -- `--local` hardlinks objects instead of copying them, so a slot costs a working tree
-    -- rather than a second copy of the history. Safe with respect to garbage collection,
-    -- because git objects are immutable and a later `gc` in either clone only ever drops its
-    -- own link; `--shared`, which points at the cache through alternates, would not be.
-    --
-    -- Note this is a space optimisation, not an isolation boundary: the hardlinked object
-    -- files are the same inodes as the cache clone's, and the sandbox grants the slot `--rwx`
-    -- by path, so an agent that deliberately wrote into `.git/objects` would be writing into
-    -- storage the other slots share. Git itself never rewrites an object in place, so this
-    -- does not happen by accident. What the slot layout does isolate — and what the worktree
-    -- layout could not — is refs, config, hooks and `HEAD`, which are per-slot.
-    runGit' #["clone", "--local", mainPath.toString, sPath.toString]
+    -- `--no-hardlinks` copies the object files rather than linking them. A hard link would be
+    -- the same inode as the cache clone's file, and the sandbox grants the slot `--rwx` by path,
+    -- so an agent writing into `.git/objects` would be writing into the cache that every later
+    -- task's slot is cloned from. `--shared` (alternates) would leave the cache's objects on the
+    -- slot's path as well. A copy costs the size of the pack again on disk and about a second
+    -- per 1 GiB of it in time (a 512 MiB pack: 1.25 s against 0.6–1 s linked); slots are
+    -- pooled, so that is paid once per slot, not per task.
+    runGit' #["clone", "--local", "--no-hardlinks", mainPath.toString, sPath.toString]
   -- Remote repair runs for reused slots too, not just freshly created ones. A slot whose
   -- `remote add upstream` failed after the clone succeeded, or one left by an older layout,
   -- would otherwise never grow the remote and fail every fetch from then on.
@@ -688,10 +690,10 @@ def seedPath (fork : Repository) : IO System.FilePath := do
   return (← workDir) / fork.owner / s!"{fork.name}-seed"
 
 /-- A fresh checkout of `fork` for task `taskId`, on an up-to-date default branch: what `ensureSlot`
-    produces for a reset slot, without the pool. `git clone --local` from the cache clone, so it
-    costs a working tree and not a second copy of the history, and is quick to make and to throw
-    away. A leftover directory of the same name — a task that died before it was removed — is
-    replaced. -/
+    produces for a reset slot, without the pool. Cloned from the cache clone with copies of its
+    object files, not hard links (`--no-hardlinks`, as `ensureSlot`), so the cache stays out of
+    the task's reach. A leftover directory of the same name — a task that died before it was
+    removed — is replaced. -/
 def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
     (token : Option String := none) (forkToken : Option String := token) : IO System.FilePath := do
   let mainPath ← ensureCacheClone fork upstream token forkToken
@@ -699,7 +701,7 @@ def ensureTaskCheckout (fork upstream : Repository) (taskId : String)
   removeTree path
   if let some parent := path.parent then IO.FS.createDirAll parent
   IO.println s!"  Preparing a checkout for {taskId} at {path}..."
-  runGit' #["clone", "--local", mainPath.toString, path.toString]
+  runGit' #["clone", "--local", "--no-hardlinks", mainPath.toString, path.toString]
   configureClone fork upstream path
   resetSlot path (githubUrl upstream) token
   return path

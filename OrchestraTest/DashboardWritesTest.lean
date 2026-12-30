@@ -173,6 +173,30 @@ def queue_whatTheDaemonSaysBecomesAConflict : Test := do
   TestM.assertEqual (answer r3.join)
     "409 the queue daemon answered with something that is not JSON"
 
+/-- A repository a client names is checked against its `queue_policy.repos` once more, under the
+    name the daemon says GitHub gives it now: a rename does not carry it past an exclusion, and
+    one the daemon cannot name is refused. Read-only, so no fork is asked for. -/
+@[test]
+def queue_aNamedRepositoryIsCheckedUnderTheNameGitHubGives : Test := do
+  let repos := ["acme/*", "!acme/secrets"].filterMap (RepoPattern.parse · |>.toOption)
+  let c := { pm with policy := { repos, readOnly := some true } }
+  let body := "{\"prompt\": \"x\", \"upstream\": \"acme/old-name\"}"
+  let (r, w) ← runFake (write (.client c) .post "queue" body)
+    { queueWorld with daemonAnswers := [.ok "{\"ok\": true, \"id\": \"acme/secrets\"}"] }
+  TestM.assertEqual (status r.join) "400" (msg := answer r.join)
+  TestM.assert (mentions (answer r.join) "is acme/secrets on GitHub") (msg := answer r.join)
+  TestM.assertEqual (sentTypes w) ["canonical_repo"] (msg := "nothing was queued")
+  let (r, w) ← runFake (write (.client c) .post "queue" body)
+    { queueWorld with daemonAnswers := [.ok "{\"error\": \"no answer\"}"] }
+  TestM.assertEqual (status r.join) "400" (msg := answer r.join)
+  TestM.assertEqual (sentTypes w) ["canonical_repo"]
+  let (r, w) ← runFake (write (.client c) .post "queue" body)
+    { queueWorld with daemonAnswers := [.ok "{\"ok\": true, \"id\": \"acme/new-name\"}", ok] }
+  TestM.assertEqual (status r.join) "201" (msg := answer r.join)
+  TestM.assertEqual (sentTypes w) ["canonical_repo", "add_task"]
+  TestM.assert (w.daemonRequests.toList.getLast?.any fun j => mentions j.compress "acme/new-name")
+    (msg := "queued under the name GitHub gives it")
+
 /-! ## Cancelling -/
 
 @[test]
@@ -268,7 +292,7 @@ private def residentWorld : Fake.World :=
         { id := s!"resident-{name}", createdAt := "2026-07-23T10:00:00Z"
           lastActivityAt := "2026-07-23T10:05:00Z", status := .dormant, resident := name }
     let _ ← Resident.addSchedule "librarian" { kind := "cron", spec := "0 9 * * *", prompt := "p" }
-      "operator" (Resident.scheduleLimits {} "UTC")
+      "operator" (Resident.scheduleLimits {} "UTC") true
   (Fake.run x w).2
 
 private def watchBody : String :=

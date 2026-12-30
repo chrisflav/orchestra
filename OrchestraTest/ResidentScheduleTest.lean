@@ -260,7 +260,7 @@ private def limits : ScheduleLimits := { maxSchedules := 3, minIntervalSeconds :
 private def mustAdd (resident : String) (args : String) (now : Int) (who := "resident") :
     IO Schedule := do
   let req ← IO.ofExcept (parseScheduleArgs (← IO.ofExcept (Json.parse args)))
-  match ← addSchedule resident req who limits (some now) with
+  match ← addSchedule resident req who limits true (some now) with
   | .ok s => pure s
   | .error e => throw (IO.userError e)
 
@@ -342,6 +342,36 @@ def schedulesOutliveADaemonRestart : Test := do
   TestM.assert notConfigured.isEmpty
   TestM.assertEqual fired.size 2 (msg := s!"{fired}")
 
+/-- Schedules written before `0024_resident_schedule_trust` have no `trusted`. The migration
+    backfills them: the operator's stay trusted, the resident's own are not, since the turn that
+    made them was never recorded. Run here on rows written as the build before it wrote them, with
+    the migration's own statement. -/
+@[test]
+def theTrustMigrationKeepsOnlyTheOperatorsExistingSchedulesTrusted : Test := do
+  let now := iso "2030-01-07T10:00:00Z"
+  let (byOperator, byResident, items) ← withTempData "schedule-trust-migration" do
+    let row (who prompt : String) : Store.ResidentScheduleRow :=
+      { id := 0, resident := "secretary", kind := "at", spec := "2030-01-07T11:00:00Z",
+        timezone := "UTC", prompt, created_by := who, created_at := "2030-01-07T10:00:00Z",
+        next_fire := some (now + 3600), last_fired := none, enabled := true, missed := "once",
+        trusted := none }
+    Store.run do
+      HasModel.insert (row "operator" "from the operator")
+      HasModel.insert (row "resident" "from the resident")
+    for step in Store.Migrations.migration_0024_resident_schedule_trust.steps do
+      if let .rawSql stmt := step then
+        Store.run <| PostgreSQL.execIgnoring (stmt .postgres)
+    let listed ← listSchedules "secretary"
+    let _ ← fireDue ["secretary"] (now + 3600 + 5)
+    let find (p : String) := listed.find? (·.prompt == p) |>.map (·.trusted)
+    pure (find "from the operator", find "from the resident", ← scheduleItems "secretary")
+  TestM.assertEqual byOperator (some true)
+  TestM.assertEqual byResident (some false)
+  let trustOf (p : String) := items.find? (fun i =>
+    (i.payload.getObjValAs? String "text").toOption == some p) |>.map (·.trusted)
+  TestM.assertEqual (trustOf "from the operator") (some true)
+  TestM.assertEqual (trustOf "from the resident") (some false)
+
 @[test]
 def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
   let now := iso "2030-01-07T10:00:00Z"
@@ -352,13 +382,13 @@ def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
     let _ ← mustAdd "secretary" "{\"cron\": \"@weekly\", \"prompt\": \"c\"}" now
     let other ← mustAdd "planner" "{\"cron\": \"@hourly\", \"prompt\": \"theirs\"}" now
     let req : ScheduleRequest := { kind := "cron", spec := "@monthly", prompt := "d" }
-    let fourth ← addSchedule "secretary" req "resident" limits (some now)
+    let fourth ← addSchedule "secretary" req "resident" limits true (some now)
     -- A one-shot that fired no longer counts.
     let _ ← fireDue ["secretary"] (now + 3601)
-    let afterDone ← addSchedule "secretary" req "resident" limits (some now)
+    let afterDone ← addSchedule "secretary" req "resident" limits true (some now)
     -- The secretary cannot remove the planner's schedule, by the API's path or its tool.
     let othersRemoved ← removeSchedule "secretary" other.id
-    let toolRefused ← scheduleTool "secretary" limits "resident" "unschedule"
+    let toolRefused ← scheduleTool "secretary" limits "resident" true "unschedule"
       (Json.mkObj [("id", ToJson.toJson other.id)])
     let mineRemoved ← removeSchedule "secretary" a.id
     pure (fourth, afterDone, mineRemoved, othersRemoved, ← listSchedules "planner", toolRefused)
@@ -374,12 +404,12 @@ def aResidentHasAtMostMaxSchedulesAndOnlyItsOwn : Test := do
 @[test]
 def theScheduleToolsAnswerInSentences : Test := do
   let (made, listed, removed, bad) ← withTempData "schedule-tools" do
-    let made ← scheduleTool "secretary" limits "resident" "schedule"
+    let made ← scheduleTool "secretary" limits "resident" true "schedule"
       (Json.mkObj [("cron", "0 9 * * 1-5"), ("prompt", "Morning digest"), ("tz", "UTC")])
-    let listed ← scheduleTool "secretary" limits "resident" "list_schedules" (Json.mkObj [])
+    let listed ← scheduleTool "secretary" limits "resident" true "list_schedules" (Json.mkObj [])
     let id := (← listSchedules "secretary")[0]!.id
-    let removed ← scheduleTool "secretary" limits "resident" "unschedule" (Json.mkObj [("id", ToJson.toJson id)])
-    let bad ← scheduleTool "secretary" limits "resident" "schedule"
+    let removed ← scheduleTool "secretary" limits "resident" true "unschedule" (Json.mkObj [("id", ToJson.toJson id)])
+    let bad ← scheduleTool "secretary" limits "resident" true "schedule"
       (Json.mkObj [("cron", "* * * * *"), ("prompt", "spin")])
     pure (made, listed, removed, bad)
   TestM.assert (match made with | .ok t => mentions t "Scheduled wake-up" && mentions t "cron \"0 9 * * 1-5\" in UTC" | _ => false)

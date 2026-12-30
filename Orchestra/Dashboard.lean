@@ -2193,6 +2193,19 @@ private def queueForClient [Monad m] [MonadClock m] [MonadConfig m] [MonadIdGen 
   let resolved ← match c.resolve r with
     | .error e => return .badRequest e
     | .ok x    => pure x
+  -- A named repository by the name GitHub gives it now, checked against the policy again
+  -- (`ResolvedSpawn.withCanonicalRepo`). Asked of the daemon, which holds the PATs.
+  let resolved ← match resolved.repo, resolved.repoPolicy with
+    | some asked, some _ =>
+      let canonical ← match ← askDaemon (Json.mkObj [
+          ("type", Json.str "canonical_repo"), ("upstream", Json.str asked.toString)]) with
+        | .error _ => pure none
+        | .ok reply =>
+          pure ((reply.getObjValAs? String "id").toOption.bind (Repository.parse · |>.toOption))
+      match resolved.withCanonicalRepo canonical with
+      | .ok x => pure x
+      | .error e => return .badRequest (c.reword e)
+    | _, _ => pure resolved
   -- Refused here as well as when it runs: a client should hear it now, not from a failed task.
   if resolved.checkout.isSome then
     let appConfig ← loadConfigOrDefault configPath
@@ -2466,7 +2479,10 @@ private def residentSchedule [Monad m] [MonadExceptOf IO.Error m] [MonadClock m]
     | .error e => return .badRequest e
   let (cfg, settings) ← residentSettingsFor configPath name
   let tz := (settings.map (·.timezone)).getD cfg.timezone
-  match ← Resident.addSchedule name req createdBy (Resident.scheduleLimits cfg tz) with
+  -- No turn to inherit trust from here: the operator's schedule is trusted, the resident's own
+  -- client's is not, since the turn it was made in may have carried an untrusted item.
+  match ← Resident.addSchedule name req createdBy (Resident.scheduleLimits cfg tz)
+      (trusted := createdBy == "operator") with
   | .error e => return .badRequest e
   | .ok sched =>
     return .created ((ToJson.toJson sched).setObjVal! "message"
@@ -3746,11 +3762,13 @@ a resident's client its resident's watches" .forbidden
 private structure Dashboard where
   st : ServeState
 
-/-- The Content Security Policy the dashboard's pages are checked against. Sent report-only for
-    now: violations show in the browser console and nothing is blocked, so a part of the front-end
-    the policy does not yet allow for keeps working while it is found. -/
+/-- The Content Security Policy the dashboard's pages are held to, enforced: scripts and styles
+    from the site's own files only — none written into a page, which the app shell does not have
+    (`web/src/csp.test.ts`), and the theme it applies before first paint is `theme-init.js` — and
+    nothing loaded from elsewhere. Styles the front-end sets on elements go through the CSSOM,
+    which `style-src` does not restrict. -/
 def contentSecurityPolicy : String :=
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+  "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
@@ -3758,7 +3776,7 @@ base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     HTTPS. `Strict-Transport-Security` only then — and only while cookies are `Secure`, since
     `--insecure-cookie` says the dashboard is meant to be reached over plain HTTP. -/
 def transportHeaders (secureCookie overHttps : Bool) : List (String × String) :=
-  [("Content-Security-Policy-Report-Only", contentSecurityPolicy)] ++
+  [("Content-Security-Policy", contentSecurityPolicy)] ++
   (if secureCookie && overHttps then [("Strict-Transport-Security", "max-age=31536000")] else [])
 
 /-- Whether `req` reached the dashboard over HTTPS: the dashboard speaks plain HTTP itself, so

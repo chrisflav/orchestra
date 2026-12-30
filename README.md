@@ -327,9 +327,24 @@ admitting nobody, naming it.
 Agents post on GitHub as the account their PAT belongs to. The issue, comment and PR-review
 listeners do not take anything that account wrote as a trigger unless `authorized_users` names it
 explicitly — `["*"]` does not admit it — so text an agent posts, by the `comment` tool or any other
-way its token allows, does not start another task. If the PAT is your own account and you trigger
-listeners yourself, list your login. Comments posted through the `comment` tool also carry an
-invisible marker, and listeners skip anything carrying it whoever wrote it.
+way its token allows, does not start another task. Comments posted through the `comment` tool also
+carry an invisible marker, and listeners skip anything carrying it whoever wrote it.
+
+Do not list the PAT's login in `authorized_users` if you can avoid it. Trigger listeners from an
+account of your own instead. An agent that reaches GitHub through kleis posts with `gh api`, so
+nothing it writes carries the marker. If the PAT is your own account and you do list your login,
+listeners only take what that account wrote while no task on the same upstream was running: an
+issue, comment or review the PAT's account created or last edited between a task's queueing and
+its last status change (two minutes either side) on that upstream is never a trigger, nor is a
+label that account applied in such a window (a label listener reads the item's events for this).
+Your own comments in that window are skipped as well. While a task on the upstream is pending or
+running, an edited issue or comment — `updated_at` more than two minutes after `created_at` — is
+not taken from anyone: an edit names no author of its own. Each item held back is logged as
+`[listener] not taking …`.
+
+The windows only come from tasks on the listener's own upstream. A task on another upstream that
+can post here, a task with no repository, and resident and interactive sessions are not seen, so
+nothing they post as the PAT's account is held back.
 The account excluded is the one the listener's own PAT for the repository belongs to (`gh api
 user`). An agent that reaches GitHub through kleis with a different PAT posts as that token's
 account, which is not excluded; name it out of `authorized_users` by listing logins rather than
@@ -480,8 +495,9 @@ drained as before, and one the new daemon cannot pick up falls back to `resume_a
 `parallel_per_repo` is capped separately because concurrent tasks on the same
 repository each need their own clone — a *slot* — so that two agents can create
 the same branch name without git refusing. Raising it costs one working tree per
-slot; the git history itself is hardlinked from a shared cache clone, so it is
-the checkout and its build output that take the space, not the objects. Run
+slot plus a copy of the git history: a slot is cloned from a shared cache clone
+with `--no-hardlinks`, so nothing written in one slot reaches the cache the others
+are cloned from. Run
 
 ```sh
 orchestra prepare <upstream> <fork> --slots 2
@@ -1588,7 +1604,8 @@ daemon runs:
   every slot counts as unoccupied — a continuation does not find its predecessor's slot and
   starts from a fresh one — and `init.sh` runs once more in every tree.
 - A slot whose `.git` holds a symlink, a hard link or a special file is not reused: it is
-  removed and cloned again, which costs one full clone per such slot.
+  removed and cloned again, which costs one full clone per such slot. That includes a slot whose
+  object files are hard links into the cache clone, as slots made before `--no-hardlinks` are.
 
 `execution.image` is how a repository says what it needs installed, for a backend that runs tasks
 in an image; the landrun backend ignores it, since what is installed on the daemon's machine is
@@ -1897,9 +1914,10 @@ Behind a reverse proxy, list it in `--trusted-proxy` (or `$ORCHESTRA_TRUSTED_PRO
 or IPv4 networks such as `172.16.0.0/12`, comma-separated. A peer reported as an IPv4-mapped IPv6
 address (`::ffff:172.17.0.1`) is matched as the IPv4 address it maps. Only a listed peer's `X-Forwarded-For`
 and `X-Forwarded-Proto` are believed; nothing is by default. When a trusted proxy reports HTTPS,
-responses carry `Strict-Transport-Security`. Every response carries a
-`Content-Security-Policy-Report-Only` (same-origin scripts, styles, images and connections, no
-framing), which reports violations in the browser console without blocking anything yet.
+responses carry `Strict-Transport-Security`. Every response carries a `Content-Security-Policy`,
+enforced: scripts, styles, images, fonts and connections from the dashboard's own origin only, no
+script or style written into a page, no framing. A front-end served with `--site` must load its
+scripts and styles from files.
 
 Prefer `$ORCHESTRA_DASHBOARD_PASSWORD` to `--password`: a command line is visible to every process
 on the host, and the server warns when the flag is used. The docker image builds the front-end in a Node stage and runs the

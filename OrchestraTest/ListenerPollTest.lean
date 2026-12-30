@@ -135,7 +135,8 @@ def poll_skipsThePatOwnerUnlessListed : Test := do
   let since := "2026-07-23T00:00:00Z"
   let w : Fake.World := { epoch := t0, patOwner := some "Orchestra-Bot", gitHubPages := [
     (s!"/repos/o/a/issues/comments?since={since}&per_page=100&direction=asc", json r#"[
-      {"id": 10, "user": {"login": "orchestra-bot"}, "body": "/go"},
+      {"id": 10, "user": {"login": "orchestra-bot"}, "body": "/go",
+       "created_at": "2026-07-23T10:00:00Z"},
       {"id": 11, "user": {"login": "alice"}, "body": "/go"}]"#),
     (s!"/repos/o/a/pulls/comments?since={since}&per_page=100&direction=asc", json "[]")] }
   let state := { blank with lastChecked := since }
@@ -143,6 +144,171 @@ def poll_skipsThePatOwnerUnlessListed : Test := do
   TestM.assertEqual (ids r) ["o/a:11"] (msg := "`*` does not admit the PAT's account")
   let (r, _) ← runFake (poll (.githubComments [entryA] [] "/go" ["orchestra-bot", "alice"]) state) w
   TestM.assertEqual (ids r) ["o/a:10", "o/a:11"] (msg := "naming it does")
+
+/-- A queue entry on `repo`, queued at `createdAt`, in `status`. -/
+private def queued (id : String) (repo : Repository) (createdAt : String)
+    (status : Queue.QueueStatus) : Store.QueueEntryRow :=
+  Queue.QueueEntry.toRow {
+    id, createdAt, status, prompt := "work"
+    repo := some { upstream := repo, fork := { owner := "f", name := repo.name } } }
+
+/-- A recorded status change of entry `entryId` at `changedAt`. -/
+private def changed (n : Int) (entryId changedAt status : String) : Store.QueueEntryEventRow :=
+  { id := n, entry_id := entryId, changed_at := changedAt, status, actor := none, reason := none }
+
+/-- When `authorized_users` names the PAT's account, what that account wrote while a task on the
+    same upstream was queued or running — two minutes either side — is still not a trigger; what
+    it wrote outside every such window is, and nobody else's comment is held back. -/
+@[test]
+def poll_skipsWhatThePatAccountWroteWhileATaskRan : Test := do
+  let since := "2026-07-23T00:00:00Z"
+  let comment (id : Nat) (login at_ : String) : String :=
+    s!"\{\"id\": {id}, \"user\": \{\"login\": \"{login}\"}, \"body\": \"/go\", \"created_at\": \"{at_}\"}"
+  let page := "[" ++ ", ".intercalate [
+    comment 10 "orchestra-bot" "2026-07-23T10:15:00Z",   -- during the task
+    comment 11 "orchestra-bot" "2026-07-23T10:31:30Z",   -- after it, inside the margin
+    comment 12 "orchestra-bot" "2026-07-23T11:00:00Z",   -- after it
+    comment 13 "orchestra-bot" "2026-07-23T09:57:00Z",   -- before it was queued
+    comment 14 "alice" "2026-07-23T10:15:00Z",           -- someone else, during it
+    comment 15 "orchestra-bot" "2026-07-23T13:00:00Z",   -- while a task on o/b runs
+    comment 16 "orchestra-bot" "not a time"] ++ "]"
+  let w : Fake.World := {
+    epoch := t0, patOwner := some "Orchestra-Bot", gitHubPages := [
+      (s!"/repos/o/a/issues/comments?since={since}&per_page=100&direction=asc", json page),
+      (s!"/repos/o/a/pulls/comments?since={since}&per_page=100&direction=asc", json "[]")]
+    queueEntries := #[queued "e1" repoA "2026-07-23T10:00:00Z" .done,
+                      queued "e2" repoB "2026-07-23T12:00:00Z" .running]
+    queueEvents := #[changed 1 "e1" "2026-07-23T10:00:00Z" "pending",
+                     changed 2 "e1" "2026-07-23T10:01:00Z" "running",
+                     changed 3 "e1" "2026-07-23T10:30:00Z" "done"] }
+  let source : SourceConfig := .githubComments [entryA] [] "/go" ["orchestra-bot", "alice"]
+  let (r, w') ← runFake (poll source { blank with lastChecked := since }) w
+  TestM.assertEqual (ids r) ["o/a:12", "o/a:13", "o/a:14", "o/a:15"]
+    (msg := "the account's comments inside the task's window, or at no readable time, are not taken")
+  TestM.assertEqual w'.reactions.size 4 (msg := "and the held-back ones get no 🚀")
+  -- A task still running holds the window open, however long ago it was queued.
+  let open_ := queued "e3" repoA "2026-07-20T00:00:00Z" .running
+  let w := { w with queueEntries := w.queueEntries.push open_ }
+  let (r, _) ← runFake (poll source { blank with lastChecked := since }) w
+  TestM.assertEqual (ids r) ["o/a:14"]
+
+/-- The same rule for an issue the PAT's account opened, by its `created_at`, and a review, by its
+    `submitted_at`. -/
+@[test]
+def poll_skipsIssuesAndReviewsThePatAccountWroteWhileATaskRan : Test := do
+  let tasks : Fake.World := {
+    epoch := t0, patOwner := some "orchestra-bot"
+    queueEntries := #[queued "e1" repoA "2026-07-23T10:00:00Z" .pending] }
+  let w := { tasks with gitHubPages := [(issuesOf repoA, json r#"[
+      {"number": 1, "user": {"login": "orchestra-bot"}, "body": "/go",
+       "created_at": "2026-07-23T10:05:00Z"},
+      {"number": 2, "user": {"login": "orchestra-bot"}, "body": "/go",
+       "created_at": "2026-07-23T09:00:00Z"}]"#)] }
+  let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" ["orchestra-bot"])) w
+  TestM.assertEqual (ids r) ["o/a:2"]
+  let w := { tasks with gitHubPages := [
+    (s!"/repos/o/a/pulls?state=open&per_page=100", json r#"[{"number": 3}]"#),
+    (s!"/repos/o/a/pulls/3/reviews?per_page=100", json r#"[
+      {"id": 7, "state": "COMMENTED", "user": {"login": "orchestra-bot"}, "body": "/go",
+       "submitted_at": "2026-07-23T10:05:00Z"},
+      {"id": 8, "state": "COMMENTED", "user": {"login": "orchestra-bot"}, "body": "/go",
+       "submitted_at": "2026-07-23T09:00:00Z"}]"#)] }
+  let (r, _) ← runFake (poll (.githubPrReviews [entryA] [] "/go" ["orchestra-bot"])) w
+  TestM.assertEqual (ids r) ["o/a:8"]
+
+/-- The events page of an item that `login` labelled `ready` at `at_`. -/
+private def labelledBy (login at_ : String) : String :=
+  s!"[\{\"event\": \"labeled\", \"label\": \{\"name\": \"ready\"}, \
+\"actor\": \{\"login\": \"{login}\"}, \"created_at\": \"{at_}\"}]"
+
+/-- `issues/comments?since=` answers comments by their last update, so an edit brings an old
+    comment back. The PAT's account editing its own comment during a task holds it back as if it
+    were written then; anyone's edited comment is held back while a task on the upstream is
+    open, and taken once none is. The held-back comments are logged. -/
+@[test]
+def poll_holdsBackCommentsEditedDuringATask : Test := do
+  let since := "2026-07-23T00:00:00Z"
+  let comment (id : Nat) (login created updated : String) : String :=
+    s!"\{\"id\": {id}, \"user\": \{\"login\": \"{login}\"}, \"body\": \"/go\", \
+\"created_at\": \"{created}\", \"updated_at\": \"{updated}\"}"
+  let page := "[" ++ ", ".intercalate [
+    comment 10 "orchestra-bot" "2026-07-23T08:00:00Z" "2026-07-23T10:15:00Z", -- edited in e1
+    comment 11 "orchestra-bot" "2026-07-23T08:00:00Z" "2026-07-23T08:00:30Z", -- not edited
+    comment 12 "alice" "2026-07-23T08:00:00Z" "2026-07-23T10:15:00Z"] ++ "]"
+  let pages := [
+      (s!"/repos/o/a/issues/comments?since={since}&per_page=100&direction=asc", json page),
+      (s!"/repos/o/a/pulls/comments?since={since}&per_page=100&direction=asc", json "[]")]
+  let ended : Fake.World := {
+    epoch := t0, patOwner := some "orchestra-bot", gitHubPages := pages
+    queueEntries := #[queued "e1" repoA "2026-07-23T10:00:00Z" .done]
+    queueEvents := #[changed 1 "e1" "2026-07-23T10:00:00Z" "pending",
+                     changed 2 "e1" "2026-07-23T10:30:00Z" "done"] }
+  let source : SourceConfig := .githubComments [entryA] [] "/go" ["orchestra-bot", "alice"]
+  let (r, w') ← runFake (poll source { blank with lastChecked := since }) ended
+  TestM.assertEqual (ids r) ["o/a:11", "o/a:12"]
+    (msg := "the account's edit inside the task's window holds its comment back; alice's edit, with no task open, does not")
+  TestM.assert (w'.log.any fun l => (l.splitOn "o/a:10").length > 1 && (l.splitOn "PAT's account").length > 1)
+    (msg := s!"the held-back comment is logged: {w'.log}")
+  let e2 := queued "e2" repoA "2026-07-23T12:00:00Z" .running
+  let running := { ended with queueEntries := ended.queueEntries.push e2 }
+  let (r, w') ← runFake (poll source { blank with lastChecked := since }) running
+  TestM.assertEqual (ids r) ["o/a:11"] (msg := "while a task is open, nobody's edited comment is taken")
+  TestM.assert (w'.log.any fun l => (l.splitOn "o/a:12").length > 1 && (l.splitOn "edited").length > 1)
+    (msg := s!"{w'.log}")
+  -- An edit on a task on another upstream does not count.
+  let e2 := queued "e2" repoB "2026-07-23T12:00:00Z" .running
+  let elsewhere := { ended with queueEntries := ended.queueEntries.push e2 }
+  let (r, _) ← runFake (poll source { blank with lastChecked := since }) elsewhere
+  TestM.assertEqual (ids r) ["o/a:11", "o/a:12"]
+
+/-- A task that waited on the queue for days before it ran still covers what was written while
+    it ran: the entries looked at are found by their status changes, not by their queueing. -/
+@[test]
+def poll_holdsBackWhatALongQueuedTaskWrote : Test := do
+  let w : Fake.World := {
+    epoch := t0, patOwner := some "orchestra-bot"
+    gitHubPages := [(issuesOf repoA, json r#"[
+      {"number": 1, "user": {"login": "orchestra-bot"}, "body": "/go",
+       "created_at": "2026-07-23T10:15:00Z"}]"#)]
+    queueEntries := #[queued "e1" repoA "2026-07-19T10:00:00Z" .done]
+    queueEvents := #[changed 1 "e1" "2026-07-19T10:00:00Z" "pending",
+                     changed 2 "e1" "2026-07-23T10:00:00Z" "running",
+                     changed 3 "e1" "2026-07-23T10:30:00Z" "done"] }
+  let (r, _) ← runFake (poll (.githubIssues [entryA] [] "/go" ["orchestra-bot"])) w
+  TestM.assertEqual (ids r) []
+  -- Held back for good: marked processed, so later ticks do not weigh (and log) it again.
+  TestM.assertEqual (r.bind (·.2)) (some #["o/a:1"])
+
+/-- A label listener decides by the labelling event: an old issue the PAT's account labels while
+    a task runs is not a trigger, though the issue was written long before; the same label from
+    someone else is. When the events cannot be read, the item waits for a later tick. -/
+@[test]
+def poll_githubLabelsHoldsBackALabelThePatAccountAddedDuringATask : Test := do
+  let item := json r#"[{"number": 1, "user": {"login": "alice"}, "labels": [{"name": "ready"}],
+    "created_at": "2026-07-01T09:00:00Z", "updated_at": "2026-07-23T10:15:00Z"}]"#
+  let base : Fake.World := {
+    epoch := t0, patOwner := some "orchestra-bot"
+    queueEntries := #[queued "e1" repoA "2026-07-23T10:00:00Z" .done]
+    queueEvents := #[changed 1 "e1" "2026-07-23T10:00:00Z" "pending",
+                     changed 2 "e1" "2026-07-23T10:30:00Z" "done"] }
+  let withEvents (events : String) : Fake.World := { base with gitHubPages := [
+    (s!"{issuesOf repoA}&labels=ready", item),
+    ("/repos/o/a/issues/1/events?per_page=100", json events)] }
+  let source : SourceConfig := .githubLabels [entryA] ["ready"] "all" ["alice"]
+  let (r, w') ← runFake (poll source) (withEvents (labelledBy "orchestra-bot" "2026-07-23T10:15:00Z"))
+  TestM.assertEqual (ids r) [] (msg := "labelled by the PAT's account during the task")
+  TestM.assertEqual (r.bind (·.2)) (some #["o/a:1"]) (msg := "and settled while the label stays")
+  TestM.assert (w'.log.any fun l => (l.splitOn "o/a:1").length > 1) (msg := s!"{w'.log}")
+  let (r, _) ← runFake (poll source) (withEvents (labelledBy "orchestra-bot" "2026-07-23T12:00:00Z"))
+  TestM.assertEqual (ids r) ["o/a:1"] (msg := "labelled by it after the task")
+  let (r, _) ← runFake (poll source) (withEvents (labelledBy "alice" "2026-07-23T10:15:00Z"))
+  TestM.assertEqual (ids r) ["o/a:1"] (msg := "labelled by someone else during the task")
+  let (r, _) ← runFake (poll source) (withEvents "[]")
+  TestM.assertEqual (ids r) []
+    (msg := "no labelling event on record: the item's `updated_at` stands in, as the PAT's account's")
+  let (r, _) ← runFake (poll source) { base with gitHubPages := [(s!"{issuesOf repoA}&labels=ready", item)] }
+  TestM.assertEqual (ids r) [] (msg := "events unreadable")
+  TestM.assertEqual (r.bind (·.2)) (some #[]) (msg := "and not settled: a later tick decides")
 
 @[test]
 def markAgentComment_isIdempotentAndRecognised : Test := do
@@ -187,8 +353,11 @@ def poll_githubLabelsReFiresWhenALabelComesBack : Test := do
 def poll_githubLabelsSkipsThePatOwnerUnlessListed : Test := do
   let w : Fake.World := { epoch := t0, patOwner := some "Orchestra-Bot", gitHubPages := [
     (s!"{issuesOf repoA}&labels=ready", json r#"[
-      {"number": 1, "user": {"login": "orchestra-bot"}, "labels": [{"name": "ready"}]},
-      {"number": 2, "user": {"login": "alice"}, "labels": [{"name": "ready"}]}]"#)] }
+      {"number": 1, "user": {"login": "orchestra-bot"}, "labels": [{"name": "ready"}],
+       "created_at": "2026-07-23T10:00:00Z"},
+      {"number": 2, "user": {"login": "alice"}, "labels": [{"name": "ready"}]}]"#),
+    ("/repos/o/a/issues/1/events?per_page=100", json (labelledBy "alice" "2026-07-23T10:00:00Z")),
+    ("/repos/o/a/issues/2/events?per_page=100", json (labelledBy "alice" "2026-07-23T10:00:00Z"))] }
   let (r, _) ← runFake (poll (.githubLabels [entryA] ["ready"] "all" ["*"])) w
   TestM.assertEqual (ids r) ["o/a:2"] (msg := "`*` does not admit the PAT's account")
   let (r, _) ← runFake (poll (.githubLabels [entryA] ["ready"] "all" ["orchestra-bot", "alice"])) w

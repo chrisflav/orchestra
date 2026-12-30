@@ -312,6 +312,9 @@ structure World where
   comments : Array Comment := #[]
   /-- The installation of every token minted, oldest first; one per `installationToken`. -/
   tokensMinted : Array Nat := #[]
+  /-- The scope of every narrowed token minted (`scopedInstallationToken`), oldest first; each is
+      in `tokensMinted` as well. -/
+  scopedTokens : Array (Nat × TokenScope) := #[]
   /-- Every repository created, oldest first. -/
   reposCreated : Array CreatedRepo := #[]
   /-- The `queue_entry` table, in insertion order. -/
@@ -354,6 +357,9 @@ structure World where
   /-- Whether the App can push to a repository. One not listed cannot (`some false`); every one
       answers `none`, could not tell, while `gitHubFailure` is set. -/
   pushAccess : List (Repository × Option Bool) := []
+  /-- What GitHub calls a repository now (`MonadGitHubApp.canonicalName`): its name as asked
+      unless listed here, and `none` for every one while `gitHubFailure` is set. -/
+  canonicalNames : List (Repository × Repository) := []
   /-- Every repository the App was asked whether it can push to, oldest first. -/
   pushProbes : Array Repository := #[]
   /-- Every fork asked for, oldest first: the repository and the organisation. A fork is
@@ -586,6 +592,11 @@ instance : MonadGitHubApp M where
     gitHubRequest
     modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
     return s!"ghs-fake-{installationId}-{(← get).tokensMinted.size}"
+  scopedInstallationToken installationId scope := do
+    gitHubRequest
+    modify fun w => { w with tokensMinted := w.tokensMinted.push installationId
+                             scopedTokens := w.scopedTokens.push (installationId, scope) }
+    return s!"ghs-scoped-{installationId}-{(← get).tokensMinted.size}"
   openPullRequestAsApp installationId repo head base title body labels := do
     gitHubRequest
     modify fun w => { w with tokensMinted := w.tokensMinted.push installationId }
@@ -611,6 +622,10 @@ instance : MonadGitHubApp M where
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push (.owner login) }
     return ((← get).installations.lookup login).isSome
+  canonicalName target := do
+    let w ← get
+    if w.gitHubFailure.isSome then return none
+    return some ((w.canonicalNames.lookup target).getD target)
   installationFor lookup := do
     gitHubRequest
     modify fun w => { w with installationLookups := w.installationLookups.push lookup }
@@ -757,6 +772,8 @@ instance : MonadQueueStore M where
     return (rows.qsort (·.id.toNat < ·.id.toNat)).extract 0 limit
   latestQueueEventRows n := do
     return ((← get).queueEvents.qsort (·.id.toNat > ·.id.toNat)).extract 0 n
+  queueEventRowsBetween lo hi :=
+    return (← get).queueEvents.filter fun r => decide (lo ≤ r.changed_at) && decide (r.changed_at ≤ hi)
   saveQueueEntryRow row change := modify fun w =>
     let prev := w.queueEntries.find? (·.id == row.id)
     let (row, w) := numbered w "queue_entry" row.id (prev.bind (·.number)) row.number

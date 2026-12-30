@@ -107,6 +107,24 @@ def mintRetrying_givesUpAfterFourAttemptsWithTheLastError : Test := do
   TestM.assert (mentions e "no installation found for owner") s!"refused: {e}"
   TestM.assertEqual w.installationLookups.size 4
 
+/-- A read-only task runs with a token narrowed to reading its fork's contents, and the daemon's
+    own git keeps the installation's token; a task that writes runs with the installation's. -/
+@[test]
+def mint_aReadOnlyTaskRunsWithATokenThatReadsItsForkOnly : Test := do
+  let w : Fake.World := { installations := [("chrisflav-agents", 7)] }
+  let (a, w') ← runFake (TaskGitHubAuth.mint appConfig (some { upstream, fork }) true none none) w
+  TestM.assertEqual (a.map (·.appToken)) (some "ghs-scoped-7-2")
+  TestM.assertEqual (a.map (·.forkToken)) (some "ghs-fake-7-1")
+  TestM.assertEqual w'.scopedTokens #[(7, TokenScope.readContents fork)]
+  TestM.assertEqual (TokenScope.readContents fork).repositories ["orchestra"]
+  let (a, w') ← runFake mint w
+  TestM.assertEqual (a.map (·.appToken)) (some "ghs-fake-7-1")
+  TestM.assertEqual w'.scopedTokens.size 0
+  -- Triage writes labels, however read-only its entry says it is.
+  let (_, w') ← runFake
+    (TaskGitHubAuth.mint appConfig (some { upstream, fork }) true (some "triage") none) w
+  TestM.assertEqual w'.scopedTokens.size 0
+
 /-! ## The memory directories -/
 
 @[test]
@@ -395,6 +413,48 @@ def enqueueTask_refusesOverTheCeilingAndWithoutAFork : Test := do
   | _ => TestM.fail "refused without a fork"
   TestM.assertEqual w.queueEntries.size 0
   TestM.assertEqual w.idsMinted 0 (msg := "no id is minted for an entry that is not queued")
+
+private def acme (name : String) : Repository := { owner := "acme", name }
+
+/-- What `SpawnPolicy.resolve` makes of a request naming `repo`, under `repos`. -/
+private def namedSpawn (repos : List String) (repo : Repository) : ResolvedSpawn :=
+  let policy : SpawnPolicy :=
+    { repos := repos.filterMap (RepoPattern.parse · |>.toOption), maxTasks := 3 }
+  match policy.resolve {} { prompt := "follow up", repo := some repo } with
+  | .ok r => r
+  | .error e => { spawn with prompt := s!"refused: {e}" }
+
+/-- A named repository is checked again under the name GitHub gives it now: a rename or a
+    transfer does not carry it past an exclusion, or out of the owner an inclusion names. It is
+    queued under that name; one GitHub cannot name is refused, and an inherited one is not asked
+    about. -/
+@[test]
+def enqueueTask_checksThePolicyAgainstTheNameGitHubGives : Test := do
+  let cfg := { appConfig with defaultOrganization := some "chrisflav-agents" }
+  let policy := ["acme/*", "!acme/secrets"]
+  let renamed : Fake.World := { epoch := 1765500000, canonicalNames := [
+    (acme "old-name", acme "secrets"), (acme "moved", { owner := "elsewhere", name := "moved" }),
+    (acme "Tools", acme "tools")] }
+  let refusal (repo : Repository) : TestM String := do
+    let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn policy repo) "parent") renamed
+    TestM.assertEqual w.queueEntries.size 0 (msg := s!"nothing queued for {repo}")
+    return match r with | some (.error e) => e | _ => "queued"
+  let e ← refusal (acme "old-name")
+  TestM.assert (mentions e "acme/old-name is acme/secrets on GitHub") s!"refused: {e}"
+  let e ← refusal (acme "moved")
+  TestM.assert (mentions e "is elsewhere/moved on GitHub") s!"refused: {e}"
+  let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn policy (acme "Tools")) "parent") renamed
+  TestM.assert ((r.bind (·.toOption)).isSome) "an admitted repository is queued"
+  TestM.assertEqual (w.queueEntries.toList.map (·.upstream)) [some "acme/tools"]
+    (msg := "under the name GitHub gives it")
+  let (r, w) ← runFake (enqueueTaskWith cfg (namedSpawn policy (acme "tools")) "parent")
+    { renamed with gitHubFailure := some "down" }
+  TestM.assert (match r with | some (.error e) => mentions e "could not find out" | _ => false)
+    "a name GitHub cannot confirm is refused"
+  TestM.assertEqual w.queueEntries.size 0
+  -- Inherited: no policy to check it against, and GitHub is not asked.
+  let (r, _) ← runFake (enqueueTaskWith cfg (spawn (some (acme "old-name"))) "parent") renamed
+  TestM.assert ((r.bind (·.toOption)).isSome) "an inherited repository is queued as it is"
 
 /-! ## A Zulip feed's token -/
 

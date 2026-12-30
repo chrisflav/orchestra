@@ -126,7 +126,7 @@ private def cronAtNine : ScheduleRequest :=
 def schedule_aBerlinCronFiresAtNineLocalAcrossTheDaylightSavingChange : Test := do
   -- 2030: summer time begins on 31 March at 01:00 UTC. No zone database: Berlin is its rule.
   let x : Fake.M _ := do
-    let s ← match ← addSchedule "secretary" cronAtNine "resident" limits with
+    let s ← match ← addSchedule "secretary" cronAtNine "resident" limits true with
       | .ok s => pure s
       | .error e => throw (IO.userError e)
     let early ← fireDue ["secretary"] (iso "2030-03-30T07:59:00Z")
@@ -150,12 +150,33 @@ def schedule_aBerlinCronFiresAtNineLocalAcrossTheDaylightSavingChange : Test := 
   TestM.assertEqual (after.bind (·.nextFire)) (some (iso "2030-04-01T07:00:00Z"))
     (msg := "09:00 CEST")
 
+/-- A schedule made in a turn that carried an untrusted item fires as an untrusted item, and its
+    turn says so; one made in a trusted turn fires trusted. The schedule tool carries the turn's
+    trust through. -/
+@[test]
+def schedule_firesWithTheTrustOfTheTurnThatMadeIt : Test := do
+  let x : Fake.M _ := do
+    let _ ← scheduleTool "secretary" limits "resident" false "schedule"
+      (Json.mkObj [("cron", "0 9 * * *"), ("prompt", "asked by a stranger")])
+    let _ ← addSchedule "planner" cronAtNine "resident" limits true
+    let _ ← fireDue ["secretary", "planner"] (iso "2030-03-30T08:00:30Z")
+    let mine ← ready "secretary"
+    let theirs ← ready "planner"
+    return ((← listSchedules "secretary").map (·.trusted), mine.map (·.trusted),
+      theirs.map (·.trusted), mine.toList.map fun i => renderTurn #[i])
+  let (r, _) ← runFake x { epoch := iso "2030-03-29T12:00:00Z", zones := [berlin] }
+  let some (listed, mine, theirs, turns) := r | return
+  TestM.assertEqual listed #[false]
+  TestM.assertEqual mine #[false] (msg := "the untrusted turn's schedule fires untrusted")
+  TestM.assertEqual theirs #[true]
+  TestM.assert (turns.all (mentions · "[not from a trusted source]")) (msg := s!"{turns}")
+
 @[test]
 def schedule_anUnknownZoneIsRefusedAndAZoneThatVanishedIsReadInUtc : Test := do
   let x : Fake.M _ := do
     let refused ← addSchedule "secretary" { cronAtNine with timezone := some "Europe/Nowhere" }
-      "resident" limits
-    let _ ← addSchedule "secretary" cronAtNine "operator" limits
+      "resident" limits true
+    let _ ← addSchedule "secretary" cronAtNine "operator" limits true
     -- The host's zone database loses Berlin before the schedule is due.
     modify fun w => { w with zones := [] }
     let fired ← fireDue ["secretary"] (iso "2030-01-08T08:00:30Z")
@@ -174,7 +195,7 @@ def schedule_aNameThatIsNoZoneNameIsRefusedAsTheHostRefusesIt : Test := do
     let mut out := #[]
     for tz in ["../etc/passwd", "/Europe/Berlin", "Europe//Berlin", "Europe/Berlin "] do
       out := out.push (tz, ← addSchedule "secretary" { cronAtNine with timezone := some tz }
-        "resident" limits)
+        "resident" limits true)
     return out
   let (r, w) ← runFake x { epoch := iso "2030-01-07T12:00:00Z", zones := [berlin] }
   let some out := r | return
@@ -186,7 +207,7 @@ def schedule_aNameThatIsNoZoneNameIsRefusedAsTheHostRefusesIt : Test := do
 
 @[test]
 def schedule_oneThatCannotBeReadBackIsReportedAsAnError : Test := do
-  let x : Fake.M _ := addSchedule "secretary" cronAtNine "resident" limits
+  let x : Fake.M _ := addSchedule "secretary" cronAtNine "resident" limits true
   let (r, w) ← runFake x
     { epoch := iso "2030-01-07T12:00:00Z", zones := [berlin], scheduleReadBackFails := true }
   TestM.assertEqual (r.map fun r => match r with | .error e => e | .ok _ => "added")
@@ -198,7 +219,7 @@ def schedule_aOneShotIsListedDoneForAWeekAndThenPurged : Test := do
   let now := iso "2030-01-07T10:00:00Z"
   let x : Fake.M _ := do
     let _ ← addSchedule "secretary" { kind := "at", spec := "1h", prompt := "call back" }
-      "resident" limits
+      "resident" limits true
     let _ ← fireDue ["secretary"] (now + 3600 + 5)
     let done ← listSchedules "secretary"
     let _ ← fireDue ["secretary"] (now + 3600 + 6 * 86400)
@@ -212,13 +233,13 @@ def schedule_aOneShotIsListedDoneForAWeekAndThenPurged : Test := do
 def schedule_theLimitCountsOnlySchedulesThatAreOn : Test := do
   let now := iso "2030-01-07T10:00:00Z"
   let x : Fake.M _ := do
-    let _ ← addSchedule "secretary" { kind := "at", spec := "1h", prompt := "a" } "resident" limits
+    let _ ← addSchedule "secretary" { kind := "at", spec := "1h", prompt := "a" } "resident" limits true
     for p in ["b", "c"] do
-      let _ ← addSchedule "secretary" { cronAtNine with prompt := p } "resident" limits
-    let full ← addSchedule "secretary" { cronAtNine with prompt := "d" } "resident" limits
+      let _ ← addSchedule "secretary" { cronAtNine with prompt := p } "resident" limits true
+    let full ← addSchedule "secretary" { cronAtNine with prompt := "d" } "resident" limits true
     let _ ← fireDue ["secretary"] (now + 3605)
-    let room ← addSchedule "secretary" { cronAtNine with prompt := "d" } "resident" limits
-    let planners ← addSchedule "planner" { cronAtNine with prompt := "theirs" } "resident" limits
+    let room ← addSchedule "secretary" { cronAtNine with prompt := "d" } "resident" limits true
+    let planners ← addSchedule "planner" { cronAtNine with prompt := "theirs" } "resident" limits true
     return (full, room.toOption.map (·.createdAt), planners.toOption.isSome)
   let (r, _) ← runFake x { epoch := now, zones := [berlin] }
   let some (full, room, planners) := r | return

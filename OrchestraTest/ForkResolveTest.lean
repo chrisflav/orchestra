@@ -177,6 +177,18 @@ def resolve_successIsRememberedAndFailureIsNot : Test := do
     TestM.assertEqual w.knownForks.size 0 (msg := "nothing remembered")
   | (.error e, _) => TestM.fail s!"threw: {e}"
 
+-- Orchestra.GitHub.canonicalRepoDecision
+
+/-- The name GitHub answers after the redirects of a rename, `none` on a refusal or a body that
+    names nothing. -/
+@[test]
+def canonical_theFullNameOfA2xxIsTheName : Test := do
+  let name (status : Nat) (body : String) := (GitHub.canonicalRepoDecision status body).map toString
+  TestM.assertEqual (name 200 "{\"full_name\":\"acme/new-name\"}") (some "acme/new-name")
+  TestM.assertEqual (name 404 "{\"full_name\":\"acme/new-name\"}") none
+  TestM.assertEqual (name 200 "{\"message\":\"Moved\"}") none
+  TestM.assertEqual (name 200 "not json") none
+
 -- Orchestra.GitHub.existingForkDecision
 
 /-- The lookup is a `GET` on `org`'s own side, so these bodies are what that request answers with;

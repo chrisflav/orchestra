@@ -205,11 +205,29 @@ def escapeForLog_leavesNoControlCharacters : Test := do
 def transportHeaders_hstsOnlyOverHttps : Test := do
   let names (secure https : Bool) := (Dashboard.transportHeaders secure https).map (·.1)
   TestM.assertEqual (names true true)
-    ["Content-Security-Policy-Report-Only", "Strict-Transport-Security"]
-  TestM.assertEqual (names true false) ["Content-Security-Policy-Report-Only"]
+    ["Content-Security-Policy", "Strict-Transport-Security"]
+  TestM.assertEqual (names true false) ["Content-Security-Policy"]
     (msg := "not over plain HTTP")
-  TestM.assertEqual (names false true) ["Content-Security-Policy-Report-Only"]
+  TestM.assertEqual (names false true) ["Content-Security-Policy"]
     (msg := "not with --insecure-cookie")
+
+/-- The policy is enforced, not reported, and allows no script or style written into a page:
+    neither `'unsafe-inline'` nor `'unsafe-eval'`, and no source but the site. -/
+@[test]
+def contentSecurityPolicy_allowsNothingInlineAndNothingElsewhere : Test := do
+  let directives := (Dashboard.contentSecurityPolicy.splitOn ";").map (·.trimAscii.toString)
+  let directive (name : String) : Option String :=
+    directives.find? (·.startsWith (name ++ " "))
+  TestM.assertEqual (directive "script-src") (some "script-src 'self'")
+  TestM.assertEqual (directive "style-src") (some "style-src 'self'")
+  TestM.assertEqual (directive "default-src") (some "default-src 'self'")
+  TestM.assertEqual (directive "object-src") (some "object-src 'none'")
+  TestM.assertEqual (directive "frame-ancestors") (some "frame-ancestors 'none'")
+  TestM.assert (!(Dashboard.contentSecurityPolicy.splitOn "unsafe").length > 1)
+    (msg := Dashboard.contentSecurityPolicy)
+  TestM.assert ((Dashboard.transportHeaders false false).any
+      (· == ("Content-Security-Policy", Dashboard.contentSecurityPolicy)))
+    (msg := "every response carries it, enforced")
 
 /-! ## `queue_task`'s ceiling -/
 

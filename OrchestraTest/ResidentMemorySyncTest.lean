@@ -90,6 +90,7 @@ private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit :=
     budgetDay := ← IO.mkRef "2026-12-28", notes := ← IO.mkRef [], creds := ← IO.mkRef {}
     releaseCreds := onRelease
     torn := ← IO.mkRef false, turnStartedAt := ← IO.mkRef 0, abandoned := ← IO.mkRef false
+    turnTrusted := ← IO.mkRef true
     memorySyncedAt := ← IO.mkRef syncedAt, memorySyncFailures := ← IO.mkRef 0
     memorySyncTriedAt := ← IO.mkRef 0 }
 

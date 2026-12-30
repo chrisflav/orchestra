@@ -36,6 +36,10 @@ structure State where
       the config named no installation of its own, so there is no installation to pick — the
       `refresh_token` tool is then not offered. -/
   installationId : Option Nat
+  /-- What a token minted from `installationId` for the task is narrowed to: a read-only task's
+      fork, read (`TaskRunner.TaskGitHubAuth.runScope`). `none` mints at the installation's
+      scope. -/
+  tokenScope : Option TokenScope := none
   /-- The personal access token for this server's `repo`, already resolved by
       `AppConfig.patFor` at construction — a server serves one task, and a task one repository,
       so there is nothing left to choose between here. Empty means no source covered the
@@ -880,6 +884,8 @@ structure GitHubToolScope where
   repo : Option RepoPair
   allowedTools : List String
   installationId : Option Nat
+  /-- What a token `refresh_token` mints is narrowed to (`State.tokenScope`). -/
+  tokenScope : Option TokenScope := none
   issueNumber : Option Nat
   prLabels : List String
   defaultOrganization : Option String
@@ -887,6 +893,7 @@ structure GitHubToolScope where
 /-- The part of `State` the GitHub tools read. -/
 def State.gitHubScope (state : State) : GitHubToolScope :=
   { repo := state.repo, allowedTools := state.allowedTools, installationId := state.installationId
+    tokenScope := state.tokenScope
     issueNumber := state.issueNumber, prLabels := state.prLabels
     defaultOrganization := state.defaultOrganization }
 
@@ -923,7 +930,9 @@ given none"
     let some installationId := scope.installationId
       | return toolContent "no GitHub App installation is configured for this task" (isError := true)
     try
-      let token ← installationToken installationId
+      let token ← match scope.tokenScope with
+        | some s => scopedInstallationToken installationId s
+        | none => installationToken installationId
       -- Returned to the calling agent only, never written to `~/.config/gh/hosts.yml`.
       -- This tool is reachable from inside any task's sandbox at any moment, so a global
       -- `gh auth login` here would swap the credentials out from under every other task

@@ -344,12 +344,15 @@ def parseRequest (j : Json) : Except String QueueRequest := do
                       checkout, node, authSources }
          , goal, issueNumber, externalId, notify }
 
+/-- A refusal of `Spawn`'s as it reads to client `c`: `Spawn` speaks to an agent about "this
+    task" and its "spawn policy"; a client is neither. -/
+def ApiClient.reword (c : ApiClient) (e : String) : String :=
+  ((e.replace "this task" s!"client '{c.name}'").replace "its spawn policy"
+    "its queue_policy").replace "the spawn policy" "its queue_policy"
+
 /-- Check `r` against the client's policy and fill in everything it left out. Pure. -/
 def ApiClient.resolve (c : ApiClient) (r : QueueRequest) : Except String ResolvedSpawn :=
-  c.policy.resolve c.defaults r.spawn |>.mapError fun e =>
-    -- `Spawn` speaks to an agent about "this task" and its "spawn policy"; a client is neither.
-    ((e.replace "this task" s!"client '{c.name}'").replace "its spawn policy"
-      "its queue_policy").replace "the spawn policy" "its queue_policy"
+  c.policy.resolve c.defaults r.spawn |>.mapError c.reword
 
 /-- The queue entry for a request the policy has approved. Pure, so what an entry carries can be
     tested without a daemon: the fork is the caller's to resolve. -/

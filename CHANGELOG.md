@@ -38,7 +38,52 @@
   from `data/orchestra/dashboard.secret` to `data/dashboard/orchestra/dashboard.secret`; see
   `docker/README.md` to keep the old one.
 
+- **The dashboard's Content Security Policy is enforced.** It was sent as
+  `Content-Security-Policy-Report-Only`; it is now `Content-Security-Policy`, and `style-src` no
+  longer allows `'unsafe-inline'`. The front-end's pre-paint theme script moved from `index.html`
+  into `theme-init.js`. A front-end of your own served with `--site` must load its scripts and
+  styles from files.
+- **A listener that names the PAT's own login in `authorized_users`** no longer takes what that
+  account wrote, edited or labelled while a task on the same upstream was queued or running (two
+  minutes either side) as a trigger: agents that reach GitHub through kleis post as that account
+  without the agent marker. An item counts as written in a task's window when its `created_at` or
+  its `updated_at` falls in one; a label listener goes by the time and the account of the event
+  that applied the label, read from the item's events (one more request per new labelled item).
+  Trigger listeners from an account of your own instead of listing the PAT's.
+- **Listeners hold back edited items while a task on the upstream is open.** An issue or comment
+  whose `updated_at` is more than two minutes after its `created_at` is not taken, whoever wrote
+  it, while a task on the same upstream is pending or running. An issue is taken on a later tick
+  once none is; a comment, which the comment listener pages by `updated_at`, is not offered again
+  unless it is edited again. Each item held back is logged as `[listener] not taking …`.
+- These rules only see tasks on the listener's own upstream. A task on another upstream that posts
+  here, a task with no repository, and resident and interactive sessions open no window.
+- **`queue_task` and API clients: a named repository is checked under GitHub's current name.** A
+  repository renamed or transferred since it was named is checked against `spawn_policy.repos` /
+  `queue_policy.repos` by its new name, and queued under it. A name GitHub cannot confirm is
+  refused.
+
 ### Other changes
+
+- **A resident's schedule is trusted only when the turn that made it was.** A schedule made while
+  the resident handled an untrusted item is delivered as an untrusted item. One made over the API
+  is trusted when the operator made it. Migration `0024_resident_schedule_trust` keeps the
+  operator's existing schedules trusted and makes the resident's own untrusted, since the turns
+  that made them were not recorded. Trust is taken from the one turn the schedule is made in:
+  what earlier turns brought in (memory, notes) is not followed.
+- **Task slots and per-task checkouts no longer share object files with the cache clone.** They
+  are cloned with `--no-hardlinks`. Every slot cloned before this change fails the reuse check
+  once and is cloned again, which loses its gitignored build output (`.lake`, `node_modules`, …):
+  expect the first task in each slot to rebuild from scratch. Each slot now takes the size of the
+  repository's pack on disk. The cache clone itself is kept; if a task may have written into it
+  through a shared object file, check it once with `git -C <cache clone> fsck --full`, or remove it
+  and let `orchestra prepare` clone it again.
+- **A read-only task without kleis runs with a token that only reads its fork's contents.**
+  `refresh_token` keeps that scope. Triage tasks keep the installation's token. Such a task can no
+  longer read pull requests, issues or anything else outside its fork's contents with that token;
+  on a private upstream, where those reads need a token, a read-only prompt that relied on them
+  stops working. The narrowed token is minted for the fork by name, so a task whose installation
+  (`installation_id`, or the one found for the owner) does not include the fork now fails to start
+  instead of running with a token that could not reach it.
 
 - **Residents no longer lose identity memory when the daemon restarts.** A resident's memory
   directory used to be copied from its pod to the daemon's disk only when the resident went to
