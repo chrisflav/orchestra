@@ -539,12 +539,18 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
 3. Otherwise the run becomes an inbox item: source `schedule`, event id `<schedule id>@<due>` (so
    the unique key of §4.1 makes the insert idempotent if the loop dies between inserting and
    recording), with the prompt as its text. It is **trusted** as the schedule is
-   (`resident_schedule.trusted`): a schedule the resident made in a turn whose items were all
-   trusted, or one the operator made over the API, is; one made in a turn that carried an
-   untrusted item, or by the resident's own API client, is not. Trust is tracked per turn only:
-   a turn that carried no untrusted item makes trusted schedules even if an earlier turn's
-   untrusted item shaped what the resident remembers. Schedules from before the column were
-   backfilled by `0024_resident_schedule_trust` as trusted when the operator made them.
+   (`resident_schedule.trusted`): a schedule the resident made in a turn that carried at least
+   one trusted item, or one the operator made over the API, is; one made in a turn that carried
+   only untrusted items, or by the resident's own API client, is not (`Resident.turnTrust`). The
+   instruction that asked for a schedule cannot be found in the turn — the items reach the agent
+   as one text and the tool call names none of them, and a name the agent supplied would come
+   from the model the untrusted text may be steering — so the rule asks only whether a trusted
+   party spoke in the turn. An untrusted item that shares a turn with a trusted one can thus still
+   ask for a trusted schedule. Trust is tracked per turn only: a turn that carried a trusted item
+   makes trusted schedules even if an earlier turn's untrusted item shaped what the resident
+   remembers. Schedules from before the column were backfilled by
+   `0024_resident_schedule_trust` as trusted when the operator made them; the operator re-marks
+   any schedule with `orchestra resident schedule-trust` (`PUT …/schedules/{id}/trust`).
    Then `next_fire` is advanced (a one-shot is disabled and kept, as done, for a week).
 
 From the inbox the item takes the path every other item takes: the delivery loop wakes the

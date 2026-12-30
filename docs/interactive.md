@@ -349,6 +349,7 @@ orchestra resident schedules steward
 orchestra resident schedule steward --cron "0 9 * * 1-5" --tz Europe/Berlin --prompt-file digest.md
 orchestra resident schedule steward --at 24h --prompt "Has acme/widgets#12 been answered? Chase it if not."
 orchestra resident unschedule steward 3
+orchestra resident schedule-trust steward 3 trusted
 ```
 
 When an entry the resident queued ends, the resident is told in its inbox (source `queue`): the
@@ -528,7 +529,14 @@ repeated one runs once). `list_schedules` and `unschedule(id)` go with it. Sched
 daemon restarts, and they wake a sleeping resident: when one is due the daemon puts its prompt in
 the inbox as a trusted item, which the turn heads "Scheduled wake-up (schedule 3, cron "0 9 * * *"
 in Europe/Berlin, due 2026-12-10 09:00 Europe/Berlin)", and delivers it like anything else — within
-`max_awake`, `max_turns_per_hour`, the day's budget and any pause. A run missed while the daemon
+`max_awake`, `max_turns_per_hour`, the day's budget and any pause. The item is trusted when the
+schedule is: one the resident made in a turn that carried at least one trusted item, or one the
+operator made. One made in a turn that carried only untrusted items — messages from outside
+`allow_senders`, queue notices, untrusted listener events — or by the resident's own API client
+is delivered untrusted. Which item asked for a schedule cannot be told from the turn, so a trusted
+item in the turn is what counts. `orchestra resident schedules` marks the untrusted ones, and
+`orchestra resident schedule-trust <name> <id> trusted|untrusted` (operator only) re-marks one;
+schedules a resident made before `resident_schedule.trusted` existed start untrusted. A run missed while the daemon
 was down is delivered **once** on the next start, marked "late by 3h" (with how many later runs it
 stands for), never as a burst; `missed: "skip"` drops missed runs instead. A run whose previous
 delivery is still waiting in the inbox is not delivered again. A fired one-shot stays listed, as
@@ -539,7 +547,8 @@ breach of either is refused with the reason. Time zones are read from the host's
 (`/usr/share/zoneinfo`, or `$TZDIR`), which the Docker image carries (`tzdata`). The CLI is
 `orchestra resident schedules|schedule|unschedule` (above), the API
 `GET`/`POST /api/v1/residents/{name}/schedules` and `DELETE …/schedules/{id}`: a resident's own
-API client reaches its own and no other resident's; the operator all of them.
+API client reaches its own and no other resident's; the operator all of them, and alone
+`PUT …/schedules/{id}/trust`.
 
 **Control.** `orchestra resident list|show|inbox|pause|resume|reset <name>` and
 `orchestra resident send <name> <text…>` go through the API (`/api/v1/residents…`), as

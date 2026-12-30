@@ -59,17 +59,29 @@
   here, a task with no repository, and resident and interactive sessions open no window.
 - **`queue_task` and API clients: a named repository is checked under GitHub's current name.** A
   repository renamed or transferred since it was named is checked against `spawn_policy.repos` /
-  `queue_policy.repos` by its new name, and queued under it. A name GitHub cannot confirm is
-  refused.
+  `queue_policy.repos` by its new name, and queued under it. When the PAT cannot see the
+  repository (GitHub answers `404` or `403`, as it does for one reached only through kleis grants
+  or a private one of another owner), the name as given is checked against the policy, exclusions
+  included, and the fallback is logged (`[spawn] GitHub answers 404 for …`). A rename the lookup
+  shows onto a name the policy excludes is refused, and so is a lookup that fails any other way.
 
 ### Other changes
 
-- **A resident's schedule is trusted only when the turn that made it was.** A schedule made while
-  the resident handled an untrusted item is delivered as an untrusted item. One made over the API
-  is trusted when the operator made it. Migration `0024_resident_schedule_trust` keeps the
-  operator's existing schedules trusted and makes the resident's own untrusted, since the turns
-  that made them were not recorded. Trust is taken from the one turn the schedule is made in:
-  what earlier turns brought in (memory, notes) is not followed.
+- **A resident's schedule is trusted only when the turn that made it carried a trusted item.** A
+  schedule the resident makes in a turn whose items are all untrusted (messages from senders
+  outside `allow_senders`, queue notices, untrusted listener events or schedules) is delivered as
+  an untrusted item. A turn that carries a trusted item makes trusted schedules even when queue
+  notices or bot messages came with it: which item asked for a schedule cannot be told from the
+  turn. One made over the API is trusted when the operator made it. Migration
+  `0024_resident_schedule_trust` keeps the operator's existing schedules trusted and makes the
+  resident's own untrusted, since the turns that made them were not recorded. Trust is taken from
+  the one turn the schedule is made in: what earlier turns brought in (memory, notes) is not
+  followed.
+- **`orchestra resident schedule-trust NAME ID trusted|untrusted`** re-marks a schedule, for the
+  resident-made schedules the migration made untrusted among others;
+  `PUT /api/v1/residents/{name}/schedules/{id}/trust` with `{"trusted": true}` does the same. Only
+  the operator may: a resident's own API client gets `403`. `orchestra resident schedules NAME`
+  marks the untrusted ones.
 - **Task slots and per-task checkouts no longer share object files with the cache clone.** They
   are cloned with `--no-hardlinks`. Every slot cloned before this change fails the reuse check
   once and is cloned again, which loses its gitignored build output (`.lake`, `node_modules`, …):
@@ -77,6 +89,11 @@
   repository's pack on disk. The cache clone itself is kept; if a task may have written into it
   through a shared object file, check it once with `git -C <cache clone> fsck --full`, or remove it
   and let `orchestra prepare` clone it again.
+- **Per-task checkouts on the Kubernetes backend (`task_volumes`) borrow the cache clone's
+  objects** (`git clone --shared`) instead of copying them, so a repository's pack is on the
+  daemon's disk once rather than once per running task. The pod still gets a full copy: the
+  borrowed objects are copied in with the checkout and its `alternates` left out. Pooled slots
+  keep their own copies.
 - **A read-only task without kleis runs with a token that only reads its fork's contents.**
   `refresh_token` keeps that scope. Triage tasks keep the installation's token. Such a task can no
   longer read pull requests, issues or anything else outside its fork's contents with that token;

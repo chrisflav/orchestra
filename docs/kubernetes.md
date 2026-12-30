@@ -75,6 +75,16 @@ continue that task by hand in its own tree, with its build and its conversation.
 Cancelling a task ends the agent in the pod, and the pod is deleted when the task closes. With
 `task_volumes` the tree stays on the claim for a continuation, as it does after any other ending.
 
+With `task_volumes` each task's checkout is prepared on the daemon's machine in a directory of its
+own before it is copied into the pod. That checkout borrows the repository's cache clone's objects
+(`git clone --shared`, recorded in `.git/objects/info/alternates`) rather than holding a copy, so a
+large repository's pack is on the daemon's disk once however many tasks run (measured on a 512 MiB
+pack: 172 KiB per checkout against 512 MiB). The copy into the pod carries the borrowed objects
+along and leaves the `alternates` file out, so the repository in the pod is complete and borrows
+nothing. This is safe because no agent runs on the daemon's machine with this backend and nothing
+under `.git` is copied back out of a pod: only the daemon's own git touches the cache and the
+checkout's `.git`, and git never writes into an object store it borrows from.
+
 ## what you need
 
 **On the daemon:** `kubectl`, configured for the cluster and namespace. The backend checks at the
