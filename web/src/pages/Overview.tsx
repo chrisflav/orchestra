@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import type { Overview as OverviewData, QueueEntry } from "../api";
 import { Empty, List, Row } from "../components/List";
 import { PageHead, Section } from "../components/Page";
