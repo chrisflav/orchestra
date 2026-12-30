@@ -6,8 +6,13 @@
 }:
 
 let
+  # Pinned by commit and by the hash of what it unpacks to, so the tarball is checked rather than
+  # trusted, and Nix can keep it in the store instead of fetching it again every hour.
   unstable = import
-    (builtins.fetchTarball https://github.com/nixos/nixpkgs/tarball/071434384885966c13bb5a4fd4e6d16788c8247f)
+    (builtins.fetchTarball {
+      url = "https://github.com/nixos/nixpkgs/tarball/071434384885966c13bb5a4fd4e6d16788c8247f";
+      sha256 = "00rsniapfmszmgxb4bmx8qg38ymcflzv6hjgfw96vyxpj6n4dgm4";
+    })
     # reuse the current configuration
     { config = config.nixpkgs.config; };
 
