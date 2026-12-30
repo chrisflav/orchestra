@@ -38,7 +38,31 @@
   from `data/orchestra/dashboard.secret` to `data/dashboard/orchestra/dashboard.secret`; see
   `docker/README.md` to keep the old one.
 
+- **The dashboard's Content Security Policy is enforced.** It was sent as
+  `Content-Security-Policy-Report-Only`; it is now `Content-Security-Policy`, and `style-src` no
+  longer allows `'unsafe-inline'`. The front-end's pre-paint theme script moved from `index.html`
+  into `theme-init.js`. A front-end of your own served with `--site` must load its scripts and
+  styles from files.
+- **A listener that names the PAT's own login in `authorized_users`** no longer takes what that
+  account wrote while a task on the same upstream was queued or running (two minutes either side)
+  as a trigger: agents that reach GitHub through kleis post as that account without the agent
+  marker. Trigger listeners from an account of your own instead of listing the PAT's.
+- **`queue_task` and API clients: a named repository is checked under GitHub's current name.** A
+  repository renamed or transferred since it was named is checked against `spawn_policy.repos` /
+  `queue_policy.repos` by its new name, and queued under it. A name GitHub cannot confirm is
+  refused.
+
 ### Other changes
+
+- **A resident's schedule is trusted only when the turn that made it was.** A schedule made while
+  the resident handled an untrusted item is delivered as an untrusted item. One made over the API
+  is trusted when the operator made it. Existing schedules stay trusted (migration
+  `0024_resident_schedule_trust`).
+- **Task slots and per-task checkouts no longer share object files with the cache clone.** They
+  are cloned with `--no-hardlinks`. A slot cloned before this change is cloned again once, losing
+  its gitignored build output. Each slot now takes the size of the repository's pack on disk.
+- **A read-only task without kleis runs with a token that only reads its fork's contents.**
+  `refresh_token` keeps that scope. Triage tasks keep the installation's token.
 
 - **Residents no longer lose identity memory when the daemon restarts.** A resident's memory
   directory used to be copied from its pod to the daemon's disk only when the resident went to

@@ -487,8 +487,9 @@ drained as before, and one the new daemon cannot pick up falls back to `resume_a
 `parallel_per_repo` is capped separately because concurrent tasks on the same
 repository each need their own clone — a *slot* — so that two agents can create
 the same branch name without git refusing. Raising it costs one working tree per
-slot; the git history itself is hardlinked from a shared cache clone, so it is
-the checkout and its build output that take the space, not the objects. Run
+slot plus a copy of the git history: a slot is cloned from a shared cache clone
+with `--no-hardlinks`, so nothing written in one slot reaches the cache the others
+are cloned from. Run
 
 ```sh
 orchestra prepare <upstream> <fork> --slots 2
@@ -1595,7 +1596,8 @@ daemon runs:
   every slot counts as unoccupied — a continuation does not find its predecessor's slot and
   starts from a fresh one — and `init.sh` runs once more in every tree.
 - A slot whose `.git` holds a symlink, a hard link or a special file is not reused: it is
-  removed and cloned again, which costs one full clone per such slot.
+  removed and cloned again, which costs one full clone per such slot. That includes a slot whose
+  object files are hard links into the cache clone, as slots made before `--no-hardlinks` are.
 
 `execution.image` is how a repository says what it needs installed, for a backend that runs tasks
 in an image; the landrun backend ignores it, since what is installed on the daemon's machine is
@@ -1904,9 +1906,10 @@ Behind a reverse proxy, list it in `--trusted-proxy` (or `$ORCHESTRA_TRUSTED_PRO
 or IPv4 networks such as `172.16.0.0/12`, comma-separated. A peer reported as an IPv4-mapped IPv6
 address (`::ffff:172.17.0.1`) is matched as the IPv4 address it maps. Only a listed peer's `X-Forwarded-For`
 and `X-Forwarded-Proto` are believed; nothing is by default. When a trusted proxy reports HTTPS,
-responses carry `Strict-Transport-Security`. Every response carries a
-`Content-Security-Policy-Report-Only` (same-origin scripts, styles, images and connections, no
-framing), which reports violations in the browser console without blocking anything yet.
+responses carry `Strict-Transport-Security`. Every response carries a `Content-Security-Policy`,
+enforced: scripts, styles, images, fonts and connections from the dashboard's own origin only, no
+script or style written into a page, no framing. A front-end served with `--site` must load its
+scripts and styles from files.
 
 Prefer `$ORCHESTRA_DASHBOARD_PASSWORD` to `--password`: a command line is visible to every process
 on the host, and the server warns when the flag is used. The docker image builds the front-end in a Node stage and runs the

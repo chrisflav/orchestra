@@ -3762,11 +3762,13 @@ a resident's client its resident's watches" .forbidden
 private structure Dashboard where
   st : ServeState
 
-/-- The Content Security Policy the dashboard's pages are checked against. Sent report-only for
-    now: violations show in the browser console and nothing is blocked, so a part of the front-end
-    the policy does not yet allow for keeps working while it is found. -/
+/-- The Content Security Policy the dashboard's pages are held to, enforced: scripts and styles
+    from the site's own files only — none written into a page, which the app shell does not have
+    (`web/src/csp.test.ts`), and the theme it applies before first paint is `theme-init.js` — and
+    nothing loaded from elsewhere. Styles the front-end sets on elements go through the CSSOM,
+    which `style-src` does not restrict. -/
 def contentSecurityPolicy : String :=
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+  "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
@@ -3774,7 +3776,7 @@ base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     HTTPS. `Strict-Transport-Security` only then — and only while cookies are `Secure`, since
     `--insecure-cookie` says the dashboard is meant to be reached over plain HTTP. -/
 def transportHeaders (secureCookie overHttps : Bool) : List (String × String) :=
-  [("Content-Security-Policy-Report-Only", contentSecurityPolicy)] ++
+  [("Content-Security-Policy", contentSecurityPolicy)] ++
   (if secureCookie && overHttps then [("Strict-Transport-Security", "max-age=31536000")] else [])
 
 /-- Whether `req` reached the dashboard over HTTPS: the dashboard speaks plain HTTP itself, so

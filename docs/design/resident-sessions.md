@@ -538,7 +538,10 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
    recurrence.
 3. Otherwise the run becomes an inbox item: source `schedule`, event id `<schedule id>@<due>` (so
    the unique key of §4.1 makes the insert idempotent if the loop dies between inserting and
-   recording), **trusted** — the resident or its operator wrote it — with the prompt as its text.
+   recording), with the prompt as its text. It is **trusted** as the schedule is
+   (`resident_schedule.trusted`): a schedule the resident made in a turn whose items were all
+   trusted, or one the operator made over the API, is; one made in a turn that carried an
+   untrusted item, or by the resident's own API client, is not.
    Then `next_fire` is advanced (a one-shot is disabled and kept, as done, for a week).
 
 From the inbox the item takes the path every other item takes: the delivery loop wakes the
