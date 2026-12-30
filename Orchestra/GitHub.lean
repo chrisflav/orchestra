@@ -496,7 +496,13 @@ def canonicalRepositoryFor (pat : String) (appId : Nat) (privateKeyPath : String
       let jwt ← createJWT appId privateKeyPath
       match ← getInstallationId? jwt target.owner with
       | none => pure none
-      | some id => some <$> canonicalRepository (← createInstallationToken jwt id) target
+      | some id =>
+        -- Metadata read is all the lookup needs. Not narrowed to `target` as well: the token
+        -- endpoint takes a repository by its current name and refuses any other, so an old name
+        -- of a renamed repository — the case the lookup is there to follow — or one outside the
+        -- installation would fail the minting instead of being answered.
+        let token ← createInstallationToken jwt id (permissions := [("metadata", "read")])
+        some <$> canonicalRepository token target
     catch e =>
       IO.eprintln s!"[spawn] could not ask the App's installation on {target.owner} about \
 {target}: {e}"

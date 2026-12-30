@@ -212,6 +212,31 @@ def canonical_aRateLimitIsUnknownNotInvisible : Test := do
   TestM.assert (name 404 #[("x-ratelimit-remaining", "0")] "{}" == CanonicalName.notVisible 404)
     "a 404 is not a rate limit"
 
+/-- What `canonicalRepository` reads for a renamed repository: with `-L` curl's `-D -` dump holds
+    the `301`'s header block (no body) and then the final response's. The final block's headers
+    and body are what is decided on, so the rename resolves to the new name, and a rate limit is
+    read from the final block, not from the redirect's. -/
+@[test]
+def canonical_aRedirectIsFollowedToTheFinalResponse : Test := do
+  let redirect := "HTTP/2 301\r\nlocation: https://api.github.com/repositories/42\r\n\
+x-ratelimit-remaining: 4999\r\n\r\n"
+  let decide (dump : String) (status : Nat) :=
+    let (headers, body) := Utils.Http.splitHeaders dump (followedRedirects := true)
+    GitHub.canonicalRepoDecision status body headers
+  TestM.assert (decide (redirect ++ "HTTP/2 200\r\ncontent-type: application/json\r\n\r\n\
+{\"full_name\":\"acme/new-name\"}") 200
+    == CanonicalName.named { owner := "acme", name := "new-name" }) "301 then 200"
+  TestM.assert (decide ("HTTP/1.1 200 Connection established\r\n\r\n" ++ redirect ++
+      "HTTP/2 200\r\n\r\n{\"full_name\":\"acme/new-name\"}") 200
+    == CanonicalName.named { owner := "acme", name := "new-name" }) "through a proxy"
+  TestM.assert (decide (redirect ++ "HTTP/2 403\r\nx-ratelimit-remaining: 0\r\n\r\n\
+{\"message\":\"Forbidden\"}") 403 == CanonicalName.unknown)
+    "the final block's rate limit, not the redirect's remaining requests"
+  -- Without `-L` a 3xx is the response, and what follows it is its body.
+  let (headers, _) := Utils.Http.splitHeaders (redirect ++ "HTTP/2 200\r\n\r\n{}")
+  TestM.assertEqual (Utils.Http.header? headers "location")
+    (some "https://api.github.com/repositories/42") (msg := "a 3xx is kept when not followed")
+
 /-- When the PAT cannot see a repository, the App's installation on its owner is asked: what it
     names is the answer, a rename included; what it cannot see either stays not visible; a failed
     second lookup is `unknown`. An answer the PAT gave is kept without asking. -/
