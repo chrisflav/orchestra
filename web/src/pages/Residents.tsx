@@ -5,6 +5,7 @@ import type { ResidentAction, ResidentSummary } from "../api";
 import { Empty, List, Row } from "../components/List";
 import { Facts, LivePage, Section } from "../components/Page";
 import type { Fact } from "../components/Page";
+import { ScheduleTrust } from "../components/ScheduleTrust";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
 import { errorMessage, orDash, truncate, untilTime } from "../format";
@@ -270,7 +271,9 @@ export function ResidentDetail() {
                         s.state !== "scheduled" ? s.state : null,
                         s.missed === "skip" ? "missed runs skipped" : null,
                         `by ${s.createdBy}`,
+                        s.trusted === false ? "untrusted" : null,
                       ]}
+                      end={<ScheduleTrust resident={data.name} schedule={s} />}
                     />
                   ))
                 )}

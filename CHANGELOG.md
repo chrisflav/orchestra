@@ -71,6 +71,10 @@
 
 ### Other changes
 
+- **Dashboard: mark a resident's schedule trusted or untrusted.** The resident page lists each
+  scheduled wake-up with a Trust / Untrust button for the operator session, calling
+  `PUT /api/v1/residents/{name}/schedules/{id}/trust`. Marking one trusted shows the schedule's
+  full prompt and asks first.
 - **A resident's schedule is trusted only when the turn that made it carried a trusted item and
   every other item in it is trusted or a queue notice that carries status alone.** A schedule the
   resident makes is delivered as an untrusted item when its turn carried no trusted item, or

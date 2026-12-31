@@ -1682,3 +1682,25 @@ a.row:hover .row-title {
 .chat-notice-error {
   color: var(--perc);
 }
+
+/* Marking a schedule trusted shows the prompt being vouched for before the second click. */
+.trust-prompt {
+  max-width: 60ch;
+  max-height: 14em;
+  overflow: auto;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--sunken);
+  font-family: var(--data);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.trust-confirm {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
