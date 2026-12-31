@@ -541,7 +541,10 @@ untrusted. Which item asked for a schedule cannot be told from the turn, so the 
 everything the turn carried, and a schedule a trusted sender asked for in a turn that also
 carried a notice or another untrusted item comes out untrusted. `orchestra resident schedules`
 marks the untrusted ones, and `orchestra resident schedule-trust <name> <id> trusted|untrusted`
-(operator only) re-marks one — the way to fix a schedule made in such a mixed turn;
+(operator only) re-marks one — the way to fix a schedule made in such a mixed turn. The dashboard's
+resident page does the same with a Trust / Untrust button on each schedule, shown to the operator
+session (a password or pyle login); marking one trusted first shows its full prompt and asks for
+confirmation;
 schedules a resident made before `resident_schedule.trusted` existed start untrusted. A run missed while the daemon
 was down is delivered **once** on the next start, marked "late by 3h" (with how many later runs it
 stands for), never as a burst; `missed: "skip"` drops missed runs instead. A run whose previous

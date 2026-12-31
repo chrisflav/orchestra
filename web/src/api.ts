@@ -822,6 +822,8 @@ export interface ResidentSchedule {
   enabled: boolean;
   missed: "once" | "skip";
   state: "scheduled" | "done" | "disabled";
+  /** Whether its deliveries reach the resident as trusted inbox items. */
+  trusted: boolean;
 }
 
 export interface ResidentFeed {
@@ -849,4 +851,17 @@ export type ResidentAction = "pause" | "resume" | "reset";
 export async function controlResident(name: string, action: ResidentAction): Promise<void> {
   const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/${action}`;
   await sessionCall(path, "POST", {});
+}
+
+/**
+ * Mark a resident's schedule trusted or untrusted. The operator's alone: the dashboard session is
+ * the operator, and the server answers a resident's own client `403`.
+ */
+export async function setScheduleTrust(
+  name: string,
+  id: number,
+  trusted: boolean,
+): Promise<void> {
+  const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/schedules/${id}/trust`;
+  await sessionCall(path, "PUT", { trusted });
 }
