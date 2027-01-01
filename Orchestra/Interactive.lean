@@ -417,8 +417,8 @@ private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO 
     -- the CLI, enforcing `--max-budget-usd` against the true total, is nowhere near it. The
     -- record takes the total as given; the turn reports the difference it made.
     let r ← s.record.get
-    -- `ProcessCost.base` is what the session had spent before *this* process started, which is zero for
-    -- a session that has only ever had one. A woken session has had more than one, and the
+    -- `ProcessCost.base` is what the session had spent before *this* process started, which is
+    -- zero for a session that has only ever had one. A woken session has had more than one, and the
     -- CLI's total counts only its own: without the base, the first turn after a wake would
     -- overwrite the accumulated spend with a few cents and report a negative cost for itself.
     -- Less what the process carried over: a CLI that resumes a conversation may start from a total
@@ -1237,7 +1237,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- that cannot answer leaves the base as it was. The id is noted before the request goes out.
       if resume.isSome then
         try
-          let requestId ← TaskStore.generateId
+          let requestId ← Secret.randomHex 16
           processCost.modify (·.asked requestId)
           stream.sendLine (Wire.sessionCost requestId)
         catch _ => pure ()
