@@ -9,6 +9,30 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** An amount of dollars, to the cent. */
+export function usd(n: number): string {
+  return `$${n.toFixed(2)}`;
+}
+
+/**
+ * An amount of dollars as typed, or why it is not one.
+ *
+ * Matched against the JSON number grammar rather than handed to `Number`, which reads `0x10` as
+ * sixteen: a budget must not be anything other than what the box says. The floor is a cent, since
+ * anything smaller reaches the agent as `0.000000`; the ceiling is the server's to give.
+ */
+export function parseUsd(text: string): { amount: number } | { error: string } {
+  const typed = text.trim();
+  if (!/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(typed)) {
+    return { error: `The budget is an amount in dollars, like 5 or 12.50; '${typed}' is not one.` };
+  }
+  const amount = Number(typed);
+  if (!Number.isFinite(amount) || amount < 0.01) {
+    return { error: `The budget must be at least 0.01 USD; '${typed}' is not.` };
+  }
+  return { amount };
+}
+
 /**
  * An absent value reads as an em dash, so a blank never looks like a missing one.
  *

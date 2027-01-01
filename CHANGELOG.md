@@ -74,6 +74,14 @@
 - **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
   (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
   of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
+- **A resident's daily budget can be changed from the dashboard.** The resident page has a *Daily
+  budget* form for the operator session; `orchestra resident budget NAME USD|configured` and
+  `PUT` / `DELETE /api/v1/residents/{name}/budget` do the same. The budget set stands in for the
+  configured `budget_per_day` until it is removed, and is kept in the database (migration
+  `0025_resident_budget`), so a generated `identity.json` does not undo it. It holds from the next
+  turn on; raising it lifts a pause for a spent budget. Only the operator may: a resident's own API
+  client gets `403`. A changed `budget_per_day` in configuration now also reaches a resident that is
+  awake at its next turn rather than at its next process start.
 - **Dashboard: mark a resident's schedule trusted or untrusted.** The resident page lists each
   scheduled wake-up with a Trust / Untrust button for the operator session, calling
   `PUT /api/v1/residents/{name}/schedules/{id}/trust`. Marking one trusted shows the schedule's

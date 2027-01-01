@@ -227,6 +227,11 @@ Marked unfinished.")
           match result with
           | .ok ()   => pure (.withId name)
           | .error e => pure (.error e)
+        | .residentBudgetChanged name =>
+          match ← interactive.residentBudgetChanged name with
+          | .ok true  => pure (.withId "resumed")
+          | .ok false => pure (.withId "unchanged")
+          | .error e  => pure (.error e)
         | .residentWatch name action args =>
           -- The tool's own implementation, so a watch added over the API is checked exactly as
           -- one the agent adds with its tool: against what the bot can see on the live feed.

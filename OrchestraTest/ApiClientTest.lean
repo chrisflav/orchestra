@@ -444,6 +444,9 @@ def theGateLetsAClientReachOnlyItsOwnResidentsWatches : Test := do
   TestM.assertEqual (Dashboard.clientGate mine .post "/api/v1/residents/planner/messages") .forbidden
     (msg := "its own resident's other routes stay the operator's")
   TestM.assertEqual (Dashboard.clientGate mine .post "/api/v1/residents/planner/reset") .forbidden
+  TestM.assertEqual (Dashboard.clientGate mine .put "/api/v1/residents/planner/budget") .forbidden
+    (msg := "a resident does not set its own budget")
+  TestM.assertEqual (Dashboard.clientGate mine .delete "/api/v1/residents/planner/budget") .forbidden
   TestM.assertEqual (Dashboard.clientGate mine .get "/sse/v1/residents/planner/watches") .forbidden
   TestM.assertEqual (Dashboard.clientGate mine .delete watches) .forbidden
   TestM.assertEqual (Dashboard.clientGate none_ .post "/api/v1/queue") .allow

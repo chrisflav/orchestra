@@ -48,6 +48,10 @@ def aRunningResidentIsCycledForANewDayARefreshOrAnExpiringToken : Test := do
     (msg := s!"a refresh during the last turn cycles it: {refreshed}")
   let day := Resident.cycleReason now (some (now + 10_000)) margin false "d1" "d2"
   TestM.assert (mentions (day.getD "") "budget day") (msg := s!"a new budget day: {day}")
+  let budget := Resident.cycleReason now (some (now + 10_000)) margin false "d" "d"
+    (budgetChanged := true)
+  TestM.assert (mentions (budget.getD "") "budget was changed")
+    (msg := s!"another daily budget than the process was started on: {budget}")
 
 @[test]
 def theTokenRefreshMarginIsReadAsASpan : Test := do
