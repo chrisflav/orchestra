@@ -181,6 +181,10 @@ structure LiveSession where
   /-- The budget day the running process's allowance (`--max-budget-usd`) was computed for. A
       process whose day is over is stopped between turns, so the next one gets the new day's. -/
   budgetDay : IO.Ref String
+  /-- The daily budget that allowance is what was left of. One that has changed since — an operator
+      set another (`Resident.dailyBudget`) — restarts the process between turns, as a new day
+      does. -/
+  dailyBudget : IO.Ref Float
   /-- Said at the head of the next turn: a conversation that was lost, for one. -/
   notes : IO.Ref (List String)
   /-- The kleis tokens this session holds, and which of them its agent process was started with.
@@ -364,6 +368,20 @@ private def update (s : LiveSession) (f : SessionRecord → SessionRecord) : IO 
     saveSession r
   finally s.lock.unlock
 
+/-- Whether the daily budget of resident `name` was raised since the process of `s` was started, and
+    some of it is left on `day`. `false` when it cannot be read: the pause it would have spared the
+    resident is the safe side of a budget. Not `private`, so that its test can ask it. -/
+def Manager.raisedSinceStart (mgr : Manager) (s : LiveSession) (name day : String) :
+    IO Bool := do
+  let some (_, settings) := (← mgr.configured.get).find? (·.1 == name) | return false
+  try
+    let budget ← Resident.dailyBudget name settings.budgetPerDay
+    return budget > (← s.dailyBudget.get) &&
+      budget - (← Resident.spentOn name day) ≥ Resident.leastRemainingUsd
+  catch e =>
+    IO.eprintln s!"resident {name}: could not read its daily budget: {e}"
+    return false
+
 /-! ## The pump
 
 What the agent says, as it says it. Called from `launchStreaming`'s stdout thread, one event at a
@@ -421,7 +439,18 @@ private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO 
       let day ← Resident.today mgr.cfg.residents.timezone
       try Resident.addSpend name day (total - r.costUsd)
       catch e => IO.eprintln s!"resident {name}: could not record a turn's spend: {e}"
-      if sub == .errorMaxBudgetUsd then
+      -- The cap the turn ran into is the one its process was started with. Raised while the turn
+      -- ran, the day's budget is not spent, and a pause would hold the resident until tomorrow
+      -- for a limit the operator has already lifted.
+      if sub == .errorMaxBudgetUsd && (← mgr.raisedSinceStart s name day) then
+        s.turnStartedAt.set 0
+        let _ ← append s (.notice "info"
+          "the turn reached the budget its agent process was started with, but the daily budget \
+has been raised since; the items it carried are handed over again with the next turn")
+        update s fun r => { r with
+          status  := settled r.status
+          costUsd := total }
+      else if sub == .errorMaxBudgetUsd then
         let _ ← append s (.notice "warning"
           s!"the day's budget is spent; the resident is paused until the next budget day ({day} \
 is over) and its inbox keeps filling meanwhile")
@@ -1232,6 +1261,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
       shutdownMcp, exec := execSession
       authLabel := authRef, backend := backendName, processCost
       launch, resident, budgetDay := ← IO.mkRef day
+      dailyBudget := ← IO.mkRef ((resident.map (·.2.budgetPerDay)).getD record.budget)
       notes := ← IO.mkRef ((if lostConversation then
           ["Your previous conversation was lost; your memory directory is intact."]
         -- A new conversation in a session that has had turns — after a reset, mostly. What it set
@@ -1823,8 +1853,8 @@ private def Manager.noteToken (mgr : Manager) (name : String) (s : LiveSession) 
 
 /-- Start a process for a warm resident in the environment it kept. Its place under `max_awake` is
     given back however this ends, a throw included. -/
-private def Manager.relaunch (mgr : Manager) (s : LiveSession) (budget : Float) (day : String) :
-    IO (Except String Unit) := do
+private def Manager.relaunch (mgr : Manager) (s : LiveSession) (budget : Float) (day : String)
+    (dailyBudget : Float) : IO (Except String Unit) := do
   let res ← tryFinally (do
       let r ← s.record.get
       let resume := if r.agentStarted then r.agentSessionId else none
@@ -1842,6 +1872,7 @@ private def Manager.relaunch (mgr : Manager) (s : LiveSession) (budget : Float) 
   | .ok st =>
     s.stream.set (some st)
     s.budgetDay.set day
+    s.dailyBudget.set dailyBudget
     update s fun r => if r.status.isTerminal then r else { r with status := .idle, error := none }
     return .ok ()
   | .error e =>
@@ -1945,12 +1976,16 @@ private def Manager.deliverLocked (mgr : Manager) (appConfig : AppConfig) (name 
   if Resident.turnsInLastHour rt.turnStamps now ≥ mgr.cfg.residents.maxTurnsPerHour then
     return .waiting s!"{mgr.cfg.residents.maxTurnsPerHour} turns in the last hour, which is \
 residents.max_turns_per_hour"
-  -- The day's allowance, which is also the process's cap: what is left of it.
+  -- The day's allowance, which is also the process's cap: what is left of it. Of the operator's
+  -- budget, when one is set: read here rather than with the configuration, which is up to half a
+  -- minute old, so that a change holds from the next turn on.
+  let settings := { settings with
+    budgetPerDay := ← Resident.dailyBudget name settings.budgetPerDay }
   let remaining := settings.budgetPerDay - (← Resident.spentOn name day)
-  if remaining < 0.01 then
+  if remaining < Resident.leastRemainingUsd then
     let _ ← mgr.pauseSession rec.id s!"budget:{day}"
       s!"the day's budget (${settings.budgetPerDay}) is spent; the resident is paused until the \
-next budget day and its inbox keeps filling meanwhile"
+next budget day, or until an operator raises it, and its inbox keeps filling meanwhile"
     return .paused s!"budget:{day}"
   -- Woken from cold: a new environment, through `wake`.
   let coldWake : IO (Except Delivery LiveSession) := do
@@ -1976,7 +2011,7 @@ residents.max_awake, and none is idle")
     unless ← mgr.claimAwake s.id do
       return .error (.waiting s!"{mgr.cfg.residents.maxAwake} residents are awake, which is \
 residents.max_awake, and none is idle")
-    match ← mgr.relaunch s remaining day with
+    match ← mgr.relaunch s remaining day settings.budgetPerDay with
     | .ok () =>
       mgr.noteToken name s
       return .ok s
@@ -2003,13 +2038,14 @@ residents.max_awake, and none is idle")
             pure (.error (.failed "the agent process exited"))
           else
             -- A cycle (§7, §8): for the new day's allowance — its cap was yesterday's remainder —
-            -- or for a new kleis token, when its own is close to expiring or a refresh replaced
-            -- its commands' one. Stopped and started again at once in the environment it has; the
-            -- tokens it held are revoked once the new process is up.
+            -- or a changed daily budget's, or for a new kleis token, when its own is close to
+            -- expiring or a refresh replaced its commands' one. Stopped and started again at once
+            -- in the environment it has; the tokens it held are revoked once the new process is up.
             let creds ← s.creds.get
             match Resident.cycleReason now creds.processExpires
                 mgr.cfg.residents.tokenRefreshMarginSeconds creds.refreshed
-                (← s.budgetDay.get) day with
+                (← s.budgetDay.get) day
+                (budgetChanged := (← s.dailyBudget.get) != settings.budgetPerDay) with
             | some why =>
               let _ ← append s (.notice "info" why)
               stopProcess s (cycle := true)
@@ -2068,7 +2104,10 @@ def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit :
 {", ".intercalate unknown}, which backend '{settings.agent}' does not configure"
       continue
     try
-      let _ ← ensureResidentSession idn.name settings
+      -- The record says the budget in force; what the manager keeps is configuration's, which the
+      -- operator's stands in for at each delivery and which is back once that is removed.
+      let _ ← ensureResidentSession idn.name { settings with
+        budgetPerDay := ← Resident.dailyBudget idn.name settings.budgetPerDay }
       found := found.push (idn.name, settings)
     catch e =>
       IO.eprintln s!"resident {idn.name}: could not prepare its session: {e}"
@@ -2183,6 +2222,34 @@ def Manager.resumeResident (mgr : Manager) (name : String) : IO (Except String U
       let _ ← noticeOnRecord { d with pausedReason := none, error := none } "info"
         "resumed by an operator"
       return .ok ()
+
+/-- An operator changed resident `name`'s daily budget: lift a pause for today's having been spent if
+    the new one leaves something, and answer whether it was lifted. A pause for any other reason
+    stays. Nothing else is to do here: every delivery reads the budget, and restarts a process
+    started on another (`Resident.cycleReason`).
+
+    Asked for once per change rather than looked at on each tick (`unpauseIfDue`): a process that
+    stopped at its cap with a few cents recorded as unspent would otherwise be woken again and
+    again for the rest of the day. -/
+def Manager.residentBudgetChanged (mgr : Manager) (name : String) : IO (Except String Bool) := do
+  let some settings ← mgr.settingsOf name | return .error s!"no resident named {name} is configured"
+  mgr.withResidentLock name do
+    let some r ← loadResidentSession name | return .error s!"resident {name} has no session"
+    let day ← Resident.today mgr.cfg.residents.timezone
+    unless r.status == .paused && r.pausedReason == some s!"budget:{day}" do return .ok false
+    let budget ← Resident.dailyBudget name settings.budgetPerDay
+    if budget - (← Resident.spentOn name day) < Resident.leastRemainingUsd then return .ok false
+    -- Paused by the turn that ended on the cap and not let go of yet, which is the reaper's to do
+    -- on its next pass: done here, since a held session's record cannot be claimed.
+    if let some s ← find mgr r.id then
+      teardown mgr s .paused r.error
+    match ← mgr.claimRecord r.id .paused .dormant with
+    | none => return .error s!"resident {name} is being put to sleep; try again in a moment"
+    | some d =>
+      let _ ← noticeOnRecord { d with pausedReason := none, error := none } "info"
+        "an operator changed the daily budget, and some of today's is left; the resident is no \
+longer paused"
+      return .ok true
 
 /-- End resident `name`'s conversation and start a new one, asleep: the only way a resident's
     conversation ends. The identity's memory directory carries over; the conversation does not.

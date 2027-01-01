@@ -10,7 +10,7 @@ open Lean (Json ToJson FromJson)
 /-!
 # A resident's inbox, and what it has spent
 
-The two tables a resident session adds to the record database (`docs/design/resident-sessions.md`
+The tables a resident session adds to the record database (`docs/design/resident-sessions.md`
 §4, §8):
 
 * `resident_inbox` — everything a resident is to be handed, in the order it arrived: a human
@@ -21,6 +21,7 @@ The two tables a resident session adds to the record database (`docs/design/resi
   them again under a note saying they may have been seen.
 * `resident_spend` — USD per resident per budget day, from each turn's cost. What the day's
   remaining allowance, and so the next process's `--max-budget-usd`, is computed from.
+* `resident_budget` — the daily budget an operator set in place of the configured one, if any.
 
 `(resident, source, event_id)` is unique, so a source that hands the same event twice — a feed that
 reconnects and replays, a listener tick that dies after delivering — inserts it once.
@@ -119,6 +120,32 @@ def spentOn [Monad m] [MonadResidentStore m] (resident day : String) : m Float :
 def addSpend [Monad m] [MonadResidentStore m] (resident day : String) (usd : Float) : m Unit := do
   if !(usd > 0.0) then return
   addSpendRow resident day usd
+
+/-- The daily budget an operator set for `resident`, in USD, and when; `none` while the configured
+    one is in force. -/
+def budgetSet? [Monad m] [MonadResidentStore m] (resident : String) :
+    m (Option (Float × String)) := do
+  return (← budgetRows resident)[0]?.map fun r => (r.usd_per_day, r.set_at)
+
+/-- Set `resident`'s daily budget, in place of the configured one. -/
+def setDailyBudget [MonadResidentStore m] (resident : String) (usd : Float) : m Unit :=
+  saveBudgetRow resident usd
+
+/-- Go back to `resident`'s configured daily budget; answers whether another was set. -/
+def clearDailyBudget [Monad m] [MonadResidentStore m] (resident : String) : m Bool := do
+  return (← deleteBudgetRow resident) > 0
+
+/-- What `resident` may spend a day, in USD: the budget an operator set for it, if any, and
+    otherwise `configured`, the one its identity's `resident` block or `residents.budget_per_day`
+    gives. -/
+def dailyBudget [Monad m] [MonadResidentStore m] (resident : String) (configured : Float) :
+    m Float := do
+  return (← budgetSet? resident).map (·.1) |>.getD configured
+
+/-- The least that is left of a day's budget with a turn still worth starting. `--max-budget-usd`
+    reaches the agent with six decimals and a turn costs more than a cent, so below this the day is
+    spent. -/
+def leastRemainingUsd : Float := 0.01
 
 /-! ## The budget day -/
 
@@ -259,13 +286,17 @@ def turnsInLastHour (stamps : Array Int) (now : Int) : Nat :=
     it is:
 
     * its budget day (`processDay`) is over: its `--max-budget-usd` was yesterday's remainder;
+    * the daily budget is no longer the one its `--max-budget-usd` was computed from
+      (`budgetChanged`): an operator, or configuration, changed it;
     * `refresh_kleis_token` replaced its commands' token during a turn: the cycle is what puts the
       process itself on a current token and lets the replaced ones be revoked;
     * the token it holds expires within `margin` seconds of `now`. -/
 def cycleReason (now : Int) (tokenExpires : Option Int) (margin : Nat) (refreshed : Bool)
-    (processDay today : String) : Option String :=
+    (processDay today : String) (budgetChanged : Bool := false) : Option String :=
   if processDay != today then
     some "a new budget day; restarting the agent process with the new day's allowance"
+  else if budgetChanged then
+    some "the daily budget was changed; restarting the agent process with what is left of the new one"
   else if refreshed then
     some "refresh_kleis_token replaced this process's kleis token during the last turn; \
 restarting the agent process on a new one"

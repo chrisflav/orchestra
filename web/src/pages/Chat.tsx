@@ -9,7 +9,7 @@ import {
   UnauthorizedError,
 } from "../api";
 import type { LogEvent, SessionDetail, TranscriptEvent } from "../api";
-import { errorMessage, orDash } from "../format";
+import { errorMessage, orDash, parseUsd } from "../format";
 import { Empty, List, Row } from "../components/List";
 import { LogView } from "../components/LogView";
 import { Facts, LivePage, Section } from "../components/Page";
@@ -352,25 +352,17 @@ function NewSession() {
     // the one that must not fail quietly — the same reason `orchestra chat --budget` refuses a
     // value it cannot parse instead of dropping it.
     //
-    // Matched against the JSON number grammar rather than handed to `Number`, which reads
-    // `0x10` as sixteen and `0b101` as five. A box labelled "budget USD" that quietly charges
-    // $16 for `0x10` is the same class of surprise, and it is a grammar the CLI's own
-    // `--budget` already holds to, so the two clients agree on what an amount is.
-    //
-    // Only the shape and a floor of one cent are checked here — anything smaller reaches the
-    // agent as `0.000000`. The ceiling is the server's, and asking it is cheaper than keeping a
-    // copy of `maxSessionBudgetUsd` in the browser that can drift out of date.
+    // Only the shape and a floor of one cent are checked here (`parseUsd`). The ceiling is the
+    // server's, and asking it is cheaper than keeping a copy of `maxSessionBudgetUsd` in the
+    // browser that can drift out of date.
     let amount: number | undefined;
     if (spend !== "") {
-      if (!/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(spend)) {
-        setError(`The budget is an amount in dollars, like 5 or 12.50; '${spend}' is not one.`);
+      const parsed = parseUsd(spend);
+      if ("error" in parsed) {
+        setError(parsed.error);
         return;
       }
-      amount = Number(spend);
-      if (!Number.isFinite(amount) || amount < 0.01) {
-        setError(`The budget must be at least 0.01 USD; '${spend}' is not.`);
-        return;
-      }
+      amount = parsed.amount;
     }
     setBusy(true);
     setError(null);

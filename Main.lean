@@ -2353,6 +2353,11 @@ private def residentHandler (p : Parsed) : IO UInt32 := do
     if let .scheduleTrust _ _ trusted := cmd then
       let body := Lean.Json.compress (Lean.Json.mkObj [("trusted", Lean.Json.bool trusted)])
       return ← apiCall (Client.put cfg path body) fun j => IO.println (Client.str j "message")
+    if let .budget _ usd := cmd then
+      let call := match usd with
+        | some n => Client.put cfg path (Lean.Json.mkObj [("budgetPerDay", .num n)]).compress
+        | none   => Client.delete cfg path
+      return ← apiCall call fun j => IO.println (Client.str j "message")
     if let .schedule _ := cmd then
       let prompt ← match flagStr "prompt-file" with
         | some f =>
@@ -2408,6 +2413,11 @@ new one."
         IO.println (residentLine j)
         IO.println s!"  session {Client.str j "sessionId"}, {Client.nat j "turnCount"} turns, \
 last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay"}"
+        if let .ok at_ := j.getObjValAs? String "budgetSetAt" then
+          let configured := match (j.getObjValAs? Float "configuredBudgetPerDay").toOption with
+            | some c => s!" (configured: {usd c})"
+            | none   => ""
+          IO.println s!"  daily budget set by the operator at {at_}{configured}"
         if let .ok e := j.getObjValAs? String "error" then IO.println s!"  last error: {e}"
         let inbox := (j.getObjVal? "inbox").toOption.getD Lean.Json.null
         let (items, total) := Client.items inbox
@@ -2446,7 +2456,8 @@ private def residentCmd : Cmd := `[Cli|
 `list`, `show NAME`, `inbox NAME`, `pause NAME`, `resume NAME`, `reset NAME`, `send NAME TEXT…`, \
 `watches NAME`, `watch NAME STREAM [TOPIC…]`, `unwatch NAME STREAM [TOPIC…]`, `schedules NAME`, \
 `schedule NAME (--at TIME | --cron EXPR) [--tz ZONE] (--prompt TEXT | --prompt-file FILE)`, \
-`unschedule NAME ID`, `schedule-trust NAME ID trusted|untrusted`."
+`unschedule NAME ID`, `schedule-trust NAME ID trusted|untrusted`, \
+`budget NAME USD|configured`."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \

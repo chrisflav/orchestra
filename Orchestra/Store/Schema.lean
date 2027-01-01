@@ -21,6 +21,7 @@ import Orchestra.Store.Migrations.RecordNumbers
 import Orchestra.Store.Migrations.RecordNumberUnique
 import Orchestra.Store.Migrations.ConcertRunStatus
 import Orchestra.Store.Migrations.ResidentScheduleTrust
+import Orchestra.Store.Migrations.ResidentBudget
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -313,6 +314,15 @@ structure ResidentSpendRow where
   usd : Float
   deriving Repr
 
+/-- The daily budget an operator set for a resident, in USD, in force instead of the configured one;
+    no row when none was set. See `Orchestra.Resident.Inbox`. -/
+@[model (dbName := "resident_budget") (primaryKey := ["resident"]) orchestra]
+structure ResidentBudgetRow where
+  resident : String
+  usd_per_day : Float
+  set_at : String
+  deriving Repr
+
 /-- Where a sweep for completion notices has got to in `queue_entry_event`, by name. See
     `Orchestra.QueueNotify.startCursor`. -/
 @[model (dbName := "queue_notify_cursor") (primaryKey := ["name"]) orchestra]
@@ -539,6 +549,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0021_record_numbers,
    Orchestra.Store.Migrations.migration_0022_record_number_unique,
    Orchestra.Store.Migrations.migration_0023_concert_run_status,
-   Orchestra.Store.Migrations.migration_0024_resident_schedule_trust]
+   Orchestra.Store.Migrations.migration_0024_resident_schedule_trust,
+   Orchestra.Store.Migrations.migration_0025_resident_budget]
 
 end Orchestra.Store

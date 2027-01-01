@@ -912,14 +912,15 @@ phase 6c (§7).
 - **Classes.** `MonadInteractiveStore` is what a session is on record: its row, its transcript and
   the kleis tokens it holds, on rows with a `SessionQuery` per statement, as the task store has
   `TaskQuery`. `MonadResidentStore` is what a resident is beyond its session: its inbox, its spend
-  per budget day, what the delivery loop keeps about it, its schedules and its watches. One class
-  for the five tables, which are one group and are read together by the delivery loop, the
-  scheduler and the dashboard. Its operations follow the transactions the code had: an item
-  inserted and its id read back, a day's spend read and added to, a schedule counted against
-  `max_schedules`, inserted and read back (`addScheduleRow`, answering `ScheduleAdd`), a watch
-  added or its note replaced. `MonadTimeZones` reads a zone by name (`TimeZone.loadZone`): the
-  host's zone database is nobody's credential, and a fake that builds Berlin from its POSIX rule
-  (`Zone.ofPosix`) is what lets a schedule's daylight-saving arithmetic run on a host without one.
+  per budget day, the daily budget an operator set, what the delivery loop keeps about it, its
+  schedules and its watches. One class for the six tables, which are one group and are read together
+  by the delivery loop, the scheduler and the dashboard. Its operations follow the transactions the
+  code had: an item inserted and its id read back, a day's spend read and added to, a schedule
+  counted against `max_schedules`, inserted and read back (`addScheduleRow`, answering
+  `ScheduleAdd`), a watch added or its note replaced. `MonadTimeZones` reads a zone by name
+  (`TimeZone.loadZone`): the host's zone database is nobody's credential, and a fake that builds
+  Berlin from its POSIX rule (`Zone.ofPosix`) is what lets a schedule's daylight-saving arithmetic
+  run on a host without one.
 - **What is generic.** All of `Interactive.Store`'s reads and writes (`saveSession`, `loadSession`,
   `loadResidentSession(s)`, `loadAllSessions`, `sessionsPage`, `appendEvent`, `readEvents`, the
   session tokens), with `checkId` refusing an id that is not a name before the store is asked. The

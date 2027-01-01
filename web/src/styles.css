@@ -1704,3 +1704,21 @@ a.row:hover .row-title {
   align-items: flex-start;
   gap: 6px;
 }
+
+/* A resident's daily budget. */
+.budget-form .cancel {
+  flex-wrap: wrap;
+}
+.budget-form input {
+  width: 9ch;
+  font-family: var(--data);
+  font-size: 14px;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  padding: 6px 9px;
+}
+.budget-form p {
+  margin: 8px 0 0;
+}

@@ -518,6 +518,15 @@ def theScheduleCommandsParse : Test := do
   TestM.assert (parseCommand ["schedule-trust", "secretary", "12"] |>.toOption |>.isNone)
   TestM.assertEqual (Command.scheduleTrust "secretary" 12 true).route
     ("/api/v1/residents/secretary/schedules/12/trust", true)
+  TestM.assertEqual (parseCommand ["budget", "secretary", "12.50"]).toOption
+    (some (.budget "secretary" (some { mantissa := 1250, exponent := 2 })))
+  TestM.assertEqual (parseCommand ["budget", "secretary", "configured"]).toOption
+    (some (.budget "secretary" none))
+  for args in [["budget", "secretary", "lots"], ["budget", "secretary", "0x10"],
+      ["budget", "secretary", "\"5\""], ["budget", "secretary"]] do
+    TestM.assert (parseCommand args |>.toOption |>.isNone) (msg := s!"{args} is refused")
+  TestM.assertEqual (Command.budget "secretary" none).route
+    ("/api/v1/residents/secretary/budget", true)
   TestM.assertEqual ((scheduleBody none (some "0 9 * * *") (some "Europe/Berlin") (some "digest") none).toOption.map (·.compress))
     (some "{\"cron\":\"0 9 * * *\",\"prompt\":\"digest\",\"tz\":\"Europe/Berlin\"}")
   TestM.assert (scheduleBody (some "1h") (some "@daily") none (some "p") none |>.toOption |>.isNone)

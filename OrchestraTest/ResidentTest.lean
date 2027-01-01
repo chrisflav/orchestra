@@ -362,6 +362,64 @@ def aSpentDayPausesTheResidentUntilTheNextOne : Test := do
   TestM.assertEqual (record.bind (·.pausedReason)) (some s!"budget:{today}")
   TestM.assert ((record.map (·.status == .paused)).getD false) (msg := "the record says so")
 
+/-- The operator's budget stands in for the configured one, is replaced by the next, is each
+    resident's own, and gives way to configuration again once removed. -/
+@[test]
+def anOperatorsBudgetStandsInForTheConfiguredOne : Test := do
+  let (seen, other, cleared, again) ← withTempData "resident-budget-set" do
+    let read := Resident.dailyBudget "secretary" 3.0
+    let configured ← read
+    Resident.setDailyBudget "secretary" 7.5
+    let set ← read
+    Resident.setDailyBudget "secretary" 1.25
+    let replaced ← read
+    let other ← Resident.dailyBudget "butler" 3.0
+    let cleared ← Resident.clearDailyBudget "secretary"
+    pure ([configured, set, replaced, ← read], other, cleared,
+      ← Resident.clearDailyBudget "secretary")
+  TestM.assert (seen == [3.0, 7.5, 1.25, 3.0]) (msg := s!"{seen}")
+  TestM.assert (other == 3.0) (msg := "another resident's is its own")
+  TestM.assertEqual (cleared, again) (true, false) (msg := "says whether one was set")
+
+/-- Raising the budget lifts the pause for a spent one, when it leaves something of the day; it
+    lifts no other pause, and a delivery holds a resident to a lowered one. -/
+@[test]
+def aRaisedBudgetLiftsTheBudgetPauseAndNoOther : Test := do
+  let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
+  let cfg : AppConfig := { appId := 0, privateKeyPath := "" }
+  let s := { settings with budgetPerDay := 10.0 }
+  let (outcome, tooLow, stillPaused, raised, lifted, operators, unknown) ←
+    withTempData "resident-budget-raise" do
+      let r ← ensureResidentSession "secretary" s
+      mgr.setConfigured #[("secretary", s)]
+      Resident.addSpend "secretary" (← Resident.today "UTC") 2.0
+      let _ ← Resident.insert "secretary" "human" "h" true (Json.mkObj [("text", "hi")])
+      Resident.setDailyBudget "secretary" 1.0
+      let outcome ← mgr.deliver cfg "secretary" (urgent := true)
+      Resident.setDailyBudget "secretary" 2.0
+      let tooLow ← mgr.residentBudgetChanged "secretary"
+      let stillPaused ← loadSession r.id
+      Resident.setDailyBudget "secretary" 4.0
+      let raised ← mgr.residentBudgetChanged "secretary"
+      let lifted ← loadSession r.id
+      let _ ← mgr.pauseResident "secretary"
+      Resident.setDailyBudget "secretary" 20.0
+      let operators ← mgr.residentBudgetChanged "secretary"
+      pure (outcome, tooLow, stillPaused, raised, lifted, operators,
+        ← mgr.residentBudgetChanged "nobody")
+  match outcome with
+  | .paused why =>
+    TestM.assert (why.startsWith "budget:")
+      (msg := s!"the lowered budget is the one a delivery holds it to: {why}")
+  | other => TestM.fail s!"expected a budget pause, got {repr other}"
+  TestM.assertEqual tooLow.toOption (some false) (msg := "all of the new one is spent too")
+  TestM.assert ((stillPaused.map (·.status == .paused)).getD false)
+  TestM.assertEqual raised.toOption (some true)
+  TestM.assert ((lifted.map (·.status == .dormant)).getD false) (msg := "asleep, to be woken")
+  TestM.assertEqual (lifted.bind (·.pausedReason)) none
+  TestM.assertEqual operators.toOption (some false) (msg := "an operator's pause stays")
+  TestM.assert unknown.toOption.isNone (msg := "a resident nobody configures is refused")
+
 @[test]
 def nothingReadyIsNothingToDeliverAndAnUnknownResidentIsRefused : Test := do
   let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())

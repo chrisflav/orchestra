@@ -35,12 +35,15 @@ inductive Command where
   | unschedule (name : String) (id : Nat)
   /-- Mark a scheduled wake-up's deliveries trusted or untrusted (the operator's alone). -/
   | scheduleTrust (name : String) (id : Nat) (trusted : Bool)
+  /-- Set its daily budget in USD, or with `none` go back to the configured one (the operator's
+      alone). -/
+  | budget (name : String) (usd : Option Lean.JsonNumber)
 deriving Repr, BEq, DecidableEq
 
 /-- The verbs, in the order the usage line names them. -/
 def verbs : List String :=
   ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch",
-   "schedules", "schedule", "unschedule", "schedule-trust"]
+   "schedules", "schedule", "unschedule", "schedule-trust", "budget"]
 
 /-- A stream and, when words follow it, the topic they spell (a topic may have spaces in it). A
     leading `#` on the stream is dropped, as the tool drops it. -/
@@ -102,6 +105,15 @@ def parseCommand (args : List String) : Except String Command := do
     | other => throw s!"'{other}' is neither trusted nor untrusted"
   | "schedule-trust" :: _ =>
     throw "usage: orchestra resident schedule-trust <name> <id> trusted|untrusted"
+  | "budget" :: [name, amount] => do
+    Utils.checkConfigName "resident" name
+    if amount == "configured" then return .budget name none
+    -- JSON's own grammar for a number, which is what is sent: the API bounds it.
+    match Lean.Json.parse amount >>= (·.getNum?) with
+    | .ok usd => pure (.budget name (some usd))
+    | .error _ => throw s!"'{amount}' is neither an amount in dollars, like 5 or 12.50, nor \
+'configured'"
+  | "budget" :: _ => throw "usage: orchestra resident budget <name> <usd>|configured"
   | verb :: _ => throw s!"unknown resident command '{verb}'; {usage}"
 
 /-- The API path a command reads or writes, and whether it is a write. -/
@@ -120,6 +132,7 @@ def Command.route : Command → String × Bool
   | .schedule n    => (s!"/api/v1/residents/{n}/schedules", true)
   | .unschedule n i => (s!"/api/v1/residents/{n}/schedules/{i}", true)
   | .scheduleTrust n i _ => (s!"/api/v1/residents/{n}/schedules/{i}/trust", true)
+  | .budget n _    => (s!"/api/v1/residents/{n}/budget", true)
 
 /-- The body of `orchestra resident schedule`: the `schedule` tool's arguments, from the flags.
     Exactly one of `at` and `cron`; the prompt from `--prompt`, or read from `--prompt-file` by the

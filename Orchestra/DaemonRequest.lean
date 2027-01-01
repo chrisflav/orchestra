@@ -49,6 +49,10 @@ inductive DaemonRequest where
   | residentMessage (name : String) (text : String)
   /-- `pause`, `resume` or `reset` a resident. -/
   | residentControl (name : String) (action : String)
+  /-- A resident's daily budget was changed in the store: lift the pause for a spent budget if
+      there is something left of the new one. `PUT` and `DELETE /api/v1/residents/{name}/budget`
+      send it. -/
+  | residentBudgetChanged (name : String)
   /-- `watch` or `unwatch` for a resident, with the arguments its tool of that name takes. The
       daemon's because a watch is checked against the bot's live feed connection, which only the
       daemon holds. `POST /api/v1/residents/{name}/watches` and `…/unwatch` forward to it. -/
@@ -138,6 +142,8 @@ instance : FromJson DaemonRequest where
       unless ["pause", "resume", "reset"].contains action do
         throw s!"unknown resident action '{action}' (pause, resume or reset)"
       return .residentControl (← j.getObjValAs? String "name") action
+    | "resident_budget_changed" =>
+      return .residentBudgetChanged (← j.getObjValAs? String "name")
     | "resident_watch" =>
       let action ← j.getObjValAs? String "action"
       unless ["watch", "unwatch"].contains action do
