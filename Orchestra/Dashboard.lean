@@ -3744,7 +3744,7 @@ a resident's client its resident's watches" .forbidden
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
     let some body ← readBounded req maxLoginBytes | return ← tooLargeResp
-    if let some why := Utils.JsonBounds.checkNumbers body then
+    if let some why := Orchestra.Utils.JsonBounds.checkNumbers body then
       return ← errorResp s!"the body is refused: {why}" .badRequest
     return ← loginHandler st key body
   if path == "/api/logout" then
@@ -3795,7 +3795,7 @@ a resident's client its resident's watches" .forbidden
       return ← errorResp "writes must be sent as application/json" .unsupportedMediaType
   let some body ← readBounded req maxWriteBytes | return ← tooLargeResp
   -- One check for every JSON route below: a body is parsed only once its numbers are in bounds.
-  if let some why := Utils.JsonBounds.checkNumbers body then
+  if let some why := Orchestra.Utils.JsonBounds.checkNumbers body then
     return ← errorResp s!"the body is refused: {why}" .badRequest
   match ← writeResponse st principal kind method body with
   | some resp => return resp
