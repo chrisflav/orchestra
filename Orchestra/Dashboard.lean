@@ -265,6 +265,14 @@ private def jsonResp (j : Json) (status : Status := .ok) (setCookie : Option Str
 private def errorResp (msg : String) (status : Status) : Async (Response Body.Any) :=
   jsonResp (Json.mkObj [("error", msg)]) status
 
+private def tooLargeResp : Async (Response Body.Any) :=
+  errorResp "the request body is too large" .payloadTooLarge
+
+/-- The request body as text, or `none` when it is longer than `limit` bytes (or unreadable). -/
+private def readBounded (req : Request Body.Stream) (limit : UInt64) : Async (Option String) := do
+  try return some (← req.body.readAll (maximumSize := some limit))
+  catch _ => return none
+
 private def unauthorizedResp : Async (Response Body.Any) := errorResp "unauthorized" .unauthorized
 private def notFoundJsonResp : Async (Response Body.Any) := errorResp "not found" .notFound
 private def methodNotAllowedResp : Async (Response Body.Any) :=
@@ -3734,7 +3742,9 @@ a resident's client its resident's watches" .forbidden
 
   if path == "/api/login" then
     unless method == .post do return ← methodNotAllowedResp
-    let body : String ← req.body.readAll (maximumSize := some maxLoginBytes)
+    let some body ← readBounded req maxLoginBytes | return ← tooLargeResp
+    if let some why := Utils.JsonBounds.checkNumbers body then
+      return ← errorResp s!"the body is refused: {why}" .badRequest
     return ← loginHandler st key body
   if path == "/api/logout" then
     unless method == .post do return ← methodNotAllowedResp
@@ -3782,7 +3792,10 @@ a resident's client its resident's watches" .forbidden
   if method == .post || method == .put then
     unless jsonContentType req do
       return ← errorResp "writes must be sent as application/json" .unsupportedMediaType
-  let body : String ← req.body.readAll (maximumSize := some maxWriteBytes)
+  let some body ← readBounded req maxWriteBytes | return ← tooLargeResp
+  -- One check for every JSON route below: a body is parsed only once its numbers are in bounds.
+  if let some why := Utils.JsonBounds.checkNumbers body then
+    return ← errorResp s!"the body is refused: {why}" .badRequest
   match ← writeResponse st principal kind method body with
   | some resp => return resp
   | none      => methodNotAllowedResp
