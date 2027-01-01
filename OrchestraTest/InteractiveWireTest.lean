@@ -65,6 +65,65 @@ def interruptIsAControlRequestCarryingItsId : Test := do
   | none => TestM.fail "the parser requires a request object"
 
 @[test]
+def theCarriedOverCostIsAskedForAndRead : Test := do
+  let line := Wire.sessionCost "req-2"
+  TestM.assertEqual (str line "type") "control_request"
+  TestM.assertEqual ((field line "request").bind
+    (·.getObjValAs? String "subtype" |>.toOption)) (some "get_session_cost")
+  let answer (text : String) : Option Event := StreamFormat.parseEvent <| Json.compress <|
+    Json.mkObj [("type", "control_response"), ("response", Json.mkObj [
+      ("subtype", "success"), ("request_id", "req-2"),
+      ("response", Json.mkObj [("text", .str text)])])]
+  let cost (e : Option Event) : Option Float := match e with
+    | some (.sessionCost "req-2" usd) => some usd
+    | _ => none
+  TestM.assert (cost (answer "Estimated cost:        $3.42\nTotal duration (API):  0s\n\
+Usage by model:\n     claude-opus-5-5:  1 input, 1 output ($3.40)") == some 3.42)
+    (msg := "the total, not a model's share of it")
+  TestM.assert (cost (answer "Estimated cost:        $0.0000\nTotal duration (API):  0s") == some 0.0)
+    (msg := "a process that carried nothing over says so")
+  TestM.assert (cost (answer "Estimated cost:        $1,234.56") == some 1234.56)
+    (msg := "a thousands separator is not the end of the number")
+  -- An older CLI refuses the request, and an interrupt is acknowledged with no cost in it.
+  for other in [r#"{"type":"control_response","response":{"subtype":"error","request_id":"r","error":"x"}}"#,
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"r"}}"#] do
+    match StreamFormat.parseEvent other with
+    | some (.unknown t) => TestM.assertEqual t "control_response"
+    | _ => TestM.fail "any other answer stays what it was"
+  TestM.assert (Wire.isNoise (.sessionCost "req-2" 3.42)) (msg := "and it is not part of the conversation")
+
+private def near (a b : Float) : Bool := (a - b).abs < 0.0001
+
+@[test]
+def aResumedProcessIsNotChargedForWhatItCarriedOver : Test := do
+  -- $5 recorded; the process resumes from a saved $3.42 and spends 10 cents, then 20.
+  let some c := ((ProcessCost.start 5.0).asked "r").answered "r" 3.42
+    | TestM.fail "the answer awaited is taken"
+  let first := c.spentAfter 5.0 (some 3.52)
+  TestM.assert (near first 5.10) s!"the first turn costs what it spent, got {first}"
+  let second := c.settled.spentAfter first (some 3.72)
+  TestM.assert (near second 5.30) s!"and so does the second, got {second}"
+  TestM.assert (near ((ProcessCost.start 5.0).spentAfter 5.0 (some 0.1)) 5.10)
+    "a process that starts from zero"
+  TestM.assert (c.spentAfter 5.0 (some 3.4165) == 5.0) "rounding never makes a turn negative"
+  TestM.assert (c.spentAfter 5.0 none == 5.0) "a result with no total adds nothing"
+
+@[test]
+def onlyTheAwaitedAnswerCountsAndOnlyOnce : Test := do
+  let cost ← IO.mkRef (ProcessCost.start 5.0)
+  let answer (id : String) (usd : Float) : IO Float := do
+    noteCarriedOver "i-1" cost (.sessionCost id usd)
+    return (← cost.get).base
+  TestM.assert ((← answer "r" 1.0) == 5.0) "nothing was asked yet"
+  cost.modify (·.asked "r")
+  TestM.assert ((← answer "other" 1.0) == 5.0) "the answer to another request changes nothing"
+  TestM.assert ((← answer "" 1.0) == 5.0) "nor does one that names no request"
+  TestM.assert ((← answer "r" 2.0) == 3.0) "the awaited one is taken, after those too"
+  TestM.assert ((← answer "r" 2.0) == 3.0) "a second copy of it changes nothing"
+  cost.set ((ProcessCost.start 5.0).asked "late" |>.settled)
+  TestM.assert ((← answer "late" 2.0) == 5.0) "and after the first result it is too late"
+
+@[test]
 def aResultEndsTheTurnWhateverTheOutcome : Test := do
   -- Every result ends the turn. Which *kind* of ending it was is the subtype's business, read
   -- by the session manager; a turn that ended badly is still a turn that ended.

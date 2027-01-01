@@ -63,6 +63,10 @@ inductive Event where
       `rateLimitReached` is what tells the two apart. Never displayed; it exists so the usage
       monitor can learn a real reset time instead of guessing one. -/
   | rateLimit (status : Option String) (resetsAt : Option String)
+  /-- What the agent's running total stood at, in USD, when it was asked (`Wire.sessionCost`). Never
+      displayed; it is how a resumed process says what it carried over from the ones before it.
+      `requestId` is the request it answers. -/
+  | sessionCost (requestId : String) (usd : Float)
   | unknown (type : String)
 
 -- Serialisation
@@ -120,6 +124,8 @@ instance : ToJson Event where
         | some r => fields ++ [("resets_at", Json.str r)]
         | none   => fields
       Json.mkObj fields
+    | .sessionCost id usd =>
+      Json.mkObj [("type", "session_cost"), ("request_id", id), ("usd", ToJson.toJson usd)]
     | .unknown t =>
       Json.mkObj [("type", "unknown"), ("event_type", t)]
 
@@ -170,6 +176,7 @@ instance : FromJson Event where
     | "rate_limit" =>
       return .rateLimit (j.getObjValAs? String "status" |>.toOption)
         (j.getObjValAs? String "resets_at" |>.toOption)
+    | "session_cost" => return .sessionCost (str "request_id") (← j.getObjValAs? Float "usd")
     | "unknown" => return .unknown (str "event_type")
     | t => throw s!"unknown event type: {t}"
 
@@ -271,6 +278,20 @@ def rateLimitReached (status resetsAt : Option String) (now : Int) : Bool :=
     | some r => r > now
     | none   => false
 
+/-- The running total in the answer to a `get_session_cost` control request, in USD.
+
+    The CLI answers in prose, for a person: `{"text": "Estimated cost:        $3.42\n…"}`. The total
+    is the first line that names a cost; the per-model lines below it carry amounts too. `none` for
+    any other answer, including the error an older CLI gives to a request it does not know. -/
+private def sessionCostOf (response : Json) : Option Float := do
+  let line ← ((jStr response "text").splitOn "\n").find? fun l =>
+    (l.toLower.splitOn "cost:").length > 1
+  let amount ← (line.splitOn "$")[1]?
+  let digits := String.ofList (amount.toList.filter (· != ',') |>.takeWhile fun c =>
+    c.isDigit || c == '.')
+  let n ← (Json.parse digits).toOption >>= (·.getNum?.toOption)
+  return n.toFloat
+
 /-- The line types that carry exactly one event. Split out so that `parseEvents` below reads as
     the dispatch it is: the two interesting cases are the ones that do not answer one event. -/
 private def parseSingle (line : String) (json : Json) : Option Event :=
@@ -328,6 +349,11 @@ private def parseSingle (line : String) (json : Json) : Option Event :=
   | "rate_limit_event" =>
     let (status, resetsAt) := rateLimitInfo line json
     some (.rateLimit status resetsAt)
+  | "control_response" =>
+    let response := jVal json "response"
+    some <| match response, response.bind (jVal · "response") |>.bind sessionCostOf with
+      | some r, some usd => .sessionCost (jStr r "request_id") usd
+      | _, _             => .unknown "control_response"
   | other => some (.unknown other)
 
 /-- Parse a stream-json event line into the typed events it carries.
@@ -482,6 +508,7 @@ def format : Event → String
     match resetsAt with
     | some r => s!"[rate-limit]{st}, resets at {r}"
     | none   => s!"[rate-limit]{st}"
+  | .sessionCost _ usd => s!"[cost] ${usd}"
   | .unknown t => s!"[{t}]"
 
 end Orchestra.StreamFormat

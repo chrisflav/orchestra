@@ -82,6 +82,11 @@
 - **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
   (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
   of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
+- **A resumed session is no longer charged twice for what it spent before.** Claude Code saves its
+  running cost in the conversation and loads it again on `--resume`; orchestra took the resumed
+  process's total as starting from zero, so a wake could add the earlier spend again, and a
+  resident could be paused for a daily budget it had not spent. Orchestra now asks a resumed
+  process what its total starts from. Spend already recorded is not corrected.
 - **A resident's daily budget can be changed from the dashboard.** The resident page has a *Daily
   budget* form for the operator session; `orchestra resident budget NAME USD|configured` and
   `PUT` / `DELETE /api/v1/residents/{name}/budget` do the same. The budget set stands in for the
