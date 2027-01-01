@@ -71,6 +71,8 @@
 
 ### Other changes
 
+- **A fresh data directory without `memory/` no longer crashes.** `orchestra run` failed with "no such file or directory" and `orchestrad serve` logged "Could not move the memory directory into the per-repository layout", because the directory was read before its existence was checked. It is now created with the layout marker (#305, reported by phaleanopsis).
+
 - **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
   (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
   of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
