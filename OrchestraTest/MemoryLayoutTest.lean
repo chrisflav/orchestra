@@ -140,4 +140,12 @@ def ensureLayout_refusesAnUnmigratedTree : Test := do
   TestM.assert fresh (msg := "a new tree is in the current layout")
   TestM.assert refused (msg := "an old tree is refused until it is migrated")
 
+/-- A data directory without `memory/` gets the layout marker instead of a read error (#305). -/
+@[test]
+def ensureAt_missingMemoryDirGetsMarker : Test := do
+  let current ← withTempDir "memory-ensure-missing" fun base => do
+    MemoryLayout.ensureAt (base / "memory")
+    MemoryDir.layoutCurrent (base / "memory")
+  TestM.assert current (msg := "a missing memory directory is created in the current layout")
+
 end OrchestraTest.MemoryLayout
