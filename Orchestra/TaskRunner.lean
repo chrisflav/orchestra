@@ -1530,7 +1530,7 @@ of its own.")
         { agentDef, repoPath, prompt, serverPort := port, ghToken := token
           debug := p.debug, pluginDirs, memoryDirs
           subAgent := ioTask.agent, model := ioTask.model, systemPrompt
-          resume, budget := ioTask.budget.getD 4.0, cancelToken
+          resume, budget := ioTask.budget.getD defaultTaskBudgetUsd, cancelToken
           extraEnv := apiKeyEnv ++ (tmpDir.map fun t => ("TMPDIR", some t.toString)).toArray
           tmpDir := (tmpDir.map (·.toString)).getD "/tmp"
           readOnly := ioTask.readOnly, extraPorts

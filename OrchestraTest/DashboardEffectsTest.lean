@@ -277,6 +277,23 @@ def residents_theOperatorReadsTheInboxAndFeedsAndItsClientDoesNot : Test := do
   TestM.assertEqual (at? list ["total"]) "1"
 
 @[test]
+def residents_theDetailSaysWhatTodaysTasksSpentAndTheListDoesNot : Test := do
+  let queue (id day : String) (taskId : Option String) : Fake.M Unit :=
+    Queue.saveEntry { entry id "2026-07-24T01:00:00Z"
+      (spawnedBy := s!"resident-secretary@{day}") with taskId, budget := some 2.0 }
+  let (r, _) ← runFake (do
+    queue "q-1" "2026-07-24" none
+    queue "q-2" "2026-07-24" "t-2"
+    queue "q-old" "2026-07-23" "t-old"
+    return (← read "residents/secretary", ← read "residents")) residentWorld
+  let some (one, list) := r | return
+  TestM.assertEqual (at? one ["tasksToday", "count"], at? one ["tasksToday", "unknownCost"],
+      at? one ["tasksToday", "budget"], at? one ["tasksToday", "ceiling"],
+      at? one ["totalSpentToday"], at? one ["spentToday"]) ("2", "1", "4", "null", "1.5", "1.5")
+    (msg := "the run whose log reports no cost is of unknown cost")
+  TestM.assert (!mentions (at? list ["items"]) "tasksToday") (msg := "the list reads no logs")
+
+@[test]
 def residents_anUnreadableConfigurationOrIdentityLeavesItUnconfigured : Test := do
   let w := { residentWorld with configFiles := [], identities := [] }
   let (r, _) ← runFake (read "residents/secretary") w

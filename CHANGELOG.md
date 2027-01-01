@@ -71,6 +71,11 @@
 
 ### Other changes
 
+- **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
+  `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
+  say for today's budget day how many tasks it queued, what they spent of the budgets they were
+  given, what its spawn policy allows a day, and the total. A cost that is not known is shown as
+  such. Display only: no limit changes. See *The day's budget* in `docs/interactive.md`.
 - **A resident's turn no longer marks its Claude source limited when no limit was hit.** Claude
   Code sends a `rate_limit_event` whenever what it knows about its limits changes, with a `status`
   of `allowed`, `allowed_warning` or `rejected`. Every such event used to block the session's source

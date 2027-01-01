@@ -18,6 +18,7 @@ import OrchestraTest.RunLoopTest
 import OrchestraTest.ScenarioTest
 import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.ResidentEffectsTest
+import OrchestraTest.ResidentTaskSpendTest
 import OrchestraTest.DashboardEffectsTest
 import OrchestraTest.DashboardWritesTest
 import OrchestraTest.InteractiveEffectsTest

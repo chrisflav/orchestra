@@ -1,0 +1,178 @@
+import Lean.Data.Json
+import Orchestra.Config
+import Orchestra.Queue
+import Orchestra.TaskLog
+
+open Lean (Json ToJson)
+
+/-!
+# What a resident's queued tasks spent
+
+A resident's own spend per budget day is `resident_spend` (`Resident.spentOn`). The tasks it queues
+with `queue_task` have budgets of their own and are not counted there; this adds them up, to be
+shown next to it. Nothing here limits anything.
+
+A task belongs to the day in its stamp, `spawned_by = "resident-<name>@<day>"`, whenever it ends.
+What it cost is what its runs' logs say (`TaskLog.LogSummary.costs`): the run of the entry itself,
+and those of the entries that carry it on (`continuations`).
+-/
+
+namespace Orchestra.Resident.TaskSpend
+
+open Orchestra.Queue (QueueEntry)
+
+/-- The `spawned_by` of what resident `name` queues on budget day `day`. -/
+def stamp (name day : String) : String := s!"resident-{name}@{day}"
+
+/-- One queue entry and what the log of its run reports. -/
+structure Run where
+  entry : QueueEntry
+  costs : Array TaskLog.CostReport := #[]
+
+/-- A queued task: the entry the resident queued, and the entries that carried it on. -/
+structure QueuedTask where
+  root : Run
+  continuations : Array Run := #[]
+
+def QueuedTask.runs (t : QueuedTask) : Array Run := #[t.root] ++ t.continuations
+
+/-- What cost reports add up to, in the order they were made, and whether every process reported.
+
+    A report is the running total of its process, and Claude Code starts a process resumed with
+    `--resume` from the total its conversation had. So within one conversation a report counts only
+    for what it adds to the one before; one that is lower started again from zero and counts
+    whole. A resumed process that started from zero and still reported more than the last is
+    counted short by what the last reported: the log does not tell it from one that carried over. -/
+def spentOf (reports : Array TaskLog.CostReport) : Float × Bool := Id.run do
+  let mut last : List (Option String × Float) := []
+  let mut spent := 0.0
+  let mut complete := true
+  for r in reports do
+    let some total := r.total | complete := false; continue
+    let before := (last.lookup r.session).getD 0.0
+    spent := spent + (if total ≥ before then total - before else total)
+    last := (r.session, total) :: last
+  return (spent, complete)
+
+/-- One queued task as it is shown. -/
+structure Item where
+  entry : QueueEntry
+  /-- What is known to be spent; `none` when it ran and nothing says what it cost. -/
+  spent : Option Float
+  /-- Whether that is all of it so far: every process that was started has reported. -/
+  complete : Bool
+  /-- What its runs were allowed together. -/
+  budget : Float
+  /-- How many entries it was: 1, and one more for every retry or resume. -/
+  runs : Nat
+
+def QueuedTask.item (t : QueuedTask) : Item :=
+  let runs := t.runs
+  -- An entry with no task id never started, and has cost nothing.
+  let started := runs.filter (·.entry.taskId.isSome)
+  let reports := started.flatMap (·.costs)
+  let (spent, complete) := spentOf reports
+  { entry := t.root.entry
+    spent := if started.isEmpty || reports.any (·.total.isSome) then some spent else none
+    complete := complete && started.all (!·.costs.isEmpty)
+    budget := runs.foldl (fun b r => b + r.entry.budget.getD defaultTaskBudgetUsd) 0.0
+    runs := runs.size }
+
+/-- What a resident's tasks of one day come to. -/
+structure Summary where
+  items : Array Item := #[]
+  /-- What is known to be spent. -/
+  spent : Float := 0.0
+  /-- How many tasks have a cost that is not, or not wholly, known. -/
+  unknown : Nat := 0
+  /-- The sum of the budgets they were given. -/
+  budget : Float := 0.0
+  /-- What the spawn policy allows a day to come to, when it bounds both number and budget. -/
+  ceiling : Option Float := none
+
+/-- Add up the tasks `name` queued on `day`; any other in `tasks` is left out. -/
+def summarize (name day : String) (policy : Option SpawnPolicy) (tasks : Array QueuedTask) : Summary :=
+  let items := (tasks.filter (·.root.entry.spawnedBy == some (stamp name day))).map QueuedTask.item
+  { items
+    spent := items.foldl (fun s i => s + i.spent.getD 0.0) 0.0
+    unknown := (items.filter (!·.complete)).size
+    budget := items.foldl (fun s i => s + i.budget) 0.0
+    ceiling := policy.bind fun p => p.maxBudget.map (p.maxTasks.toFloat * ·) }
+
+def Item.toJson (i : Item) : Json :=
+  Json.mkObj [
+    ("id", .str i.entry.id),
+    ("label", .str i.entry.label),
+    ("status", ToJson.toJson i.entry.status),
+    ("spent", match i.spent with | some s => ToJson.toJson s | none => .null),
+    ("costComplete", .bool i.complete),
+    ("budget", ToJson.toJson i.budget),
+    ("runs", ToJson.toJson i.runs)]
+
+def Summary.toJson (s : Summary) : Json :=
+  Json.mkObj [
+    ("count", ToJson.toJson s.items.size),
+    ("spent", ToJson.toJson s.spent),
+    ("unknownCost", ToJson.toJson s.unknown),
+    ("budget", ToJson.toJson s.budget),
+    ("ceiling", match s.ceiling with | some c => ToJson.toJson c | none => .null),
+    ("items", .arr (s.items.map Item.toJson))]
+
+/-! ## Reading it -/
+
+/-- The entries that carry `root` on, oldest first: restart resumes, and retries that continue its
+    run. Found by `continues_from`, since neither has the stamp. Other work can continue a run too
+    (`queue add --continues`, a series); that has a prompt of its own, and is not this task. -/
+def continuations [Monad m] [MonadLogger m] [MonadQueueRead m] (root : QueueEntry) :
+    m (Array QueueEntry) := do
+  let mut found : Array QueueEntry := #[]
+  let mut todo := [root]
+  -- Bounded, so that records that point at each other cannot hold a page up.
+  for _ in [0:50] do
+    let e :: rest := todo | break
+    todo := rest
+    let some tid := e.taskId | continue
+    let next := (← Queue.entriesContinuing tid).filter fun c =>
+      c.spawnedBy.isNone && c.id != root.id && !found.any (·.id == c.id) &&
+        (c.prompt == root.prompt || Queue.isRestartResumePrompt c.prompt)
+    found := found ++ next
+    todo := todo ++ next.toList
+  -- Stable, so that of two created in the same second the one carried on stays first.
+  return (found.toList.mergeSort fun a b => decide (a.createdAt ≤ b.createdAt)).toArray
+
+/-- The tasks `name` queued on `day`, oldest first, with what `summaryOf` reads from each run's
+    log. Reads the entries with that stamp and what continues them, and no others. -/
+def tasksOn [Monad m] [MonadLogger m] [MonadQueueRead m]
+    (summaryOf : Option RepoPair → String → m TaskLog.LogSummary) (name day : String) :
+    m (Array QueuedTask) := do
+  let run (e : QueueEntry) : m Run := do
+    let some tid := e.taskId | return { entry := e }
+    return { entry := e, costs := (← summaryOf e.repo tid).costs }
+  let roots := (← Queue.entriesSpawnedBy (stamp name day)).qsort (·.createdAt < ·.createdAt)
+  roots.mapM fun e => do
+    return { root := ← run e, continuations := ← (← continuations e).mapM run }
+
+/-! ## Saying it -/
+
+/-- Dollars to the cent. -/
+def usd (x : Float) : String :=
+  let cents := (x * 100.0).round.toUInt64.toNat
+  s!"{cents / 100}.{if cents % 100 < 10 then "0" else ""}{cents % 100}"
+
+/-- The line `orchestra resident show` prints from the API's answer `r`; `none` from a daemon that
+    does not say. -/
+def line? (r : Json) : Option String := do
+  let num (j : Json) (k : String) : Option Float := (j.getObjValAs? Float k).toOption
+  let t ← (r.getObjVal? "tasksToday").toOption
+  let count ← (t.getObjValAs? Nat "count").toOption
+  let unknown := (t.getObjValAs? Nat "unknownCost").toOption.getD 0
+  let own := s!"own ${usd (← num r "spentToday")}" ++
+    ((num r "budgetPerDay").map fun b => s!" of ${usd b}").getD ""
+  let notes := s!"{count} task{if count == 1 then "" else "s"}" ++
+    (if unknown == 0 then "" else s!", {unknown} with cost not fully known") ++
+    ((num t "ceiling").map fun c => s!", policy allows ${usd c} a day").getD ""
+  let least := if unknown == 0 then "" else "at least "
+  return s!"{own}, tasks {least}${usd (← num t "spent")} of ${usd (← num t "budget")} ({notes}), \
+total {least}${usd (← num r "totalSpentToday")}"
+
+end Orchestra.Resident.TaskSpend

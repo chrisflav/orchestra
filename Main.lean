@@ -18,6 +18,7 @@ import Orchestra.Store.Import
 import Orchestra.Queue
 import Orchestra.Repo
 import Orchestra.Resident.Cli
+import Orchestra.Resident.TaskSpend
 import Orchestra.RepoConfig
 import Orchestra.Sandbox
 import Orchestra.Secret
@@ -2302,9 +2303,7 @@ A resident is an identity with one session that never ends (`docs/design/residen
 Everything here goes through the API, as `orchestra chat` does. -/
 
 /-- Dollars to the cent. -/
-private def usd (x : Float) : String :=
-  let cents := (x * 100.0).round.toUInt64.toNat
-  s!"${cents / 100}.{if cents % 100 < 10 then "0" else ""}{cents % 100}"
+private def usd (x : Float) : String := s!"${Resident.TaskSpend.usd x}"
 
 private def residentLine (r : Lean.Json) : String :=
   let paused := match (r.getObjValAs? String "pausedReason").toOption with
@@ -2413,6 +2412,7 @@ new one."
         IO.println (residentLine j)
         IO.println s!"  session {Client.str j "sessionId"}, {Client.nat j "turnCount"} turns, \
 last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay"}"
+        if let some line := Resident.TaskSpend.line? j then IO.println s!"  today: {line}"
         if let .ok at_ := j.getObjValAs? String "budgetSetAt" then
           let configured := match (j.getObjValAs? Float "configuredBudgetPerDay").toOption with
             | some c => s!" (configured: {usd c})"
