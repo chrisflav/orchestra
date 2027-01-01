@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Orchestra.Utils.Time
 
 open Lean (Json ToJson FromJson)
 
@@ -55,11 +56,13 @@ inductive Event where
   | toolResult (stdout : String) (stderr : String) (toolUseId : Option String)
   | result (subtype : ResultSubtype) (numTurns : Option Nat) (durationMs : Option Nat)
             (costUsd : Option Json) (res : String)
-  /-- A `rate_limit_event` from the agent's stream. Its payload is undocumented and has changed
-      shape between CLI releases, so only the reset timestamp is lifted out — and only if one is
-      present anywhere in it. Never displayed; it exists so the usage monitor can learn a real
-      reset time instead of guessing one. -/
-  | rateLimit (resetsAt : Option String)
+  /-- A `rate_limit_event` from the agent's stream. Its payload has changed shape between CLI
+      releases, so only two things are lifted out, each only if present: the `status` —
+      `allowed`, `allowed_warning` or `rejected` — and the reset timestamp, as RFC 3339. The CLI
+      sends the event whenever what it knows about its limits changes, not only when one is hit:
+      `rateLimitReached` is what tells the two apart. Never displayed; it exists so the usage
+      monitor can learn a real reset time instead of guessing one. -/
+  | rateLimit (status : Option String) (resetsAt : Option String)
   | unknown (type : String)
 
 -- Serialisation
@@ -108,8 +111,11 @@ instance : ToJson Event where
       let fields := match durationMs with | some n => fields ++ [("duration_ms", ToJson.toJson n)]   | none => fields
       let fields := match costUsd   with | some v => fields ++ [("total_cost_usd", v)] | none => fields
       Json.mkObj fields
-    | .rateLimit resetsAt =>
+    | .rateLimit status resetsAt =>
       let fields : List (String × Json) := [("type", "rate_limit")]
+      let fields := match status with
+        | some st => fields ++ [("status", Json.str st)]
+        | none    => fields
       let fields := match resetsAt with
         | some r => fields ++ [("resets_at", Json.str r)]
         | none   => fields
@@ -162,7 +168,8 @@ instance : FromJson Event where
         (j.getObjVal? "total_cost_usd" |>.toOption)
         res
     | "rate_limit" =>
-      return .rateLimit (j.getObjValAs? String "resets_at" |>.toOption)
+      return .rateLimit (j.getObjValAs? String "status" |>.toOption)
+        (j.getObjValAs? String "resets_at" |>.toOption)
     | "unknown" => return .unknown (str "event_type")
     | t => throw s!"unknown event type: {t}"
 
@@ -232,6 +239,38 @@ private def blockText (block : Json) : String :=
       else none
   | _ => ""
 
+/-- The `status` and reset time of a `rate_limit_event` line.
+
+    Claude Code 2.1.302 sends `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed",
+    "resetsAt":1767225600,"rateLimitType":"five_hour",…},…}` — the reset as epoch seconds, which
+    is restated as RFC 3339 here because that is what every consumer parses. The object is looked
+    for under `rate_limit_info`, then `rate_limit` (earlier releases), then at the top level;
+    failing all three, the line is scanned for the keys (`extractStringField`). -/
+def rateLimitInfo (line : String) (json : Json) : Option String × Option String :=
+  let info := ((jVal json "rate_limit_info").orElse fun _ => jVal json "rate_limit").getD json
+  let reset (key : String) : Option String :=
+    (jStr? info key).orElse fun _ => (info.getObjValAs? Int key).toOption.map Time.secsToIso8601
+  let status := (jStr? info "status").orElse fun _ => extractStringField line "status"
+  let resetsAt := ((reset "resetsAt").orElse fun _ => reset "resets_at").orElse fun _ =>
+    (extractStringField line "resets_at").orElse fun _ => extractStringField line "resetsAt"
+  (status, resetsAt)
+
+/-- Whether a rate-limit event with `status` and `resetsAt` says a limit has been hit, at epoch
+    `now`.
+
+    Only `rejected` does: `allowed` and `allowed_warning` are the CLI keeping its caller informed
+    while requests still go through, and treating them as a hit blocked a source for an hour
+    after every turn that produced one (#306). An event with no status at all is what a CLI
+    older than the field sent; it counts as a hit only if it names a reset still in the future,
+    because a limit that has already lifted, or one with no time attached, says nothing
+    about whether the next request would be refused. -/
+def rateLimitReached (status resetsAt : Option String) (now : Int) : Bool :=
+  match status with
+  | some st => st == "rejected"
+  | none    => match resetsAt.bind Time.parseIso8601 with
+    | some r => r > now
+    | none   => false
+
 /-- The line types that carry exactly one event. Split out so that `parseEvents` below reads as
     the dispatch it is: the two interesting cases are the ones that do not answer one event. -/
 private def parseSingle (line : String) (json : Json) : Option Event :=
@@ -287,8 +326,8 @@ private def parseSingle (line : String) (json : Json) : Option Event :=
       (jVal json "total_cost_usd")
       res)
   | "rate_limit_event" =>
-    some (.rateLimit ((extractStringField line "resets_at").orElse fun _ =>
-      extractStringField line "resetsAt"))
+    let (status, resetsAt) := rateLimitInfo line json
+    some (.rateLimit status resetsAt)
   | other => some (.unknown other)
 
 /-- Parse a stream-json event line into the typed events it carries.
@@ -362,7 +401,7 @@ def isSystemNoise : Event → Bool
 def spokenAfter (said : Option String) : Event → Option String
   | .assistant (.text t)     => some (match said with | some s => s ++ "\n\n" ++ t | none => t)
   | .assistant (.thinking _) => said
-  | .system _ | .init .. | .rateLimit _ | .unknown _ => said
+  | .system _ | .init .. | .rateLimit .. | .unknown _ => said
   | _                        => none
 
 /-- `s` with every whitespace character removed: what two renderings of the same text agree on. -/
@@ -438,10 +477,11 @@ def format : Event → String
       | .error msg => s!"\n{truncate msg 300}"
       | _ => if res.isEmpty then "" else s!"\n{truncate res 300}"
     s!"[done] {resultSubtypeStr sub}{turns}{dur}{cost}{resPart}"
-  | .rateLimit resetsAt =>
+  | .rateLimit status resetsAt =>
+    let st := match status with | some st => s!" {st}" | none => ""
     match resetsAt with
-    | some r => s!"[rate-limit] resets at {r}"
-    | none   => "[rate-limit]"
+    | some r => s!"[rate-limit]{st}, resets at {r}"
+    | none   => s!"[rate-limit]{st}"
   | .unknown t => s!"[{t}]"
 
 end Orchestra.StreamFormat

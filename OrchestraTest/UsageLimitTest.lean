@@ -1085,16 +1085,68 @@ def rateLimitEvent_yieldsItsResetTime : Test := do
   -- recorded with a real expiry instead of a default backoff.
   let line := r#"{"type":"rate_limit_event","rate_limit":{"status":"rejected","resets_at":"2026-07-22T18:59:59Z"}}"#
   match StreamFormat.parseEvent line with
-  | some (.rateLimit (some r)) =>
+  | some (.rateLimit st (some r)) =>
     TestM.assertEqual r "2026-07-22T18:59:59Z" (msg := "reset time found wherever it is nested")
-  | some (.rateLimit none) => TestM.fail "parsed the event but found no reset time"
+    TestM.assertEqual st (some "rejected")
+  | some (.rateLimit _ none) => TestM.fail "parsed the event but found no reset time"
   | _ => TestM.fail "expected a rateLimit event"
 
 @[test]
 def rateLimitEvent_withoutAResetTimeIsStillAnEvent : Test := do
   match StreamFormat.parseEvent r#"{"type":"rate_limit_event"}"# with
-  | some (.rateLimit none) => TestM.assert true
-  | _ => TestM.fail "expected a rateLimit event with no reset time"
+  | some (.rateLimit none none) => TestM.assert true
+  | _ => TestM.fail "expected a rateLimit event with no status and no reset time"
+
+/-- The shape Claude Code 2.1.302 sends: the payload under `rate_limit_info`, the reset as epoch
+    seconds. -/
+private def cliRateLimitLine (status : String) : String :=
+  "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"" ++ status ++
+  "\",\"resetsAt\":1784746799,\"rateLimitType\":\"five_hour\",\"overageStatus\":\"rejected\"," ++
+  "\"isUsingOverage\":false},\"uuid\":\"u\",\"session_id\":\"s\"}"
+
+@[test]
+def rateLimitEvent_carriesEachStatus : Test := do
+  for st in ["allowed", "allowed_warning", "rejected"] do
+    match StreamFormat.parseEvent (cliRateLimitLine st) with
+    | some (.rateLimit status reset) =>
+      TestM.assertEqual status (some st) (msg := s!"status {st}, not overageStatus")
+      TestM.assertEqual reset (some "2026-07-22T18:59:59Z")
+        (msg := "epoch seconds restated as RFC 3339")
+    | _ => TestM.fail s!"expected a rateLimit event for {st}"
+
+@[test]
+def rateLimitEvent_statusSurvivesTheLog : Test := do
+  let ev := StreamFormat.Event.rateLimit (some "rejected") (some "2026-07-22T18:59:59Z")
+  match (Lean.FromJson.fromJson? (Lean.ToJson.toJson ev) : Except String StreamFormat.Event) with
+  | .ok (.rateLimit st r) =>
+    TestM.assertEqual st (some "rejected")
+    TestM.assertEqual r (some "2026-07-22T18:59:59Z")
+  | _ => TestM.fail "expected the rateLimit event back"
+
+@[test]
+def rateLimitReached_onlyWhenRejected : Test := do
+  -- #306: every event marked the source limited, and the CLI sends `allowed` ones after any turn.
+  let now : Int := 1784740000
+  let later := some "2026-07-22T18:59:59Z"
+  TestM.assert (StreamFormat.rateLimitReached (some "rejected") later now) (msg := "rejected is a hit")
+  TestM.assert (StreamFormat.rateLimitReached (some "rejected") none now)
+    (msg := "with or without a reset time")
+  TestM.assert (!StreamFormat.rateLimitReached (some "allowed") later now) (msg := "allowed is not")
+  TestM.assert (!StreamFormat.rateLimitReached (some "allowed_warning") later now)
+    (msg := "nor is a warning")
+  TestM.assert (!StreamFormat.rateLimitReached (some "something_new") later now)
+    (msg := "nor a status this does not know")
+
+@[test]
+def rateLimitReached_withoutAStatusNeedsAFutureReset : Test := do
+  let now : Int := 1784740000
+  TestM.assert (StreamFormat.rateLimitReached none (some "2026-07-22T18:59:59Z") now)
+    (msg := "an older CLI's event naming a reset still ahead is a hit")
+  TestM.assert (!StreamFormat.rateLimitReached none (some "2026-07-22T18:59:59Z") 1784746799)
+    (msg := "one whose reset has passed is not")
+  TestM.assert (!StreamFormat.rateLimitReached none none now) (msg := "nor one with no reset")
+  TestM.assert (!StreamFormat.rateLimitReached none (some "soon") now)
+    (msg := "nor one whose reset cannot be read")
 
 /-! ## History
 
