@@ -13,6 +13,7 @@ import Orchestra.Resident.Zulip
 import Orchestra.Resident.Schedule
 import Orchestra.Resident.EnvFile
 import Orchestra.ApiClient
+import Orchestra.QueueNotify
 import Std.Sync
 import Std.Data.HashMap
 
@@ -140,6 +141,16 @@ def noteCarriedOver (sessionId : String) (cost : IO.Ref ProcessCost) (event : Ev
   unless taken do
     IO.eprintln s!"session {sessionId}: ignored a cost answer nothing was waiting for"
 
+/-- How far closing a resident's idle conversation has got, by the turn that does it: a turn handed
+    over after that one makes it void, and the conversation goes on. -/
+inductive WrapUp where
+  | none
+  /-- Asked to write its notes in this turn, which has not ended well (yet). -/
+  | asked (turn : Nat)
+  /-- It did: the conversation can go. -/
+  | written (turn : Nat)
+deriving BEq, Repr
+
 /-- A session the daemon is holding right now. Its on-disk record is the durable half; this is
     the half that cannot be written down. -/
 structure LiveSession where
@@ -216,6 +227,11 @@ structure LiveSession where
       before writing the turn, so before then the agent has been given nothing to act on, and a
       schedule call that came anyway is not one a trusted party asked for. -/
   turnTrusted : IO.Ref Bool
+  /-- How large the conversation is, in tokens, as the agent last reported it (`Event.contextSize`);
+      `0` until it has. -/
+  contextTokens : IO.Ref Nat
+  /-- How far closing the conversation for being idle has got. -/
+  wrapUp : IO.Ref WrapUp
   /-- When the memory directory was last brought back from the environment (`syncMemory`), epoch
       seconds: for `residents.memory_sync_interval`. -/
   memorySyncedAt : IO.Ref Int
@@ -393,7 +409,8 @@ time, in the order the agent emitted them. -/
     conversation the CLI is actually in, which is what a later `--resume` needs; `result` ends
     the turn; and a rate-limit event that says a limit was hit carries when it lifts. The rest
     are transcript. -/
-private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO Unit := do
+def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO Unit := do
+  if let .contextSize n := event then s.contextTokens.set n
   if Wire.isNoise event then return
   -- Recorded against the source this session is spending, exactly as a queued run does. Without
   -- it the resolver keeps offering an account whose window is spent, and the next tasks
@@ -468,6 +485,7 @@ is over) and its inbox keeps filling meanwhile")
         catch e => IO.eprintln s!"resident {name}: could not confirm turn {r.turnCount}: {e}"
         let _ ← mgr.modifyRuntime name fun rt =>
           { rt with failures := 0, retryAfter := 0, capacityWaits := 0 }
+        if (← s.wrapUp.get) == .asked r.turnCount then s.wrapUp.set (.written r.turnCount)
         s.turnStartedAt.set 0
         update s fun r => { r with
           status  := settled r.status
@@ -1269,17 +1287,19 @@ spawn_policy is not used: it queues through the client, under the client's queue
       dailyBudget := ← IO.mkRef ((resident.map (·.2.budgetPerDay)).getD record.budget)
       notes := ← IO.mkRef ((if lostConversation then
           ["Your previous conversation was lost; your memory directory is intact."]
-        -- A new conversation in a session that has had turns — after a reset, mostly. What it set
-        -- up outside the last conversation is still there, and it should know.
+        -- A new conversation in a session that has had turns — after a reset, or one closed for
+        -- being idle. What it set up outside the last conversation is still there, and it should
+        -- know.
         else if isResident && resumeAgentSession.isNone && record.turnCount > 0 then
-          ["This is a new conversation; the earlier one (an operator reset it) is not available \
-to you. Your memory directory and your watches (list_watches) are as they were."]
+          [Resident.newConversationNote]
         else []) ++ (← pendingCardNote.get).toList)
       creds := credsRef
       torn := ← IO.mkRef false
       turnStartedAt := ← IO.mkRef 0
       abandoned := ← IO.mkRef false
       turnTrusted
+      contextTokens := ← IO.mkRef 0
+      wrapUp := ← IO.mkRef .none
       -- Staged into the environment just now, so there is nothing to bring back yet.
       memorySyncedAt := ← IO.mkRef (← Usage.nowEpoch)
       memorySyncFailures := ← IO.mkRef 0
@@ -2336,17 +2356,89 @@ def syncMemoryIfDue (s : LiveSession) (interval : Nat) (seconds : Option Nat := 
   discard <| syncMemory s seconds
   return true
 
+/-- Ask an idle resident to write down what its conversation leaves open, in a turn that carries no
+    inbox items (`Resident.wrapUpTurn`). Answers whether it was asked, or is no longer there to be;
+    `false` leaves the conversation to go to sleep as it is. Called holding its lock.
+
+    Not asked when something is waiting for it (the delivery loop is about to hand that over), when
+    the day's budget is spent, or at its hourly limit of turns; and the turn is untrusted
+    (`turnTrusted`), so a schedule made in it is too. A process whose allowance is another day's or
+    another budget's is restarted first, as before any other turn (`Resident.cycleReason`): a turn
+    that ran into yesterday's cap would pause the resident for today. -/
+def Manager.askToWrapUp (mgr : Manager) (s : LiveSession) (name : String)
+    (settings : Identity.ResidentSettings) (idleFor : Nat) : IO Bool := do
+  unless (← Resident.ready name).isEmpty do return false
+  let now ← Usage.nowEpoch
+  if Resident.turnsInLastHour (← mgr.runtime name).state.turnStamps now ≥
+      mgr.cfg.residents.maxTurnsPerHour then return false
+  let day ← Resident.today mgr.cfg.residents.timezone
+  let budget ← Resident.dailyBudget name settings.budgetPerDay
+  let remaining := budget - (← Resident.spentOn name day)
+  if remaining < Resident.leastRemainingUsd then return false
+  if (← s.budgetDay.get) != day || (← s.dailyBudget.get) != budget then
+    let seconds := some mgr.cfg.residents.memorySyncTimeoutSeconds
+    stopProcess s (cycle := true) (seconds := seconds)
+    unless ← mgr.claimAwake s.id do
+      -- Its place went to another resident meanwhile: asleep, then, and with no token.
+      stopProcess s (seconds := seconds)
+      return true
+    if let .error e ← mgr.relaunch s remaining day budget then
+      mgr.noteWakeFailure name s.id e
+      return true
+    mgr.noteToken name s
+  let some stream ← s.stream.get | return false
+  let text := Resident.wrapUpTurn (Int.ofNat idleFor)
+  let .ok turn ← claimTurn s text | return false
+  s.wrapUp.set (.asked turn)
+  let _ ← append s (.user text)
+  let _ ← append s (.turnStarted turn)
+  s.abandoned.set false
+  s.turnTrusted.set false
+  s.turnStartedAt.set now
+  try
+    stream.sendLine (Wire.userTurn text)
+    let _ ← mgr.modifyRuntime name fun rt =>
+      { rt with turnStamps := (rt.turnStamps.filter (· > now - 3600)).push now }
+  catch e =>
+    let why := s!"the turn could not be delivered: {e}"
+    s.turnStartedAt.set 0
+    let _ ← append s (.notice "error" s!"{why}; the resident is asleep")
+    teardown mgr s .dormant (some why)
+    mgr.noteFailure name s.id why
+  return true
+
+/-- Start the conversation of a live resident over, once its notes are written: the process is
+    stopped and everything else kept, as in a warm sleep, and the next turn starts a process on a
+    new conversation. Called holding its lock. -/
+def Manager.startOver (mgr : Manager) (s : LiveSession) (name : String) : IO Unit := do
+  let _ ← append s (.notice "info"
+    "nothing arrived for a while and the resident has written its notes, so this conversation was \
+closed; the next turn starts a new one (the memory directory and the watches carry over)")
+  stopProcess s (seconds := some mgr.cfg.residents.memorySyncTimeoutSeconds)
+  let fresh ← newUuid
+  update s fun r => { r with agentSessionId := some fresh, agentStarted := false }
+  s.notes.set [Resident.newConversationNote]
+  s.contextTokens.set 0
+  s.wrapUp.set .none
+  let _ ← mgr.modifyRuntime name fun rt => { rt with tokenExpires := none }
+
 /-- What the reaper does about one resident's live session, holding its lock: release one that is
     over or paused, put one whose process died to sleep, abandon a turn past
-    `residents.turn_timeout_seconds`, stop an idle process (warm) and release an idle environment
-    (cold). -/
-private def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : String)
+    `residents.turn_timeout_seconds`, close an idle conversation (`askToWrapUp`, then `startOver`),
+    stop an idle process (warm) and release an idle environment (cold). -/
+def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : String)
     (settings : Identity.ResidentSettings) (secondsSince : String → IO Nat) : IO Unit := do
   -- Let go of while the lock was being taken: whoever did has it.
   if ← s.torn.get then return
   let r ← s.record.get
   if r.status.isTerminal || r.status == .paused then
     teardown mgr s r.status r.error
+    return
+  -- Its notes are written and nothing has been handed to it since. Whether its process is still up
+  -- makes no difference: another resident may have been given its place (`claimAwake`).
+  let wrapUp ← s.wrapUp.get
+  if wrapUp == .written r.turnCount && (r.status == .idle || r.status == .warm) then
+    mgr.startOver s name
     return
   match ← s.stream.get with
   | some st =>
@@ -2368,7 +2460,18 @@ private def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : Strin
 residents.turn_timeout_seconds ({limit}s)"
       return
     if r.status != .idle then return
-    if (← secondsSince r.lastActivityAt) ≥ settings.processIdleSeconds then
+    let idleFor ← secondsSince r.lastActivityAt
+    if Resident.wrapUpDue idleFor settings.conversationIdleSeconds (← s.contextTokens.get)
+        settings.conversationMinTokens (asked := wrapUp == .asked r.turnCount) then
+      -- One waiting for a task it queued keeps its conversation: the end of it is what comes next.
+      -- So does one that cannot be told apart from it, by a client file that cannot be read: a
+      -- throw here would end the reaper's pass for every resident after this one.
+      let awaits ← try QueueNotify.awaits ApiClient.loadClient name catch e => do
+        IO.eprintln s!"resident {name}: could not tell whether it waits for a task: {e}"
+        pure true
+      unless awaits do
+        if ← mgr.askToWrapUp s name settings idleFor then return
+    if idleFor ≥ settings.processIdleSeconds then
       let _ ← append s (.notice "info"
         s!"nothing to do for {settings.processIdleSeconds}s, so the agent process was \
 stopped; its environment is kept (warm)")

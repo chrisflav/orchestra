@@ -314,10 +314,6 @@ where
     else if secs < 7200 then s!"{secs / 60}m"
     else s!"{secs / 3600}h"
 
-/-- The note heading a turn that carries items an interrupted turn already carried. -/
-def redeliveryNote : String :=
-  "These may have reached you already; your previous turn was interrupted."
-
 /-- A span as people write one: `3h 5m`, `45m`, `2d 3h`, `40s`. -/
 def humanSpan (secs : Int) : String :=
   let s := secs.toNat
@@ -326,6 +322,37 @@ def humanSpan (secs : Int) : String :=
   else if s < 86400 then
     s!"{s / 3600}h" ++ (if s % 3600 / 60 == 0 then "" else s!" {s % 3600 / 60}m")
   else s!"{s / 86400}d" ++ (if s % 86400 / 3600 == 0 then "" else s!" {s % 86400 / 3600}h")
+
+/-- The turn that closes a conversation idle for `idleSeconds`
+    (`residents.conversation_idle_seconds`): the last thing the agent is asked in it. -/
+def wrapUpTurn (idleSeconds : Int) : String :=
+  s!"[orchestra] Nothing has arrived for {humanSpan idleSeconds}, so this conversation is being \
+closed. Your next turn starts a new one, which will see nothing of this one; your memory directory \
+is kept.
+
+Write to your memory directory what the next conversation needs and would not find there yet: work \
+in progress and its next step, what you promised and to whom, decisions and their reasons, and \
+questions you are waiting on, with where you asked them. Update the notes that are there rather \
+than add a second copy, and remove what is done.
+
+Do nothing else in this turn: message nobody, and start or continue no other work. If there is \
+nothing to write down, say so and stop."
+
+/-- Said at the head of the first turn of a conversation that follows another. -/
+def newConversationNote : String :=
+  "This is a new conversation; the earlier one (reset by an operator, or closed because nothing \
+arrived for a while) is not available to you. Your memory directory and your watches \
+(list_watches) are as they were: look in your memory for what was still open."
+
+/-- Whether an idle conversation is to be closed now: idle for `idleFor` seconds of the `after` it
+    may be (`0` is never), at least `minTokens` large, and not asked already since its last other
+    turn (`asked`). -/
+def wrapUpDue (idleFor after tokens minTokens : Nat) (asked : Bool) : Bool :=
+  after > 0 && idleFor ≥ after && tokens ≥ minTokens && !asked
+
+/-- The note heading a turn that carries items an interrupted turn already carried. -/
+def redeliveryNote : String :=
+  "These may have reached you already; your previous turn was interrupted."
 
 /-- The heading of a scheduled wake-up (`Orchestra.Resident.Schedule`): which schedule, what it
     recurs on, when it was due, and — when nobody was there at the time — how late it is and how

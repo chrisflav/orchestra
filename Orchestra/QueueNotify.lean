@@ -117,6 +117,13 @@ def residentFor [Monad m] (client : String → m (Option ApiClient.ApiClient)) (
     return (← client name).bind (·.resident)
   return e.spawnedBy.bind residentOfStamp
 
+/-- Whether resident `name` has a task queued or running whose end it will be told of. -/
+def awaits [Monad m] [MonadLogger m] [MonadQueueRead m]
+    (client : String → m (Option ApiClient.ApiClient)) (name : String) : m Bool := do
+  for e in ← Queue.activeEntries do
+    if e.notify != some false && (← residentFor client e) == some name then return true
+  return false
+
 /-- Everything a completion says. -/
 structure Completion where
   ended : Ended
