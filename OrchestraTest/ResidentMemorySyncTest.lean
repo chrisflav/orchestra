@@ -85,7 +85,7 @@ private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit :=
   return {
     id, fork := none, slot := 0, record := ← IO.mkRef (sampleRecord id)
     lock := ← Std.BaseMutex.new, stream := ← IO.mkRef none, exec
-    costBase := ← IO.mkRef 0.0, shutdownMcp := pure (), authLabel := ← IO.mkRef none
+    processCost := ← IO.mkRef (.start 0.0), shutdownMcp := pure (), authLabel := ← IO.mkRef none
     backend := "claude", launch := fun _ _ => pure (.error "no agent here")
     budgetDay := ← IO.mkRef "2026-12-28", notes := ← IO.mkRef [], creds := ← IO.mkRef {}
     releaseCreds := onRelease

@@ -61,8 +61,9 @@ inductive Event where
       reset time instead of guessing one. -/
   | rateLimit (resetsAt : Option String)
   /-- What the agent's running total stood at, in USD, when it was asked (`Wire.sessionCost`). Never
-      displayed; it is how a resumed process says what it carried over from the ones before it. -/
-  | sessionCost (usd : Float)
+      displayed; it is how a resumed process says what it carried over from the ones before it.
+      `requestId` is the request it answers. -/
+  | sessionCost (requestId : String) (usd : Float)
   | unknown (type : String)
 
 -- Serialisation
@@ -117,8 +118,8 @@ instance : ToJson Event where
         | some r => fields ++ [("resets_at", Json.str r)]
         | none   => fields
       Json.mkObj fields
-    | .sessionCost usd =>
-      Json.mkObj [("type", "session_cost"), ("usd", ToJson.toJson usd)]
+    | .sessionCost id usd =>
+      Json.mkObj [("type", "session_cost"), ("request_id", id), ("usd", ToJson.toJson usd)]
     | .unknown t =>
       Json.mkObj [("type", "unknown"), ("event_type", t)]
 
@@ -168,7 +169,7 @@ instance : FromJson Event where
         res
     | "rate_limit" =>
       return .rateLimit (j.getObjValAs? String "resets_at" |>.toOption)
-    | "session_cost" => return .sessionCost (← j.getObjValAs? Float "usd")
+    | "session_cost" => return .sessionCost (str "request_id") (← j.getObjValAs? Float "usd")
     | "unknown" => return .unknown (str "event_type")
     | t => throw s!"unknown event type: {t}"
 
@@ -310,9 +311,10 @@ private def parseSingle (line : String) (json : Json) : Option Event :=
     some (.rateLimit ((extractStringField line "resets_at").orElse fun _ =>
       extractStringField line "resetsAt"))
   | "control_response" =>
-    some <| match (jVal json "response").bind (jVal · "response") |>.bind sessionCostOf with
-      | some usd => .sessionCost usd
-      | none     => .unknown "control_response"
+    let response := jVal json "response"
+    some <| match response, response.bind (jVal · "response") |>.bind sessionCostOf with
+      | some r, some usd => .sessionCost (jStr r "request_id") usd
+      | _, _             => .unknown "control_response"
   | other => some (.unknown other)
 
 /-- Parse a stream-json event line into the typed events it carries.
@@ -466,7 +468,7 @@ def format : Event → String
     match resetsAt with
     | some r => s!"[rate-limit] resets at {r}"
     | none   => "[rate-limit]"
-  | .sessionCost usd => s!"[cost] ${usd}"
+  | .sessionCost _ usd => s!"[cost] ${usd}"
   | .unknown t => s!"[{t}]"
 
 end Orchestra.StreamFormat

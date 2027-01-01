@@ -85,6 +85,61 @@ structure Creds where
 def Creds.processExpires (c : Creds) : Option Int :=
   c.process.bind fun m => if m.expires == 0 then none else some (Int.ofNat m.expires)
 
+/-- How one agent process's running total (`total_cost_usd`) is turned into what its session has
+    spent.
+
+    The CLI may start a resumed process from a total it saved in the conversation, which was
+    recorded when it was spent. The process is asked for it once (`Wire.sessionCost`), and only
+    the answer to that request counts, once, before the process's first result. Anything else that
+    looks like one is ignored: each would lower the base for good, and spend that is not counted
+    is the one error a budget must not make. -/
+structure ProcessCost where
+  /-- What to add to the process's total to get the session's: what the session had spent before
+      the process started, less what the process carried over. -/
+  base : Float
+  /-- The request whose answer is still awaited. -/
+  pending : Option String := none
+
+namespace ProcessCost
+
+/-- A process that has just been started in a session that had spent `spent`. -/
+def start (spent : Float) : ProcessCost := { base := spent }
+
+/-- The process was asked what its total starts from. -/
+def asked (c : ProcessCost) (requestId : String) : ProcessCost :=
+  { c with pending := some requestId }
+
+/-- The process answered request `requestId` with `carried`; `none` when that is not the answer
+    awaited. -/
+def answered (c : ProcessCost) (requestId : String) (carried : Float) : Option ProcessCost :=
+  if c.pending == some requestId then some { base := c.base - carried } else none
+
+/-- The process reported a result: an answer that comes after it is too late to be what the total
+    started from. -/
+def settled (c : ProcessCost) : ProcessCost := { c with pending := none }
+
+/-- What the session has spent once the process reports the total `reported`, given what was
+    recorded before (`spent`).
+
+    Never less than `spent`: the answer is rounded to the cent, so a turn that cost less than the
+    rounding would otherwise come out negative. -/
+def spentAfter (c : ProcessCost) (spent : Float) (reported : Option Float) : Float :=
+  match reported with
+  | some total => max spent (c.base + total)
+  | none       => spent
+
+end ProcessCost
+
+/-- Take the process's answer about what its total starts from, if `event` is the one awaited. -/
+def noteCarriedOver (sessionId : String) (cost : IO.Ref ProcessCost) (event : Event) :
+    IO Unit := do
+  let .sessionCost requestId carried := event | return
+  let taken ← cost.modifyGet fun c => match c.answered requestId carried with
+    | some c' => (true, c')
+    | none    => (false, c)
+  unless taken do
+    IO.eprintln s!"session {sessionId}: ignored a cost answer nothing was waiting for"
+
 /-- A session the daemon is holding right now. Its on-disk record is the durable half; this is
     the half that cannot be written down. -/
 structure LiveSession where
@@ -109,10 +164,8 @@ structure LiveSession where
       thing that continues, and on a backend that runs the agent elsewhere the workspace was
       carried there once. Released by `teardown`, which is also what brings it back. -/
   exec : Exec.Session
-  /-- What to add to this process's running total to get the session's: what the session had spent
-      before the process started, less what the process carried over from earlier ones. See
-      `onAgentEvent`. -/
-  costBase : IO.Ref Float
+  /-- How to read the current process's running total. See `ProcessCost`. -/
+  processCost : IO.Ref ProcessCost
   /-- Shuts down this session's MCP server. -/
   shutdownMcp : IO Unit
   /-- The authentication source this session is spending against, if one was resolved. -/
@@ -316,26 +369,12 @@ private def update (s : LiveSession) (f : SessionRecord → SessionRecord) : IO 
 What the agent says, as it says it. Called from `launchStreaming`'s stdout thread, one event at a
 time, in the order the agent emitted them. -/
 
-/-- What a session has spent once its process reports the running total `reported`, given what was
-    recorded before (`spent`) and what to add to this process's totals (`costBase`).
-
-    Never less than `spent`: the carried-over total a resumed process answers with is rounded to
-    the cent, so a turn that cost less than the rounding would otherwise come out negative. -/
-def spentAfter (spent costBase : Float) (reported : Option Float) : Float :=
-  match reported with
-  | some total => max spent (costBase + total)
-  | none       => spent
-
 /-- Record one event from the agent.
 
     Three of them mean something to the session beyond being written down: `init` names the
     conversation the CLI is actually in, which is what a later `--resume` needs; `result` ends
     the turn; and a rate-limit event carries when the limit lifts. The rest are transcript. -/
 private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO Unit := do
-  -- A resumed process says what its total starts from, before its first turn: that much of every
-  -- total it reports was recorded when it was spent.
-  if let .sessionCost carried := event then
-    s.costBase.modify (· - carried)
   if Wire.isNoise event then return
   -- Recorded against the source this session is spending, exactly as a queued run does. Without
   -- it the resolver keeps offering an account whose window is spent, and the next tasks
@@ -360,14 +399,14 @@ private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO 
     -- the CLI, enforcing `--max-budget-usd` against the true total, is nowhere near it. The
     -- record takes the total as given; the turn reports the difference it made.
     let r ← s.record.get
-    -- `costBase` is what the session had spent before *this* process started, which is zero for
+    -- `ProcessCost.base` is what the session had spent before *this* process started, which is zero for
     -- a session that has only ever had one. A woken session has had more than one, and the
     -- CLI's total counts only its own: without the base, the first turn after a wake would
     -- overwrite the accumulated spend with a few cents and report a negative cost for itself.
     -- Less what the process carried over: a CLI that resumes a conversation may start from a total
     -- it saved there, and adding that to the base would count it a second time.
-    let costBase ← s.costBase.get
-    let total := spentAfter r.costUsd costBase
+    let processCost ← s.processCost.modifyGet fun c => (c, c.settled)
+    let total := processCost.spentAfter r.costUsd
       (cost.bind (·.getNum?.toOption) |>.map (·.toFloat))
     let _ ← append s (.turnEnded r.turnCount (subtypeName sub) (some (total - r.costUsd))
                                  (durationMs.map (· / 1000)))
@@ -1065,7 +1104,12 @@ spawn_policy is not used: it queues through the client, under the client's queue
     -- practice even the `init` event lands after the set. Worth knowing rather than believing
     -- it cannot happen.
     let liveRef ← IO.mkRef (none : Option LiveSession)
+    -- Made before the first process, and read by the callback itself rather than through `liveRef`:
+    -- a resumed process is asked what its total starts from as soon as it is up, and an answer that
+    -- came before the session was registered would otherwise be lost, and the spend counted twice.
+    let processCost ← IO.mkRef (ProcessCost.start record.costUsd)
     let onEvent (e : Event) : IO Unit := do
+      noteCarriedOver record.id processCost e
       if let some s ← liveRef.get then onAgentEvent mgr s e
     -- The same sections a task's system prompt is built from, minus the shared memories: a
     -- session is held open by a person and has no `memory` field to choose them with, so the
@@ -1148,6 +1192,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
                 #[("CLAUDE_ENV_FILE", some loc.stubPath)])
         | some (l, _), none => pure (some l, #[])
         | none, _ => pure (none, #[])
+      processCost.set (.start (← recordRef.get).costUsd)
       let some stream ← Sandbox.launchStreaming agentDef repoPath port ghToken
           { mcpContext := "", model := record.model, systemPrompt,
             resume, sessionId := (← recordRef.get).agentSessionId,
@@ -1160,9 +1205,13 @@ spawn_policy is not used: it queues through the client, under the client's queue
           (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         | return .error s!"backend '{backendName}' cannot host an interactive session"
       -- Before any turn can be sent, so the answer comes before the first total it corrects. A CLI
-      -- that cannot answer leaves the base as it was.
+      -- that cannot answer leaves the base as it was. The id is noted before the request goes out.
       if resume.isSome then
-        try stream.sendLine (Wire.sessionCost (← TaskStore.generateId)) catch _ => pure ()
+        try
+          let requestId ← TaskStore.generateId
+          processCost.modify (·.asked requestId)
+          stream.sendLine (Wire.sessionCost requestId)
+        catch _ => pure ()
       -- Up: this process's token is the one to keep, and every token it replaces — the last
       -- process's, any a refresh handed its commands — is revoked now (§7.2).
       if let some (_, m) := creds then
@@ -1181,7 +1230,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
     let session : LiveSession := {
       id := record.id, fork, slot, record := recordRef, lock, stream := ← IO.mkRef (some stream)
       shutdownMcp, exec := execSession
-      authLabel := authRef, backend := backendName, costBase := ← IO.mkRef record.costUsd
+      authLabel := authRef, backend := backendName, processCost
       launch, resident, budgetDay := ← IO.mkRef day
       notes := ← IO.mkRef ((if lostConversation then
           ["Your previous conversation was lost; your memory directory is intact."]
@@ -1779,7 +1828,6 @@ private def Manager.relaunch (mgr : Manager) (s : LiveSession) (budget : Float) 
   let res ← tryFinally (do
       let r ← s.record.get
       let resume := if r.agentStarted then r.agentSessionId else none
-      s.costBase.set r.costUsd
       let _ ← append s (.notice "info" "waking the resident (its environment was kept)")
       try s.launch resume budget catch e => pure (.error (toString e)))
     mgr.dropAwake

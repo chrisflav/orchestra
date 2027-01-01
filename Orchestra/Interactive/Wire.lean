@@ -65,7 +65,8 @@ def interrupt (requestId : String) : String :=
     Sent once, to a process that resumes a conversation, before its first turn. The CLI saves its
     total in the conversation and loads it again on `--resume`, so a resumed process does not count
     from zero — and it does not count from the last total reported either, because the save is not
-    made on every exit. What it starts from is something only the process can say. -/
+    made on every exit. What it starts from is something only the process can say. The answer
+    counts only under this `requestId` (`ProcessCost.answered`). -/
 def sessionCost (requestId : String) : String :=
   Json.compress <| Json.mkObj [
     ("type", .str "control_request"),
@@ -89,7 +90,7 @@ def endsTurn : Event → Bool
     for, and both would otherwise land in the transcript as an unknown event with no content. -/
 def isNoise : Event → Bool
   | .unknown t => t == "keep_alive" || t == "control_response" || t == "control_cancel_request"
-  | .sessionCost _ => true
+  | .sessionCost .. => true
   | _          => false
 
 end Orchestra.Interactive.Wire

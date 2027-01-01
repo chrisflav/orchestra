@@ -444,9 +444,10 @@ inbox item and why.
 **The day's budget** is enforced by the process: every agent process a resident starts gets
 `--max-budget-usd` = what is left of today's `budget_per_day` (spend is recorded per turn in
 `resident_spend`; a process that resumes a conversation is first asked what its cost total starts
-from, so that what it carried over is not counted again). A process whose budget day has rolled over is restarted before its next turn,
-to pick up the new allowance. A spent day pauses the resident (`paused: budget:<day>`); its inbox
-keeps filling and the next day it is woken with everything that arrived.
+from, so that what it carried over is not counted again). A process whose budget day has rolled
+over is restarted before its next turn, to pick up the new allowance. A spent day pauses the
+resident (`paused: budget:<day>`); its inbox keeps filling and the next day it is woken with
+everything that arrived.
 
 **Asleep: warm, then cold.** After `process_idle_seconds` idle the agent process is stopped and
 everything else kept — the environment (on Kubernetes, the pod), the MCP server — but its kleis
