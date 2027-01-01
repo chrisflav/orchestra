@@ -58,7 +58,7 @@ describe("the resident task limit control", () => {
     expect(withAuth(false)).toBe("");
     expect(withAuth(null)).toBe("");
     expect(withAuth(true, { maxTasksPerDay: null })).toBe("");
-    expect(withAuth(true, { maxTasksPerDay: undefined })).toBe("");
+    expect(withAuth(true, { maxTasksPerDay: undefined } as never)).toBe("");
   });
 
   it("PUTs a number, DELETEs to go back, and hands on what the server says", async () => {
