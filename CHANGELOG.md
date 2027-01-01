@@ -74,6 +74,11 @@
 - **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
   (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
   of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
+- **A resumed session is no longer charged twice for what it spent before.** Claude Code saves its
+  running cost in the conversation and loads it again on `--resume`; orchestra took the resumed
+  process's total as starting from zero, so a wake could add the earlier spend again, and a
+  resident could be paused for a daily budget it had not spent. Orchestra now asks a resumed
+  process what its total starts from. Spend already recorded is not corrected.
 - **Dashboard: mark a resident's schedule trusted or untrusted.** The resident page lists each
   scheduled wake-up with a Trust / Untrust button for the operator session, calling
   `PUT /api/v1/residents/{name}/schedules/{id}/trust`. Marking one trusted shows the schedule's

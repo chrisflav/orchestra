@@ -65,6 +65,47 @@ def interruptIsAControlRequestCarryingItsId : Test := do
   | none => TestM.fail "the parser requires a request object"
 
 @[test]
+def theCarriedOverCostIsAskedForAndRead : Test := do
+  let line := Wire.sessionCost "req-2"
+  TestM.assertEqual (str line "type") "control_request"
+  TestM.assertEqual ((field line "request").bind
+    (·.getObjValAs? String "subtype" |>.toOption)) (some "get_session_cost")
+  let answer (text : String) : Option Event := StreamFormat.parseEvent <| Json.compress <|
+    Json.mkObj [("type", "control_response"), ("response", Json.mkObj [
+      ("subtype", "success"), ("request_id", "req-2"),
+      ("response", Json.mkObj [("text", .str text)])])]
+  let cost (e : Option Event) : Option Float := match e with
+    | some (.sessionCost usd) => some usd
+    | _ => none
+  TestM.assert (cost (answer "Estimated cost:        $3.42\nTotal duration (API):  0s\n\
+Usage by model:\n     claude-opus-5-5:  1 input, 1 output ($3.40)") == some 3.42)
+    (msg := "the total, not a model's share of it")
+  TestM.assert (cost (answer "Estimated cost:        $0.0000\nTotal duration (API):  0s") == some 0.0)
+    (msg := "a process that carried nothing over says so")
+  TestM.assert (cost (answer "Estimated cost:        $1,234.56") == some 1234.56)
+    (msg := "a thousands separator is not the end of the number")
+  -- An older CLI refuses the request, and an interrupt is acknowledged with no cost in it.
+  for other in [r#"{"type":"control_response","response":{"subtype":"error","request_id":"r","error":"x"}}"#,
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"r"}}"#] do
+    match StreamFormat.parseEvent other with
+    | some (.unknown t) => TestM.assertEqual t "control_response"
+    | _ => TestM.fail "any other answer stays what it was"
+  TestM.assert (Wire.isNoise (.sessionCost 3.42)) (msg := "and it is not part of the conversation")
+
+@[test]
+def aResumedProcessIsNotChargedForWhatItCarriedOver : Test := do
+  let near (a b : Float) : Bool := (a - b).abs < 0.0001
+  -- $5 recorded; the process resumes from a saved $3.42 and spends 10 cents, then 20.
+  let base := 5.0 - 3.42
+  let first := spentAfter 5.0 base (some 3.52)
+  TestM.assert (near first 5.10) s!"the first turn costs what it spent, got {first}"
+  let second := spentAfter first base (some 3.72)
+  TestM.assert (near second 5.30) s!"and so does the second, got {second}"
+  TestM.assert (near (spentAfter 5.0 5.0 (some 0.1)) 5.10) "a process that starts from zero"
+  TestM.assert (spentAfter 5.0 base (some 3.4165) == 5.0) "rounding never makes a turn negative"
+  TestM.assert (spentAfter 5.0 base none == 5.0) "a result with no total adds nothing"
+
+@[test]
 def aResultEndsTheTurnWhateverTheOutcome : Test := do
   -- Every result ends the turn. Which *kind* of ending it was is the subtype's business, read
   -- by the session manager; a turn that ended badly is still a turn that ended.

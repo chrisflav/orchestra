@@ -109,7 +109,9 @@ structure LiveSession where
       thing that continues, and on a backend that runs the agent elsewhere the workspace was
       carried there once. Released by `teardown`, which is also what brings it back. -/
   exec : Exec.Session
-  /-- What the session had spent before this process started. See `onAgentEvent`. -/
+  /-- What to add to this process's running total to get the session's: what the session had spent
+      before the process started, less what the process carried over from earlier ones. See
+      `onAgentEvent`. -/
   costBase : IO.Ref Float
   /-- Shuts down this session's MCP server. -/
   shutdownMcp : IO Unit
@@ -314,12 +316,26 @@ private def update (s : LiveSession) (f : SessionRecord → SessionRecord) : IO 
 What the agent says, as it says it. Called from `launchStreaming`'s stdout thread, one event at a
 time, in the order the agent emitted them. -/
 
+/-- What a session has spent once its process reports the running total `reported`, given what was
+    recorded before (`spent`) and what to add to this process's totals (`costBase`).
+
+    Never less than `spent`: the carried-over total a resumed process answers with is rounded to
+    the cent, so a turn that cost less than the rounding would otherwise come out negative. -/
+def spentAfter (spent costBase : Float) (reported : Option Float) : Float :=
+  match reported with
+  | some total => max spent (costBase + total)
+  | none       => spent
+
 /-- Record one event from the agent.
 
     Three of them mean something to the session beyond being written down: `init` names the
     conversation the CLI is actually in, which is what a later `--resume` needs; `result` ends
     the turn; and a rate-limit event carries when the limit lifts. The rest are transcript. -/
 private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO Unit := do
+  -- A resumed process says what its total starts from, before its first turn: that much of every
+  -- total it reports was recorded when it was spent.
+  if let .sessionCost carried := event then
+    s.costBase.modify (· - carried)
   if Wire.isNoise event then return
   -- Recorded against the source this session is spending, exactly as a queued run does. Without
   -- it the resolver keeps offering an account whose window is spent, and the next tasks
@@ -348,10 +364,11 @@ private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO 
     -- a session that has only ever had one. A woken session has had more than one, and the
     -- CLI's total counts only its own: without the base, the first turn after a wake would
     -- overwrite the accumulated spend with a few cents and report a negative cost for itself.
+    -- Less what the process carried over: a CLI that resumes a conversation may start from a total
+    -- it saved there, and adding that to the base would count it a second time.
     let costBase ← s.costBase.get
-    let processTotal := (cost.bind (·.getNum?.toOption) |>.map (·.toFloat)).getD
-      (r.costUsd - costBase)
-    let total := costBase + processTotal
+    let total := spentAfter r.costUsd costBase
+      (cost.bind (·.getNum?.toOption) |>.map (·.toFloat))
     let _ ← append s (.turnEnded r.turnCount (subtypeName sub) (some (total - r.costUsd))
                                  (durationMs.map (· / 1000)))
     if let some (name, _) := s.resident then
@@ -1142,6 +1159,10 @@ spawn_policy is not used: it queues through the client, under the client's queue
           (session := execSession) (mcpToken := mcpToken) (kleis := kleisLaunch)
           (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         | return .error s!"backend '{backendName}' cannot host an interactive session"
+      -- Before any turn can be sent, so the answer comes before the first total it corrects. A CLI
+      -- that cannot answer leaves the base as it was.
+      if resume.isSome then
+        try stream.sendLine (Wire.sessionCost (← TaskStore.generateId)) catch _ => pure ()
       -- Up: this process's token is the one to keep, and every token it replaces — the last
       -- process's, any a refresh handed its commands — is revoked now (§7.2).
       if let some (_, m) := creds then
