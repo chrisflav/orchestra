@@ -71,6 +71,13 @@
 
 ### Other changes
 
+- **A resident's turn no longer marks its Claude source limited when no limit was hit.** Claude
+  Code sends a `rate_limit_event` whenever what it knows about its limits changes, with a `status`
+  of `allowed`, `allowed_warning` or `rejected`. Every such event used to block the session's source
+  for about an hour, so queued tasks waited on "all sources limited" while the account was far
+  from its limits. Now only `rejected` does, or, from a CLI too old to send a status, an event
+  naming a reset still in the future. The reset time is also read when the CLI gives it as epoch
+  seconds (its current shape), not only as a timestamp.
 - **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
   (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
   of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
