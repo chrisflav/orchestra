@@ -368,6 +368,13 @@ private def update (s : LiveSession) (f : SessionRecord → SessionRecord) : IO 
     saveSession r
   finally s.lock.unlock
 
+/-- `resolved` under the number of tasks resident `name` may queue a day now (`Resident.taskLimit`),
+    which an operator may have set in place of its spawn policy's. Not `private`, so that its test
+    can ask it. -/
+def residentSpawn [Monad m] [MonadResidentStore m] (name : String) (resolved : ResolvedSpawn) :
+    m ResolvedSpawn :=
+  return { resolved with maxTasks := ← Resident.taskLimit name resolved.maxTasks }
+
 /-- Whether the daily budget of resident `name` was raised since the process of `s` was started, and
     some of it is left on `day`. `false` when it cannot be read: the pause it would have spared the
     resident is the safe side of a budget. Not `private`, so that its test can ask it. -/
@@ -1116,7 +1123,14 @@ spawn_policy is not used: it queues through the client, under the client's queue
       spawnPolicy := if apiClient.isSome then none else resident.bind (·.2.spawnPolicy)
       residentWatchTools := apiClient.isNone
       spawnContext := { backend := some backendName, model := record.model }
-      enqueueTask := resident.map fun _ => fun resolved _ => do
+      -- The number is the operator's, when one is set, read at each call: it holds at once, in the
+      -- turn that is running too. When it cannot be read nothing is queued, as the one set may be
+      -- lower than the policy's.
+      enqueueTask := resident.map fun (name, _) => fun resolved _ => do
+        let resolved ← match ← (residentSpawn name resolved : IO ResolvedSpawn).toBaseIO with
+          | .ok r    => pure r
+          | .error e => return .error s!"no task was queued: could not read how many this \
+resident may queue: {e}"
         let day ← Resident.today mgr.cfg.residents.timezone
         TaskRunner.enqueueTaskImpl appConfig resolved s!"{record.id}@{day}"
       spawnerId := resident.map fun _ => record.id

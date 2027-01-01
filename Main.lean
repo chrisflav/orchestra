@@ -2357,6 +2357,12 @@ private def residentHandler (p : Parsed) : IO UInt32 := do
         | some n => Client.put cfg path (Lean.Json.mkObj [("budgetPerDay", .num n)]).compress
         | none   => Client.delete cfg path
       return ← apiCall call fun j => IO.println (Client.str j "message")
+    if let .maxTasks _ limit := cmd then
+      let call := match limit with
+        | some n => Client.put cfg path
+            (Lean.Json.mkObj [("maxTasksPerDay", Lean.ToJson.toJson n)]).compress
+        | none   => Client.delete cfg path
+      return ← apiCall call fun j => IO.println (Client.str j "message")
     if let .schedule _ := cmd then
       let prompt ← match flagStr "prompt-file" with
         | some f =>
@@ -2418,6 +2424,12 @@ last active {Client.str j "lastActivityAt"}, budget day {Client.str j "budgetDay
             | some c => s!" (configured: {usd c})"
             | none   => ""
           IO.println s!"  daily budget set by the operator at {at_}{configured}"
+        if let .ok n := j.getObjValAs? Nat "maxTasksPerDay" then
+          let set := match (j.getObjValAs? String "maxTasksSetAt").toOption with
+            | some at_ => s!", set by the operator at {at_} \
+(configured: {Client.nat j "configuredMaxTasksPerDay"})"
+            | none     => ""
+          IO.println s!"  tasks it may queue a day: {n}{set}"
         if let .ok e := j.getObjValAs? String "error" then IO.println s!"  last error: {e}"
         let inbox := (j.getObjVal? "inbox").toOption.getD Lean.Json.null
         let (items, total) := Client.items inbox
@@ -2457,7 +2469,7 @@ private def residentCmd : Cmd := `[Cli|
 `watches NAME`, `watch NAME STREAM [TOPIC…]`, `unwatch NAME STREAM [TOPIC…]`, `schedules NAME`, \
 `schedule NAME (--at TIME | --cron EXPR) [--tz ZONE] (--prompt TEXT | --prompt-file FILE)`, \
 `unschedule NAME ID`, `schedule-trust NAME ID trusted|untrusted`, \
-`budget NAME USD|configured`."
+`budget NAME USD|configured`, `max-tasks NAME NUMBER|configured`."
 
   FLAGS:
     "api-url" : String; "Backend to talk to (default: $ORCHESTRA_API_URL, or \

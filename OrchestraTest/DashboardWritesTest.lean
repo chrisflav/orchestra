@@ -38,6 +38,7 @@ private def host : HostReads Fake.M where
   taskLogSummary _ _ := return {}
   listenerCount := return 0
   residentDay _ := return "2026-07-24"
+  residentHasClient name := return name == "librarian"
   residentFeeds _ := return [("feed-a", { name := "zulip", site := "zulip.example" })]
   feedStatus _ := return none
   secrets := return []
@@ -449,6 +450,66 @@ def residents_aBudgetPauseIsTheDaemonsToLift : Test := do
   TestM.assertEqual w3.residentBudgets.size 1 (msg := "set all the same")
   TestM.assertEqual (status operators.join, sentTypes w4) ("200", [])
     (msg := "an operator's pause is not the budget's")
+
+/-- `residentWorld` where both residents have a spawn policy; an API client names the librarian. -/
+private def spawningWorld : Fake.World :=
+  let idn (name : String) := (name, s!"\{\"name\": \"{name}\", \"resident\": \
+\{\"spawn_policy\": \{\"max_tasks\": 3, \"max_budget\": 2}}}", (none : Option String))
+  { residentWorld with identities := [idn "secretary", idn "librarian"] }
+
+@[test]
+def residents_onlyTheOperatorSetsATaskLimitAndWithinBounds : Test := do
+  let put (who : Principal) (body : String) (name := "secretary") :=
+    write who .put s!"residents/{name}/max-tasks" body
+  let (r, w) ← runFake (do
+    return (← [put (.client secretaryClient) "{\"maxTasksPerDay\": 9}",
+        write (.client secretaryClient) .delete "residents/secretary/max-tasks",
+        renderStoreWrite host id none (.client secretaryClient) .put "residents/secretary/max-tasks"
+          "{\"maxTasksPerDay\": 9}",
+        put .operator "{\"maxTasksPerDay\": \"5\"}", put .operator "{\"maxTasksPerDay\": null}",
+        put .operator "{\"maxTasksPerDay\": -1}", put .operator "{\"maxTasksPerDay\": 1.5}",
+        put .operator "{\"maxTasksPerDay\": 101}", put .operator "{\"maxTasksPerDay\": 1e400}",
+        put .operator "{}", put .operator "{\"maxTasksPerDay\": 5}" "nobody",
+        put .operator "{\"maxTasksPerDay\": 5}" "librarian",
+        write .operator .post "residents/secretary/max-tasks" "{\"maxTasksPerDay\": 5}"].mapM id,
+      ← put .operator "{\"maxTasksPerDay\": 0}", ← put .operator "{\"maxTasksPerDay\": 5}"))
+    spawningWorld
+  let some (refused, zero, set) := r | return
+  TestM.assertEqual (refused.map status)
+    ["403", "403", "403", "400", "400", "400", "400", "400", "400", "400", "404", "409", "405"]
+  TestM.assertEqual (status zero, status set) ("200", "200") (msg := answer set)
+  TestM.assert (mentions (answer set) "\"maxTasksPerDay\":5" &&
+    mentions (answer set) "\"configuredMaxTasksPerDay\":3") (msg := answer set)
+  TestM.assertEqual (w.residentTaskLimits.toList.map fun l => (l.resident, l.max_tasks))
+    [("secretary", 5)] (msg := "only the operator's is stored, in place of the one before")
+  TestM.assertEqual (sentTypes w) [] (msg := "nothing is asked of the daemon")
+  let (r, _) ← runFake (put .operator "{\"maxTasksPerDay\": 5}") residentWorld
+  TestM.assertEqual (status r.join) "409" (msg := "without a spawn policy there is nothing to limit")
+
+/-- The page shows the limit in force, the configured one and when the operator's was set, and the
+    day's ceiling follows; a resident that queues through an API client has none of them. -/
+@[test]
+def residents_aTaskLimitIsShownAndRemoved : Test := do
+  let state (name : String) : Fake.M String := do
+    match ← renderStoreApi host none s!"residents/{name}" .empty none with
+    | some (.ok j) => return ",".intercalate <|
+        (["maxTasksPerDay", "configuredMaxTasksPerDay", "maxTasksSetAt"].map fun k =>
+          ((j.getObjVal? k).toOption.map (·.compress)).getD "absent") ++
+        [((j.getObjVal? "tasksToday" >>= (·.getObjVal? "ceiling")).toOption.map (·.compress)).getD
+          "absent"]
+    | _ => return "no answer"
+  let (r, _) ← runFake (do
+    let _ ← write .operator .put "residents/secretary/max-tasks" "{\"maxTasksPerDay\": 5}"
+    let set ← state "secretary"
+    let removed ← write .operator .delete "residents/secretary/max-tasks"
+    return (set, removed, ← state "secretary", ← state "librarian",
+      ← write .operator .delete "residents/secretary/max-tasks")) spawningWorld
+  let some (set, removed, after, viaClient, again) := r | return
+  TestM.assertEqual set "5,3,\"2026-07-24T00:00:00Z\",10"
+  TestM.assert (mentions (answer removed) "configured one again, 3 tasks.") (msg := answer removed)
+  TestM.assertEqual after "3,3,null,6"
+  TestM.assertEqual viaClient "null,null,null,null"
+  TestM.assert (mentions (answer again) "already was") (msg := answer again)
 
 @[test]
 def residents_aWatchOnAFeedItDoesNotHaveIsRefusedBeforeTheDaemon : Test := do

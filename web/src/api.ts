@@ -846,10 +846,11 @@ export interface ResidentFeed {
 export interface ResidentTask {
   id: string;
   label: string;
+  /** Of its latest run. */
   status: string;
   /** What is known to be spent; `null` when it ran and its log does not say. */
   spent: number | null;
-  /** False while a process of it has not reported: `spent` is then a lower bound. */
+  /** False when `spent` is a lower bound: a run has not reported, or a conversation was resumed. */
   costComplete: boolean;
   budget: number;
   /** 1, and one more for every retry or resume. */
@@ -862,7 +863,7 @@ export interface ResidentTasksToday {
   /** Tasks whose cost is not, or not wholly, known. */
   unknownCost: number;
   budget: number;
-  /** `max_tasks * max_budget` of its spawn policy; `null` when that sets no `max_budget`. */
+  /** What its spawn policy allows a day, retries and resumes aside; `null` without a `max_budget`. */
   ceiling: number | null;
   items: ResidentTask[];
 }
@@ -871,6 +872,14 @@ export interface ResidentDetail extends ResidentSummary {
   /** This and the total are absent from a backend older than them. */
   tasksToday?: ResidentTasksToday;
   totalSpentToday?: number;
+  /**
+   * How many tasks it may queue a day: the operator's number when one is set, else the configured
+   * one. `null` when it queues under no spawn policy; absent from a backend older than these three.
+   */
+  maxTasksPerDay?: number | null;
+  configuredMaxTasksPerDay?: number | null;
+  /** When the operator set the one in force; `null` when it is the configured one. */
+  maxTasksSetAt?: string | null;
   inbox: { items: InboxItem[]; total: number };
   watches: ResidentWatch[];
   /** Absent from a backend older than scheduled wake-ups. */
@@ -897,6 +906,19 @@ export async function setResidentBudget(name: string, usd: number | null): Promi
     usd === null
       ? await sessionCall(path, "DELETE")
       : await sessionCall(path, "PUT", { budgetPerDay: usd });
+  return ((await res.json()) as { message: string }).message;
+}
+
+/**
+ * Set how many tasks a resident may queue a day, or with `null` go back to the configured number.
+ * The operator's alone. Answers the server's sentence about it.
+ */
+export async function setResidentMaxTasks(name: string, limit: number | null): Promise<string> {
+  const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/max-tasks`;
+  const res =
+    limit === null
+      ? await sessionCall(path, "DELETE")
+      : await sessionCall(path, "PUT", { maxTasksPerDay: limit });
   return ((await res.json()) as { message: string }).message;
 }
 

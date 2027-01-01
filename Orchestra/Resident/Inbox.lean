@@ -22,6 +22,8 @@ The tables a resident session adds to the record database (`docs/design/resident
 * `resident_spend` — USD per resident per budget day, from each turn's cost. What the day's
   remaining allowance, and so the next process's `--max-budget-usd`, is computed from.
 * `resident_budget` — the daily budget an operator set in place of the configured one, if any.
+* `resident_task_limit` — likewise how many tasks it may queue a day, in place of its spawn
+  policy's `max_tasks`.
 
 `(resident, source, event_id)` is unique, so a source that hands the same event twice — a feed that
 reconnects and replays, a listener tick that dies after delivering — inserts it once.
@@ -141,6 +143,25 @@ def clearDailyBudget [Monad m] [MonadResidentStore m] (resident : String) : m Bo
 def dailyBudget [Monad m] [MonadResidentStore m] (resident : String) (configured : Float) :
     m Float := do
   return (← budgetSet? resident).map (·.1) |>.getD configured
+
+/-- How many tasks a day an operator lets `resident` queue, and since when; `none` while the
+    `max_tasks` of its spawn policy is in force. -/
+def taskLimitSet? [Monad m] [MonadResidentStore m] (resident : String) :
+    m (Option (Nat × String)) := do
+  return (← taskLimitRows resident)[0]?.map fun r => (r.max_tasks.toNat, r.set_at)
+
+/-- Set how many tasks `resident` may queue a day, in place of the configured number. -/
+def setTaskLimit [MonadResidentStore m] (resident : String) (maxTasks : Nat) : m Unit :=
+  saveTaskLimitRow resident maxTasks
+
+/-- Go back to `resident`'s configured number; answers whether another was set. -/
+def clearTaskLimit [Monad m] [MonadResidentStore m] (resident : String) : m Bool := do
+  return (← deleteTaskLimitRow resident) > 0
+
+/-- How many tasks `resident` may queue a day: what an operator set, if anything, and otherwise
+    `configured`, its spawn policy's `max_tasks`. -/
+def taskLimit [Monad m] [MonadResidentStore m] (resident : String) (configured : Nat) : m Nat := do
+  return (← taskLimitSet? resident).map (·.1) |>.getD configured
 
 /-- The least that is left of a day's budget with a turn still worth starting. `--max-budget-usd`
     reaches the agent with six decimals and a turn costs more than a cent, so below this the day is

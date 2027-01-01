@@ -453,6 +453,10 @@ private def maxSessionBudgetLabel : String := usdLabel maxSessionBudgetUsd
     `residents.budget_per_day` defaults to. What configuration says is not held to it. -/
 private def maxResidentBudgetUsd : Float := 1000.0
 
+/-- The most tasks a day an operator may let a resident queue: a bound on a slip of the keyboard, as
+    `maxResidentBudgetUsd` is. A `max_tasks` in configuration is not held to it. -/
+private def maxResidentTasksPerDay : Nat := 100
+
 private structure Page where
   size   : Nat
   skip   : Nat
@@ -743,6 +747,9 @@ structure HostReads (m : Type → Type) where
   listenerCount : m Nat
   /-- Today's budget day in zone `tz` (`Resident.today`). -/
   residentDay : (tz : String) → m String
+  /-- Whether an API client names resident `name` (`ApiClient.forResident`); `false` when the
+      client files cannot be read, as the daemon takes it. -/
+  residentHasClient : (name : String) → m Bool
   /-- The Zulip feeds that deliver to a resident (`Resident.Zulip.feedsOf`). -/
   residentFeeds : (resident : String) → m (List (String × Resident.ZulipFeed))
   /-- A feed's connection, if its runner is up (`Resident.Zulip.statusOf`). -/
@@ -761,6 +768,7 @@ def hostReads (configPath : Option System.FilePath) : HostReads IO where
   taskLogSummary := TaskLog.logSummary
   listenerCount := return (← Listener.loadAllListenerConfigs).size
   residentDay := Resident.today
+  residentHasClient name := try return (← ApiClient.forResident name).isSome catch _ => pure false
   residentFeeds := Resident.Zulip.feedsOf
   feedStatus := Resident.Zulip.statusOf
 
@@ -1632,6 +1640,15 @@ private def residentSettingsFor [Monad m] [MonadExceptOf IO.Error m] [MonadConfi
   let idn ← try Identity.loadIdentity name catch _ : IO.Error => pure none
   return (cfg, idn.bind (·.resident) |>.map (·.settings cfg))
 
+/-- The spawn policy resident `name` queues under: `none` when it has none, and when an API client
+    names it, since it then queues through that client and its spawn policy is not used. -/
+private def residentSpawnPolicy [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
+    [MonadIdentityStore m] (h : HostReads m) (configPath : Option System.FilePath)
+    (name : String) : m (Option SpawnPolicy) := do
+  let (_, settings) ← residentSettingsFor configPath name
+  let some policy := settings.bind (·.spawnPolicy) | return none
+  return if ← h.residentHasClient name then none else some policy
+
 /-- What a resident is doing, in the words the design uses: running, idle, warm, cold, paused —
     and waking, between cold and idle. -/
 def residentState : Interactive.SessionStatus → String
@@ -1708,11 +1725,15 @@ private def residentDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m
   let base ← residentJson h configPath r
   -- What the tasks it queued today spent, beside what it spent itself. Here and not in the list,
   -- which is polled and would read the logs of every resident's tasks.
-  let (cfg, settings) ← residentSettingsFor configPath name
-  let day ← h.residentDay cfg.timezone
-  let tasks := Resident.TaskSpend.summarize name day (settings.bind (·.spawnPolicy))
+  -- The day and its spend are the ones `base` says, not read again: the answer must not be of two
+  -- days when midnight falls between.
+  let day := (base.getObjValAs? String "budgetDay").toOption.getD ""
+  let own := (base.getObjValAs? Float "spentToday").toOption.getD 0.0
+  let policy ← residentSpawnPolicy h configPath name
+  let limitSet ← Resident.taskLimitSet? name
+  let inForce := policy.map fun p => { p with maxTasks := (limitSet.map (·.1)).getD p.maxTasks }
+  let tasks := Resident.TaskSpend.summarize name day inForce
     (← Resident.TaskSpend.tasksOn h.taskLogSummary name day)
-  let own ← Resident.spentOn name day
   let (recent, total) ← Resident.recent name 20
   let watches ← Resident.listWatches name
   let schedules ← Resident.listSchedules name
@@ -1730,6 +1751,10 @@ private def residentDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m
     ("items", Json.arr (recent.map ToJson.toJson)), ("total", ToJson.toJson total)])
     |>.setObjVal! "tasksToday" tasks.toJson
     |>.setObjVal! "totalSpentToday" (ToJson.toJson (own + tasks.spent))
+    -- The one in force: the operator's, when one is set (`maxTasksSetAt`), else its policy's.
+    |>.setObjVal! "maxTasksPerDay" (optNum (inForce.map (·.maxTasks)))
+    |>.setObjVal! "configuredMaxTasksPerDay" (optNum (policy.map (·.maxTasks)))
+    |>.setObjVal! "maxTasksSetAt" (optNormIso (limitSet.map (·.2)))
     |>.setObjVal! "watches" (Json.arr (watches.map ToJson.toJson))
     |>.setObjVal! "schedules" (Json.arr (schedules.map ToJson.toJson))
     |>.setObjVal! "feeds" (Json.arr feeds.toArray))
@@ -2607,6 +2632,46 @@ next budget day.")
     ("configuredBudgetPerDay", optNum configured),
     ("resumed", Json.bool resumed), ("message", Json.str (said ++ after))])
 
+/-- The number of tasks a day a `PUT …/max-tasks` asks for. 0 is let through, unlike in a policy: it
+    is how an operator stops a resident from queueing until it is removed again. -/
+private def parseMaxTasks (body : String) : Except String Nat := do
+  let v ← (Json.parse body >>= (·.getObjVal? "maxTasksPerDay")).mapError fun _ =>
+    "the body must be a JSON object {\"maxTasksPerDay\": <number>}"
+  let bad := s!"'maxTasksPerDay' must be a whole number from 0 to {maxResidentTasksPerDay}"
+  let n ← v.getNat?.mapError fun _ => bad
+  if n > maxResidentTasksPerDay then throw bad
+  return n
+
+/-- Set how many tasks `name` may queue per budget day, or with `none` go back to its spawn policy's
+    `max_tasks`. The operator's alone, as its budget is. Nothing is asked of the daemon: every
+    `queue_task` call reads it (`Interactive.residentSpawn`).
+
+    Refused for a resident that has no spawn policy, or does not queue under it: a number alone does
+    not say what it may queue. -/
+private def residentMaxTasks [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadLogger m] [MonadInteractiveStore m] [MonadResidentStore m]
+    (h : HostReads m) (configPath : Option System.FilePath) (name : String) (max? : Option Nat) :
+    m WriteResult := do
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  let configured := (← residentSpawnPolicy h configPath name).map (·.maxTasks)
+  let tasks (n : Nat) := s!"{n} task{if n == 1 then "" else "s"}"
+  let said ← match max?, configured with
+    | some _, none => return .conflict s!"{name} does not queue tasks under a spawn policy of its \
+own: it has none, or it queues through an API client, whose queue_policy sets the limit"
+    | some n, some _ => do
+      Resident.setTaskLimit name n
+      pure s!"{name} may now queue {tasks n} a day."
+    | none, _ => do
+      let was ← Resident.clearTaskLimit name
+      let figure := (configured.map fun c => s!", {tasks c}").getD ""
+      pure (if was then s!"The daily task limit of {name} is the configured one again{figure}."
+        else s!"The daily task limit of {name} already was the configured one{figure}.")
+  logLine s!"[resident {name}] by the operator: {said}"
+  return .ok (Json.mkObj [("name", Json.str name),
+    ("maxTasksPerDay", optNum (configured.map fun c => max?.getD c)),
+    ("configuredMaxTasksPerDay", optNum configured),
+    ("message", Json.str said)])
+
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
 private def interruptInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
     [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) : m WriteResult := do
@@ -2704,6 +2769,18 @@ its client file; queue as the operator with `orchestra queue add`")
     match principal with
     | .client _ => return some (.forbidden "only the operator sets a resident's budget")
     | .operator => return some (← residentBudget configPath name none)
+  -- How many tasks it may queue a day, likewise.
+  | ["residents", name, "max-tasks"], .put =>
+    match principal with
+    | .client _ => return some (.forbidden "only the operator sets how many tasks a resident may queue")
+    | .operator =>
+      match parseMaxTasks body with
+      | .error e => return some (.badRequest e)
+      | .ok n    => return some (← residentMaxTasks h configPath name (some n))
+  | ["residents", name, "max-tasks"], .delete =>
+    match principal with
+    | .client _ => return some (.forbidden "only the operator sets how many tasks a resident may queue")
+    | .operator => return some (← residentMaxTasks h configPath name none)
   | _, _ => return none
 
 /-- The lock `queueForClient` counts and queues under. -/
@@ -3673,6 +3750,7 @@ def apiRoutes : Array (String × Array String) :=
     ("residents/{name}/resume",  #["post"]),
     ("residents/{name}/reset",   #["post"]),
     ("residents/{name}/budget",  #["put", "delete"]),
+    ("residents/{name}/max-tasks", #["put", "delete"]),
     ("residents/{name}/watches", #["get", "post"]),
     ("residents/{name}/unwatch", #["post"]),
     ("residents/{name}/schedules", #["get", "post"]),

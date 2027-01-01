@@ -1705,7 +1705,7 @@ a.row:hover .row-title {
   gap: 6px;
 }
 
-/* A resident's daily budget. */
+/* A resident's daily budget, and its tasks per day. */
 .budget-form .cancel {
   flex-wrap: wrap;
 }

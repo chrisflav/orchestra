@@ -6,7 +6,7 @@ import Orchestra.TaskStore
 
 The tables a resident adds to the record database (`docs/design/resident-sessions.md`): its inbox
 (`resident_inbox`), what it spent per budget day (`resident_spend`), the daily budget an operator
-set for it (`resident_budget`), what the delivery loop keeps about it (`resident_runtime`), its
+set for it (`resident_budget`) and how many tasks a day (`resident_task_limit`), what the delivery loop keeps about it (`resident_runtime`), its
 scheduled wake-ups (`resident_schedule`) and the Zulip topics it watches (`resident_watch`).
 `MonadResidentStore m` is the right to read and write them. Its `IO` instance is the PostgreSQL code
 that used to sit inline in `Resident/Inbox.lean`, `Resident/Schedule.lean` and
@@ -76,6 +76,12 @@ class MonadResidentStore (m : Type → Type) where
   saveBudgetRow : (resident : String) → (usdPerDay : Float) → m Unit
   /-- Remove the daily budget set for `resident`; answers how many rows went. -/
   deleteBudgetRow : (resident : String) → m Nat
+  /-- How many tasks a day an operator lets `resident` queue: at most one row. -/
+  taskLimitRows : (resident : String) → m (Array Store.ResidentTaskLimitRow)
+  /-- Insert or replace the task limit of `resident`, stamped with the time of the write. -/
+  saveTaskLimitRow : (resident : String) → (maxTasks : Nat) → m Unit
+  /-- Remove the task limit set for `resident`; answers how many rows went. -/
+  deleteTaskLimitRow : (resident : String) → m Nat
   /-- The runtime of `resident`: at most one row. -/
   runtimeRows : (resident : String) → m (Array Store.ResidentRuntimeRow)
   /-- Insert or replace the runtime keyed by its `resident`. -/
@@ -108,6 +114,7 @@ class MonadResidentStore (m : Type → Type) where
 
 export MonadResidentStore (insertInboxRow inboxRows recentInboxRows markInboxRowsSent
   confirmInboxRows deleteInboxRows spendRows addSpendRow budgetRows saveBudgetRow deleteBudgetRow
+  taskLimitRows saveTaskLimitRow deleteTaskLimitRow
   runtimeRows saveRuntimeRow scheduleRows
   addScheduleRow deleteScheduleRow setScheduleTrustRow recordScheduleFire deleteScheduleRows watchRows saveWatchRow
   deleteWatchRow deleteWatchRows)
@@ -244,6 +251,22 @@ private def deleteBudgetRowIO (resident : String) : IO Nat :=
     (.eq (.var Store.ResidentBudgetRowIndex.resident .text) (.text resident))
 
 open Db.Query.DSL in
+private def taskLimitRowsIO (resident : String) : IO (Array Store.ResidentTaskLimitRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.ResidentTaskLimitRow
+    guard r.resident = resident
+    select r
+
+private def saveTaskLimitRowIO (resident : String) (maxTasks : Nat) : IO Unit := do
+  let now ← TaskStore.currentIso8601
+  Store.run <| HasModel.save ({ resident, max_tasks := maxTasks, set_at := now } :
+    Store.ResidentTaskLimitRow)
+
+private def deleteTaskLimitRowIO (resident : String) : IO Nat :=
+  Store.run <| HasModel.delete (α := Store.ResidentTaskLimitRow)
+    (.eq (.var Store.ResidentTaskLimitRowIndex.resident .text) (.text resident))
+
+open Db.Query.DSL in
 private def runtimeRowsIO (resident : String) : IO (Array Store.ResidentRuntimeRow) :=
   Store.run <| HasModel.fetch <| query% do
     let r ← from Store.ResidentRuntimeRow
@@ -354,6 +377,9 @@ instance : MonadResidentStore IO where
   budgetRows := budgetRowsIO
   saveBudgetRow := saveBudgetRowIO
   deleteBudgetRow := deleteBudgetRowIO
+  taskLimitRows := taskLimitRowsIO
+  saveTaskLimitRow := saveTaskLimitRowIO
+  deleteTaskLimitRow := deleteTaskLimitRowIO
   runtimeRows := runtimeRowsIO
   saveRuntimeRow := saveRuntimeRowIO
   scheduleRows := scheduleRowsIO
@@ -379,6 +405,9 @@ instance (priority := low) (m n) [MonadLift m n] [MonadResidentStore m] : MonadR
   budgetRows r := liftM (budgetRows r : m _)
   saveBudgetRow r u := liftM (saveBudgetRow r u : m Unit)
   deleteBudgetRow r := liftM (deleteBudgetRow r : m Nat)
+  taskLimitRows r := liftM (taskLimitRows r : m _)
+  saveTaskLimitRow r n := liftM (saveTaskLimitRow r n : m Unit)
+  deleteTaskLimitRow r := liftM (deleteTaskLimitRow r : m Nat)
   runtimeRows r := liftM (runtimeRows r : m _)
   saveRuntimeRow row := liftM (saveRuntimeRow row : m Unit)
   scheduleRows q := liftM (scheduleRows q : m _)

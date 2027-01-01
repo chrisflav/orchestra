@@ -22,6 +22,8 @@ import Orchestra.Store.Migrations.RecordNumberUnique
 import Orchestra.Store.Migrations.ConcertRunStatus
 import Orchestra.Store.Migrations.ResidentScheduleTrust
 import Orchestra.Store.Migrations.ResidentBudget
+import Orchestra.Store.Migrations.QueueContinuesFromIndex
+import Orchestra.Store.Migrations.ResidentTaskLimit
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -323,6 +325,15 @@ structure ResidentBudgetRow where
   set_at : String
   deriving Repr
 
+/-- How many tasks a resident may queue per budget day, as an operator set it, in force instead of
+    its spawn policy's `max_tasks`; no row when none was set. See `Orchestra.Resident.Inbox`. -/
+@[model (dbName := "resident_task_limit") (primaryKey := ["resident"]) orchestra]
+structure ResidentTaskLimitRow where
+  resident : String
+  max_tasks : Int
+  set_at : String
+  deriving Repr
+
 /-- Where a sweep for completion notices has got to in `queue_entry_event`, by name. See
     `Orchestra.QueueNotify.startCursor`. -/
 @[model (dbName := "queue_notify_cursor") (primaryKey := ["name"]) orchestra]
@@ -485,6 +496,7 @@ def target : DatabaseRecipe :=
          { name := "idx_queue_entry_task_id", keys := [{ column := .task_id }] },
          { name := "idx_queue_entry_concert_id", keys := [{ column := .concert_id }] },
          { name := "idx_queue_entry_spawned_by", keys := [{ column := .spawned_by }] },
+         { name := "idx_queue_entry_continues_from", keys := [{ column := .continues_from }] },
          { name := "idx_queue_entry_listener_name", keys := [{ column := .listener_name }] },
          { name := "idx_queue_entry_client_external_id",
            keys := [{ column := .api_client }, { column := .external_id }],
@@ -550,6 +562,8 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0022_record_number_unique,
    Orchestra.Store.Migrations.migration_0023_concert_run_status,
    Orchestra.Store.Migrations.migration_0024_resident_schedule_trust,
-   Orchestra.Store.Migrations.migration_0025_resident_budget]
+   Orchestra.Store.Migrations.migration_0025_resident_budget,
+   Orchestra.Store.Migrations.migration_0026_queue_continues_from_index,
+   Orchestra.Store.Migrations.migration_0027_resident_task_limit]
 
 end Orchestra.Store

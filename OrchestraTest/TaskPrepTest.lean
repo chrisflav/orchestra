@@ -395,6 +395,25 @@ def enqueueTask_queuesAnEntryOnTheResolvedFork : Test := do
     TestM.assertEqual row.created_at (Time.secsToIso8601 1765500000)
   | _ => TestM.fail s!"one entry, got {w.queueEntries.size}"
 
+/-- A limit the operator sets for a resident holds at its next call, up or down, and its policy's is
+    back once it is removed. -/
+@[test]
+def enqueueTask_holdsAResidentToTheOperatorsLimit : Test := do
+  let queue : Fake.M Bool := do
+    let resolved ← Interactive.residentSpawn "pm" (spawn none (maxTasks := 1))
+    return (← enqueueTaskWith appConfig resolved "resident-pm@2026-07-24").toOption.isSome
+  let (r, w) ← runFake (do
+    let configured := [← queue, ← queue]
+    Resident.setTaskLimit "pm" 2
+    let raised := [← queue, ← queue]
+    Resident.setTaskLimit "pm" 0
+    let stopped ← queue
+    Resident.setTaskLimit "other" 9
+    let _ ← Resident.clearTaskLimit "pm"
+    return (configured, raised, stopped, ← queue))
+  TestM.assertEqual r (some ([true, false], [true, false], false, false))
+  TestM.assertEqual w.queueEntries.size 2
+
 @[test]
 def enqueueTask_refusesOverTheCeilingAndWithoutAFork : Test := do
   -- Two entries this task spawned already, and a ceiling of two.

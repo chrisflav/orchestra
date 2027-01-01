@@ -415,6 +415,8 @@ structure World where
   spend : Array Store.ResidentSpendRow := #[]
   /-- The `resident_budget` table, in insertion order. -/
   residentBudgets : Array Store.ResidentBudgetRow := #[]
+  /-- The `resident_task_limit` table, in insertion order. -/
+  residentTaskLimits : Array Store.ResidentTaskLimitRow := #[]
   /-- The `resident_runtime` table, in insertion order. -/
   residentRuntimes : Array Store.ResidentRuntimeRow := #[]
   /-- The `resident_schedule` table, in insertion order. -/
@@ -972,6 +974,13 @@ instance : MonadResidentStore M where
   deleteBudgetRow resident := modifyGet fun w =>
     ((w.residentBudgets.filter (·.resident == resident)).size,
      { w with residentBudgets := w.residentBudgets.filter (·.resident != resident) })
+  taskLimitRows resident := return (← get).residentTaskLimits.filter (·.resident == resident)
+  saveTaskLimitRow resident maxTasks := modify fun w =>
+    { w with residentTaskLimits := upsert (·.resident) w.residentTaskLimits
+               { resident, max_tasks := maxTasks, set_at := Time.secsToIso8601 w.epoch } }
+  deleteTaskLimitRow resident := modifyGet fun w =>
+    ((w.residentTaskLimits.filter (·.resident == resident)).size,
+     { w with residentTaskLimits := w.residentTaskLimits.filter (·.resident != resident) })
   runtimeRows resident := return (← get).residentRuntimes.filter (·.resident == resident)
   saveRuntimeRow row := modify fun w =>
     { w with residentRuntimes := upsert (·.resident) w.residentRuntimes row }

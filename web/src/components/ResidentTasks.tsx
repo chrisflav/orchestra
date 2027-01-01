@@ -4,10 +4,11 @@ import { Empty, List, Row } from "./List";
 import { Section } from "./Page";
 import { Status } from "./Status";
 
-/** What the tasks spent of what they were given, and what the spawn policy allows a day. */
-export function tasksLabel(t: ResidentTasksToday): string {
+/** What the tasks spent of what they were given, how many of `limit`, and what that allows a day. */
+export function tasksLabel(t: ResidentTasksToday, limit?: number | null): string {
+  const of = typeof limit === "number" ? ` of ${limit}` : "";
   const notes = [
-    `${t.count} task${t.count === 1 ? "" : "s"}`,
+    `${t.count}${of} task${(limit ?? t.count) === 1 ? "" : "s"}`,
     t.unknownCost > 0 ? `${t.unknownCost} with cost not fully known` : null,
     t.ceiling !== null ? `policy allows ${usd(t.ceiling)} a day` : null,
   ].filter((n) => n !== null);

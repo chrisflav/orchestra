@@ -527,6 +527,15 @@ def theScheduleCommandsParse : Test := do
     TestM.assert (parseCommand args |>.toOption |>.isNone) (msg := s!"{args} is refused")
   TestM.assertEqual (Command.budget "secretary" none).route
     ("/api/v1/residents/secretary/budget", true)
+  TestM.assertEqual (parseCommand ["max-tasks", "secretary", "5"]).toOption
+    (some (.maxTasks "secretary" (some 5)))
+  TestM.assertEqual (parseCommand ["max-tasks", "secretary", "configured"]).toOption
+    (some (.maxTasks "secretary" none))
+  for args in [["max-tasks", "secretary", "1.5"], ["max-tasks", "secretary", "-1"],
+      ["max-tasks", "secretary", "many"], ["max-tasks", "secretary"]] do
+    TestM.assert (parseCommand args |>.toOption |>.isNone) (msg := s!"{args} is refused")
+  TestM.assertEqual (Command.maxTasks "secretary" none).route
+    ("/api/v1/residents/secretary/max-tasks", true)
   TestM.assertEqual ((scheduleBody none (some "0 9 * * *") (some "Europe/Berlin") (some "digest") none).toOption.map (·.compress))
     (some "{\"cron\":\"0 9 * * *\",\"prompt\":\"digest\",\"tz\":\"Europe/Berlin\"}")
   TestM.assert (scheduleBody (some "1h") (some "@daily") none (some "p") none |>.toOption |>.isNone)

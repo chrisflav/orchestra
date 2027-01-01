@@ -77,20 +77,35 @@ def thePolicyBoundsTheDayOnlyWithABudget : Test := do
   TestM.assert (sum #[] (some { maxTasks := 5 })).ceiling.isNone
 
 @[test]
-def aResumedConversationIsNotCountedTwice : Test := do
-  let spent (rs : Array TaskLog.CostReport) := (spentOf rs).1
-  TestM.assert (near (spent #[report (some 0.104), report (some 0.208), report (some 0.312)]) 0.312)
-    (msg := "running totals")
-  TestM.assert (near (spent #[report (some 1.0), report (some 0.4)]) 1.4)
-    (msg := "a lower one started from zero")
-  TestM.assert (near (spent #[report (some 1.0) "x", report (some 2.0) "y"]) 3.0)
-    (msg := "another conversation is counted whole")
+def aResumedConversationCountsForAtLeastItsHighestReport : Test := do
+  let is (rs : Array TaskLog.CostReport) (spent : Float) (complete : Bool) (msg : String) :=
+    let (s, c) := spentOf rs
+    TestM.assert (near s spent && c == complete) s!"{msg}: got {s}, complete {c}"
+  is #[report (some 1.0)] 1.0 true "one report is the cost"
+  is #[report (some 0.104), report (some 0.208), report (some 0.312)] 0.312 false "running totals"
+  is #[report (some 1.0), report (some 0.4)] 1.0 false
+    "a lower one may be new spend or a total saved before the first was reported"
+  is #[report (some 1.0), report (some 0.4), report (some 0.6)] 1.0 false "nor does a third add up"
+  is #[report (some 1.0) "x", report (some 2.0) "y"] 3.0 true "two conversations are both whole"
+  is #[{ total := some 1.0 }, { total := some 2.0 }] 2.0 false "unnamed ones may be the same"
   -- Across entries too: the resume's log opens in the conversation of the run it carries on.
   let resume : Run := { entry := entry "r" (spawnedBy := none), costs := #[report (some 1.5)] }
   let s := sum #[task (entry "a") #[report (some 1.0)] #[resume]]
   TestM.assert (near s.spent 1.5) s!"got {s.spent}"
+  TestM.assertEqual (s.unknown, s.items.map (·.complete)) (1, #[false]) (msg := "at least")
   TestM.assert (near s.budget 6.0) (msg := "each run has the budget")
   TestM.assertEqual (s.items.map (·.runs)) #[2]
+
+@[test]
+def aTaskStandsAsItsLatestRunDoes : Test := do
+  let resume (id : String) (status : Queue.QueueStatus) : Run :=
+    { entry := entry id (spawnedBy := none) (status := status) }
+  let s := sum #[
+    task (entry "a" (status := .unfinished)) #[] #[resume "r1" .unfinished, resume "r2" .running],
+    task (entry "b" (status := .failed)) #[]]
+  TestM.assert ((s.items.map fun i => (i.entry.id, i.status)) == #[("a", .running), ("b", .failed)])
+  TestM.assertEqual ((s.items[0]?.map (·.toJson)).bind (·.getObjValAs? String "status" |>.toOption))
+    (some "running")
 
 @[test]
 def theLogGivesAReportPerProcess : Test := do

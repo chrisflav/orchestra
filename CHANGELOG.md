@@ -74,8 +74,16 @@
 - **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
   `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
   say for today's budget day how many tasks it queued, what they spent of the budgets they were
-  given, what its spawn policy allows a day, and the total. A cost that is not known is shown as
-  such. Display only: no limit changes. See *The day's budget* in `docs/interactive.md`.
+  given, what its spawn policy allows a day, and the total. A cost that is not fully known, as that
+  of a resumed conversation never is, is shown as "at least". Display only: no limit changes. See
+  *The day's budget* in `docs/interactive.md`. Migration `0026_queue_continues_from_index` adds the
+  index it reads by.
+- **How many tasks a resident may queue a day can be changed from the dashboard.** The resident page
+  has a *Tasks per day* form for the operator session; `orchestra resident max-tasks NAME
+  NUMBER|configured` and `PUT` / `DELETE /api/v1/residents/{name}/max-tasks` do the same. The number
+  set, from 0 to 100, stands in for the `max_tasks` of its `spawn_policy` until it is removed, holds
+  from the next `queue_task` call on, and is kept in the database (migration
+  `0027_resident_task_limit`). Only the operator may: a resident's own API client gets `403`.
 - **A resident's turn no longer marks its Claude source limited when no limit was hit.** Claude
   Code sends a `rate_limit_event` whenever what it knows about its limits changes, with a `status`
   of `allowed`, `allowed_warning` or `rejected`. Every such event used to block the session's source

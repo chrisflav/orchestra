@@ -912,7 +912,7 @@ phase 6c (§7).
 - **Classes.** `MonadInteractiveStore` is what a session is on record: its row, its transcript and
   the kleis tokens it holds, on rows with a `SessionQuery` per statement, as the task store has
   `TaskQuery`. `MonadResidentStore` is what a resident is beyond its session: its inbox, its spend
-  per budget day, the daily budget an operator set, what the delivery loop keeps about it, its
+  per budget day, the daily budget and task limit an operator set, what the delivery loop keeps about it, its
   schedules and its watches. One class for the six tables, which are one group and are read together
   by the delivery loop, the scheduler and the dashboard. Its operations follow the transactions the
   code had: an item inserted and its id read back, a day's spend read and added to, a schedule

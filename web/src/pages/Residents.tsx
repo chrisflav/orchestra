@@ -7,6 +7,7 @@ import { Facts, LivePage, Section } from "../components/Page";
 import type { Fact } from "../components/Page";
 import { ResidentTasks, tasksLabel, totalLabel } from "../components/ResidentTasks";
 import { ResidentBudget } from "../components/ResidentBudget";
+import { ResidentTaskLimit } from "../components/ResidentTaskLimit";
 import { ScheduleTrust } from "../components/ScheduleTrust";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
@@ -181,7 +182,7 @@ export function ResidentDetail() {
           { key: "Today", value: <SpendMeter r={data} />, data: true },
           ...(data.tasksToday !== undefined
             ? [
-                { key: "Its tasks today", value: tasksLabel(data.tasksToday), data: true },
+                { key: "Its tasks today", value: tasksLabel(data.tasksToday, data.maxTasksPerDay), data: true },
                 { key: "Total today", value: totalLabel(data), data: true },
               ]
             : []),
@@ -204,6 +205,7 @@ export function ResidentDetail() {
             {data.error !== null && <p className="notice-note data">{data.error}</p>}
             <Controls r={data} />
             <ResidentBudget resident={data} />
+            <ResidentTaskLimit resident={data} />
             {data.tasksToday !== undefined && <ResidentTasks tasks={data.tasksToday} />}
 
             <Section title="Feeds" meta={`${data.feeds.length}`}>

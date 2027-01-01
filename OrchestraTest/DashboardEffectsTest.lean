@@ -48,6 +48,7 @@ private def host (feeds : List (String × Resident.ZulipFeed) := []) : HostReads
   taskLogSummary _ id := return TaskLog.summarizeLog [s!"\{\"type\":\"system\",\"run\":\"{id}\"}"]
   listenerCount := return 3
   residentDay _ := return "2026-07-24"
+  residentHasClient _ := return false
   residentFeeds _ := return feeds
   feedStatus l := return if l == "feed-a" then some "connected" else none
   secrets := return ["s3cret"]

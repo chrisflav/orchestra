@@ -38,12 +38,15 @@ inductive Command where
   /-- Set its daily budget in USD, or with `none` go back to the configured one (the operator's
       alone). -/
   | budget (name : String) (usd : Option Lean.JsonNumber)
+  /-- Set how many tasks it may queue a day, or with `none` go back to its spawn policy's
+      `max_tasks` (the operator's alone). -/
+  | maxTasks (name : String) (limit : Option Nat)
 deriving Repr, BEq, DecidableEq
 
 /-- The verbs, in the order the usage line names them. -/
 def verbs : List String :=
   ["list", "show", "pause", "resume", "reset", "inbox", "send", "watches", "watch", "unwatch",
-   "schedules", "schedule", "unschedule", "schedule-trust", "budget"]
+   "schedules", "schedule", "unschedule", "schedule-trust", "budget", "max-tasks"]
 
 /-- A stream and, when words follow it, the topic they spell (a topic may have spaces in it). A
     leading `#` on the stream is dropped, as the tool drops it. -/
@@ -114,6 +117,13 @@ def parseCommand (args : List String) : Except String Command := do
     | .error _ => throw s!"'{amount}' is neither an amount in dollars, like 5 or 12.50, nor \
 'configured'"
   | "budget" :: _ => throw "usage: orchestra resident budget <name> <usd>|configured"
+  | "max-tasks" :: [name, limit] => do
+    Utils.checkConfigName "resident" name
+    if limit == "configured" then return .maxTasks name none
+    match limit.toNat? with
+    | some n => pure (.maxTasks name (some n))
+    | none => throw s!"'{limit}' is neither a whole number of tasks nor 'configured'"
+  | "max-tasks" :: _ => throw "usage: orchestra resident max-tasks <name> <number>|configured"
   | verb :: _ => throw s!"unknown resident command '{verb}'; {usage}"
 
 /-- The API path a command reads or writes, and whether it is a write. -/
@@ -133,6 +143,7 @@ def Command.route : Command → String × Bool
   | .unschedule n i => (s!"/api/v1/residents/{n}/schedules/{i}", true)
   | .scheduleTrust n i _ => (s!"/api/v1/residents/{n}/schedules/{i}/trust", true)
   | .budget n _    => (s!"/api/v1/residents/{n}/budget", true)
+  | .maxTasks n _  => (s!"/api/v1/residents/{n}/max-tasks", true)
 
 /-- The body of `orchestra resident schedule`: the `schedule` tool's arguments, from the flags.
     Exactly one of `at` and `cron`; the prompt from `--prompt`, or read from `--prompt-file` by the

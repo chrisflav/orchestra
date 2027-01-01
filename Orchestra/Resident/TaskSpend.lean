@@ -36,30 +36,37 @@ structure QueuedTask where
 
 def QueuedTask.runs (t : QueuedTask) : Array Run := #[t.root] ++ t.continuations
 
-/-- What cost reports add up to, in the order they were made, and whether every process reported.
+/-- What cost reports come to at least, and whether that is all of it.
 
-    A report is the running total of its process, and Claude Code starts a process resumed with
-    `--resume` from the total its conversation had. So within one conversation a report counts only
-    for what it adds to the one before; one that is lower started again from zero and counts
-    whole. A resumed process that started from zero and still reported more than the last is
-    counted short by what the last reported: the log does not tell it from one that carried over. -/
+    A report is the running total of its process, and a process resumed with `--resume` starts from
+    a total Claude Code saved for the conversation: all of what was spent in it, some of it, or
+    none. The log does not say which, so of two reports in one conversation neither their sum nor
+    what the second adds to the first is the cost. What is certain is that the conversation cost no
+    less than the highest of them: that is what counts, and a conversation with more than one
+    report is not wholly known (`false`), nor is a process that has not reported. Reports that name
+    no conversation may be of the same one, and are taken to be. -/
 def spentOf (reports : Array TaskLog.CostReport) : Float × Bool := Id.run do
-  let mut last : List (Option String × Float) := []
-  let mut spent := 0.0
+  let mut highest : List (Option String × Float) := []
   let mut complete := true
   for r in reports do
     let some total := r.total | complete := false; continue
-    let before := (last.lookup r.session).getD 0.0
-    spent := spent + (if total ≥ before then total - before else total)
-    last := (r.session, total) :: last
-  return (spent, complete)
+    match highest.lookup r.session with
+    | none => highest := (r.session, total) :: highest
+    | some before =>
+      complete := false
+      highest := (r.session, max before total) :: highest.filter (·.1 != r.session)
+  return (highest.foldl (fun s h => s + h.2) 0.0, complete)
 
 /-- One queued task as it is shown. -/
 structure Item where
   entry : QueueEntry
+  /-- How its latest run stands: a task carried on by a resume or a retry is as that one is. -/
+  status : Queue.QueueStatus
   /-- What is known to be spent; `none` when it ran and nothing says what it cost. -/
   spent : Option Float
-  /-- Whether that is all of it so far: every process that was started has reported. -/
+  /-- Whether that is all of it: every process that was started has reported, and none of them
+      resumed a conversation another had reported on (`spentOf`). Otherwise `spent` is a lower
+      bound. -/
   complete : Bool
   /-- What its runs were allowed together. -/
   budget : Float
@@ -73,6 +80,7 @@ def QueuedTask.item (t : QueuedTask) : Item :=
   let reports := started.flatMap (·.costs)
   let (spent, complete) := spentOf reports
   { entry := t.root.entry
+    status := (t.continuations.back?.getD t.root).entry.status
     spent := if started.isEmpty || reports.any (·.total.isSome) then some spent else none
     complete := complete && started.all (!·.costs.isEmpty)
     budget := runs.foldl (fun b r => b + r.entry.budget.getD defaultTaskBudgetUsd) 0.0
@@ -87,7 +95,8 @@ structure Summary where
   unknown : Nat := 0
   /-- The sum of the budgets they were given. -/
   budget : Float := 0.0
-  /-- What the spawn policy allows a day to come to, when it bounds both number and budget. -/
+  /-- What the spawn policy allows a day to come to, when it bounds both number and budget. Of the
+      tasks as queued: `budget` counts each retry and resume as well, and can be higher. -/
   ceiling : Option Float := none
 
 /-- Add up the tasks `name` queued on `day`; any other in `tasks` is left out. -/
@@ -103,7 +112,7 @@ def Item.toJson (i : Item) : Json :=
   Json.mkObj [
     ("id", .str i.entry.id),
     ("label", .str i.entry.label),
-    ("status", ToJson.toJson i.entry.status),
+    ("status", ToJson.toJson i.status),
     ("spent", match i.spent with | some s => ToJson.toJson s | none => .null),
     ("costComplete", .bool i.complete),
     ("budget", ToJson.toJson i.budget),
