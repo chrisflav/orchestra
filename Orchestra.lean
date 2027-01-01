@@ -49,6 +49,7 @@ import Orchestra.Resident.Watch
 import Orchestra.Resident.Cron
 import Orchestra.Resident.Schedule
 import Orchestra.Resident.Zulip
+import Orchestra.Resident.AutoReply
 import Orchestra.TaskRunner
 import Orchestra.Store
 import Orchestra.Store.Import

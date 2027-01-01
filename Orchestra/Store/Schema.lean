@@ -22,6 +22,7 @@ import Orchestra.Store.Migrations.RecordNumberUnique
 import Orchestra.Store.Migrations.ConcertRunStatus
 import Orchestra.Store.Migrations.ResidentScheduleTrust
 import Orchestra.Store.Migrations.ResidentBudget
+import Orchestra.Store.Migrations.ResidentAutoReply
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -304,6 +305,9 @@ structure ResidentInboxRow where
   sent_in : Option Int
   sent_seq : Option Int
   confirmed : Bool
+  /-- Whether the automatic reply of a paused resident was sent, or tried, for it
+      (`Orchestra.Resident.AutoReply`); `none` is no. -/
+  auto_replied : Option Bool
   deriving Repr
 
 /-- What a resident has spent on one budget day, in USD. See `Orchestra.Resident.Inbox`. -/
@@ -550,6 +554,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0022_record_number_unique,
    Orchestra.Store.Migrations.migration_0023_concert_run_status,
    Orchestra.Store.Migrations.migration_0024_resident_schedule_trust,
-   Orchestra.Store.Migrations.migration_0025_resident_budget]
+   Orchestra.Store.Migrations.migration_0025_resident_budget,
+   Orchestra.Store.Migrations.migration_0026_resident_auto_reply]
 
 end Orchestra.Store

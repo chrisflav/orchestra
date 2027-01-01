@@ -1502,6 +1502,9 @@ structure ResidentsConfig where
   podIdleSeconds : Nat := 21600
   /-- How long the delivery loop waits after the oldest ready item before it hands the batch over. -/
   batchWindowSeconds : Nat := 3
+  /-- Whether orchestra answers Zulip direct messages and mentions with a fixed text while a
+      resident is paused for its spent daily budget (`Orchestra.Resident.AutoReply`). -/
+  budgetAutoReply : Bool := false
   /-- The time zone the budget day rolls over in, as `TZ` takes it. -/
   timezone : String := "UTC"
   /-- Residents that may have an agent process at once. -/
@@ -1582,7 +1585,12 @@ instance : FromJson ResidentsConfig where
       | .ok v => (parseSpanSeconds v).mapError (s!"residents.memory_sync_timeout: {·}")
     if memorySyncTimeoutSeconds == 0 then
       throw "residents.memory_sync_timeout must be at least 1"
+    let budgetAutoReply ← match j.getObjVal? "budget_auto_reply" with
+      | .error _ | .ok .null => pure d.budgetAutoReply
+      | .ok (.bool b) => pure b
+      | .ok _ => throw "residents.budget_auto_reply must be true or false"
     return {
+      budgetAutoReply
       tokenRefreshMarginSeconds, turnTimeoutSeconds, minScheduleIntervalSeconds
       memorySyncIntervalSeconds, memorySyncTimeoutSeconds
       maxSchedules := nat "max_schedules" d.maxSchedules

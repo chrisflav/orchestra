@@ -256,7 +256,7 @@ An identity becomes one with a `resident` block in its `identity.json`:
 
 Every field is optional and falls back to the `residents` block of `config.json`: `enabled`
 (`true`), `budget_per_day` (`100`, USD), `process_idle_seconds` (`1800`), `pod_idle_seconds`
-(`21600`), `batch_window_seconds` (`3`), `timezone` (`"UTC"`, for the budget day), `max_awake`
+(`21600`), `batch_window_seconds` (`3`), `budget_auto_reply` (`false`, [below](#the-automatic-reply)), `timezone` (`"UTC"`, for the budget day), `max_awake`
 (`4`, residents with a process at once, counted apart from `interactive.max_sessions`),
 `max_turns_per_hour` (`60`), `token_refresh_margin` (`"2h"`, or seconds; config only, below),
 `turn_timeout_seconds` (`1800`, or a span; config only, below),
@@ -460,6 +460,27 @@ already running keeps the cap it was started with. Raising it above what today h
 `budget:<day>` pause at once, and no other pause; lowering it to or below that pauses the resident
 at its next delivery. A resident's own API client may read its budget and not set it. The tasks a
 resident queues are not counted: they have budgets of their own (`spawn_policy.max_budget`).
+
+<a id="the-automatic-reply"></a>
+**The automatic reply.** With `budget_auto_reply` on — in `residents` for all of them, in a
+`resident` block for one — orchestra itself answers people who write on Zulip to a resident paused
+for its spent budget, without the model: *Automatic reply: this agent has reached its daily limit
+and cannot answer right now. It will read your message when it continues, planned
+on 2027-01-03 at 00:00 (Europe/Berlin).* Every direct message and every mention of the resident that
+its feed admits gets one, in the same conversation (the group, or the stream and topic), each time
+and not once a day. So does what is still waiting when the pause begins, including what the turn
+that ran out of budget carried. Not answered are a watched topic's messages without a mention,
+`@**all**` and the like, other inbox items, and messages to a resident paused for another reason.
+
+* **Never a bot**: only a sender Zulip's user list says is not one (`is_bot`) is answered; when
+  that cannot be told, nobody is. An account another feed of the daemon reads as counts as a bot.
+* **At most once per message**: the item is marked (`resident_inbox.auto_replied`) before the send,
+  so a replay, a restart or a second pause sends no other. A send that fails, or a daemon that
+  stops at that moment, loses the reply; the message stays in the inbox either way.
+* **With the resident's own key**: a token derived from it for the batch, narrowed to
+  `zulip: only send` and `services: zulip`, task id `resident:<name>/auto-reply:<feed>`, living 10m
+  and revoked after the last send. The feed's token stays read-only. A key that may not send gets a
+  line in the daemon's log and nothing else. Sends run on a thread of their own, 20s each at most.
 
 **Asleep: warm, then cold.** After `process_idle_seconds` idle the agent process is stopped and
 everything else kept — the environment (on Kubernetes, the pod), the MCP server — but its kleis

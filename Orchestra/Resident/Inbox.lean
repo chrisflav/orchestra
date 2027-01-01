@@ -49,6 +49,9 @@ structure InboxItem where
   /-- The transcript seq of that turn's text, so a client can stream from it. -/
   sentSeq : Option Nat := none
   confirmed : Bool := false
+  /-- Whether the automatic reply of a paused resident was sent, or tried, for it
+      (`Orchestra.Resident.AutoReply`). -/
+  autoReplied : Bool := false
 deriving Inhabited
 
 instance : ToJson InboxItem where
@@ -67,7 +70,7 @@ private def ofRow (r : Store.ResidentInboxRow) : InboxItem :=
     trusted := r.trusted, receivedAt := r.received_at
     payload := (Json.parse r.payload).toOption.getD (Json.mkObj [("text", .str r.payload)])
     sentIn := r.sent_in.map (·.toNat), sentSeq := r.sent_seq.map (·.toNat)
-    confirmed := r.confirmed }
+    confirmed := r.confirmed, autoReplied := r.auto_replied == some true }
 
 /-- The text an item asks the turn to carry. -/
 def InboxItem.text (i : InboxItem) : String :=

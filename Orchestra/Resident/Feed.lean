@@ -228,6 +228,11 @@ def mentionsByName (bot : Bot) (content : String) : Bool :=
   let withId := s!"@**{bot.fullName}|{bot.id}**"
   !bot.fullName.isEmpty && ((content.splitOn plain).length > 1 || (content.splitOn withId).length > 1)
 
+/-- Whether a message mentions the bot itself — by Zulip's own flag, or by name where the bot is not
+    subscribed and there is no flag — whatever let it in. `@**all**` is not such a mention. -/
+def mentionsBot (bot : Bot) (m : ZulipMessage) : Bool :=
+  m.flags.contains "mentioned" || (m.type != "private" && mentionsByName bot m.content)
+
 /-- Whether a message is one Zulip counts as a wildcard mention of the bot. -/
 def wildcardFlagged (flags : List String) : Bool :=
   flags.any (fun f => f == "wildcard_mentioned" || f == "stream_wildcard_mentioned" ||
@@ -248,7 +253,7 @@ def classify (feed : ZulipFeed) (bot : Bot) (watches : List WatchKey) (m : Zulip
     let isDm := m.type == "private"
     -- `mention` and `wildcard` are two switches: a feed may wake on `@**all**` and not on its
     -- name, or the other way round.
-    let byName := m.flags.contains "mentioned" || (!isDm && mentionsByName bot m.content)
+    let byName := mentionsBot bot m
     let mentioned := (feed.notify.contains "mention" && byName) ||
       (feed.notify.contains "wildcard" && wildcardFlagged m.flags)
     if isDm && feed.notify.contains "dm" && wakes then some (.dm, allowed)
@@ -342,7 +347,10 @@ def payloadOf (site : String) (bot : Bot) (reason : Reason) (m : ZulipMessage) :
   let sender := Json.mkObj [("id", ToJson.toJson m.sender.id), ("email", .str m.sender.email),
     ("name", .str m.sender.name)]
   let place : List (String × Json) := match m.stream with
-    | some s => [("stream", .str s), ("topic", .str m.topic)]
+    | some s => [("stream", .str s), ("topic", .str m.topic)] ++
+        (m.streamId.map fun i => ("stream_id", ToJson.toJson i)).toList ++
+        -- Said apart from `reason`, which is `watch` for a mention only the watched topic let in.
+        (if mentionsBot bot m then [("mentioned", .bool true)] else [])
     | none => [("participants", .arr ((m.recipients.filter (·.1 != bot.id)).map fun (i, e, n) =>
         Json.mkObj [("id", ToJson.toJson i), ("email", .str e), ("name", .str n)]).toArray)]
   Json.mkObj (([("kind", Json.str "zulip"), ("site", Json.str site), ("reason", .str reason.toString),

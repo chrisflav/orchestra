@@ -87,6 +87,12 @@
   process's total as starting from zero, so a wake could add the earlier spend again, and a
   resident could be paused for a daily budget it had not spent. Orchestra now asks a resumed
   process what its total starts from. Spend already recorded is not corrected.
+- **Automatic Zulip replies for a resident paused for its spent budget.** With
+  `budget_auto_reply` on (`residents` in `config.json`, or a `resident` block; off by default),
+  orchestra answers each direct message to and each mention of such a resident with a fixed text
+  that says when it continues, in the same conversation and without using the model. Bots are never
+  answered. Needs a kleis key that may send (`zulip: only send`). Adds migration
+  `0026_resident_auto_reply`.
 - **A resident's daily budget can be changed from the dashboard.** The resident page has a *Daily
   budget* form for the operator session; `orchestra resident budget NAME USD|configured` and
   `PUT` / `DELETE /api/v1/residents/{name}/budget` do the same. The budget set stands in for the

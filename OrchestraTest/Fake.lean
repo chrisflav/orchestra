@@ -938,7 +938,7 @@ instance : MonadResidentStore M where
       inbox := w.inbox.push
         { id := (Int.ofNat (n + 1) : Int), resident, source, event_id := eventId, trusted
           received_at := Time.secsToIso8601 w.epoch, payload, sent_in := none, sent_seq := none
-          confirmed := false } }
+          confirmed := false, auto_replied := none } }
     return some (n + 1)
   inboxRows q := return ((← get).inbox.filter q.selects).qsort (inboxId · < inboxId ·)
   recentInboxRows resident atMost := do
@@ -954,6 +954,13 @@ instance : MonadResidentStore M where
       r.resident == resident && r.sent_in == some (Int.ofNat turn) && !r.confirmed
     ((w.inbox.filter hit).size,
      { w with inbox := w.inbox.map fun r => if hit r then { r with confirmed := true } else r })
+  claimAutoReplyRow resident id sourcePrefix eventId := modifyGet fun w =>
+    let same := w.inbox.filter fun r =>
+      r.resident == resident && r.event_id == eventId && r.source.startsWith sourcePrefix
+    let hit (r : Store.ResidentInboxRow) := inboxId r == Int.ofNat id
+    let free := !same.any (·.auto_replied == some true) && same.any (fun r => hit r && !r.confirmed)
+    if !free then (false, w) else (true, { w with inbox := w.inbox.map fun r =>
+      if hit r then { r with auto_replied := some true } else r })
   deleteInboxRows resident := modifyGet fun w =>
     ((w.inbox.filter (·.resident == resident)).size,
      { w with inbox := w.inbox.filter (·.resident != resident) })
