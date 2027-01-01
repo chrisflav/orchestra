@@ -528,3 +528,24 @@ def usdLabelIsTotalOnThingsThatAreNotMoney : Test := do
   TestM.assertEqual (usdLabel (-5.0)) "0" (msg := "a negative is not an amount")
   TestM.assertEqual (usdLabel 0.0) "0" (msg := "and neither is nothing")
   TestM.assertEqual (usdLabel 0.001) "0" (msg := "below a cent there is nothing to say")
+
+/-! ## Number literals in request bodies -/
+
+open Orchestra.Utils.JsonBounds in
+@[test]
+def jsonBodies_refuseOversizedNumberLiterals : Test := do
+  let t0 ← IO.monoMsNow
+  for body in ["{\"a\": 1e1000000000}", "[1E+999999999999999999999]", "{\"a\": 2.5e-100000}",
+      "{\"a\": " ++ String.ofList (List.replicate 1001 '7') ++ "}"] do
+    TestM.assert (checkNumbers body).isSome (msg := s!"refused: {String.ofList (body.toList.take 40)}")
+  TestM.assert ((← IO.monoMsNow) - t0 < 1000) (msg := "refusing is quick")
+
+open Orchestra.Utils.JsonBounds in
+@[test]
+def jsonBodies_acceptOrdinaryBodies : Test := do
+  for body in ["", "{}", "{\"a\": 1.5e10, \"b\": -3, \"c\": [0, 2E-5, 1e400]}"] do
+    TestM.assert (checkNumbers body).isNone (msg := s!"accepted: {body}")
+  -- A large prompt, including digits, exponents and escaped quotes inside the string.
+  let prompt := String.join (List.replicate 20000 "run 1e1000000000 \\\"2e99999\\\" ")
+  TestM.assert (checkNumbers s!"\{\"prompt\": \"{prompt}\"}").isNone
+    (msg := "text inside a string is not a number")

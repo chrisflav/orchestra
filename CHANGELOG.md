@@ -71,6 +71,9 @@
 
 ### Other changes
 
+- **Request bodies: size limit and bounded number literals.** Write bodies stay limited to 256 KiB
+  (login bodies to 8 KiB) and an oversized one is now answered `413`. A body with a number literal
+  of more than 1000 digits or an exponent beyond ±400 is refused with `400` before it is parsed.
 - **Dashboard: mark a resident's schedule trusted or untrusted.** The resident page lists each
   scheduled wake-up with a Trust / Untrust button for the operator session, calling
   `PUT /api/v1/residents/{name}/schedules/{id}/trust`. Marking one trusted shows the schedule's
