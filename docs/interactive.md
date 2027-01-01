@@ -486,8 +486,11 @@ so that the notes are written from the cache: below an hour where that is an hou
 
 The conversation is kept, and the resident goes to sleep as usual, when its context is smaller than
 `conversation_min_tokens`, when it waits for a task it queued, when the turn for the notes fails, or
-when the day's budget or the hour's turns are used up. Something delivered after the notes and before
-the conversation is closed also keeps it. Only a backend that reports the size of its context
+when the day's budget or the hour's turns are used up. So does an item that arrives after the notes
+and before the conversation is closed, handed over already or still waiting in the inbox, and a task
+the resident queued meanwhile. A turn for the notes that fails does not count as a failure of the
+resident. The request for them is always a turn of its own, never part of a message, and tells the
+agent so. Only a backend that reports the size of its context
 (`claude`) has its conversations closed. A daemon stop puts residents to sleep without this. The
 turn's cost counts against the day, and a schedule the resident makes in it is untrusted.
 

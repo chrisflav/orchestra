@@ -499,10 +499,16 @@ is over) and its inbox keeps filling meanwhile")
         s.turnStartedAt.set 0
         let why := s!"turn {r.turnCount} ended in an error ({subtypeName sub}\
 {if resultText.isEmpty then "" else s!": {(resultText.take 200).toString}"})"
-        let _ ← append s (.notice "warning" s!"{why}; the items it carried stay in the inbox and \
+        -- The turn for the notes carried nothing, and is not tried again before another turn: there
+        -- is nothing to back off from, and what arrives next should not wait for it.
+        if (← s.wrapUp.get) == .asked r.turnCount then
+          let _ ← append s (.notice "warning" s!"{why}; it was to write the resident's notes, so \
+this conversation is kept")
+        else
+          let _ ← append s (.notice "warning" s!"{why}; the items it carried stay in the inbox and \
 are handed over again with the next turn")
-        unless abandoned do
-          let _ ← mgr.countFailure name why
+          unless abandoned do
+            let _ ← mgr.countFailure name why
         update s fun r => { r with
           status  := settled r.status
           costUsd := total }
@@ -1906,7 +1912,7 @@ private def Manager.relaunch (mgr : Manager) (s : LiveSession) (budget : Float) 
     return .error e
 
 /-- Write `items` into one turn of a resident's live, idle session. Called holding its lock. -/
-private def Manager.handTurn (mgr : Manager) (name : String) (s : LiveSession)
+def Manager.handTurn (mgr : Manager) (name : String) (s : LiveSession)
     (items : Array Resident.InboxItem) : IO Delivery := do
   let some stream ← s.stream.get | return .waiting "the resident has no process"
   let turn ← match ← claimTurn s (Resident.renderTurn items) with
@@ -2312,8 +2318,11 @@ private def Manager.abandonTurn (mgr : Manager) (name : String) (s : LiveSession
   s.abandoned.set true
   if let some st ← s.stream.get then
     try st.sendLine (Wire.interrupt (← TaskStore.generateId)) catch _ => pure ()
-  let _ ← append s (.notice "warning" s!"{why}: the turn was interrupted and the resident put to \
-sleep; what it carried is handed over again with the next turn")
+  -- The turn for the notes carried nothing and counts as no failure, as when it ends in an error.
+  let forNotes := (← s.wrapUp.get) == .asked (← s.record.get).turnCount
+  let _ ← append s (.notice "warning" (s!"{why}: the turn was interrupted and the resident put to \
+sleep; " ++ if forNotes then "it was to write the resident's notes, so this conversation is kept"
+    else "what it carried is handed over again with the next turn"))
   -- A moment for the interrupt to end the turn the ordinary way, with a result on the stream.
   for _ in [0:40] do
     if (← s.record.get).status != .running then break
@@ -2321,7 +2330,7 @@ sleep; what it carried is handed over again with the next turn")
   s.turnStartedAt.set 0
   stopProcess s (seconds := some mgr.cfg.residents.memorySyncTimeoutSeconds)
   let _ ← mgr.modifyRuntime name fun rt => { rt with tokenExpires := none }
-  mgr.noteFailure name s.id why
+  unless forNotes do mgr.noteFailure name s.id why
 
 /-- Whether a memory directory last brought back at `syncedAt` is due again at `now`, every
     `interval` seconds (`residents.memory_sync_interval`); never when `interval` is `0`. -/
@@ -2407,6 +2416,19 @@ def Manager.askToWrapUp (mgr : Manager) (s : LiveSession) (name : String)
     mgr.noteFailure name s.id why
   return true
 
+/-- Whether something is still to come that belongs to resident `name`'s present conversation: an
+    item in its inbox, whether or not it is due to be handed over yet, or the end of a task it
+    queued. Asked before the notes and again before the conversation goes, since either may have
+    come up in between.
+
+    One that cannot be told apart from such a resident, by a client file that cannot be read,
+    counts as one: a throw here would end the reaper's pass for every resident after this one. -/
+private def conversationAwaits (name : String) : IO Bool := do
+  unless (← Resident.ready name).isEmpty do return true
+  try QueueNotify.awaits ApiClient.loadClient name catch e => do
+    IO.eprintln s!"resident {name}: could not tell whether it waits for a task: {e}"
+    pure true
+
 /-- Start the conversation of a live resident over, once its notes are written: the process is
     stopped and everything else kept, as in a warm sleep, and the next turn starts a process on a
     new conversation. Called holding its lock. -/
@@ -2434,12 +2456,14 @@ def Manager.reapResident (mgr : Manager) (s : LiveSession) (name : String)
   if r.status.isTerminal || r.status == .paused then
     teardown mgr s r.status r.error
     return
-  -- Its notes are written and nothing has been handed to it since. Whether its process is still up
-  -- makes no difference: another resident may have been given its place (`claimAwake`).
+  -- Its notes are written, nothing has been handed to it since, and nothing is about to be. Whether
+  -- its process is still up makes no difference: another resident may have been given its place
+  -- (`claimAwake`).
   let wrapUp ← s.wrapUp.get
   if wrapUp == .written r.turnCount && (r.status == .idle || r.status == .warm) then
-    mgr.startOver s name
-    return
+    unless ← conversationAwaits name do
+      mgr.startOver s name
+      return
   match ← s.stream.get with
   | some st =>
     if ← st.hasExited then
@@ -2462,14 +2486,9 @@ residents.turn_timeout_seconds ({limit}s)"
     if r.status != .idle then return
     let idleFor ← secondsSince r.lastActivityAt
     if Resident.wrapUpDue idleFor settings.conversationIdleSeconds (← s.contextTokens.get)
-        settings.conversationMinTokens (asked := wrapUp == .asked r.turnCount) then
-      -- One waiting for a task it queued keeps its conversation: the end of it is what comes next.
-      -- So does one that cannot be told apart from it, by a client file that cannot be read: a
-      -- throw here would end the reaper's pass for every resident after this one.
-      let awaits ← try QueueNotify.awaits ApiClient.loadClient name catch e => do
-        IO.eprintln s!"resident {name}: could not tell whether it waits for a task: {e}"
-        pure true
-      unless awaits do
+        settings.conversationMinTokens
+        (asked := wrapUp == .asked r.turnCount || wrapUp == .written r.turnCount) then
+      unless ← conversationAwaits name do
         if ← mgr.askToWrapUp s name settings idleFor then return
     if idleFor ≥ settings.processIdleSeconds then
       let _ ← append s (.notice "info"

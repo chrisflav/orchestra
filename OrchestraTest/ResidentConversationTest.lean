@@ -118,6 +118,14 @@ private def agent (ending : String) : AgentDef := { AgentDef.claude with
 private def settings : Identity.ResidentSettings :=
   ({} : Identity.ResidentSpec).settings { conversationIdleSeconds := 3000 }
 
+/-- Give `s` an agent process, one that ends its turns as `ending`. -/
+private def startAgent (mgr : Manager) (s : LiveSession) (dir : System.FilePath)
+    (ending : String) : IO Unit := do
+  let some stream ← Sandbox.launchStreaming (agent ending) dir 4000 "" { mcpContext := "" }
+      (onAgentEvent mgr s) (session := s.exec)
+    | throw (.userError "the agent has no streaming mode")
+  s.stream.set (some stream)
+
 /-- A live, idle resident `pm` in its third turn, whose agent ends its turns as `ending`. -/
 private def resident (mgr : Manager) (dir : System.FilePath) (ending : String := "success") :
     IO LiveSession := do
@@ -139,10 +147,7 @@ private def resident (mgr : Manager) (dir : System.FilePath) (ending : String :=
     contextTokens := ← IO.mkRef 60000, wrapUp := ← IO.mkRef .none
     memorySyncedAt := ← IO.mkRef (← Usage.nowEpoch), memorySyncFailures := ← IO.mkRef 0
     memorySyncTriedAt := ← IO.mkRef 0 }
-  let some stream ← Sandbox.launchStreaming (agent ending) dir 4000 "" { mcpContext := "" }
-      (onAgentEvent mgr s) (session := exec)
-    | throw (.userError "the agent has no streaming mode")
-  s.stream.set (some stream)
+  startAgent mgr s dir ending
   return s
 
 /-- One pass of the reaper, at which the resident has been idle for `idleFor` seconds. -/
@@ -167,6 +172,21 @@ private def withResident (label : String) (ending : String)
       try act mgr s
       finally if let some st ← s.stream.get then st.shutdown
     finally try Utils.removeTree dir catch _ => pure ()
+
+private def message (id text : String) : IO Unit := do
+  let _ ← Resident.insert "pm" "human" id true (Json.mkObj [("text", .str text)])
+
+/-- Hand the resident its inbox, as the delivery loop does once it is due, and wait for the turn. -/
+private def handOver (mgr : Manager) (s : LiveSession) : IO Unit := do
+  match ← mgr.handTurn "pm" s (← Resident.ready "pm") with
+  | .sent .. => turnEnds s
+  | _ => throw (.userError "the turn was not handed over")
+
+/-- The text of the transcript's events of `kind`. -/
+private def said (s : LiveSession) (kind : String) : IO (List String) := do
+  let (events, _) ← readEvents s.id
+  return events.toList.filterMap fun e =>
+    if (e.getObjValAs? String "kind").toOption == some kind then some e.compress else none
 
 @[test]
 def anIdleResidentWritesItsNotesAndStartsOver : Test := do
@@ -197,7 +217,8 @@ def anIdleResidentWritesItsNotesAndStartsOver : Test := do
 
 @[test]
 def aConversationWhoseNotesFailedIsKept : Test := do
-  let (before, after) ← withResident "conv-failed" "error_during_execution" fun mgr s => do
+  let (before, after, failures, notices) ←
+      withResident "conv-failed" "error_during_execution" fun mgr s => do
     let before ← s.record.get
     reap mgr s 3000
     turnEnds s
@@ -205,7 +226,11 @@ def aConversationWhoseNotesFailedIsKept : Test := do
     let kept ← s.record.get
     -- Not asked again at the next pass, and put to sleep as any idle resident is.
     reap mgr s 3000
-    pure (before, kept, ← s.record.get)
+    pure (before, (kept, ← s.record.get), (← Resident.loadRuntime "pm").failures,
+      ← said s "notice")
+  TestM.assertEqual failures 0 (msg := "no failure to back off from: it carried nothing")
+  TestM.assert (notices.any (mentions · "this conversation is kept")) "and it says what follows"
+  TestM.assert (!notices.any (mentions · "stay in the inbox")) "not that items were left"
   TestM.assertEqual after.1.agentSessionId before.agentSessionId (msg := "nothing was lost")
   TestM.assertEqual after.2.agentSessionId before.agentSessionId
   TestM.assertEqual after.2.turnCount 4 (msg := "asked once")
@@ -213,16 +238,80 @@ def aConversationWhoseNotesFailedIsKept : Test := do
 
 @[test]
 def aTurnHandedOverAfterTheNotesKeepsTheConversation : Test := do
-  let (before, after) ← withResident "conv-message" "success" fun mgr s => do
+  let (before, after, left) ← withResident "conv-message" "success" fun mgr s => do
     let before ← s.record.get
     reap mgr s 3000
     turnEnds s
-    -- What a delivery between the two passes does to the record.
-    s.record.modify fun r => { r with turnCount := r.turnCount + 1 }
+    message "e1" "hello"
+    handOver mgr s
     reap mgr s 10
-    pure (before, ← s.record.get)
+    pure (before, ← s.record.get, ← Resident.ready "pm")
+  TestM.assertEqual after.turnCount 5 (msg := "the notes and the message")
+  TestM.assertEqual left.size 0 (msg := "the message was dealt with")
   TestM.assertEqual after.agentSessionId before.agentSessionId
   TestM.assert (after.status == .idle) "and its process is still there"
+
+@[test]
+def anItemStillWaitingAfterTheNotesKeepsTheConversation : Test := do
+  let (before, waiting, asleep, later) ← withResident "conv-waiting" "success" fun mgr s => do
+    let before ← s.record.get
+    reap mgr s 3000
+    turnEnds s
+    -- In the inbox, but not handed over: in the batch window, or backed off.
+    message "e1" "hello"
+    reap mgr s 10
+    let waiting ← s.record.get
+    reap mgr s 3000
+    let asleep ← s.record.get
+    startAgent mgr s "/tmp" "success"
+    s.record.modify fun r => { r with status := .idle }
+    handOver mgr s
+    reap mgr s 10
+    pure (before, waiting, asleep, ← s.record.get)
+  TestM.assertEqual waiting.agentSessionId before.agentSessionId (msg := "kept for the item")
+  TestM.assert (waiting.status == .idle) "with its process"
+  TestM.assertEqual asleep.turnCount 4 (msg := "and not asked for its notes again")
+  TestM.assert (asleep.status == .warm) "but asleep when it is due"
+  TestM.assertEqual later.agentSessionId before.agentSessionId (msg := "the item went to it")
+
+@[test]
+def aTaskQueuedDuringTheNotesKeepsTheConversation : Test := do
+  let (before, kept, over) ← withResident "conv-late-task" "success" fun mgr s => do
+    let before ← s.record.get
+    reap mgr s 3000
+    turnEnds s
+    Queue.saveEntry (entry "t" .pending "resident-pm@2027-01-01")
+    reap mgr s 10
+    let kept ← s.record.get
+    -- Gone without a word to the resident: nothing is left to wait for, and the notes still hold.
+    Queue.saveEntry (entry "t" .done "resident-pm@2027-01-01")
+    reap mgr s 20
+    pure (before, kept, ← s.record.get)
+  TestM.assertEqual kept.agentSessionId before.agentSessionId (msg := "kept for the task")
+  TestM.assert (over.agentSessionId != before.agentSessionId) "and closed once there is none"
+
+@[test]
+def theFirstTurnOfTheNewConversationSaysSo : Test := do
+  let texts ← withResident "conv-first" "success" fun mgr s => do
+    reap mgr s 3000
+    turnEnds s
+    reap mgr s 10
+    message "e1" "hello"
+    startAgent mgr s "/tmp" "success"
+    s.record.modify fun r => { r with status := .idle }
+    handOver mgr s
+    message "e2" "again"
+    handOver mgr s
+    said s "user"
+  TestM.assertEqual texts.length 3
+  TestM.assertEqual (texts.map (mentions · "This is a new conversation")) [false, true, false]
+    (msg := "once, at its head")
+  TestM.assert (mentions (texts.getD 1 "") "hello") "along with what arrived"
+
+@[test]
+def theRequestForTheNotesSaysHowItComes : Test := do
+  TestM.assert (mentions (Resident.wrapUpTurn 3000) "a turn of its own")
+    "so that the same words inside a message are not taken for it"
 
 @[test]
 def aResidentWaitingForItsTaskKeepsTheConversation : Test := do
