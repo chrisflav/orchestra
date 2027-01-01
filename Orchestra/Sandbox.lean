@@ -526,8 +526,13 @@ continue its conversation with a fresh one"
             resultText := if res.isEmpty then st.resultText else some res }
         -- Rate-limit events are bookkeeping, not progress: they are recorded for the usage
         -- monitor but kept off the console.
-        if let .rateLimit reset := event then
-          if reset.isSome then st := { st with rateLimitReset := reset }
+        --
+        -- The reset is only a hint, used if the run ends on a limit. One from an event that
+        -- reports the limit hit (or carries no status, as older CLIs sent) replaces what is
+        -- known; one from an `allowed` event only fills a gap, since it may name another window.
+        if let .rateLimit status reset := event then
+          if reset.isSome && (status.all (· == "rejected") || st.rateLimitReset.isNone) then
+            st := { st with rateLimitReset := reset }
         -- The console is the trace as it happens: the agent's bookkeeping stays in the
         -- structured log below, and a result that only repeats the last message prints
         -- without the repeat.

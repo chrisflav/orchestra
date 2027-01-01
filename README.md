@@ -804,7 +804,10 @@ Two details matter in practice:
 Limits are learned two ways, and the two cover each other: the poll sees a
 limit coming and knows the exact reset time, while a run that comes back
 rate-limited is recorded immediately, before anything else can be dispatched to
-that source. Both write a row of `usage_source` in `<data>/orchestra.db`, which
+that source. A resident's session records it as soon as Claude Code reports a
+`rate_limit_event` with status `rejected`; the `allowed` and `allowed_warning`
+events it sends along the way are not limits and leave the source available. An
+event with no status (from an older CLI) counts only if its reset lies ahead. Both write a row of `usage_source` in `<data>/orchestra.db`, which
 is shared across processes — a limit `orchestra run` discovers in a terminal
 stops the daemon from dispatching to that source too.
 

@@ -391,17 +391,22 @@ time, in the order the agent emitted them. -/
 
     Three of them mean something to the session beyond being written down: `init` names the
     conversation the CLI is actually in, which is what a later `--resume` needs; `result` ends
-    the turn; and a rate-limit event carries when the limit lifts. The rest are transcript. -/
+    the turn; and a rate-limit event that says a limit was hit carries when it lifts. The rest
+    are transcript. -/
 private def onAgentEvent (mgr : Manager) (s : LiveSession) (event : Event) : IO Unit := do
   if Wire.isNoise event then return
   -- Recorded against the source this session is spending, exactly as a queued run does. Without
   -- it the resolver keeps offering an account whose window is spent, and the next tasks
   -- dispatched to it each clone a slot, mint a token, start a sandbox and die on the limit —
   -- the waste `markLimited` exists to prevent.
-  if let .rateLimit reset := event then
+  --
+  -- Only for an event that says a limit was hit: the CLI sends one whenever what it knows about
+  -- its limits changes, and most of them say requests are still allowed (#306).
+  if let .rateLimit status reset := event then
     if let some label ← s.authLabel.get then
-      Usage.markLimited s.backend label none "the agent reported a usage limit"
-        (resetHint := reset)
+      if StreamFormat.rateLimitReached status reset (← Usage.nowEpoch) then
+        Usage.markLimited s.backend label none "the agent reported a usage limit"
+          (resetHint := reset)
   if let .init sid _ := event then
     -- Belt and braces: the id was assigned before launch, but a CLI that decided on a different
     -- one would otherwise leave the record naming a session nobody can resume. `agentStarted`
