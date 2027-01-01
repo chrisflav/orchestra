@@ -17,6 +17,7 @@ import Orchestra.Resident.Schedule
 import Orchestra.Identity
 import Orchestra.Utils.UnixSocket
 import Orchestra.Utils.Files
+import Orchestra.Utils.JsonBounds
 import Orchestra.ApiClient
 import Orchestra.GitHub
 import Orchestra.Exec.Backend
