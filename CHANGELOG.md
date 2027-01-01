@@ -71,6 +71,10 @@
 
 ### Other changes
 
+- **`examples/closed-scripts` closes off the repository's scripts on `landrun` and `local`**, until
+  the backends do it themselves (#226). There `validation.sh` and the hooks run as the daemon's user
+  on what an agent just wrote, so that code could read the daemon's credentials. The example is a
+  stand-in for `bash` that runs these scripts in bubblewrap; see `docs/execution.md`.
 - **A resident's turn no longer marks its Claude source limited when no limit was hit.** Claude
   Code sends a `rate_limit_event` whenever what it knows about its limits changes, with a `status`
   of `allowed`, `allowed_warning` or `rejected`. Every such event used to block the session's source

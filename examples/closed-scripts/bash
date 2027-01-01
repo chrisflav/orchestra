@@ -1,0 +1,58 @@
+#!/bin/bash
+# Runs the scripts a repository brings along for orchestra (`init.sh`, `before.sh`, `validation.sh`
+# and so on) closed off with bubblewrap. For the `landrun` and `local` backends; see
+# docs/execution.md, "Closing off the repository's scripts".
+#
+# orchestra starts such a script as `bash <copy>/.orchestra/<name>.sh` in the checkout, as the
+# daemon's user. This file stands in for `bash` on the daemon's PATH: a script of that kind runs in
+# the sandbox below, and every other call goes to the real bash unchanged.
+
+# ---- Settings --------------------------------------------------------------------------------
+real_bash=/bin/bash   # must not be this file
+bwrap=bwrap           # a full path, if it is not on the daemon's PATH
+network=no            # yes: the scripts share this machine's network, its loopback services included
+# What a script may read besides the checkout and its own folder. Missing paths are skipped. Nothing
+# else of this machine is there: not the home directory, nor the rest of /etc, /var and /run.
+readable=(
+  /usr /bin /sbin /lib /lib32 /lib64 /nix/store /run/current-system/sw
+  /etc/passwd /etc/group /etc/nsswitch.conf /etc/localtime /etc/alternatives /etc/static
+  /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d
+  /etc/ssl/certs /etc/ssl/openssl.cnf /etc/pki /etc/ca-certificates
+  "$HOME/.elan"
+)
+# ----------------------------------------------------------------------------------------------
+
+case "${1:-}" in
+  /*/.orchestra/*.sh | /*/.agent/*.sh) ;;
+  *) exec "$real_bash" "$@" ;;
+esac
+
+refuse() { echo "closed-scripts: $*" >&2; exit 126; }
+
+checkout=$(pwd -P) || refuse "no working directory"
+scripts=$(cd -P "${1%/*}" && pwd) || refuse "cannot open the folder of $1"
+home=$(cd -P "${HOME:?}" && pwd) || refuse "cannot open $HOME"
+# The checkout is the one place that stays writable. It must not bring the home directory with it.
+case "$home/" in "${checkout%/}"/*) refuse "$checkout contains the home directory" ;; esac
+
+args=(--unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --cap-drop ALL
+  --die-with-parent --new-session --dev /dev --tmpfs /tmp --dir "$HOME")
+if [ "$network" = yes ]; then
+  readable+=(/etc/resolv.conf /etc/hosts)
+else
+  args+=(--unshare-net)
+fi
+# A container may not allow a fresh /proc. This machine's own then shows which programs run, but the
+# user namespace still keeps the script from reading their environment, memory and files.
+if "$bwrap" --unshare-user --unshare-pid --ro-bind / / --proc /proc "$real_bash" -c : 2>/dev/null; then
+  args+=(--proc /proc)
+else
+  args+=(--ro-bind /proc /proc)
+fi
+for path in "${readable[@]}"; do args+=(--ro-bind-try "$path" "$path"); done
+args+=(--bind "$checkout" "$checkout" --ro-bind "$scripts" "$scripts" --chdir "$checkout"
+  --setenv TMPDIR /tmp)
+
+name=${1##*/}
+shift
+exec "$bwrap" "${args[@]}" -- "$real_bash" "$scripts/$name" "$@"

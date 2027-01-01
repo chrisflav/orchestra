@@ -191,6 +191,31 @@ Selected in `config.json`:
 can grow settings of its own — a namespace, an image, a service account — without the core
 configuration type learning about any of them.
 
+## closing off the repository's scripts
+
+On `landrun` and `local` the repository's scripts run on this machine as the daemon's user, and what
+they build is what an agent just wrote. Code in it can then read whatever that user can: the agents'
+tokens, the GitHub App key and `secrets.json`. The `kubernetes` backend is not affected. Until #226
+confines these scripts, `examples/closed-scripts` does it from outside, with
+[bubblewrap](https://github.com/containers/bubblewrap):
+
+1. Copy `examples/closed-scripts/bash` to a directory of its own that the daemon's user cannot write,
+   such as `/opt/orchestra/closed-scripts`, and keep it executable.
+2. Check the settings at its top. `real_bash`, and the first line, must name the real bash by its
+   full path; `readable` must cover the directories your toolchains are in.
+3. Run `examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash` as the daemon's user. It
+   tries, with a made-up secret, what a script must not be able to do.
+4. Put that directory first in the daemon's `PATH` and restart the daemon.
+
+A script then sees its checkout, its own directory, the system's programs and `~/.elan`, and can write
+only to the checkout and a `/tmp` of its own. It has no network: one that downloads dependencies
+fails unless `network=yes`, which also lets it reach the services on this machine's loopback. A
+validation that needs a database has to start one itself. All of a repository's scripts are treated
+this way, `init.sh` included, so one that installs something into the home directory no longer does.
+
+It needs unprivileged user namespaces, which some distributions switch off or restrict. Without them
+bubblewrap fails, and so does the script: it never runs unconfined instead.
+
 ## adding a backend
 
 1. Write `Orchestra/Exec/<Name>.lean` with a `factory : BackendFactory` — a name, a one-line
