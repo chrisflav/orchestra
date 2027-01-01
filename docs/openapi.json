@@ -424,7 +424,7 @@
       "get": {
         "tags": ["residents"],
         "summary": "List residents",
-        "description": "Every resident session (`docs/design/resident-sessions.md`): an identity with a `resident` block has one session, by name, that never ends. `state` is what it is doing — `running`, `idle`, `warm` (process stopped, environment kept), `cold` (nothing held), `waking` or `paused` (`pausedReason` says why: `budget:<day>`, `failed`, `operator`). `inboxReady` counts what is waiting to be handed over; `spentToday` is against `budgetPerDay` on `budgetDay`. `failures` counts wakes that failed in a row (`retryAfter`: not tried again before then); `tokenExpiresAt` is when the kleis token of its running agent process expires (null while it has none); `lastEvent` is the newest inbox item (`source`, `receivedAt`, a `text` excerpt).",
+        "description": "Every resident session (`docs/design/resident-sessions.md`): an identity with a `resident` block has one session, by name, that never ends. `state` is what it is doing — `running`, `idle`, `warm` (process stopped, environment kept), `cold` (nothing held), `waking` or `paused` (`pausedReason` says why: `budget:<day>`, `failed`, `operator`). `inboxReady` counts what is waiting to be handed over; `spentToday` is against `budgetPerDay` on `budgetDay`; `budgetPerDay` is the budget in force, which is the operator's when one is set (`budgetSetAt` says when, null otherwise) and `configuredBudgetPerDay` when not. `failures` counts wakes that failed in a row (`retryAfter`: not tried again before then); `tokenExpiresAt` is when the kleis token of its running agent process expires (null while it has none); `lastEvent` is the newest inbox item (`source`, `receivedAt`, a `text` excerpt).",
         "operationId": "listResidents",
         "parameters": [
           { "$ref": "#/components/parameters/limit" },
@@ -567,6 +567,45 @@
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": { "$ref": "#/components/responses/Conflict" },
           "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      }
+    },
+    "/api/v1/residents/{name}/budget": {
+      "put": {
+        "tags": ["residents"],
+        "summary": "Set a resident's daily budget",
+        "description": "What the resident may spend per budget day, in USD, in place of the one its identity or `residents.budget_per_day` configures. Kept until it is removed (`DELETE`), across restarts and changes to configuration.\n\nIt holds from the next turn on: a running agent process is restarted before it with what is left of the new budget, and a turn already running keeps the cap it was started with. A resident paused because the day's budget was spent is resumed when the new one leaves something of today's (`resumed`); one lowered to or below what today has cost pauses it at its next delivery. It covers the resident's own turns, not the tasks it queues, which have budgets of their own. `orchestra resident budget NAME USD` does the same.\n\nThe operator's alone: an API client, the resident's own included, is answered `403`.",
+        "operationId": "setResidentBudget",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["budgetPerDay"], "properties": { "budgetPerDay": { "type": "number", "minimum": 0.01, "maximum": 1000 } } } } }
+        },
+        "responses": {
+          "200": { "description": "Set.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "budgetPerDay": { "type": "number" }, "configuredBudgetPerDay": { "type": "number" }, "resumed": { "type": "boolean" }, "message": { "type": "string" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
+        }
+      },
+      "delete": {
+        "tags": ["residents"],
+        "summary": "Go back to a resident's configured daily budget",
+        "description": "Removes the daily budget set with `PUT`, if any; the configured one is in force again from the next turn on, and resumes a resident paused for a spent budget as `PUT` does. `orchestra resident budget NAME configured` does the same. The operator's alone.",
+        "operationId": "clearResidentBudget",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "The configured budget is in force.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "budgetPerDay": { "type": ["number", "null"] }, "configuredBudgetPerDay": { "type": ["number", "null"] }, "resumed": { "type": "boolean" }, "message": { "type": "string" } } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
     },

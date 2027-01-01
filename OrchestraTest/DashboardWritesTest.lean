@@ -379,6 +379,78 @@ def residents_onlyTheOperatorReMarksAScheduleTrust : Test := do
     (msg := "the operator's mark is stored, and the librarian's schedule is untouched")
 
 @[test]
+def residents_onlyTheOperatorSetsABudgetAndWithinBounds : Test := do
+  let put (who : Principal) (body : String) (name := "secretary") :=
+    write who .put s!"residents/{name}/budget" body
+  let (r, w) ← runFake (do
+    return (← [put (.client secretaryClient) "{\"budgetPerDay\": 50}",
+        write (.client secretaryClient) .delete "residents/secretary/budget",
+        renderStoreWrite host id none (.client secretaryClient) .put "residents/secretary/budget"
+          "{\"budgetPerDay\": 50}",
+        put .operator "{\"budgetPerDay\": \"5\"}", put .operator "{\"budgetPerDay\": null}",
+        put .operator "{\"budgetPerDay\": 0}", put .operator "{\"budgetPerDay\": 1000.5}",
+        put .operator "{\"budgetPerDay\": -5}", put .operator "{\"budgetPerDay\": 1e400}",
+        put .operator "{}", put .operator "5", put .operator "{\"budgetPerDay\": 5}" "nobody",
+        write .operator .post "residents/secretary/budget" "{\"budgetPerDay\": 5}"].mapM id,
+      ← put .operator "{\"budgetPerDay\": 7.5}")) residentWorld
+  let some (refused, set) := r | return
+  TestM.assertEqual (refused.map status)
+    ["403", "403", "403", "400", "400", "400", "400", "400", "400", "400", "400", "404", "405"]
+  TestM.assertEqual (status set) "200" (msg := answer set)
+  TestM.assert (mentions (answer set) "\"budgetPerDay\":7.5" &&
+    mentions (answer set) "\"configuredBudgetPerDay\":100") (msg := answer set)
+  TestM.assert ((w.residentBudgets.toList.map fun b => (b.resident, b.usd_per_day)) ==
+    [("secretary", 7.5)]) (msg := "only the operator's is stored")
+  TestM.assertEqual (sentTypes w) [] (msg := "nothing is asked of the daemon: it is not paused")
+
+/-- The state shows the budget in force, the configured one and when the operator's was set; and
+    removing it, twice, goes back to the configured one. -/
+@[test]
+def residents_aBudgetIsShownAndRemoved : Test := do
+  let state : Fake.M String := do
+    match ← renderStoreApi host none "residents/secretary" .empty none with
+    | some (.ok j) => return ",".intercalate <|
+        ["budgetPerDay", "configuredBudgetPerDay", "budgetSetAt"].map fun k =>
+          ((j.getObjVal? k).toOption.map (·.compress)).getD "absent"
+    | _ => return "no answer"
+  let (r, _) ← runFake (do
+    let _ ← write .operator .put "residents/secretary/budget" "{\"budgetPerDay\": 7.5}"
+    let set ← state
+    let removed ← write .operator .delete "residents/secretary/budget"
+    return (set, removed, ← state, ← write .operator .delete "residents/secretary/budget"))
+    residentWorld
+  let some (set, removed, after, again) := r | return
+  TestM.assertEqual set "7.5,100,\"2026-07-24T00:00:00Z\""
+  TestM.assert (mentions (answer removed) "configured one again, $100.") (msg := answer removed)
+  TestM.assertEqual after "100,100,null"
+  TestM.assert (mentions (answer again) "already was") (msg := answer again)
+
+/-- A resident paused for a spent budget: the daemon decides whether the new one lifts that, and a
+    daemon that does not answer leaves the budget set and says the pause stands. -/
+@[test]
+def residents_aBudgetPauseIsTheDaemonsToLift : Test := do
+  let paused (reason : String) (answers) : Fake.World :=
+    let x : Fake.M Unit := Interactive.saveSession
+      { id := "resident-secretary", createdAt := "2026-07-23T10:00:00Z"
+        lastActivityAt := "2026-07-23T10:05:00Z", status := .paused, resident := "secretary"
+        pausedReason := some reason }
+    { (Fake.run x residentWorld).2 with daemonAnswers := answers }
+  let set := write .operator .put "residents/secretary/budget" "{\"budgetPerDay\": 200}"
+  let ask (w : Fake.World) := runFake set w
+  let (lifted, w1) ← ask (paused "budget:2026-07-24" [.ok "{\"id\": \"resumed\"}"])
+  let (kept, _) ← ask (paused "budget:2026-07-24" [.ok "{\"id\": \"unchanged\"}"])
+  let (failed, w3) ← ask (paused "budget:2026-07-24" [.ok "{\"error\": \"try again\"}"])
+  let (operators, w4) ← ask (paused "operator" [])
+  TestM.assertEqual (sentTypes w1) ["resident_budget_changed"]
+  TestM.assert (mentions (answer lifted.join) "\"resumed\":true") (msg := answer lifted.join)
+  TestM.assert (mentions (answer kept.join) "stays paused") (msg := answer kept.join)
+  TestM.assert (mentions (answer failed.join) "still paused" &&
+    mentions (answer failed.join) "try again") (msg := answer failed.join)
+  TestM.assertEqual w3.residentBudgets.size 1 (msg := "set all the same")
+  TestM.assertEqual (status operators.join, sentTypes w4) ("200", [])
+    (msg := "an operator's pause is not the budget's")
+
+@[test]
 def residents_aWatchOnAFeedItDoesNotHaveIsRefusedBeforeTheDaemon : Test := do
   let (r, w) ← runFake (write .operator .post "residents/secretary/watches"
     "{\"feed\": \"irc\", \"key\": {\"stream\": \"general\", \"topic\": \"deploys\"}}") residentWorld

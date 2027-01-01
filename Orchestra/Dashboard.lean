@@ -447,6 +447,11 @@ def usdLabel (usd : Float) : String :=
 /-- The session budget ceiling, as a sentence says it. -/
 private def maxSessionBudgetLabel : String := usdLabel maxSessionBudgetUsd
 
+/-- Ceiling on the daily budget an operator may set for a resident, in USD. A bound on a slip of
+    the keyboard, as `maxSessionBudgetUsd` is, and higher than it because that is already what
+    `residents.budget_per_day` defaults to. What configuration says is not held to it. -/
+private def maxResidentBudgetUsd : Float := 1000.0
+
 private structure Page where
   size   : Nat
   skip   : Nat
@@ -1645,6 +1650,7 @@ private def residentJson [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
   let (cfg, settings) ← residentSettingsFor configPath name
   let day ← h.residentDay cfg.timezone
   let spent ← Resident.spentOn name day
+  let budgetSet ← Resident.budgetSet? name
   let ready ← Resident.ready name
   -- What the delivery loop records beside the record: failures and backoff, and the token the
   -- running process holds (`Resident.Runtime`).
@@ -1672,9 +1678,12 @@ private def residentJson [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
     ("configured",     Json.bool settings.isSome),
     ("budgetDay",      Json.str day),
     ("spentToday",     ToJson.toJson spent),
+    -- The one in force: the operator's, when one is set (`budgetSetAt`), else configuration's.
     ("budgetPerDay",   match settings with
-                       | some s => ToJson.toJson s.budgetPerDay
+                       | some s => ToJson.toJson ((budgetSet.map (·.1)).getD s.budgetPerDay)
                        | none   => Json.null),
+    ("configuredBudgetPerDay", optNum (settings.map (·.budgetPerDay))),
+    ("budgetSetAt",    optNormIso (budgetSet.map (·.2))),
     ("inboxReady",     ToJson.toJson ready.size),
     ("oldestReadyAt",  optNormIso (ready[0]?.map (·.receivedAt))),
     ("lastActivityAt", normIso r.lastActivityAt),
@@ -2531,6 +2540,63 @@ private def residentScheduleTrust [Monad m] [MonadLogger m] [MonadInteractiveSto
     ("trusted", Json.bool trusted),
     ("message", Json.str s!"Schedule {id} is now delivered {word}.")])
 
+/-- The daily budget a `PUT …/budget` asks for. Read off the value rather than with
+    `getObjValAs? Float`, and bounded at both ends, for the reasons `startInteractive` gives about
+    a session's. -/
+private def parseDailyBudget (body : String) : Except String Float := do
+  let v ← (Json.parse body >>= (·.getObjVal? "budgetPerDay")).mapError fun _ =>
+    "the body must be a JSON object {\"budgetPerDay\": <USD>}"
+  let n ← v.getNum?.mapError fun _ => "'budgetPerDay' must be a number of USD"
+  let usd := n.toFloat
+  if usd < 0.01 || usd > maxResidentBudgetUsd then
+    throw s!"'budgetPerDay' must be at least 0.01 and at most {usdLabel maxResidentBudgetUsd} USD \
+(to stop a resident, pause it)"
+  return usd
+
+/-- Set `name`'s daily budget, or with `none` go back to the configured one. The operator's alone: a
+    resident's own client is not let through to this route (`clientResidentRoute?`), since a budget
+    a resident could raise would bound nothing.
+
+    Written to the store here, which every delivery reads. The daemon is only asked to do something
+    when the resident is paused for a spent budget: whether the new one lifts that pause. A daemon
+    that does not answer leaves the budget set and the resident paused, and the message says so. -/
+private def residentBudget [Monad m] [MonadExceptOf IO.Error m] [MonadConfig m]
+    [MonadIdentityStore m] [MonadLogger m] [MonadInteractiveStore m] [MonadResidentStore m]
+    [MonadDaemonClient m] (configPath : Option System.FilePath) (name : String)
+    (usd? : Option Float) : m WriteResult := do
+  if (← Interactive.loadResidentSession name).isNone then return .notFound
+  let (_, settings) ← residentSettingsFor configPath name
+  let configured := settings.map (·.budgetPerDay)
+  let said ← match usd?, configured with
+    | some _, none => return .conflict s!"no identity configures {name} as a resident any more"
+    | some usd, some _ => do
+      Resident.setDailyBudget name usd
+      pure s!"The daily budget of {name} is now ${usdLabel usd}."
+    | none, _ => do
+      let was ← Resident.clearDailyBudget name
+      let figure := (configured.map fun c => s!", ${usdLabel c}").getD ""
+      pure (if was then s!"The daily budget of {name} is the configured one again{figure}."
+        else s!"The daily budget of {name} already was the configured one{figure}.")
+  logLine s!"[resident {name}] by the operator: {said}"
+  -- Looked at after the write: a turn that runs into its cap before it has paused the resident by
+  -- now, and one that does later sees the new budget itself.
+  let budgetPaused := (← Interactive.loadResidentSession name).any fun r =>
+    r.status == .paused && (r.pausedReason.getD "").startsWith "budget:"
+  let (resumed, after) ←
+    if !budgetPaused then pure (false, "")
+    else match ← askDaemon (Json.mkObj [
+        ("type", Json.str "resident_budget_changed"), ("name", Json.str name)]) with
+      | .error why => pure (false, s!" It is still paused for the spent one: {why}")
+      | .ok reply =>
+        if (reply.getObjValAs? String "id").toOption == some "resumed" then
+          pure (true, " It is no longer paused.")
+        else pure (false, " Today's spend is not below it, so the resident stays paused until the \
+next budget day.")
+  return .ok (Json.mkObj [("name", Json.str name),
+    ("budgetPerDay", optNum (configured.map fun c => usd?.getD c)),
+    ("configuredBudgetPerDay", optNum configured),
+    ("resumed", Json.bool resumed), ("message", Json.str (said ++ after))])
+
 /-- Abandon the turn in flight. The session stays up; only the turn is over. -/
 private def interruptInteractive [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m]
     [MonadInteractiveStore m] [MonadDaemonClient m] (id : String) : m WriteResult := do
@@ -2616,6 +2682,18 @@ its client file; queue as the operator with `orchestra queue add`")
     match principal with
     | .operator => return some (← residentScheduleTrust name id body)
     | .client _ => return some (.forbidden "only the operator re-marks a schedule's trust")
+  -- Its daily budget, in place of the configured one, or back to that: the operator's alone.
+  | ["residents", name, "budget"], .put =>
+    match principal with
+    | .client _ => return some (.forbidden "only the operator sets a resident's budget")
+    | .operator =>
+      match parseDailyBudget body with
+      | .error e => return some (.badRequest e)
+      | .ok usd  => return some (← residentBudget configPath name (some usd))
+  | ["residents", name, "budget"], .delete =>
+    match principal with
+    | .client _ => return some (.forbidden "only the operator sets a resident's budget")
+    | .operator => return some (← residentBudget configPath name none)
   | _, _ => return none
 
 /-- The lock `queueForClient` counts and queues under. -/
@@ -3584,6 +3662,7 @@ def apiRoutes : Array (String × Array String) :=
     ("residents/{name}/pause",   #["post"]),
     ("residents/{name}/resume",  #["post"]),
     ("residents/{name}/reset",   #["post"]),
+    ("residents/{name}/budget",  #["put", "delete"]),
     ("residents/{name}/watches", #["get", "post"]),
     ("residents/{name}/unwatch", #["post"]),
     ("residents/{name}/schedules", #["get", "post"]),

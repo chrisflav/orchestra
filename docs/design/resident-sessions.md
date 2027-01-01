@@ -372,6 +372,12 @@ that, and for a command refused with "token expired".
   allowance.
 * **Exhausted**: the resident is **paused: budget** (§3.2); its inbox keeps filling; the dashboard
   shows it; at the next day it is woken with everything that arrived.
+* **Set by the operator.** A daily budget set over the API, the dashboard or the CLI is a row of
+  `resident_budget` and stands in for the configured one until it is removed. In the database
+  because `identity.json` may be generated, and would undo it. Every delivery reads it: a process
+  started on another daily budget is cycled first, as at a rollover. Raised above the day's spend it
+  lifts the budget pause, once, when it is set — and a turn that ends on its process's cap after the
+  budget was raised does not pause the resident. The resident itself may not set it.
 * There is no per-turn budget: Claude Code has none, and the day's cap bounds a runaway turn.
 
 ## 9. Asleep: warm, then cold

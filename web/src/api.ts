@@ -764,7 +764,12 @@ export interface ResidentSummary {
   configured: boolean;
   budgetDay: string;
   spentToday: number;
+  /** The daily budget in force: the operator's when one is set, else the configured one. */
   budgetPerDay: number | null;
+  /** The configured one; absent from a backend older than settable budgets. */
+  configuredBudgetPerDay?: number | null;
+  /** When the operator set the one in force; `null` when it is the configured one. */
+  budgetSetAt?: string | null;
   inboxReady: number;
   oldestReadyAt: string | null;
   lastActivityAt: string;
@@ -851,6 +856,20 @@ export type ResidentAction = "pause" | "resume" | "reset";
 export async function controlResident(name: string, action: ResidentAction): Promise<void> {
   const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/${action}`;
   await sessionCall(path, "POST", {});
+}
+
+/**
+ * Set a resident's daily budget in USD, or with `null` go back to the configured one. The
+ * operator's alone. Answers the server's sentence about what came of it, which also says whether a
+ * resident paused for a spent budget was resumed.
+ */
+export async function setResidentBudget(name: string, usd: number | null): Promise<string> {
+  const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/budget`;
+  const res =
+    usd === null
+      ? await sessionCall(path, "DELETE")
+      : await sessionCall(path, "PUT", { budgetPerDay: usd });
+  return ((await res.json()) as { message: string }).message;
 }
 
 /**

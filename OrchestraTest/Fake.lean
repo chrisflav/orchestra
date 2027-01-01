@@ -413,6 +413,8 @@ structure World where
   inbox : Array Store.ResidentInboxRow := #[]
   /-- The `resident_spend` table, in insertion order. -/
   spend : Array Store.ResidentSpendRow := #[]
+  /-- The `resident_budget` table, in insertion order. -/
+  residentBudgets : Array Store.ResidentBudgetRow := #[]
   /-- The `resident_runtime` table, in insertion order. -/
   residentRuntimes : Array Store.ResidentRuntimeRow := #[]
   /-- The `resident_schedule` table, in insertion order. -/
@@ -962,6 +964,14 @@ instance : MonadResidentStore M where
       |>.getD 0.0
     { w with spend := upsert (fun r => (r.resident, r.day)) w.spend
                { resident, day, usd := Store.floatColumn (before + usd) } }
+  budgetRows resident := return (← get).residentBudgets.filter (·.resident == resident)
+  saveBudgetRow resident usd := modify fun w =>
+    { w with residentBudgets := upsert (·.resident) w.residentBudgets
+               { resident, usd_per_day := Store.floatColumn usd
+                 set_at := Time.secsToIso8601 w.epoch } }
+  deleteBudgetRow resident := modifyGet fun w =>
+    ((w.residentBudgets.filter (·.resident == resident)).size,
+     { w with residentBudgets := w.residentBudgets.filter (·.resident != resident) })
   runtimeRows resident := return (← get).residentRuntimes.filter (·.resident == resident)
   saveRuntimeRow row := modify fun w =>
     { w with residentRuntimes := upsert (·.resident) w.residentRuntimes row }

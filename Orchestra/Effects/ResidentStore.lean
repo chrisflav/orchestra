@@ -5,12 +5,12 @@ import Orchestra.TaskStore
 # A resident's data, as a capability
 
 The tables a resident adds to the record database (`docs/design/resident-sessions.md`): its inbox
-(`resident_inbox`), what it spent per budget day (`resident_spend`), what the delivery loop keeps
-about it (`resident_runtime`), its scheduled wake-ups (`resident_schedule`) and the Zulip topics it
-watches (`resident_watch`). `MonadResidentStore m` is the right to read and write them. Its `IO`
-instance is the PostgreSQL code that used to sit inline in `Resident/Inbox.lean`,
-`Resident/Schedule.lean` and `Resident/Watch.lean`, unchanged; a test monad keeps the rows in
-arrays.
+(`resident_inbox`), what it spent per budget day (`resident_spend`), the daily budget an operator
+set for it (`resident_budget`), what the delivery loop keeps about it (`resident_runtime`), its
+scheduled wake-ups (`resident_schedule`) and the Zulip topics it watches (`resident_watch`).
+`MonadResidentStore m` is the right to read and write them. Its `IO` instance is the PostgreSQL code
+that used to sit inline in `Resident/Inbox.lean`, `Resident/Schedule.lean` and
+`Resident/Watch.lean`, unchanged; a test monad keeps the rows in arrays.
 
 The operations are on rows: turning one into an `InboxItem`, a `Schedule` or a `Watch`, and
 deciding what is ready, due or lapsed, stays in `Orchestra.Resident`. An operation is one
@@ -48,7 +48,7 @@ inductive ScheduleAdd where
   /-- Added, but no row the resident did not have before could be read back. -/
   | unreadable
 
-/-- Reading and writing a resident's inbox, spend, runtime, schedules and watches. -/
+/-- Reading and writing a resident's inbox, spend, budget, runtime, schedules and watches. -/
 class MonadResidentStore (m : Type → Type) where
   /-- Insert an inbox item, stamped with the time of the write, unless the same
       `(resident, source, eventId)` is there already; answers its id, or `none` when it was. One
@@ -70,6 +70,12 @@ class MonadResidentStore (m : Type → Type) where
   spendRows : (resident day : String) → m (Array Store.ResidentSpendRow)
   /-- Add `usd` to the spend of `resident` on `day`, read and written in one transaction. -/
   addSpendRow : (resident day : String) → (usd : Float) → m Unit
+  /-- The daily budget an operator set for `resident`: at most one row. -/
+  budgetRows : (resident : String) → m (Array Store.ResidentBudgetRow)
+  /-- Insert or replace the daily budget of `resident`, stamped with the time of the write. -/
+  saveBudgetRow : (resident : String) → (usdPerDay : Float) → m Unit
+  /-- Remove the daily budget set for `resident`; answers how many rows went. -/
+  deleteBudgetRow : (resident : String) → m Nat
   /-- The runtime of `resident`: at most one row. -/
   runtimeRows : (resident : String) → m (Array Store.ResidentRuntimeRow)
   /-- Insert or replace the runtime keyed by its `resident`. -/
@@ -101,7 +107,8 @@ class MonadResidentStore (m : Type → Type) where
   deleteWatchRows : (ids : List Int) → m Unit
 
 export MonadResidentStore (insertInboxRow inboxRows recentInboxRows markInboxRowsSent
-  confirmInboxRows deleteInboxRows spendRows addSpendRow runtimeRows saveRuntimeRow scheduleRows
+  confirmInboxRows deleteInboxRows spendRows addSpendRow budgetRows saveBudgetRow deleteBudgetRow
+  runtimeRows saveRuntimeRow scheduleRows
   addScheduleRow deleteScheduleRow setScheduleTrustRow recordScheduleFire deleteScheduleRows watchRows saveWatchRow
   deleteWatchRow deleteWatchRows)
 
@@ -221,6 +228,22 @@ private def addSpendRowIO (resident day : String) (usd : Float) : IO Unit :=
       Store.ResidentSpendRow)
 
 open Db.Query.DSL in
+private def budgetRowsIO (resident : String) : IO (Array Store.ResidentBudgetRow) :=
+  Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.ResidentBudgetRow
+    guard r.resident = resident
+    select r
+
+private def saveBudgetRowIO (resident : String) (usdPerDay : Float) : IO Unit := do
+  let now ← TaskStore.currentIso8601
+  Store.run <| HasModel.save ({ resident, usd_per_day := Store.floatColumn usdPerDay
+                                set_at := now } : Store.ResidentBudgetRow)
+
+private def deleteBudgetRowIO (resident : String) : IO Nat :=
+  Store.run <| HasModel.delete (α := Store.ResidentBudgetRow)
+    (.eq (.var Store.ResidentBudgetRowIndex.resident .text) (.text resident))
+
+open Db.Query.DSL in
 private def runtimeRowsIO (resident : String) : IO (Array Store.ResidentRuntimeRow) :=
   Store.run <| HasModel.fetch <| query% do
     let r ← from Store.ResidentRuntimeRow
@@ -328,6 +351,9 @@ instance : MonadResidentStore IO where
   deleteInboxRows := deleteInboxRowsIO
   spendRows := spendRowsIO
   addSpendRow := addSpendRowIO
+  budgetRows := budgetRowsIO
+  saveBudgetRow := saveBudgetRowIO
+  deleteBudgetRow := deleteBudgetRowIO
   runtimeRows := runtimeRowsIO
   saveRuntimeRow := saveRuntimeRowIO
   scheduleRows := scheduleRowsIO
@@ -350,6 +376,9 @@ instance (priority := low) (m n) [MonadLift m n] [MonadResidentStore m] : MonadR
   deleteInboxRows r := liftM (deleteInboxRows r : m Nat)
   spendRows r d := liftM (spendRows r d : m _)
   addSpendRow r d u := liftM (addSpendRow r d u : m Unit)
+  budgetRows r := liftM (budgetRows r : m _)
+  saveBudgetRow r u := liftM (saveBudgetRow r u : m Unit)
+  deleteBudgetRow r := liftM (deleteBudgetRow r : m Nat)
   runtimeRows r := liftM (runtimeRows r : m _)
   saveRuntimeRow row := liftM (saveRuntimeRow row : m Unit)
   scheduleRows q := liftM (scheduleRows q : m _)

@@ -5,10 +5,11 @@ import type { ResidentAction, ResidentSummary } from "../api";
 import { Empty, List, Row } from "../components/List";
 import { Facts, LivePage, Section } from "../components/Page";
 import type { Fact } from "../components/Page";
+import { ResidentBudget } from "../components/ResidentBudget";
 import { ScheduleTrust } from "../components/ScheduleTrust";
 import { Status } from "../components/Status";
 import { Time } from "../components/Time";
-import { errorMessage, orDash, truncate, untilTime } from "../format";
+import { errorMessage, orDash, truncate, untilTime, usd } from "../format";
 
 /** The state as the design names it, with why a paused one is paused. */
 function stateLabel(r: ResidentSummary): string {
@@ -26,10 +27,6 @@ function ResidentStatus({ r }: { r: ResidentSummary }) {
       {r.state === "waking" && <span className="sep"> waking</span>}
     </span>
   );
-}
-
-function usd(n: number): string {
-  return `$${n.toFixed(2)}`;
 }
 
 /** Today's spend against the day's budget, as a short bar and the two figures. */
@@ -199,6 +196,7 @@ export function ResidentDetail() {
             )}
             {data.error !== null && <p className="notice-note data">{data.error}</p>}
             <Controls r={data} />
+            <ResidentBudget resident={data} />
 
             <Section title="Feeds" meta={`${data.feeds.length}`}>
               <List>

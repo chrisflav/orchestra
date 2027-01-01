@@ -447,6 +447,18 @@ inbox item and why.
 to pick up the new allowance. A spent day pauses the resident (`paused: budget:<day>`); its inbox
 keeps filling and the next day it is woken with everything that arrived.
 
+An operator can set another daily budget without touching configuration: on the resident's page of
+the dashboard, with `orchestra resident budget <name> <usd>`, or with
+`PUT /api/v1/residents/{name}/budget` (`{"budgetPerDay": 5}`, from 0.01 to 1000). It is kept in the
+database (`resident_budget`) and stands in for the configured `budget_per_day`, across restarts and
+configuration changes, until it is removed: *Use configured* on the page,
+`orchestra resident budget <name> configured`, or `DELETE` on the same path. It holds from the next
+turn on — a running process is restarted before it with what is left of the new budget; a turn
+already running keeps the cap it was started with. Raising it above what today has cost lifts a
+`budget:<day>` pause at once, and no other pause; lowering it to or below that pauses the resident
+at its next delivery. A resident's own API client may read its budget and not set it. The tasks a
+resident queues are not counted: they have budgets of their own (`spawn_policy.max_budget`).
+
 **Asleep: warm, then cold.** After `process_idle_seconds` idle the agent process is stopped and
 everything else kept — the environment (on Kubernetes, the pod), the MCP server — but its kleis
 tokens are revoked and, on Kubernetes, its memory directory is copied back from the pod then
@@ -559,13 +571,14 @@ breach of either is refused with the reason. Time zones are read from the host's
 API client reaches its own and no other resident's; the operator all of them, and alone
 `PUT …/schedules/{id}/trust`.
 
-**Control.** `orchestra resident list|show|inbox|pause|resume|reset <name>` and
-`orchestra resident send <name> <text…>` go through the API (`/api/v1/residents…`), as
-`orchestra chat` does; `orchestra chat --resident <name>` attaches to its session. The
+**Control.** `orchestra resident list|show|inbox|pause|resume|reset <name>`,
+`orchestra resident budget <name> <usd>|configured` and `orchestra resident send <name> <text…>`
+go through the API (`/api/v1/residents…`), as `orchestra chat` does; `orchestra chat --resident <name>` attaches to its session. The
 dashboard's **Residents** page lists each one's state (running, idle, warm, cold, waking, paused
 and why), inbox depth, last event, today's spend against its budget, failures and backoff, and when
 its process's token expires; a resident's own page adds its feeds' connection and last error, its
-watches, its scheduled wake-ups and its recent inbox, pause / resume / reset buttons, and a link to its chat.
+watches, its scheduled wake-ups and its recent inbox, pause / resume / reset buttons, its daily
+budget to change, and a link to its chat.
 
 **Who can do what.** Two consequences of the above that are easy to miss:
 

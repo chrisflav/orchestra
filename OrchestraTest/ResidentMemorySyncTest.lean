@@ -87,7 +87,8 @@ private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit :=
     lock := ← Std.BaseMutex.new, stream := ← IO.mkRef none, exec
     costBase := ← IO.mkRef 0.0, shutdownMcp := pure (), authLabel := ← IO.mkRef none
     backend := "claude", launch := fun _ _ => pure (.error "no agent here")
-    budgetDay := ← IO.mkRef "2026-12-28", notes := ← IO.mkRef [], creds := ← IO.mkRef {}
+    budgetDay := ← IO.mkRef "2026-12-28", dailyBudget := ← IO.mkRef 5.0
+    notes := ← IO.mkRef [], creds := ← IO.mkRef {}
     releaseCreds := onRelease
     torn := ← IO.mkRef false, turnStartedAt := ← IO.mkRef 0, abandoned := ← IO.mkRef false
     turnTrusted := ← IO.mkRef true
@@ -775,5 +776,27 @@ def theStartUpSweepFallsBackToAPodsAgeWhenItCannotCount : Test := do
   let unreadOld ← sweepKept "2" (some 7200) 7200 (mayRead := false)
   TestM.assert (deleted unreadOld) s!"by its age as listed, an old one is removed: {unreadOld}"
   TestM.assert (!annotated unreadOld) "without writing a count"
+
+/-! ## A budget raised while a turn runs -/
+
+/-- A turn that ends on its process's cap pauses the resident only if the day's budget is really
+    spent: not when an operator raised it after that process was started. -/
+@[test]
+def aBudgetRaisedSinceTheProcessStartedIsNotSpent : Test := do
+  let mgr ← Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
+  let s ← liveSession "resident-secretary" (pure ())
+  let settings := ({} : Identity.ResidentSpec).settings { budgetPerDay := 5.0 }
+  let (same, raised, spent, lowered, unknown) ← withTempData "resident-budget-raised" do
+    mgr.setConfigured #[("secretary", settings)]
+    Resident.addSpend "secretary" "2026-12-28" 5.0
+    let ask := mgr.raisedSinceStart s "secretary" "2026-12-28"
+    let same ← ask
+    Resident.setDailyBudget "secretary" 8.0
+    let raised ← ask
+    Resident.addSpend "secretary" "2026-12-28" 3.0
+    let spent ← ask
+    Resident.setDailyBudget "secretary" 2.0
+    pure (same, raised, spent, ← ask, ← mgr.raisedSinceStart s "nobody" "2026-12-28")
+  TestM.assertEqual (same, raised, spent, lowered, unknown) (false, true, false, false, false)
 
 end OrchestraTest.ResidentMemorySync
