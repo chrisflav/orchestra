@@ -156,15 +156,24 @@ def knownRepositories : IO (List Repository) := do
 /-- Bring `<data>/memory` into the current layout if it is not already, printing what moved. A
     tree that does not exist yet, or is empty, just gets the marker, without loading every queue
     entry and task record. -/
-def ensure : IO Unit := do
-  let memBase := (← Dirs.dataBase) / "memory"
+def ensureAt (memBase : System.FilePath) : IO Unit := do
   if ← MemoryDir.layoutCurrent memBase then return
-  if !(← memBase.pathExists) || (← memBase.readDir).isEmpty then
+  -- Bind the existence check first: `(← a) || (← b)` would run `readDir` on a missing directory.
+  let present ← memBase.pathExists
+  let empty ← if present then do
+      let entries ← memBase.readDir
+      pure entries.isEmpty
+    else pure true
+  if empty then
     MemoryDir.ensureLayout memBase
     return
   let log ← migrate memBase (← knownRepositories)
   unless log.isEmpty do
     IO.println s!"Moved {memBase} into the per-repository memory layout:"
     for line in log do IO.println s!"  {line}"
+
+/-- `ensureAt` for `<data>/memory`. -/
+def ensure : IO Unit := do
+  ensureAt ((← Dirs.dataBase) / "memory")
 
 end Orchestra.MemoryLayout
