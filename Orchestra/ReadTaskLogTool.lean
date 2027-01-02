@@ -22,7 +22,8 @@ to that: for it `any` is set, and every entry's log can be read.
 A log is another agent's text, so it is quoted line by line under a heading that says so, as a
 completion notice is (`Resident.renderItem`). -/
 
-/-- The most one answer carries of a log, in bytes, the quoting included. -/
+/-- The most one answer carries of a log, in bytes: the quoted text with its quote marks. The heading
+    above it and the notes below it are not counted, so an answer is a little longer than this. -/
 def maxBytes : Nat := 32768
 
 private def prop (type desc : String) : Json :=
@@ -104,7 +105,7 @@ def noSuchEntry : String := "no such entry on the queue"
 
 /-- Whether resident `name` queued `e` with `queue_task`, on whichever day. -/
 def queuedBy (name : String) (e : Queue.QueueEntry) : Bool :=
-  e.apiClient.isNone && e.spawnedBy.bind QueueNotify.residentOfStamp == some name
+  e.apiClient.isNone && e.spawnedBy.bind Queue.residentOfStamp == some name
 
 /-- The bytes `c` takes once quoted (`Resident.quoteLines`): a line break starts a new `  > `. -/
 private def quotedSize (c : Char) : Nat :=

@@ -191,6 +191,9 @@ structure LiveSession where
   launch : Option String → Float → IO (Except String Sandbox.StreamingSession)
   /-- The resident this session is, with its settings, when it is one. -/
   resident : Option (String × Identity.ResidentSettings) := none
+  /-- Whether its MCP server was started with `read_task_log` (and `queue_task`): settled then, by
+      the settings of that moment, for as long as the session is live. -/
+  offersTaskLog : Bool := false
   /-- The budget day the running process's allowance (`--max-budget-usd`) was computed for. A
       process whose day is over is stopped between turns, so the next one gets the new day's. -/
   budgetDay : IO.Ref String
@@ -1119,6 +1122,8 @@ spawn_policy is not used: it queues through the client, under the client's queue
     -- The trust of the turn in flight, set as each is handed over (`Manager.handTurn`), for the
     -- schedule tools (`Resident.turnTrust`). Untrusted until the first turn is handed over.
     let turnTrusted ← IO.mkRef false
+    -- None for a resident that queues through its client: no `queue_task`, no `read_task_log`.
+    let spawnPolicy := if apiClient.isSome then none else resident.bind (·.2.spawnPolicy)
     let (port, shutdownMcp) ← Server.start {
       repo := repoPair
       allowedTools
@@ -1140,7 +1145,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- stay its own — and no repository to inherit, so each task names one the policy lists
       -- and gets a task's token for it (`kleis.default_spec`). Counted per budget day: a
       -- resident never ends, and a lifetime allowance would run out once and stay out.
-      spawnPolicy := if apiClient.isSome then none else resident.bind (·.2.spawnPolicy)
+      spawnPolicy
       residentWatchTools := apiClient.isNone
       residentReadsAnyTask := (resident.map (·.2.readAnyTask)).getD false
       spawnContext := { backend := some backendName, model := record.model }
@@ -1298,7 +1303,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
       id := record.id, fork, slot, record := recordRef, lock, stream := ← IO.mkRef (some stream)
       shutdownMcp, exec := execSession
       authLabel := authRef, backend := backendName, processCost
-      launch, resident, budgetDay := ← IO.mkRef day
+      launch, resident, offersTaskLog := spawnPolicy.isSome, budgetDay := ← IO.mkRef day
       dailyBudget := ← IO.mkRef ((resident.map (·.2.budgetPerDay)).getD record.budget)
       notes := ← IO.mkRef ((if lostConversation then
           ["Your previous conversation was lost; your memory directory is intact."]
@@ -1710,6 +1715,19 @@ def Manager.setConfigured (mgr : Manager) (rs : Array (String × Identity.Reside
 /-- The settings of resident `name`, if configuration names it. -/
 def Manager.settingsOf (mgr : Manager) (name : String) : IO (Option Identity.ResidentSettings) :=
   return (← mgr.configured.get).find? (·.1 == name) |>.map (·.2)
+
+/-- Whether a resident has `read_task_log`, by its settings as they are now and, when its session is
+    live, by what that session was started with (`LiveSession.offersTaskLog`). Both: a session
+    started before the resident had a `spawn_policy` is not offered the tool, and one whose policy
+    was taken away since loses it with its next start, which may be the one that reads the notice. -/
+def taskLogOffered (settings : Option Identity.ResidentSettings) (live : Option Bool) : Bool :=
+  (settings.bind (·.spawnPolicy)).isSome && live.getD true
+
+/-- `taskLogOffered` for resident `name`. An API client it was given since its session started is
+    not looked for here (`QueueNotify.sweep` does). -/
+def Manager.offersTaskLog (mgr : Manager) (name : String) : IO Bool := do
+  let live ← find mgr (residentSessionId name)
+  return taskLogOffered (← mgr.settingsOf name) (live.map (·.offersTaskLog))
 
 /-- The residents configuration names. -/
 def Manager.configuredResidents (mgr : Manager) : IO (Array String) :=

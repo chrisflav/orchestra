@@ -251,8 +251,8 @@ def aRequestMayOptOut : Test := do
   TestM.assertEqual ((FromJson.fromJson? (ToJson.toJson e) : Except String Queue.QueueEntry).toOption.bind (·.notify))
     (some false) (msg := "through the daemon's socket")
   TestM.assertEqual (Queue.QueueEntry.ofRow? e.toRow |>.toOption |>.bind (·.notify)) (some false)
-  TestM.assertEqual (QueueNotify.residentOfStamp "resident-pm@ops@2026-12-12") (some "pm@ops")
-  TestM.assertEqual (QueueNotify.residentOfStamp "t-42") none
+  TestM.assertEqual (Queue.residentOfStamp "resident-pm@ops@2026-12-12") (some "pm@ops")
+  TestM.assertEqual (Queue.residentOfStamp "t-42") none
 
 @[test]
 def queueTaskReadsNotify : Test := do
