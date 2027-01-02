@@ -284,8 +284,8 @@ structure Manager where
       (`Manager.setConfigured`). -/
   private configured : IO.Ref (Array (String × Identity.ResidentSettings))
   /-- The residents the last refresh refused for naming accounts their backend does not
-      configure, with those accounts: so the refusal is logged when it starts or changes, not on
-      every refresh. -/
+      configure, with those accounts, and what it said of their folders: so each is logged when it
+      starts or changes, not on every refresh. -/
   private refused : IO.Ref (List (String × List String))
   /-- Where the identities its sessions run as are read from: the process's own unless a test
       names a directory of its own. -/
@@ -996,6 +996,11 @@ without a repository ({e}); starting it without one"
     -- its own volume back — a fresh one will do, since losing it is survivable for a resident
     -- (its conversation starts over, said so in the first turn) where it is not for a chat.
     let isResident := resident.isSome
+    -- With a resident's own folders, as its block has them at the time.
+    let configNow : IO AppConfig := match resident with
+      | some (name, _) => ResidentFolders.forResident appConfig name mgr.identities
+      | none => pure appConfig
+    let sandboxPaths := (← configNow).additionalSandboxPaths
     let execSession ← execBackend.openSession {
       workdir := repoPath
       -- Keyed by the session, so a wake finds the volume its first start made, and a session
@@ -1008,7 +1013,7 @@ without a repository ({e}); starting it without one"
       borrowedObjects
       -- Someone is waiting on the other end: a full cluster is said at once, not after minutes.
       roomWaitSeconds := 0
-      grants  := Sandbox.grantsFor agentDef.sandboxPaths appConfig.additionalSandboxPaths
+      grants  := Sandbox.grantsFor agentDef.sandboxPaths sandboxPaths
                    repoPath false pluginDirs identityMemory.toArray
                    ++ (kleisBundle.map Kleis.bundleGrant).toArray
       label   := record.id
@@ -1135,7 +1140,8 @@ a fresh token and the old ones are revoked; nothing for you to do." ++
     if let (some c, some (name, spec)) := (apiClient, resident) then
       if spec.spawnPolicy.isSome then
         IO.eprintln s!"[resident {name}] API client '{c.name}' names this resident, so its \
-spawn_policy is not used: it queues through the client, under the client's queue_policy"
+spawn_policy is not used, but for its additional_sandbox_paths: it queues through the client, \
+under the client's queue_policy"
     -- The trust of the turn in flight, set as each is handed over (`Manager.handTurn`), for the
     -- schedule tools (`Resident.turnTrust`). Untrusted until the first turn is handed over.
     let turnTrusted ← IO.mkRef false
@@ -1285,6 +1291,10 @@ spawn_policy is not used: it queues through the client, under the client's queue
         | some (l, _), none => pure (some l, #[])
         | none, _ => pure (none, #[])
       processCost.set (.start (← recordRef.get).costUsd)
+      -- Read again for every process: a folder withdrawn since the last one is not in this one.
+      let withFolders ← configNow
+      unless withFolders.additionalSandboxPaths.granted.isEmpty do
+        try TaskRunner.admitGrants withFolders catch e => return .error (toString e)
       let some stream ← Sandbox.launchStreaming agentDef repoPath port ghToken
           { mcpContext := "", model := record.model, systemPrompt,
             resume, sessionId := (← recordRef.get).agentSessionId,
@@ -1292,7 +1302,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
           onEvent (debug := debug)
           (extraEnv := apiKeyEnv ++ envFileVar) (pluginDirs := pluginDirs)
           (memoryDirs := identityMemory.toArray)
-          (extraPorts := extraPorts) (additionalPaths := appConfig.additionalSandboxPaths)
+          (extraPorts := extraPorts) (additionalPaths := withFolders.additionalSandboxPaths)
           (session := execSession) (mcpToken := mcpToken) (kleis := kleisLaunch)
           (thinkingDisplay := backendConfig.bind (·.thinkingDisplay))
         | return .error s!"backend '{backendName}' cannot host an interactive session"
@@ -2162,7 +2172,8 @@ def Manager.deliver (mgr : Manager) (appConfig : AppConfig) (name : String)
     A resident whose `auth_sources` name an account its backend does not configure
     (`ResidentSettings.unknownAuthSources`) is not taken up, and says why: run on the rest it
     would drop the misspelt account silently, and with none left it would have nothing to run on.
-    Its inbox keeps what arrives until the block is fixed. -/
+    Its inbox keeps what arrives until the block is fixed. So is one whose folders may not be
+    granted (`ResidentFolders.check`); what is only worth a warning about them is said here too. -/
 def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit := do
   unless mgr.cfg.residents.enabled do
     mgr.setConfigured #[]
@@ -2181,6 +2192,17 @@ def Manager.refreshResidents (mgr : Manager) (appConfig : AppConfig) : IO Unit :
         IO.eprintln s!"resident {idn.name}: not taken up: its auth_sources name \
 {", ".intercalate unknown}, which backend '{settings.agent}' does not configure"
       continue
+    let folders ← match ← ResidentFolders.check spec with
+      | .ok f => pure f
+      | .error e =>
+        refused := refused ++ [(idn.name, [e])]
+        unless refusedBefore.contains (idn.name, [e]) do
+          IO.eprintln s!"resident {idn.name}: not taken up: {e}"
+        continue
+    for w in ← ResidentFolders.warnings appConfig folders do
+      refused := refused ++ [(idn.name, [w])]
+      unless refusedBefore.contains (idn.name, [w]) do
+        IO.eprintln s!"resident {idn.name}: warning: {w}"
     try
       -- The record says the budget in force; what the manager keeps is configuration's, which the
       -- operator's stands in for at each delivery and which is back once that is removed.

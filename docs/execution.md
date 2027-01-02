@@ -191,6 +191,18 @@ Selected in `config.json`:
 can grow settings of its own — a namespace, an image, a service account — without the core
 configuration type learning about any of them.
 
+## folders of one resident
+
+A resident's `additional_sandbox_paths` ([interactive.md](interactive.md)) reach every backend as
+grants in `SessionSpec` and `RunSpec`, marked `Provenance.resident`
+(`Orchestra/ResidentFolders.lean`). What each does with them:
+
+- **`landrun`** grants them to that run and no other.
+- **`local`** cannot keep them from other agents, which can open everything the daemon can. It warns
+  when such a run starts, and the daemon warns when it reads the configuration.
+- **`kubernetes`** does not provide them: a pod has none of this machine's folders. The run goes ahead
+  without them, with a warning. No other pod gets them either.
+
 ## adding a backend
 
 1. Write `Orchestra/Exec/<Name>.lean` with a `factory : BackendFactory` — a name, a one-line
@@ -203,6 +215,8 @@ configuration type learning about any of them.
 3. Give `preflight` a real check. It runs once per task, before the clone and the token, and it is
    what turns "every attempt fails with `could not execute external process`" into one line naming
    what is missing.
+   A backend that cannot provide the folders granted to one run (`Provenance.resident`), or cannot
+   keep them from other runs, calls `SessionSpec.noteFoldersUnkept` in `openSession`, or refuses.
 4. Make `describe` reproduce what you actually do. `--debug` is the first thing anyone reaches for
    when an agent cannot see a path.
 5. Say where the MCP server has to listen (`exposure`) and where the agent should look for it

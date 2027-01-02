@@ -3259,6 +3259,8 @@ check whether it ran past deadline_seconds ({cfg.deadlineSeconds}s)."
 
 /-- Open a pod for one task, and hand back the handle on it. -/
 def openSession (cfg : Config) (spec : SessionSpec) : IO Session := do
+  spec.noteFoldersUnkept "kubernetes" "runs agents in pods without this machine's folders, so it \
+does not get them"
   let home ← hostHome
   let image ← match imageFor cfg spec with
     | .ok i    => pure i

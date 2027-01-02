@@ -52,6 +52,7 @@ def taskOfEntry (entry : Queue.QueueEntry) : Task := {
     resources          := entry.resources
     nodeSelector       := entry.nodeSelector
     apiClient          := entry.apiClient
+    spawnedBy          := entry.spawnedBy
   }
 }
 

@@ -101,7 +101,7 @@ private def runHandler (p : Parsed) : IO UInt32 := do
   let appConfig ← loadAppConfig (configPath.map System.FilePath.mk)
   -- As the daemon does at its start (`Daemon.run`): the `git`, `gh` and `landrun` this run starts
   -- with its tokens are found only where none of its agents can write.
-  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
+  Exec.hardenPath (← TaskRunner.daemonWritableDirs appConfig)
   if isWorkflowFile taskFile then
     let yaml ← IO.FS.readFile taskFile
     match Workflow.WorkflowProgram.parseYaml yaml with
@@ -339,7 +339,7 @@ private def resumeHandler (p : Parsed) : IO UInt32 := do
   let budgetFlag  := p.flag? "budget"  |>.bind (fun f => parseFloat? (f.as! String))
   let appConfig ← loadAppConfig (configPath.map System.FilePath.mk)
   -- As `orchestra run` does (`runHandler`).
-  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
+  Exec.hardenPath (← TaskRunner.daemonWritableDirs appConfig)
   let some prevId ← TaskStore.latestInSeries seriesName
     | throw (.userError s!"series '{seriesName}' not found")
   let some prevRecord ← TaskStore.loadTask prevId
@@ -1758,7 +1758,7 @@ private def usageHandler (p : Parsed) : IO UInt32 := do
   let appConfig ← loadAppConfig (configPath.map System.FilePath.mk)
   -- As `orchestra run` does (`runHandler`): `--refresh` runs agy with a vault as its home, and the
   -- programs this command starts are found only where no agent can write.
-  Exec.hardenPath (← TaskRunner.agentWritableDirs appConfig)
+  Exec.hardenPath (← TaskRunner.daemonWritableDirs appConfig)
   let backends : List String := match p.flag? "backend" |>.map (·.as! String) with
     | some b => [b]
     | none   => appConfig.agentAuthConfigs.toList.map (fun a => a.name)

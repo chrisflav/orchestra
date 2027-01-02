@@ -522,7 +522,8 @@ listener, API client or spawn policy names — a misspelt key pins nothing.
 
 **On landrun and local** there is no image to change. A task that names one says so once, in the
 daemon's log, and runs as usual on the host — so the tools its image would carry have to be
-installed there, or reachable through `additional_sandbox_paths` under landrun.
+installed there, or reachable through `additional_sandbox_paths` under landrun. A pod gets none of
+those folders, nor the ones granted to a single resident, which is warned of when its pod is opened.
 
 **Continuations keep the image.** `orchestra queue retry` and a restart resume copy it from entry
 to entry. The two continuations built from a *task record* — `orchestra resume <series>` and

@@ -631,6 +631,15 @@ def SessionSpec.noteNodeSelectorIgnored (backendName : String) (spec : SessionSp
 '{backendName}' backend runs tasks on this machine and has no nodes to choose from, so it runs \
 here"
 
+/-- Say, once for the task, that the folders granted to it alone (`Provenance.resident`) are not
+    what the operator asked for here, and `why`: for a backend that cannot provide them, or cannot
+    keep them from other runs. Every backend but one that enforces the grants has to call it. -/
+def SessionSpec.noteFoldersUnkept (backendName why : String) (spec : SessionSpec) : IO Unit := do
+  let folders := spec.grants.filter (·.from_ == .resident)
+  unless folders.isEmpty do
+    IO.eprintln s!"  [exec] warning: {spec.label} is granted folders of its own \
+({", ".intercalate (folders.map (·.path)).toList}), but the '{backendName}' backend {why}"
+
 /-- What `Backend.probe` found of an environment a previous daemon left. -/
 inductive ProbeResult where
   /-- There, and ready to be reopened. -/

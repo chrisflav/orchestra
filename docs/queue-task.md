@@ -72,6 +72,8 @@ the same backend, model, repository and image, and the tools it already holds, a
   against the backend: orchestra holds no per-backend model list, and one written into a config
   would go stale on the vendor's schedule rather than the operator's. A model the backend does
   not know fails when the task runs, the same way it does when a task file names one.
+- **`additional_sandbox_paths`** — only in a resident's policy: which of the resident's own folders its
+  tasks get ([interactive.md](interactive.md)). None when absent, and never more than it has.
 - **`repos`** — upstream repositories, as `owner/name`, or `owner/*` for every repository of
   that owner, including ones created later. An entry with a leading `!` — `!owner/name` or
   `!owner/*` — excludes what it matches, and an exclusion wins over every inclusion wherever in

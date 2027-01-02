@@ -59,6 +59,12 @@ inductive Provenance where
       exist on the daemon's disk and nowhere else, so a backend that runs the agent elsewhere has
       to carry them there — and carry the writable ones back, or the work is lost. -/
   | orchestra
+  /-- A folder of this machine the operator granted to this run and not to every other
+      (`Orchestra.ResidentFolders`). Its content exists on the daemon's disk and nowhere else, as
+      orchestra's own does, but it is held to the same guard as `environment`. A backend that
+      cannot provide it, or cannot keep it from other runs, says so
+      (`SessionSpec.noteFoldersUnkept`). -/
+  | resident
 deriving Repr, BEq, Inhabited, DecidableEq
 
 /-- One path the run may touch, and how. -/

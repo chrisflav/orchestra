@@ -437,6 +437,9 @@ repository's build needs a shared cache directory:
 }
 ```
 
+To open a folder to a single resident instead, put `additional_sandbox_paths` in its `resident` block
+([docs/interactive.md](docs/interactive.md)).
+
 TCP ports beyond HTTPS and the MCP server are opened per backend, via `extra_ports` on that
 backend's entry in the `agents` array — for a local model server, for instance.
 

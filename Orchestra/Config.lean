@@ -591,6 +591,10 @@ instance : ToJson SpawnPolicy where
 
 instance : FromJson SpawnPolicy where
   fromJson? j := do
+    -- Only a resident has folders to hand on; its block reads the key itself and takes it out
+    -- before it comes here (`Identity.parseResidentSpec`).
+    if (j.getObjVal? "additional_sandbox_paths").isOk then
+      throw "'additional_sandbox_paths' may only be in the spawn_policy of a resident's block"
     -- Every list is read strictly. A `repos` entry misspelled as `"my-account orchestra"`, or a
     -- `backends` written as a bare string, would otherwise be swallowed as the empty list — and
     -- the empty list is not "no opinion" here, it is "the agent may name nothing", so the policy
@@ -1106,6 +1110,9 @@ structure IOTask (i o : ResultType) where
       operator named that repository for it, and a client's `queue_policy.repos` is one place the
       operator does (`TaskRunner.TaskGitHubAuth.patVouchedFor`). -/
   apiClient : Option String := none
+  /-- Who queued this task with `queue_task` (`Queue.QueueEntry.spawnedBy`), carried from its queue
+      entry. Never read from a task file. Says whose task it is (`ResidentFolders.residentOf`). -/
+  spawnedBy : Option String := none
 deriving Repr, Inhabited
 
 /-- The kind of authentication for an agent backend. -/
@@ -1327,6 +1334,10 @@ structure SandboxPaths where
   homeRwx : List String := []
   /-- Additional TCP ports to allow outbound connections to (besides 443 and the MCP server port). -/
   extraPorts : List UInt16 := []
+  /-- The folders granted to one run alone (`Orchestra.ResidentFolders`), which travel with the
+      instance's extra paths to every backend. Filled in when the run starts, never read from a
+      document. -/
+  granted : Array Exec.PathGrant := #[]
 deriving Repr
 
 instance : FromJson SandboxPaths where
@@ -1338,6 +1349,26 @@ instance : FromJson SandboxPaths where
     let homeRw  := j.getObjValAs? (List String) "home_rw"  |>.toOption |>.getD []
     let homeRwx := j.getObjValAs? (List String) "home_rwx" |>.toOption |>.getD []
     return { rox, ro, rw, homeRox, homeRw, homeRwx }
+
+/-- Read `additional_sandbox_paths` of the object `j`, for a resident. Strict, unlike the
+    instance-wide setting: a grant that half-parsed would be one the operator did not write. -/
+def parseResidentPaths (j : Json) (what : String) : Except String SandboxPaths := do
+  let some v := (j.getObjVal? "additional_sandbox_paths").toOption | return {}
+  let what := s!"{what}.additional_sandbox_paths"
+  let .obj kvs := v | throw s!"{what} must be an object"
+  let known := ["rox", "ro", "rw", "home_rox", "home_rw", "home_rwx"]
+  for (k, l) in kvs.toArray do
+    unless known.contains k do
+      throw s!"{what}: unknown field '{k}' (known: {", ".intercalate known})"
+    let .ok ps := (FromJson.fromJson? l : Except String (List String))
+      | throw s!"{what}.{k} must be a list of paths"
+    for p in ps do
+      if k.startsWith "home_" then
+        if p.isEmpty || p.startsWith "/" then
+          throw s!"{what}.{k}: '{p}' is not a path relative to the home directory"
+      else unless p.startsWith "/" do
+        throw s!"{what}.{k}: '{p}' is not an absolute path"
+  FromJson.fromJson? v
 
 /-- Which execution backend runs this instance's agents, from the `execution` object in
     `config.json`.
