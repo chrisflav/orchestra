@@ -10,7 +10,8 @@ wrapper=$(realpath "${1:?usage: check.sh WRAPPER}")
 daemon_path=${2:-}
 dir=$(mktemp -d); failed=0
 secret=made-up-secret
-SECRET=$secret sleep 300 & other=$!
+other_program() { SECRET=$secret sleep 300 & other=$!; } # what a script must not read or stop
+other_program
 trap 'kill $other $server 2>/dev/null; rm -rf "$dir"' EXIT
 export HOME=$dir/home
 checkout=$HOME/.local/share/orchestra/repos/o/r; config=$checkout-tasks/t.config/.orchestra
@@ -96,8 +97,11 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
   ok "it cannot reach files through /proc" "$(run 'cat /proc/[0-9]*/root'"$HOME"'/.config/orchestra/secrets.json 2>/dev/null')" ""
   run "kill -9 $other" > /dev/null; sleep 0.2
   ok "it cannot stop other programs" "$(kill -0 $other 2>&1)" ""
-  [ -n "${no_port:-}" ] && { echo "NOT RUN it cannot reach this machine's services"; failed=1; } ||
+  if [ -n "${no_port:-}" ]; then
+    echo "NOT RUN it cannot reach this machine's services"; failed=1
+  else
     ok "it cannot reach this machine's services" "$(run "(exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && echo reached")" ""
+  fi
   (cd "$HOME" && orchestra > /dev/null 2>&1)
   ok "it refuses a checkout that holds the home directory" $? 126
   echo 'sleep 4; touch survived' > "$config/validation.sh"
@@ -114,6 +118,7 @@ echo "-- as installed"
 attempts
 
 echo "-- where a fresh /proc is not allowed"
+kill -0 $other 2>/dev/null || other_program
 # The wrapper is told that it is not, with either value of the setting.
 force=CLOSED_SCRIPTS_NO_FRESH_PROC=1; installed=$wrapper
 use "$(variant no-host-proc host_proc=no)"
