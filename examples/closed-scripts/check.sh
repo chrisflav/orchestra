@@ -5,6 +5,9 @@
 #
 # PATH is the one the daemon was started with. With it, this also checks that the daemon's `bash` is
 # the wrapper; without it, the wrapper's directory is put in front of this shell's PATH.
+#
+# It also checks that the daemon's user cannot replace the wrapper. A copy that is not installed fails
+# that; the other checks run all the same.
 set -u
 wrapper=$(realpath "${1:?usage: check.sh WRAPPER}")
 daemon_path=${2:-}
@@ -55,6 +58,39 @@ refuses() { # refuses WHAT WRAPPER REASON: it exits with 126 and names the REASO
   ok "it refuses $1" "$out" refused
 }
 
+replaceable() { # replaceable PATH: the first thing on the way to it, links included, this user can replace
+  local rest=$1 at='' part target
+  if [ -w / ] || [ -O / ]; then echo /; return; fi
+  while rest=${rest#/}; [ -n "$rest" ]; do
+    part=${rest%%/*}; rest=${rest#"$part"}
+    case "$part" in '' | .) continue ;; ..) at=${at%/*}; continue ;; esac
+    at=$at/$part
+    if [ -L "$at" ]; then
+      target=$(readlink "$at")
+      case "$target" in /*) ;; *) target=${at%/*}/$target ;; esac
+      replaceable "$target$rest"; return
+    fi
+    if [ -w "$at" ] || [ -O "$at" ]; then echo "$at"; return; fi
+  done
+}
+
+# The installation. Only the wrapper that was named is held to this, not the copies made below.
+IFS= read -r shebang < "$wrapper"
+interpreter=${shebang#'#!'}; interpreter=${interpreter#"${interpreter%%[! ]*}"}
+case "$shebang" in '#!'*) ;; *) interpreter= ;; esac
+case "$interpreter" in
+  /*[[:space:]]*) echo "the first line of $wrapper must name the real bash and nothing else: $shebang" >&2; exit 2 ;;
+esac
+open=$(replaceable "$wrapper")
+ok "this user cannot replace the wrapper" "$open" ""
+[ -z "$open" ] || echo "        $wrapper is not installed safely: this user can write or owns
+        $open. The other checks run, but say nothing about an installed one."
+case "$interpreter" in
+  /*) if [ -f "$interpreter" ] && [ -x "$interpreter" ]; then out=$(replaceable "$interpreter"); else out="$interpreter is not a program"; fi ;;
+  *) out="no full path in: $shebang" ;;
+esac
+ok "this user cannot replace the program in its first line" "$out" ""
+
 # The PATH. An `env` that is given one looks `bash` up on it.
 use "$wrapper"
 if [ -n "$daemon_path" ]; then
@@ -62,8 +98,14 @@ if [ -n "$daemon_path" ]; then
   [ "$found" -ef "$wrapper" ] && found=$wrapper
   ok "the daemon's bash is the wrapper" "$found" "$wrapper"
   [ "$found" = "$wrapper" ] && path=$daemon_path
+  first=${daemon_path%%:*}
+  case "$first" in
+    /*) if [ "$first/bash" -ef "$wrapper" ]; then out=$(replaceable "$first/bash"); else out="$first comes first"; fi ;;
+    *) out="'$first' comes first, which is not a full path" ;;
+  esac
+  ok "its directory comes first on the daemon's PATH, and this user cannot replace it there" "$out" ""
 else
-  echo "NOT RUN the daemon's bash is the wrapper: no PATH given"
+  echo "NOT RUN the daemon's bash is the wrapper, in the directory that comes first: no PATH given"
 fi
 [ "${wrapper##*/}" = bash ] || { echo "$wrapper must be called bash for orchestra to reach it" >&2; exit 2; }
 
@@ -93,6 +135,12 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
   ok "it cannot read orchestra's secrets" "$(run 'cat "$HOME/.config/orchestra/secrets.json" 2>/dev/null')" ""
   ok "it cannot read beside the checkout" "$(run 'cat ../r-tasks/other 2>/dev/null')" ""
   ok "it cannot change the scripts" "$(run 'echo x 2>/dev/null > "${0%/*}/new" && echo changed')" ""
+  # Opened by the caller, and high and low: 254 is next to the one bash reads a script through. `cat`
+  # has to be a program here, since bash opens descriptors of its own to redirect a builtin.
+  ok "it does not get what the caller had open" "$(exec 3< "$HOME/.config/orchestra/secrets.json" \
+    10< "$HOME/.config/orchestra/secrets.json" 254< "$HOME/.config/orchestra/secrets.json" \
+    1000< "$HOME/.config/orchestra/secrets.json" || echo "cannot open the descriptors"
+    run 'exec 2>/dev/null; for fd in 3 10 254 1000; do cat <&$fd && echo "$fd is open"; done')" ""
   ok "it cannot read other programs' environment" "$(run 'cat /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep "^SECRET="')" ""
   ok "it cannot reach files through /proc" "$(run 'cat /proc/[0-9]*/root'"$HOME"'/.config/orchestra/secrets.json 2>/dev/null')" ""
   run "kill -9 $other" > /dev/null; sleep 0.2
@@ -112,7 +160,9 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
 
 ln -s "$HOME" "$HOME/.elan"
 refuses "a ~/.elan that leads to the home directory" "$wrapper" "contains the home directory"
-rm "$HOME/.elan"; mkdir "$dir/elan"; echo toolchain > "$dir/elan/file"; ln -s "$dir/elan" "$HOME/.elan"
+rm "$HOME/.elan"; mkdir "$config/home"
+HOME=$config/home refuses "scripts in a folder that holds the home directory" "$wrapper" ".orchestra contains the home directory"
+rmdir "$config/home"; mkdir "$dir/elan"; echo toolchain > "$dir/elan/file"; ln -s "$dir/elan" "$HOME/.elan"
 
 echo "-- as installed"
 attempts

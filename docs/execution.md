@@ -209,10 +209,12 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
    directories your toolchains are in.
 3. Run `examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash` as the daemon's user. It
    starts scripts the way orchestra does and tries, with a made-up secret, what a script must not be
-   able to do.
+   able to do. It also checks that this user can neither write nor owns the wrapper, the program in
+   its first line, or a directory above either. A copy that is not installed fails that check, and
+   the others still run.
 4. Put that directory first in the daemon's `PATH` and restart the daemon.
 5. Run `check.sh` again with the `PATH` the daemon now has, which checks that its `bash` is the
-   wrapper (`PID` is the daemon's process):
+   wrapper and that the wrapper's directory comes first (`PID` is the daemon's process):
 
    ```sh
    examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash \
@@ -222,9 +224,20 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
 A script then sees its checkout, its own directory, the system's programs and `~/.elan`, and can write
 only to the checkout and a `/tmp` of its own. It has no network: one that downloads dependencies
 fails unless `network=yes`. That also lets it reach whatever listens on this machine's loopback, such
-as the kleis proxy, the dashboard and the MCP servers of running tasks. A validation that needs a
+as the kleis proxy, the dashboard and the MCP servers of running tasks. Abstract Unix sockets are
+reachable then as well: they belong to the network namespace, which is shared, and have no file that
+the sandbox could leave out. A validation that needs a
 database has to start one itself. All of a repository's scripts are treated this way, `init.sh`
-included, so one that installs something into the home directory no longer does.
+included, so one that installs something into the home directory no longer does. Files the daemon has
+open are not passed on: the wrapper closes every descriptor above standard error first, and refuses to
+run where it cannot tell from `/proc` which ones are open.
+
+On `local` the wrapper confines the same calls, but not the agent. That backend starts the agent as a
+plain child process of the daemon, with the daemon's files and network, and ignores the run's grants.
+The agent, and any build or test it runs itself, can read the credentials directly, and can change the
+task's copy of the scripts before they run. So there the wrapper only keeps what runs inside the
+scripts from the credentials; it does not protect them from the agent. On `landrun` the agent has a
+sandbox of its own, and the scripts are what the wrapper adds.
 
 The wrapper confines only calls of the exact form orchestra uses today: `bash`, found on the `PATH`,
 with the full path of a `.sh` file in a directory `.orchestra` or `.agent` as its first argument.

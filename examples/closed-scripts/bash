@@ -18,7 +18,8 @@
 real_bash=/usr/bin/bash
 bwrap=/usr/bin/bwrap
 # yes: the scripts share this machine's network. That includes what listens on its loopback, such as
-# the kleis proxy, orchestra's dashboard and the MCP servers of running tasks.
+# the kleis proxy, orchestra's dashboard and the MCP servers of running tasks, and every abstract Unix
+# socket: those have no file that could be kept out of the sandbox.
 network=no
 # Where a container does not allow a fresh /proc, the scripts refuse to run. yes: they get this
 # machine's /proc then, read-only. It shows them which programs run, with their arguments; the user
@@ -60,12 +61,36 @@ case "${1:-}" in
   *) exec "$real_bash" "$@" ;;
 esac
 
+# What the caller left open above standard error must not reach bwrap: a script could read it, wherever
+# the file is. Such a descriptor lacks the close-on-exec flag, or it would not have got here. Bash's
+# own have it, such as the one it reads this file through: they stay open until bwrap starts.
+find_inherited() { # sets `inherited` to the descriptors above 2 that bwrap would get
+  local link fd key value flags own=
+  inherited=()
+  for link in /proc/self/fd/*; do
+    fd=${link##*/}
+    [ -L "$link" ] || continue # the one that listed the directory is gone by now
+    [ "$fd" -gt 2 ] || continue
+    flags=
+    while read -r key value; do [ "$key" != flags: ] || flags=$value; done < "/proc/self/fdinfo/$fd"
+    case "$flags" in '' | *[!0-7]*) refuse "cannot read the flags of descriptor $fd in /proc" ;; esac
+    if ((8#$flags & 8#2000000)); then own=yes; else inherited+=("$fd"); fi
+  done
+  # The one this file is read through is always there, so a list without it cannot be relied on.
+  [ -n "$own" ] || refuse "cannot list the open descriptors in /proc"
+}
+find_inherited
+for fd in "${inherited[@]}"; do exec {fd}>&-; done
+find_inherited
+[ ${#inherited[@]} = 0 ] || refuse "cannot close the descriptors ${inherited[*]}"
+
 trusted bwrap "$bwrap"
 checkout=$(pwd -P) || refuse "no working directory"
 scripts=$(cd -P "${1%/*}" && pwd) || refuse "cannot open the folder of $1"
 home=$(cd -P "${HOME:?}" && pwd) || refuse "cannot open $HOME"
 # The checkout is the one place that stays writable. It must not bring the home directory with it.
 case "$home/" in "${checkout%/}"/*) refuse "$checkout contains the home directory" ;; esac
+case "$home/" in "${scripts%/}"/*) refuse "$scripts contains the home directory" ;; esac
 
 # A directory is resolved first, ~/.elan above all, which may be a link. What a link leads to must
 # not bring the home directory with it either.
