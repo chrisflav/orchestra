@@ -526,10 +526,21 @@ def pullRequestUrls (text : String) : Array String := Id.run do
     | _ => pure ()
   return out
 
+/-- What one agent process of a run reported spending. -/
+structure CostReport where
+  /-- The conversation it was in, when the log names one: a resumed process is in the same one. -/
+  session : Option String := none
+  /-- Its `total_cost_usd`, as reported; `none` when it has not said, or ended without saying. -/
+  total : Option Float := none
+deriving Repr, BEq, Inhabited
+
 /-- What a run's log says about how it went, for an entry's `task`. -/
 structure LogSummary where
   /-- What the agent reported spending, summed over every attempt's `result`. -/
   costUsd     : Option Float := none
+  /-- The reports behind `costUsd`, one per process that started or reported, in order. They are
+      running totals that a resumed process may carry on (`Resident.TaskSpend.spentOf`). -/
+  costs       : Array CostReport := #[]
   /-- The last `result`'s subtype: `success`, `error_max_budget_usd`, `error_max_turns`, ... -/
   endReason   : Option String := none
   numTurns    : Option Nat := none
@@ -541,6 +552,9 @@ deriving Repr, Inhabited
     it on recorded lines. -/
 def summarizeLog (lines : List String) : LogSummary := Id.run do
   let mut sum : LogSummary := {}
+  let mut session : Option String := none
+  -- Whether the last of `sum.costs` is a process that has started and not reported.
+  let mut awaited := false
   for line in lines do
     -- Pull requests from any line: a `create_pr` answer is a tool result, a mention is text.
     -- Looked for only where there can be one: a summary reads every line of a run, and on every
@@ -549,6 +563,16 @@ def summarizeLog (lines : List String) : LogSummary := Id.run do
       for url in pullRequestUrls line do
         unless sum.pullRequests.contains url do
           sum := { sum with pullRequests := sum.pullRequests.push url }
+    -- A process opens with an `init` event that names its conversation.
+    if line.contains "\"init\"" && line.contains "\"session_id\"" then
+      if let .ok j := Json.parse line then
+        let field (k : String) := (j.getObjValAs? String k).toOption
+        if field "type" == some "init" ||
+            (field "type" == some "system" && field "subtype" == some "init") then
+          session := field "session_id"
+          sum := { sum with costs := sum.costs.push { session } }
+          awaited := true
+          continue
     -- Only a `result` event says how the run ended, and its `type` is the JSON string `"result"`
     -- however the line is spaced. Parsing every line to find the few that are was most of the
     -- cost of a summary.
@@ -558,7 +582,10 @@ def summarizeLog (lines : List String) : LogSummary := Id.run do
     let cost := match j.getObjVal? "total_cost_usd" with
       | .ok (.num n) => some n.toFloat
       | _ => none
+    let costs := if awaited then sum.costs.pop else sum.costs
+    awaited := false
     sum := { sum with
+      costs := costs.push { session, total := cost }
       costUsd := match sum.costUsd, cost with
         | some a, some b => some (a + b)
         | none, some b   => some b

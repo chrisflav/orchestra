@@ -5,6 +5,7 @@ import type { ResidentAction, ResidentSummary } from "../api";
 import { Empty, List, Row } from "../components/List";
 import { Facts, LivePage, Section } from "../components/Page";
 import type { Fact } from "../components/Page";
+import { ResidentTasks, tasksLabel, totalLabel } from "../components/ResidentTasks";
 import { ResidentBudget } from "../components/ResidentBudget";
 import { ScheduleTrust } from "../components/ScheduleTrust";
 import { Status } from "../components/Status";
@@ -178,6 +179,12 @@ export function ResidentDetail() {
           { key: "State", value: <ResidentStatus r={data} /> },
           { key: "Inbox", value: `${data.inboxReady} ready`, data: true },
           { key: "Today", value: <SpendMeter r={data} />, data: true },
+          ...(data.tasksToday !== undefined
+            ? [
+                { key: "Its tasks today", value: tasksLabel(data.tasksToday), data: true },
+                { key: "Total today", value: totalLabel(data), data: true },
+              ]
+            : []),
           { key: "Turns", value: data.turnCount, data: true },
           { key: "Last activity", value: <Time iso={data.lastActivityAt} />, data: true },
           {
@@ -197,6 +204,7 @@ export function ResidentDetail() {
             {data.error !== null && <p className="notice-note data">{data.error}</p>}
             <Controls r={data} />
             <ResidentBudget resident={data} />
+            {data.tasksToday !== undefined && <ResidentTasks tasks={data.tasksToday} />}
 
             <Section title="Feeds" meta={`${data.feeds.length}`}>
               <List>

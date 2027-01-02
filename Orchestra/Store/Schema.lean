@@ -22,6 +22,7 @@ import Orchestra.Store.Migrations.RecordNumberUnique
 import Orchestra.Store.Migrations.ConcertRunStatus
 import Orchestra.Store.Migrations.ResidentScheduleTrust
 import Orchestra.Store.Migrations.ResidentBudget
+import Orchestra.Store.Migrations.QueueContinuesFromIndex
 import Orchestra.Store.Migrations.ResidentAutoReply
 
 import Orchestra.Store.Migrations.QueueEntryEvents
@@ -505,6 +506,7 @@ def target : DatabaseRecipe :=
          { name := "idx_queue_entry_task_id", keys := [{ column := .task_id }] },
          { name := "idx_queue_entry_concert_id", keys := [{ column := .concert_id }] },
          { name := "idx_queue_entry_spawned_by", keys := [{ column := .spawned_by }] },
+         { name := "idx_queue_entry_continues_from", keys := [{ column := .continues_from }] },
          { name := "idx_queue_entry_listener_name", keys := [{ column := .listener_name }] },
          { name := "idx_queue_entry_client_external_id",
            keys := [{ column := .api_client }, { column := .external_id }],
@@ -571,6 +573,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0023_concert_run_status,
    Orchestra.Store.Migrations.migration_0024_resident_schedule_trust,
    Orchestra.Store.Migrations.migration_0025_resident_budget,
-   Orchestra.Store.Migrations.migration_0026_resident_auto_reply]
+   Orchestra.Store.Migrations.migration_0026_queue_continues_from_index,
+   Orchestra.Store.Migrations.migration_0027_resident_auto_reply]
 
 end Orchestra.Store

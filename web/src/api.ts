@@ -842,7 +842,36 @@ export interface ResidentFeed {
   lastEventAt: string | null;
 }
 
+/** One task a resident queued today, with the retries and resumes that carried it on. */
+export interface ResidentTask {
+  id: string;
+  label: string;
+  /** Of its latest run. */
+  status: string;
+  /** What is known to be spent; `null` when it ran and its log does not say. */
+  spent: number | null;
+  /** False when `spent` is a lower bound: a run has not reported, or a conversation was resumed. */
+  costComplete: boolean;
+  budget: number;
+  /** 1, and one more for every retry or resume. */
+  runs: number;
+}
+
+export interface ResidentTasksToday {
+  count: number;
+  spent: number;
+  /** Tasks whose cost is not, or not wholly, known. */
+  unknownCost: number;
+  budget: number;
+  /** What its spawn policy allows a day, retries and resumes aside; `null` without a `max_budget`. */
+  ceiling: number | null;
+  items: ResidentTask[];
+}
+
 export interface ResidentDetail extends ResidentSummary {
+  /** This and the total are absent from a backend older than them. */
+  tasksToday?: ResidentTasksToday;
+  totalSpentToday?: number;
   inbox: { items: InboxItem[]; total: number };
   watches: ResidentWatch[];
   /** Absent from a backend older than scheduled wake-ups. */

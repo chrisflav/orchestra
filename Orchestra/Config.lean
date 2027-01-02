@@ -940,6 +940,9 @@ instance : FromJson CheckoutSpec where
 local instance : Repr Json where
   reprPrec j _ := Std.Format.text j.compress
 
+/-- What a task may spend, in USD, when nothing set its `budget`. -/
+def defaultTaskBudgetUsd : Float := 4.0
+
 /-- A typed task with phantom input type `i` and output type `o`. -/
 structure IOTask (i o : ResultType) where
   /-- The repositories this task works on, or `none` for a **repository-independent** task.

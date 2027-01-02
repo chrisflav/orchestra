@@ -71,6 +71,13 @@
 
 ### Other changes
 
+- **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
+  `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
+  say for today's budget day how many tasks it queued, what they spent of the budgets they were
+  given, what its spawn policy allows a day, and the total. A cost that is not fully known, as that
+  of a resumed conversation never is, is shown as "at least". Display only: no limit changes. See
+  *The day's budget* in `docs/interactive.md`. Migration `0026_queue_continues_from_index` adds the
+  index it reads by.
 - **A resident's conversation can start over after a quiet spell.** With
   `conversation_idle_seconds` (in `residents`, or a `resident` block; off by default), a resident
   idle that long is asked once to write what is still open to its memory directory, and its next
@@ -100,7 +107,7 @@
   that says when it continues, in the same conversation and without using the model. A person gets
   one for every message; a bot at most one in each conversation and pause, and none for an automatic
   reply of its own, so that two paused residents do not answer each other on and on. Needs a kleis
-  key that may send (`zulip: only send`). Adds migration `0026_resident_auto_reply`.
+  key that may send (`zulip: only send`). Adds migration `0027_resident_auto_reply`.
 - **A resident's daily budget can be changed from the dashboard.** The resident page has a *Daily
   budget* form for the operator session; `orchestra resident budget NAME USD|configured` and
   `PUT` / `DELETE /api/v1/residents/{name}/budget` do the same. The budget set stands in for the
