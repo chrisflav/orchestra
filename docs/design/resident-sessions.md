@@ -556,7 +556,8 @@ enabled schedules of the configured residents whose `next_fire` has come, and fo
    notice that carries status alone (`Resident.turnTrust`, `InboxItem.statusOnlyNotice`). A
    message from outside `allow_senders`, an untrusted listener event, an untrusted schedule's
    wake-up, and a queue notice (source `queue`) that quotes its run's prompt or the end of its
-   answer — text the task wrote — all make it untrusted; a queue notice with neither carries only
+   answer — text the task wrote — or the reason a resident or an API client cancelled it for (told
+   by the recorded actor, not by the wording) all make it untrusted; a queue notice with none of these carries only
    what the daemon knows and does not. Every other schedule, and one made by the resident's own
    API client, is not trusted. The instruction that asked for a schedule cannot be found in the
    turn — the items reach the agent as one text and the tool call names none of them, and a name

@@ -358,9 +358,11 @@ def zulipSource (site feed : String) : String := s!"zulip:{site}#{feed}"
 
 /-- One line of a turn's heading, whatever was put in it: line breaks — which would let a field
     from outside (a topic, a sender's name, an event id) start a line of its own and pass for a
-    heading — become spaces. -/
+    heading — and every other control character become spaces. -/
 def oneLine (s : String) : String :=
-  s.map fun c => if c == '\n' || c == '\r' || c == ' ' || c == ' ' then ' ' else c
+  s.map fun c =>
+    let n := c.toNat
+    if n < 0x20 || (0x7f ≤ n && n ≤ 0x9f) || n == 0x2028 || n == 0x2029 then ' ' else c
 
 /-- `text` quoted, every line of it: what an item carries is shown as `  > ` lines, and nothing it
     says can start a line that is not, so no content can pass for a heading — an item's source, its
