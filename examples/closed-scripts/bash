@@ -1,4 +1,7 @@
 #!/bin/bash
+# NixOS has no /bin/bash: name the real bash by its store path above. Not `/usr/bin/env bash`, which
+# would find this file again.
+#
 # Runs the scripts a repository brings along for orchestra (`init.sh`, `before.sh`, `validation.sh`
 # and so on) closed off with bubblewrap. For the `landrun` and `local` backends; see
 # docs/execution.md, "Closing off the repository's scripts".
@@ -14,7 +17,9 @@
 # up on the PATH, since the daemon's can include directories that agents write to.
 real_bash=/usr/bin/bash
 bwrap=/usr/bin/bwrap
-network=no            # yes: the scripts share this machine's network, its loopback services included
+# yes: the scripts share this machine's network. That includes what listens on its loopback, such as
+# the kleis proxy, orchestra's dashboard and the MCP servers of running tasks.
+network=no
 # Where a container does not allow a fresh /proc, the scripts refuse to run. yes: they get this
 # machine's /proc then, read-only. It shows them which programs run, with their arguments; the user
 # namespace still keeps them from reading those programs' environment, memory and files.
@@ -62,13 +67,22 @@ home=$(cd -P "${HOME:?}" && pwd) || refuse "cannot open $HOME"
 # The checkout is the one place that stays writable. It must not bring the home directory with it.
 case "$home/" in "${checkout%/}"/*) refuse "$checkout contains the home directory" ;; esac
 
+# A directory is resolved first, ~/.elan above all, which may be a link. What a link leads to must
+# not bring the home directory with it either.
+[ "$network" != yes ] || readable+=(/etc/resolv.conf /etc/hosts)
+binds=()
+for path in "${readable[@]}"; do
+  real=$path
+  if [ -d "$path" ]; then
+    real=$(cd -P "$path" && pwd) || refuse "cannot open $path"
+    case "$home/" in "${real%/}"/*) refuse "$path contains the home directory" ;; esac
+  fi
+  binds+=(--ro-bind-try "$real" "$path")
+done
+
 args=(--unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --cap-drop ALL
   --die-with-parent --new-session --dev /dev --tmpfs /tmp --dir "$HOME")
-if [ "$network" = yes ]; then
-  readable+=(/etc/resolv.conf /etc/hosts)
-else
-  args+=(--unshare-net)
-fi
+[ "$network" = yes ] || args+=(--unshare-net)
 # CLOSED_SCRIPTS_NO_FRESH_PROC makes a fresh /proc count as not allowed, for check.sh. It only takes
 # something away: whether this machine's /proc is used instead is up to the setting.
 probe() { "$bwrap" --unshare-user --unshare-pid --ro-bind / / "$@" "$real_bash" -c : 2>&1; }
@@ -81,7 +95,7 @@ elif [ "$host_proc" = yes ]; then
 else
   refuse "a fresh /proc cannot be mounted here, and host_proc=yes is not set"
 fi
-for path in "${readable[@]}"; do args+=(--ro-bind-try "$path" "$path"); done
+args+=("${binds[@]}")
 args+=(--bind "$checkout" "$checkout" --ro-bind "$scripts" "$scripts" --chdir "$checkout"
   --setenv TMPDIR /tmp)
 

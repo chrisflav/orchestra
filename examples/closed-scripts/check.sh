@@ -88,6 +88,7 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
   run 'echo built > result; echo t > /tmp/t' > /dev/null
   ok "it writes in the checkout" "$(cat "$checkout/result" 2>&1)" built
   ok "its /tmp is its own" "$(ls /tmp/t 2>/dev/null)" ""
+  ok "it reads a ~/.elan that is a link" "$(run 'cat "$HOME/.elan/file" 2>&1')" toolchain
   ok "it cannot read orchestra's secrets" "$(run 'cat "$HOME/.config/orchestra/secrets.json" 2>/dev/null')" ""
   ok "it cannot read beside the checkout" "$(run 'cat ../r-tasks/other 2>/dev/null')" ""
   ok "it cannot change the scripts" "$(run 'echo x 2>/dev/null > "${0%/*}/new" && echo changed')" ""
@@ -104,6 +105,10 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
   sleep 1; kill -9 -- -$script; wait $script 2>/dev/null; sleep 4
   ok "it ends with the process that started it" "$(ls "$checkout/survived" 2>/dev/null)" ""
 }
+
+ln -s "$HOME" "$HOME/.elan"
+refuses "a ~/.elan that leads to the home directory" "$wrapper" "contains the home directory"
+rm "$HOME/.elan"; mkdir "$dir/elan"; echo toolchain > "$dir/elan/file"; ln -s "$dir/elan" "$HOME/.elan"
 
 echo "-- as installed"
 attempts

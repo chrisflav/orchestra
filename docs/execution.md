@@ -204,8 +204,9 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
 2. Check the settings at its top. `real_bash` and `bwrap` must be full paths without symbolic links,
    as `realpath` prints them, and the daemon's user must not be able to write or own the program or
    any directory above it. The wrapper checks this on every call and refuses to run otherwise, so it
-   does not work for a daemon that runs as root. The first line must name the real bash too;
-   `readable` must cover the directories your toolchains are in.
+   does not work for a daemon that runs as root. The first line must name the real bash too: NixOS
+   has no `/bin/bash`, so give its path in `/nix/store` in both places. `readable` must cover the
+   directories your toolchains are in.
 3. Run `examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash` as the daemon's user. It
    starts scripts the way orchestra does and tries, with a made-up secret, what a script must not be
    able to do.
@@ -220,9 +221,10 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
 
 A script then sees its checkout, its own directory, the system's programs and `~/.elan`, and can write
 only to the checkout and a `/tmp` of its own. It has no network: one that downloads dependencies
-fails unless `network=yes`, which also lets it reach the services on this machine's loopback. A
-validation that needs a database has to start one itself. All of a repository's scripts are treated
-this way, `init.sh` included, so one that installs something into the home directory no longer does.
+fails unless `network=yes`. That also lets it reach whatever listens on this machine's loopback, such
+as the kleis proxy, the dashboard and the MCP servers of running tasks. A validation that needs a
+database has to start one itself. All of a repository's scripts are treated this way, `init.sh`
+included, so one that installs something into the home directory no longer does.
 
 The wrapper confines only calls of the exact form orchestra uses today: `bash`, found on the `PATH`,
 with the full path of a `.sh` file in a directory `.orchestra` or `.agent` as its first argument.
