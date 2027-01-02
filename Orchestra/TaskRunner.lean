@@ -12,6 +12,7 @@ import Orchestra.Identity
 import Orchestra.Kleis
 import Orchestra.Repo
 import Orchestra.RepoConfig
+import Orchestra.ResidentFolders
 import Orchestra.Sandbox
 import Orchestra.Queue
 import Orchestra.Server
@@ -168,9 +169,17 @@ def agentWritableDirs (appConfig : AppConfig) : IO (List String) := do
   let inHome (p : String) : String := (System.FilePath.mk home / p).toString
   let of (paths : SandboxPaths) : List String :=
     paths.rw ++ (paths.homeRw ++ paths.homeRwx).map inHome
+      ++ (paths.granted.filter fun g => g.access == .rw || g.access == .rwx).toList.map (·.path)
   let agents := [AgentDef.claude, AgentDef.pi, AgentDef.vibe, AgentDef.agy]
   return agents.flatMap (of ·.sandboxPaths) ++ of appConfig.additionalSandboxPaths
     ++ ["/tmp", "/var/tmp", "/dev/shm", (← Dirs.dataBase).toString]
+
+/-- `agentWritableDirs`, and every folder a resident may write: what the daemon's own `PATH` is kept
+    clear of when it starts. -/
+def daemonWritableDirs (appConfig : AppConfig) : IO (List String) := do
+  let folders ← ResidentFolders.allGrants
+  agentWritableDirs { appConfig with additionalSandboxPaths :=
+    { appConfig.additionalSandboxPaths with granted := folders } }
 
 /-- Why a task under `appConfig` must not run, if it must not: it grants agents write access
     (`writable`, its `agentWritableDirs`) to an `agy` one of its `google_signin` sources runs with
@@ -204,7 +213,8 @@ def admitGrants (appConfig : AppConfig) : IO Unit := do
   | [] => pure ()
   | dirs => throw (IO.userError s!"this task's configuration lets agents write to \
 {", ".intercalate dirs}, which the daemon's own PATH holds; add it to the daemon's own \
-additional_sandbox_paths so that it is dropped from PATH when the daemon starts")
+additional_sandbox_paths so that it is dropped from PATH when the daemon starts (one granted to a \
+resident is dropped at a restart as it is)")
   -- Its grants are the daemon's from here on as far as agy is concerned: an `agy` there could be
   -- replaced, and is never run with a Google sign-in again (`AgyVault.ioOps`), by this process or
   -- any other, after a restart too (`AgyVault.recordWritable`). One its own `google_signin`
@@ -1903,6 +1913,10 @@ def runIOTask {i o : ResultType} (appConfig : AppConfig) (ioTask : IOTask i o)
   -- anything is recorded, so a refused run leaves nothing behind.
   if let some e := ioTask.backend.bind removedBackendError? then
     throw (IO.userError e)
+  -- The folders of the resident this task belongs to, as its spawn policy has them now. In the
+  -- configuration the run is made from, so that whatever reads the extra paths has them too.
+  let appConfig ← ResidentFolders.forTask appConfig
+    ioTask.identity ioTask.apiClient ioTask.spawnedBy continuesFrom
   admitGrants appConfig
   IO.println s!"=== Task {idx}: {repoLabel ioTask.repo} ({repr ioTask.mode}) ==="
   -- The record this run made, once it has made one: what `closeStrandedRecord` closes if the run

@@ -165,6 +165,8 @@ def grantsFor (paths additional : SandboxPaths) (repoPath : System.FilePath) (re
   grants := grants ++ ofList .home     .rox false additional.homeRox
   grants := grants ++ ofList .home     .rw  false additional.homeRw
   grants := grants ++ ofList .home     .rwx false additional.homeRwx
+  -- The folders the operator granted to this run alone.
+  grants := grants ++ additional.granted
   -- Plugins are read and run; memories are written back by the agent. Both are orchestra's own
   -- content, like the checkout: they sit on the daemon's disk and in no image, so a backend that
   -- runs the agent elsewhere has to carry them there — and carry the memories back.

@@ -122,6 +122,7 @@ def backend : Backend where
     spec.noteImageIgnored "local"
     spec.noteResourcesIgnored "local"
     spec.noteNodeSelectorIgnored "local"
+    spec.noteFoldersUnkept "local" "confines nothing: every other agent can open them too"
     newSession
 
 def factory : BackendFactory where

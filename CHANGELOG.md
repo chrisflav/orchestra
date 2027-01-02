@@ -71,6 +71,12 @@
 
 ### Other changes
 
+- **Folders for a single resident.** `additional_sandbox_paths` in a `resident` block gives folders,
+  read-only or writable, to that resident alone; the tasks it queues, or that run in its name, get
+  those the same key in its `spawn_policy` lists, which cannot be more than the resident has. Read at
+  every start of a run, so a grant taken back does not return with a resumed one. Enforced by
+  `landrun`; `local` and `kubernetes` warn that they cannot. See *Folders of its own* in
+  `docs/interactive.md`.
 - **A resident can read the logs of the tasks it queued.** A resident that has `queue_task` is also
   offered `read_task_log`: the summary with the whole final answer, the last events, or the full
   log in pages, for the entries it queued itself, in this or an earlier session. Any other entry is

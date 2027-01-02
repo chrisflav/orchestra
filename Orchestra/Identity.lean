@@ -96,6 +96,12 @@ structure ResidentSpec where
       Its tasks are not the resident: they run under no identity, so their kleis source is
       whatever a task's would be (`kleis.default_spec`), and `max_tasks` is per budget day. -/
   spawnPolicy : Option SpawnPolicy := none
+  /-- The folders it alone is given (`additional_sandbox_paths`), and those the tasks it queues and
+      the tasks run in its name are (the same key in its `spawn_policy`), which may not exceed its
+      own. Not in `ResidentSettings`: read from the file as each run starts, so that one withdrawn
+      does not come back with a resumed run (`Orchestra.ResidentFolders`). -/
+  folders : SandboxPaths := {}
+  taskFolders : SandboxPaths := {}
   /-- Whether it may list the whole queue and read any entry's log (`read_any_task`), not only what it
       queued itself. Its tasks do not inherit this. Not in `ResidentSettings`, which a session keeps
       from its start: it is read from the file at each use (`Interactive.Manager.residentMay`). -/
@@ -208,7 +214,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
     "conversation_idle_seconds", "conversation_min_tokens",
-    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "read_any_task", "execution_image",
+    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "additional_sandbox_paths", "read_any_task", "execution_image",
     "resources", "node_selector", "timezone", "auth_sources", "auth_mode"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
@@ -241,7 +247,14 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     | .error _ => pure #[]
     | .ok (.arr fs) => Resident.parseFeeds s!"{who}: resident.feeds" fs
     | .ok _ => throw s!"{who}: resident.feeds must be a list"
-  let spawnPolicy ← match parseSpawnPolicy? j with
+  let folders ← parseResidentPaths j s!"{who}: resident"
+  let policyJson := (j.getObjVal? "spawn_policy").toOption.getD .null
+  let taskFolders ← parseResidentPaths policyJson s!"{who}: resident.spawn_policy"
+  -- Without the folders, which no other spawn policy may have.
+  let policyJson := match policyJson with
+    | .obj kvs => .obj (kvs.erase "additional_sandbox_paths")
+    | other => other
+  let spawnPolicy ← match parseSpawnPolicy? (Json.mkObj [("spawn_policy", policyJson)]) with
     | .error e => throw s!"{who}: resident.spawn_policy: {e}"
     | .ok none => pure none
     | .ok (some p) =>
@@ -276,7 +289,7 @@ such as [\"work\", \"personal\"]"
     | .ok v => match (FromJson.fromJson? v : Except String AuthMode) with
       | .ok m => pure (some m)
       | .error _ => throw s!"{who}: resident.auth_mode must be \"ordered\" or \"distribute\""
-  return { budgetPerDay, tools, feeds, spawnPolicy, readAnyTask, executionImage, resources, nodeSelector
+  return { budgetPerDay, tools, feeds, spawnPolicy, folders, taskFolders, readAnyTask, executionImage, resources, nodeSelector
            authSources, authMode
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"

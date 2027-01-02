@@ -267,7 +267,7 @@ awake resident's memory directory is copied back from its pod; a copy that fails
 after a minute, doubling up to ten minutes), `memory_sync_timeout` (`"2m"`; config only: the most
 each session's copy may take when the daemon stops, on the timer, and at a sleep or cycle) and
 `volume_size` (the backend's own size when absent). The block
-may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `read_any_task` (below), `auth_sources` and
+may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `additional_sandbox_paths` (below), `read_any_task` (below), `auth_sources` and
 `auth_mode` (below), `execution_image` and
 `timezone` (the zone its scheduled wake-ups default to; `residents.timezone` when absent);
 it may not carry `upstream` or `fork`. `execution_image` is the image its pod runs in on the
@@ -313,6 +313,42 @@ counts per budget day (`spawned_by` is `resident-<name>@<day>`): a resident neve
 allowance over its whole life would run out once and stay out. With `queue_task` comes
 `read_task_log`, which reads the logs of what the resident queued itself and nothing else ([a resident
 reading its tasks' logs](queue-task.md#a-resident-reading-its-tasks-logs)).
+
+**Folders of its own.** `additional_sandbox_paths` in the `resident` block gives folders of this
+machine to this resident alone, in the form `config.json` gives them to every agent (`ro`, `rox`, `rw`
+for absolute paths, `home_rox`, `home_rw`, `home_rwx` for paths in the home directory):
+
+```json
+"resident": {
+  "additional_sandbox_paths": { "ro": ["/srv/data/reports"], "rw": ["/srv/data/drafts"] },
+  "spawn_policy": {
+    "repos": ["acme/widgets"],
+    "additional_sandbox_paths": { "ro": ["/srv/data/reports"] }
+  }
+}
+```
+
+- **Its tasks get none of them** unless the same key in the `spawn_policy` lists them, as above. That
+  goes for what it queues with `queue_task` or through its API client, and for tasks run in its name
+  (`identity`), such as a listener's. They cannot have more than the resident: with a folder it does not
+  have, or more access to one than it has, the resident is not taken up, and the log says why. The
+  `spawn_policy` of anything but a resident, and an API client's `queue_policy`, may not have the key.
+- **No agent can ask for a folder**, with `queue_task` or over the API.
+- **Orchestra's own folders are refused**: a path that is, contains or lies inside the data or
+  configuration directory, once symlinks and `..` are resolved.
+- **The grants are read when a run starts**, a resumed one included, for the resident the run belongs to:
+  a folder taken out of the file is gone with the next start, and one added is there. A process already
+  running keeps what it was started with. A task that continues one of another resident gets no folders.
+  So does one `orchestra queue retry` starts afresh, without a conversation to continue, unless it runs
+  in the resident's name or was queued by its API client.
+- **A folder inside one that is open to everybody is not private**, since the sandbox only adds access.
+  The daemon warns of it when it reads the configuration (`/tmp`, `additional_sandbox_paths` in
+  `config.json`, and what the agent backends need are open to everybody).
+- **Only `landrun` enforces this.** `local` confines nothing and `kubernetes` does not provide the
+  folders; both warn ([execution.md](execution.md#folders-of-one-resident)).
+
+Only the folder itself is kept apart. What a resident copies out of it is not: under `landrun` every
+agent shares `/tmp` and the agent's state directory in the home directory, where its transcripts are.
 
 **Reading the whole queue.** A resident sees the tasks it queued itself. With `"read_any_task": true`
 in its `resident` block it also sees everybody else's: `list_queue` lists every entry, whoever queued
