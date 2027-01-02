@@ -311,16 +311,6 @@ task that is to work on one names it, and the policy's `repos` says which it may
 counts per budget day (`spawned_by` is `resident-<name>@<day>`): a resident never ends, and an
 allowance over its whole life would run out once and stay out.
 
-An operator can set another number without touching configuration: on the resident's page of the
-dashboard, with `orchestra resident max-tasks <name> <number>`, or with
-`PUT /api/v1/residents/{name}/max-tasks` (`{"maxTasksPerDay": 5}`, from 0 to 100; 0 stops it from
-queueing). It is kept in the database (`resident_task_limit`) and stands in for `max_tasks`, across
-restarts and configuration changes, until it is removed: *Use configured* on the page,
-`orchestra resident max-tasks <name> configured`, or `DELETE` on the same path. Every `queue_task`
-call reads it, so it holds at once; what is queued already stays queued, and counts. Retries and
-resumes do not count. The resident may not set it, and one without a `spawn_policy`, or that queues
-through an API client, has none to set (`409`).
-
 #### A resident on the CLI
 
 A resident can do the things its own tools are for — queueing work, managing its watches and
@@ -476,10 +466,9 @@ resident queues are not counted: they have budgets of their own (`spawn_policy.m
 not in the list, which is polled): "own $2.10 of $20.00, tasks $5.40 of $9.00 (3 tasks), total
 $7.50". It limits nothing. A task belongs to the budget day it was queued on, even if it ends later.
 What it was given is its own budget, or the default a run uses ($4) when it names none; if the
-spawn policy sets `max_budget`, `max_tasks * max_budget` is shown as what the policy allows a day,
-with the operator's number of tasks when one is set. What the tasks were given can go above that:
-the policy bounds the tasks as queued, and every retry and resume has the task's budget again. A
-task is shown with the status of its latest run.
+spawn policy sets `max_budget`, `max_tasks * max_budget` is shown as what the policy allows a day.
+What the tasks were given can go above that: the policy bounds the tasks as queued, and every retry
+and resume has the task's budget again. A task is shown with the status of its latest run.
 The figures come from the runs' logs:
 
 - A process reports its cost when it ends. A task that is running, was killed, or whose log is gone
@@ -609,9 +598,8 @@ API client reaches its own and no other resident's; the operator all of them, an
 `PUT …/schedules/{id}/trust`.
 
 **Control.** `orchestra resident list|show|inbox|pause|resume|reset <name>`,
-`orchestra resident budget <name> <usd>|configured`,
-`orchestra resident max-tasks <name> <number>|configured` and
-`orchestra resident send <name> <text…>` go through the API (`/api/v1/residents…`), as `orchestra chat` does; `orchestra chat --resident <name>` attaches to its session. The
+`orchestra resident budget <name> <usd>|configured` and `orchestra resident send <name> <text…>`
+go through the API (`/api/v1/residents…`), as `orchestra chat` does; `orchestra chat --resident <name>` attaches to its session. The
 dashboard's **Residents** page lists each one's state (running, idle, warm, cold, waking, paused
 and why), inbox depth, last event, today's spend against its budget, failures and backoff, and when
 its process's token expires; a resident's own page adds its feeds' connection and last error, its

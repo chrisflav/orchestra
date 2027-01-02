@@ -444,7 +444,7 @@
       "get": {
         "tags": ["residents"],
         "summary": "One resident",
-        "description": "The resident's state, as in the list, what the tasks it queued on `budgetDay` spent (`tasksToday`: `count`; `spent`, what is known to be spent; `unknownCost`, how many tasks have a cost that is not or not wholly known, such as a running one; `budget`, the sum of the budgets they were given, retries and resumes included; `ceiling`, `max_tasks * max_budget` of its spawn policy, null when that sets no `max_budget`, and lower than `budget` can be, since that counts every retry and resume; and `items`, oldest first: `id`, `label`, `status` (of its latest run), `spent` (null when unknown), `costComplete` (false when `spent` is a lower bound: a run has not reported, or a conversation was resumed), `budget`, `runs`), how many tasks it may queue a day (`maxTasksPerDay`, the operator's number when `maxTasksSetAt` is not null and otherwise `configuredMaxTasksPerDay`, its spawn policy's `max_tasks`; null when it queues under no spawn policy of its own) and `totalSpentToday`, which is `spentToday` and `tasksToday.spent` together, the twenty most recent items of its inbox (`inbox`), what it is watching (`watches`: `feed`, `stream`, `topic`, `note`, `until`) and its feeds with how each stands (`feeds`: `listener`, `name`, `site`, `enabled`, `connection`, `checkpoint`, `error`, `lastEventAt`). Its transcript is its session's: `GET /api/v1/interactive/{sessionId}/events`.",
+        "description": "The resident's state, as in the list, what the tasks it queued on `budgetDay` spent (`tasksToday`: `count`; `spent`, what is known to be spent; `unknownCost`, how many tasks have a cost that is not or not wholly known, such as a running one; `budget`, the sum of the budgets they were given, retries and resumes included; `ceiling`, `max_tasks * max_budget` of its spawn policy, null when that sets no `max_budget`, and lower than `budget` can be, since that counts every retry and resume; and `items`, oldest first: `id`, `label`, `status` (of its latest run), `spent` (null when unknown), `costComplete` (false when `spent` is a lower bound: a run has not reported, or a conversation was resumed), `budget`, `runs`) and `totalSpentToday`, which is `spentToday` and `tasksToday.spent` together, the twenty most recent items of its inbox (`inbox`), what it is watching (`watches`: `feed`, `stream`, `topic`, `note`, `until`) and its feeds with how each stands (`feeds`: `listener`, `name`, `site`, `enabled`, `connection`, `checkpoint`, `error`, `lastEventAt`). Its transcript is its session's: `GET /api/v1/interactive/{sessionId}/events`.",
         "operationId": "getResident",
         "parameters": [
           { "name": "name", "in": "path", "required": true, "description": "The resident's name, which is its identity's.", "schema": { "type": "string" } }
@@ -603,45 +603,6 @@
         ],
         "responses": {
           "200": { "description": "The configured budget is in force.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "budgetPerDay": { "type": ["number", "null"] }, "configuredBudgetPerDay": { "type": ["number", "null"] }, "resumed": { "type": "boolean" }, "message": { "type": "string" } } } } } },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" }
-        }
-      }
-    },
-    "/api/v1/residents/{name}/max-tasks": {
-      "put": {
-        "tags": ["residents"],
-        "summary": "Set how many tasks a resident may queue a day",
-        "description": "How many tasks the resident may queue with `queue_task` per budget day, in place of the `max_tasks` of its `spawn_policy`; 0 stops it from queueing. Kept until it is removed (`DELETE`), across restarts and changes to configuration.\n\nIt holds from the next `queue_task` call on. Tasks queued already stay queued, and count. Answers `409` for a resident that has no spawn policy, or that queues through an API client, whose `queue_policy` has a limit of its own. `orchestra resident max-tasks NAME NUMBER` does the same.\n\nThe operator's alone: an API client, the resident's own included, is answered `403`.",
-        "operationId": "setResidentMaxTasks",
-        "parameters": [
-          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "type": "object", "required": ["maxTasksPerDay"], "properties": { "maxTasksPerDay": { "type": "integer", "minimum": 0, "maximum": 100 } } } } }
-        },
-        "responses": {
-          "200": { "description": "Set.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "maxTasksPerDay": { "type": "integer" }, "configuredMaxTasksPerDay": { "type": "integer" }, "message": { "type": "string" } } } } } },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "415": { "$ref": "#/components/responses/UnsupportedMediaType" }
-        }
-      },
-      "delete": {
-        "tags": ["residents"],
-        "summary": "Go back to a resident's configured number of tasks a day",
-        "description": "Removes the number set with `PUT`, if any; the `max_tasks` of its spawn policy is in force again. `orchestra resident max-tasks NAME configured` does the same. The operator's alone.",
-        "operationId": "clearResidentMaxTasks",
-        "parameters": [
-          { "name": "name", "in": "path", "required": true, "description": "The resident's name.", "schema": { "type": "string" } }
-        ],
-        "responses": {
-          "200": { "description": "The configured number is in force.", "content": { "application/json": { "schema": { "type": "object", "properties": { "name": { "type": "string" }, "maxTasksPerDay": { "type": ["integer", "null"] }, "configuredMaxTasksPerDay": { "type": ["integer", "null"] }, "message": { "type": "string" } } } } } },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" }

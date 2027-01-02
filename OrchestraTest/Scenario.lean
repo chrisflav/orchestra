@@ -225,7 +225,6 @@ def hostReads : Dashboard.HostReads Fake.M where
   taskLogSummary _ id := return TaskLog.summarizeLog (← taskLogLines id)
   listenerCount := return 0
   residentDay _ := return "2026-12-20"
-  residentHasClient _ := return false
   residentFeeds _ := return []
   feedStatus _ := return none
   secrets := return []

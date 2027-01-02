@@ -33,15 +33,6 @@ export function parseUsd(text: string): { amount: number } | { error: string } {
   return { amount };
 }
 
-/** A number of tasks as typed, or why it is not one. The ceiling is the server's to give. */
-export function parseCount(text: string): { count: number } | { error: string } {
-  const typed = text.trim();
-  if (!/^\d{1,9}$/.test(typed)) {
-    return { error: `The number of tasks is a whole number, like 5; '${typed}' is not one.` };
-  }
-  return { count: Number(typed) };
-}
-
 /**
  * An absent value reads as an em dash, so a blank never looks like a missing one.
  *

@@ -362,20 +362,6 @@ def aSpentDayPausesTheResidentUntilTheNextOne : Test := do
   TestM.assertEqual (record.bind (·.pausedReason)) (some s!"budget:{today}")
   TestM.assert ((record.map (·.status == .paused)).getD false) (msg := "the record says so")
 
-/-- Likewise the operator's task limit, in the real store. -/
-@[test]
-def anOperatorsTaskLimitStandsInForThePolicys : Test := do
-  let seen ← withTempData "resident-task-limit-set" do
-    let read := Resident.taskLimit "secretary" 3
-    let before ← read
-    Resident.setTaskLimit "secretary" 7
-    Resident.setTaskLimit "secretary" 0
-    let set ← read
-    let other ← Resident.taskLimit "librarian" 3
-    let cleared ← Resident.clearTaskLimit "secretary"
-    pure (before, set, other, cleared, ← read, ← Resident.clearTaskLimit "secretary")
-  TestM.assertEqual seen (3, 0, 3, true, 3, false)
-
 /-- The operator's budget stands in for the configured one, is replaced by the next, is each
     resident's own, and gives way to configuration again once removed. -/
 @[test]

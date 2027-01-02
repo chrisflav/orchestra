@@ -29,8 +29,6 @@ describe("what a resident's tasks spent", () => {
       "$5.40 / $9.00 (3 tasks, policy allows $30.00 a day)",
     );
     expect(totalLabel({ tasksToday: day, totalSpentToday: 7.5 })).toBe("$7.50");
-    expect(tasksLabel(day, 5)).toBe("$5.40 / $9.00 (1 of 5 tasks)");
-    expect(tasksLabel(day, null)).toBe("$5.40 / $9.00 (1 task)");
   });
 
   it("does not pass an unknown cost off as nothing", () => {

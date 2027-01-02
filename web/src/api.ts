@@ -872,14 +872,6 @@ export interface ResidentDetail extends ResidentSummary {
   /** This and the total are absent from a backend older than them. */
   tasksToday?: ResidentTasksToday;
   totalSpentToday?: number;
-  /**
-   * How many tasks it may queue a day: the operator's number when one is set, else the configured
-   * one. `null` when it queues under no spawn policy; absent from a backend older than these three.
-   */
-  maxTasksPerDay?: number | null;
-  configuredMaxTasksPerDay?: number | null;
-  /** When the operator set the one in force; `null` when it is the configured one. */
-  maxTasksSetAt?: string | null;
   inbox: { items: InboxItem[]; total: number };
   watches: ResidentWatch[];
   /** Absent from a backend older than scheduled wake-ups. */
@@ -906,19 +898,6 @@ export async function setResidentBudget(name: string, usd: number | null): Promi
     usd === null
       ? await sessionCall(path, "DELETE")
       : await sessionCall(path, "PUT", { budgetPerDay: usd });
-  return ((await res.json()) as { message: string }).message;
-}
-
-/**
- * Set how many tasks a resident may queue a day, or with `null` go back to the configured number.
- * The operator's alone. Answers the server's sentence about it.
- */
-export async function setResidentMaxTasks(name: string, limit: number | null): Promise<string> {
-  const path = `/api/${API_VERSION}/residents/${encodeURIComponent(name)}/max-tasks`;
-  const res =
-    limit === null
-      ? await sessionCall(path, "DELETE")
-      : await sessionCall(path, "PUT", { maxTasksPerDay: limit });
   return ((await res.json()) as { message: string }).message;
 }
 
