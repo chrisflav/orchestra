@@ -71,6 +71,13 @@
 
 ### Other changes
 
+- **A resident's conversation can start over after a quiet spell.** With
+  `conversation_idle_seconds` (in `residents`, or a `resident` block; off by default), a resident
+  idle that long is asked once to write what is still open to its memory directory, and its next
+  turn starts a new conversation instead of paying for the whole old one from an expired prompt
+  cache. Conversations below `conversation_min_tokens` (default `50000`) are kept, as is one that
+  waits for a task the resident queued or whose notes could not be written. Only the `claude`
+  backend reports the size this needs.
 - **A resident's turn no longer marks its Claude source limited when no limit was hit.** Claude
   Code sends a `rate_limit_event` whenever what it knows about its limits changes, with a `status`
   of `allowed`, `allowed_warning` or `rejected`. Every such event used to block the session's source

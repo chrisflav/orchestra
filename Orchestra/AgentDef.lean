@@ -139,6 +139,9 @@ structure AgentDef where
       items, and rendering only one of them loses the rest. An empty array is a line with
       nothing to show — one that does not parse, or one that is deliberately suppressed. -/
   parseOutputLine : String → Array Event
+  /-- How large the conversation is, in tokens, when a line says so. Asked of an interactive
+      session's output only (`Sandbox.pumpEvents`). -/
+  contextTokens : String → Option Nat := fun _ => none
   /-- Try to extract the session ID after the run.
       Used for agents that don't emit the session ID in the output stream.
       Receives the context string from setupMcp. -/
