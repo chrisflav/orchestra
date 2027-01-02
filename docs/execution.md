@@ -224,6 +224,13 @@ fails unless `network=yes`, which also lets it reach the services on this machin
 validation that needs a database has to start one itself. All of a repository's scripts are treated
 this way, `init.sh` included, so one that installs something into the home directory no longer does.
 
+The wrapper confines only calls of the exact form orchestra uses today: `bash`, found on the `PATH`,
+with the full path of a `.sh` file in a directory `.orchestra` or `.agent` as its first argument.
+Anything else goes to the real bash unchanged and unconfined: a call with an option before the path,
+say, or a bash or another shell named by its own path. If orchestra changes how it starts scripts,
+they run unconfined again, so run `check.sh` after an update. It makes the call itself, in the form
+it had when it was written: compare that with `hostRunScript` in `Orchestra/Exec/Backend.lean`.
+
 It needs unprivileged user namespaces, which some distributions switch off or restrict. Without them
 the script fails: it never runs unconfined instead.
 

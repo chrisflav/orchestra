@@ -5,7 +5,8 @@
 #
 # orchestra starts such a script as `bash <copy>/.orchestra/<name>.sh` in the checkout, as the
 # daemon's user. This file stands in for `bash` on the daemon's PATH: a script of that kind runs in
-# the sandbox below, and every other call goes to the real bash unchanged.
+# the sandbox below. Only calls of exactly that form do: every other one goes to the real bash
+# unchanged, and unconfined.
 
 # ---- Settings --------------------------------------------------------------------------------
 # The real bash and bubblewrap. Full paths without symbolic links, as `realpath` prints them, which
