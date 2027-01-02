@@ -78,6 +78,12 @@ structure ResidentSpec where
   budgetPerDay : Option Float := none
   processIdleSeconds : Option Nat := none
   podIdleSeconds : Option Nat := none
+  /-- When its idle conversation is closed and the next turn starts a new one
+      (`ResidentsConfig.conversationIdleSeconds`); `some 0` is never. -/
+  conversationIdleSeconds : Option Nat := none
+  /-- The smallest context, in tokens, that is done for
+      (`ResidentsConfig.conversationMinTokens`). -/
+  conversationMinTokens : Option Nat := none
   batchWindowSeconds : Option Nat := none
   /-- Whether orchestra answers for it while it is paused for its spent budget. -/
   budgetAutoReply : Option Bool := none
@@ -136,6 +142,9 @@ structure ResidentSettings where
   budgetPerDay : Float
   processIdleSeconds : Nat
   podIdleSeconds : Nat
+  /-- `0` is never. -/
+  conversationIdleSeconds : Nat := 0
+  conversationMinTokens : Nat := 50000
   batchWindowSeconds : Nat
   budgetAutoReply : Bool := false
   model : Option String
@@ -155,11 +164,15 @@ deriving Inhabited, Repr
 
 /-- The block's own values, and the configuration's where it has none. -/
 def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentSettings :=
+  let conversationIdleSeconds := r.conversationIdleSeconds.getD cfg.conversationIdleSeconds
+  -- Never shorter than the conversation's: it takes the process to write the conversation's notes.
+  let processIdleSeconds :=
+    max (r.processIdleSeconds.getD cfg.processIdleSeconds) conversationIdleSeconds
   { budgetPerDay       := r.budgetPerDay.getD cfg.budgetPerDay
-    processIdleSeconds := r.processIdleSeconds.getD cfg.processIdleSeconds
+    processIdleSeconds, conversationIdleSeconds
+    conversationMinTokens := r.conversationMinTokens.getD cfg.conversationMinTokens
     -- Never shorter than the process stage: the pod outliving its process is what warm means.
-    podIdleSeconds     := max (r.podIdleSeconds.getD cfg.podIdleSeconds)
-                            (r.processIdleSeconds.getD cfg.processIdleSeconds)
+    podIdleSeconds     := max (r.podIdleSeconds.getD cfg.podIdleSeconds) processIdleSeconds
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
     budgetAutoReply    := r.budgetAutoReply.getD cfg.budgetAutoReply
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
@@ -194,7 +207,8 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     if (j.getObjVal? key).isOk then
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
-    "batch_window_seconds", "budget_auto_reply", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
+    "conversation_idle_seconds", "conversation_min_tokens", "batch_window_seconds",
+    "budget_auto_reply", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
     "resources", "node_selector", "timezone", "auth_sources", "auth_mode"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
@@ -203,7 +217,8 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     | .error _ => pure none
     | .ok v => match (FromJson.fromJson? v : Except String Nat) with
       | .ok n => pure (some n)
-      | .error _ => throw s!"{who}: resident.{k} must be a whole number of seconds"
+      | .error _ => throw s!"{who}: resident.{k} must be a whole number\
+{if k.endsWith "_seconds" then " of seconds" else ""}"
   let optStr (k : String) : Except String (Option String) := match j.getObjVal? k with
     | .error _ => pure none
     | .ok v => match (FromJson.fromJson? v : Except String String) with
@@ -265,6 +280,8 @@ such as [\"work\", \"personal\"]"
            authSources, authMode
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"
+           conversationIdleSeconds := ← optNat "conversation_idle_seconds"
+           conversationMinTokens   := ← optNat "conversation_min_tokens"
            batchWindowSeconds := ← optNat "batch_window_seconds"
            model := ← optStr "model", agent := ← optStr "agent"
            timezone := ← optStr "timezone" }

@@ -67,6 +67,9 @@ inductive Event where
       displayed; it is how a resumed process says what it carried over from the ones before it.
       `requestId` is the request it answers. -/
   | sessionCost (requestId : String) (usd : Float)
+  /-- How large the conversation is, in tokens, as of the agent's latest request
+      (`contextTokens`). Never displayed or logged; only an interactive session is told. -/
+  | contextSize (tokens : Nat)
   | unknown (type : String)
 
 -- Serialisation
@@ -126,6 +129,8 @@ instance : ToJson Event where
       Json.mkObj fields
     | .sessionCost id usd =>
       Json.mkObj [("type", "session_cost"), ("request_id", id), ("usd", ToJson.toJson usd)]
+    | .contextSize n =>
+      Json.mkObj [("type", "context_size"), ("tokens", ToJson.toJson n)]
     | .unknown t =>
       Json.mkObj [("type", "unknown"), ("event_type", t)]
 
@@ -177,6 +182,7 @@ instance : FromJson Event where
       return .rateLimit (j.getObjValAs? String "status" |>.toOption)
         (j.getObjValAs? String "resets_at" |>.toOption)
     | "session_cost" => return .sessionCost (str "request_id") (← j.getObjValAs? Float "usd")
+    | "context_size" => return .contextSize (← j.getObjValAs? Nat "tokens")
     | "unknown" => return .unknown (str "event_type")
     | t => throw s!"unknown event type: {t}"
 
@@ -377,6 +383,19 @@ def parseEvents (line : String) : Array Event := Id.run do
   | some e => return #[e]
   | none   => return #[]
 
+/-- The size of the conversation a stream-json line reports, in tokens: what the request behind an
+    assistant message read — new, from the cache and into it — and what it wrote. `none` for every
+    other line, and for a subagent's message, whose conversation is its own. -/
+def contextTokens (line : String) : Option Nat := do
+  let json ← (Json.parse line.trimAscii.toString).toOption
+  guard (jStr json "type" == "assistant" && (jStr? json "parent_tool_use_id").isNone)
+  let usage ← (jVal json "message").bind (jVal · "usage")
+  let n (key : String) : Nat := (usage.getObjValAs? Nat key).toOption.getD 0
+  let total := n "input_tokens" + n "cache_read_input_tokens" + n "cache_creation_input_tokens" +
+    n "output_tokens"
+  guard (total > 0)
+  return total
+
 /-- One event, or none, in the array `AgentDef.parseOutputLine` answers in. For the backends
     that really do emit exactly one event per line. -/
 def one : Option Event → Array Event
@@ -427,7 +446,7 @@ def isSystemNoise : Event → Bool
 def spokenAfter (said : Option String) : Event → Option String
   | .assistant (.text t)     => some (match said with | some s => s ++ "\n\n" ++ t | none => t)
   | .assistant (.thinking _) => said
-  | .system _ | .init .. | .rateLimit .. | .unknown _ => said
+  | .system _ | .init .. | .rateLimit .. | .contextSize _ | .unknown _ => said
   | _                        => none
 
 /-- `s` with every whitespace character removed: what two renderings of the same text agree on. -/
@@ -509,6 +528,7 @@ def format : Event → String
     | some r => s!"[rate-limit]{st}, resets at {r}"
     | none   => s!"[rate-limit]{st}"
   | .sessionCost _ usd => s!"[cost] ${usd}"
+  | .contextSize n => s!"[context] {n} tokens"
   | .unknown t => s!"[{t}]"
 
 end Orchestra.StreamFormat

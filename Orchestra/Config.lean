@@ -1500,6 +1500,14 @@ structure ResidentsConfig where
   processIdleSeconds : Nat := 1800
   /-- How long an asleep resident keeps its environment — its pod — before that goes too (cold). -/
   podIdleSeconds : Nat := 21600
+  /-- How long a resident must have been idle for its conversation to be closed: it is asked to
+      write what is still open to its memory directory, and its next turn starts a new one. `0` is
+      never. Meant to be a little less than the agent's prompt cache lives, so that the last turn
+      is read from the cache and no later one pays for the whole conversation again. -/
+  conversationIdleSeconds : Nat := 0
+  /-- A conversation whose context is smaller than this, in tokens, is not closed for being idle:
+      taking it up again costs little more than starting over does. -/
+  conversationMinTokens : Nat := 50000
   /-- How long the delivery loop waits after the oldest ready item before it hands the batch over. -/
   batchWindowSeconds : Nat := 3
   /-- Whether orchestra answers Zulip direct messages and mentions with a fixed text while a
@@ -1589,6 +1597,9 @@ instance : FromJson ResidentsConfig where
       | .error _ | .ok .null => pure d.budgetAutoReply
       | .ok (.bool b) => pure b
       | .ok _ => throw "residents.budget_auto_reply must be true or false"
+    let conversationIdleSeconds ← match j.getObjVal? "conversation_idle_seconds" with
+      | .error _ | .ok .null => pure d.conversationIdleSeconds
+      | .ok v => (parseSpanSeconds v).mapError (s!"residents.conversation_idle_seconds: {·}")
     return {
       budgetAutoReply
       tokenRefreshMarginSeconds, turnTimeoutSeconds, minScheduleIntervalSeconds
@@ -1598,6 +1609,8 @@ instance : FromJson ResidentsConfig where
       budgetPerDay
       processIdleSeconds := nat "process_idle_seconds" d.processIdleSeconds
       podIdleSeconds     := nat "pod_idle_seconds" d.podIdleSeconds
+      conversationIdleSeconds
+      conversationMinTokens := nat "conversation_min_tokens" d.conversationMinTokens
       batchWindowSeconds := nat "batch_window_seconds" d.batchWindowSeconds
       timezone := j.getObjValAs? String "timezone" |>.toOption |>.getD d.timezone
       maxAwake := max 1 (nat "max_awake" d.maxAwake)
