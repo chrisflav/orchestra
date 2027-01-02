@@ -273,6 +273,7 @@ structure InteractiveSessionRow where
   /-- The resident this session is, by name; unique. See `Orchestra.Interactive.SessionRecord`. -/
   resident : Option String
   paused_reason : Option String
+  pause_id : Option String
   deriving Repr
 
 /-- One line of a session's transcript, keyed as the transcript addresses it.
@@ -308,6 +309,21 @@ structure ResidentInboxRow where
   /-- Whether the automatic reply of a paused resident was sent, or tried, for it
       (`Orchestra.Resident.AutoReply`); `none` is no. -/
   auto_replied : Option Bool
+  deriving Repr
+
+/-- The one automatic reply a bot gets of a paused resident in a conversation and a pause
+    (`Orchestra.Resident.AutoReply`): there is a row once it was sent, or tried. -/
+@[model (dbName := "resident_auto_reply")
+  (primaryKey := ["resident", "site", "sender", "conversation", "pause"]) orchestra]
+structure ResidentAutoReplyRow where
+  resident : String
+  site : String
+  /-- The bot's user id on `site`. -/
+  sender : Int
+  /-- `AutoReply.Place.key`. -/
+  conversation : String
+  /-- `AutoReply.Pause.id`. -/
+  pause : String
   deriving Repr
 
 /-- What a resident has spent on one budget day, in USD. See `Orchestra.Resident.Inbox`. -/

@@ -67,8 +67,12 @@ class MonadResidentStore (m : Type → Type) where
   /-- Take the automatic reply to item `id` of `resident`, a message with event id `eventId`: mark
       the item, and answer whether the reply is the caller's to send. It is not when the item is
       marked already or confirmed, or when another item of the same message — same event id, a
-      source beginning with `sourcePrefix` — is marked. One transaction. -/
-  claimAutoReplyRow : (resident : String) → (id : Nat) → (sourcePrefix eventId : String) → m Bool
+      source beginning with `sourcePrefix` — is marked. With a `limit`, nor is it when that row is
+      there already; the item is marked all the same, so that no later pause takes it up, and
+      otherwise the row is added, and those of `resident`'s other pauses go. One transaction, and
+      of two at once only one can add the row. -/
+  claimAutoReplyRow : (resident : String) → (id : Nat) → (sourcePrefix eventId : String) →
+    (limit : Option Store.ResidentAutoReplyRow) → m Bool
   /-- Remove every item of `resident`; answers how many there were. -/
   deleteInboxRows : (resident : String) → m Nat
   /-- The spend of `resident` on budget day `day`: at most one row. -/
@@ -112,7 +116,8 @@ class MonadResidentStore (m : Type → Type) where
   deleteWatchRows : (ids : List Int) → m Unit
 
 export MonadResidentStore (insertInboxRow inboxRows recentInboxRows markInboxRowsSent
-  confirmInboxRows claimAutoReplyRow deleteInboxRows spendRows addSpendRow budgetRows saveBudgetRow deleteBudgetRow
+  confirmInboxRows claimAutoReplyRow deleteInboxRows
+  spendRows addSpendRow budgetRows saveBudgetRow deleteBudgetRow
   runtimeRows saveRuntimeRow scheduleRows
   addScheduleRow deleteScheduleRow setScheduleTrustRow recordScheduleFire deleteScheduleRows watchRows saveWatchRow
   deleteWatchRow deleteWatchRows)
@@ -210,8 +215,8 @@ private def confirmInboxRowsIO (resident : String) (turn : Nat) : IO Nat :=
               (.eq (.var Store.ResidentInboxRowIndex.confirmed .bool) .false)) }
 
 open Db.Query.DSL in
-private def claimAutoReplyRowIO (resident : String) (id : Nat) (sourcePrefix eventId : String) :
-    IO Bool :=
+private def claimAutoReplyRowIO (resident : String) (id : Nat) (sourcePrefix eventId : String)
+    (limit : Option Store.ResidentAutoReplyRow) : IO Bool :=
   Store.transaction do
     let same ← HasModel.fetch <| query% do
       let r ← from Store.ResidentInboxRow
@@ -225,9 +230,16 @@ private def claimAutoReplyRowIO (resident : String) (id : Nat) (sourcePrefix eve
       { value
           | .auto_replied => some .true
           | _             => none
+        -- Asked again here: another transaction may have marked it since the rows were read.
         condition := .and (.eq (.var Store.ResidentInboxRowIndex.id .int) (.int (Int.ofNat id)))
-          (.eq (.var Store.ResidentInboxRowIndex.confirmed .bool) .false) }
-    return n > 0
+          (.and (.eq (.var Store.ResidentInboxRowIndex.confirmed .bool) .false)
+            (.isNull (.var Store.ResidentInboxRowIndex.auto_replied .bool))) }
+    if n == 0 then return false
+    let some row := limit | return true
+    let _ ← HasModel.delete (α := Store.ResidentAutoReplyRow)
+      (.and (.eq (.var Store.ResidentAutoReplyRowIndex.resident .text) (.text resident))
+        (.ne (.var Store.ResidentAutoReplyRowIndex.pause .text) (.text row.pause)))
+    HasModel.insertIfAbsent row
 
 private def deleteInboxRowsIO (resident : String) : IO Nat :=
   Store.run <| HasModel.delete (α := Store.ResidentInboxRow)
@@ -400,7 +412,7 @@ instance (priority := low) (m n) [MonadLift m n] [MonadResidentStore m] : MonadR
   recentInboxRows r k := liftM (recentInboxRows r k : m _)
   markInboxRowsSent ids t s := liftM (markInboxRowsSent ids t s : m Unit)
   confirmInboxRows r t := liftM (confirmInboxRows r t : m Nat)
-  claimAutoReplyRow r i p e := liftM (claimAutoReplyRow r i p e : m Bool)
+  claimAutoReplyRow r i p e l := liftM (claimAutoReplyRow r i p e l : m Bool)
   deleteInboxRows r := liftM (deleteInboxRows r : m Nat)
   spendRows r d := liftM (spendRows r d : m _)
   addSpendRow r d u := liftM (addSpendRow r d u : m Unit)

@@ -11,15 +11,19 @@ A resident paused for `budget:<day>` cannot answer. With `residents.budget_auto_
 answers for it, with a fixed text and no model: one reply to each Zulip direct message to it and
 each mention of it, in the same conversation. Two things ask for replies (`request`): a feed, for
 each new inbox item, and the session manager when it pauses a resident, for everything that is
-waiting then. Whichever comes first has the reply: the item is marked in the database before the
-send (`claimAutoReplyRow`), so a message gets at most one, across replays, restarts and pauses. A
-send that fails is logged and not tried again.
+waiting then. Whichever comes first has the reply: it is taken in the database before the send
+(`claimAutoReplyRow`), so a message gets at most one, across replays, restarts and pauses. A send
+that fails is logged and not tried again.
 
 Nothing here runs on the thread that asks: each resident has at most one worker, which ends when
 there is nothing left, and every request it makes has a time limit.
 
-**No loops.** A reply goes only to a sender the server's user list says is not a bot
-(`Zulip.isBot`); one it does not say that of gets none.
+**No loops.** A person gets a reply to every message. A bot might answer one, so it gets at most
+one in each conversation (`Place.key`) and pause (`Pause.id`), kept in `resident_auto_reply`, and
+none to a message that is itself an automatic reply (`isAutoReply`, by the text's first line): two
+paused residents exchange one and no more. A person who quotes that line is answered all the same.
+A sender is a person only if the server's user list says it is not a bot (`Zulip.userKind`); one of
+whom nothing is known is treated as a bot. The resident itself gets none.
 
 The reply is sent by the resident's own bot, on a token derived from the resident's own key for the
 batch, narrowed to sending and revoked after it. The feed's token stays read-only.
@@ -35,6 +39,20 @@ inductive Place where
   | direct (users : List Nat)
   /-- A stream — as Zulip's `to` takes it: its id, or its name as a JSON string — and a topic. -/
   | stream (to topic : String)
+deriving Repr, DecidableEq, Inhabited
+
+/-- What names the conversation: the same for a direct conversation whoever of it wrote, and for a
+    topic however its name is capitalised, which is how Zulip tells topics apart. -/
+def Place.key : Place → String
+  | .direct users => s!"direct:{(users.mergeSort).map toString |> ",".intercalate}"
+  | .stream to topic => s!"stream:{to}:{topic.toLower}"
+
+/-- A pause for a spent budget. -/
+structure Pause where
+  /-- The budget day it is for. -/
+  day : String
+  /-- What tells it from another, on the same day too. -/
+  id : String
 deriving Repr, DecidableEq, Inhabited
 
 /-- What became of a send. -/
@@ -55,12 +73,12 @@ structure Sender (n : Type → Type) where
 structure Ops (n : Type → Type) where
   /-- Whether the setting is on for a resident. -/
   enabled : String → n Bool
-  /-- The budget day a resident is paused for, if that is why it is paused now. -/
-  pausedFor : String → n (Option String)
+  /-- The pause a resident is in, if it is paused for its spent budget now. -/
+  pausedFor : String → n (Option Pause)
   /-- The time zone of the budget day. -/
   timezone : String
-  /-- Whether a user of the server `resident`'s feed `feed` reads is a bot; `none`: unknown. -/
-  isBot : (resident feed : String) → Nat → n (Option Bool)
+  /-- What a user of the server `resident`'s feed `feed` reads is to it. -/
+  userKind : (resident feed : String) → Nat → n Zulip.UserKind
   /-- A sender for `resident`'s feed `feed`. -/
   openSender : (resident feed : String) → n (Sender n)
   say : String → n Unit
@@ -70,13 +88,22 @@ def nextDay (day : String) : Option String := do
   let t ← Usage.parseIso8601 s!"{day}T00:00:00Z"
   return dayAt (t + 86400)
 
+/-- The first line of every automatic reply, by which another orchestra knows it. Changing it makes
+    residents of an older orchestra take the new text for an ordinary message. -/
+def firstLine : String := "Automatic reply: no answer to this message is needed."
+
+/-- Whether a message reads as an automatic reply. Anyone can write the line, so this counts only
+    for a sender that may be a bot. The line elsewhere than at the start is a quotation. -/
+def isAutoReply (content : String) : Bool :=
+  content.trimAscii.toString.splitOn "\n" |>.head?.any (·.trimAscii.toString == firstLine)
+
 /-- The reply, for a pause for budget day `day` in `timezone`. -/
 def replyText (day timezone : String) : String :=
   let zone := if timezone.isEmpty then "UTC" else timezone
   let when_ := match nextDay day with
     | some d => s!"on {d} at 00:00 ({zone})"
     | none => s!"for the next midnight ({zone})"
-  s!"Automatic reply: this agent has reached its daily limit and cannot answer right now. It will \
+  s!"{firstLine}\n\nThis agent has reached its daily limit and cannot answer right now. It will \
 read your message when it continues, planned {when_}."
 
 /-- Who sent an item, and where a reply to it goes: for a Zulip direct message to the resident, or
@@ -104,33 +131,43 @@ def feedOf (i : InboxItem) : String := ((i.source.splitOn "#").getLast?).getD ""
 
 /-- Reply to those of `resident`'s waiting items that are to be replied to: all of them, or the
     `only` named. Nothing when the setting is off or the resident is not paused for its budget,
-    which is asked again before every send. Throws nothing a send, a lookup or a derive threw. -/
+    which is asked again before every send. Throws nothing a send, a lookup or a derive threw.
+    Who gets one, and how often, is in the module comment. -/
 def replyWith [Monad n] [MonadExceptOf IO.Error n] [MonadFinally n] [MonadResidentStore n] (ops : Ops n)
     (resident : String) (only : Option (List Nat) := none) : n Unit := do
   unless ← ops.enabled resident do return
   if (← ops.pausedFor resident).isNone then return
   let items := (← ready resident).filter fun i =>
     !i.autoReplied && (only.map (·.contains i.id)).getD true
-  let mut todo : Array (InboxItem × Place) := #[]
+  let mut todo : Array (InboxItem × Place × Option Nat) := #[]
+  let mut known : List ((String × Nat) × Zulip.UserKind) := []
   for i in items do
     let some (sender, place) := target i | continue
-    let bot? ← try ops.isBot resident (feedOf i) sender
-      catch e : IO.Error => do
-        ops.say s!"  Resident {resident}: could not look up who sent item {i.id}: {e}"
-        pure none
-    match bot? with
-    | some false => todo := todo.push (i, place)
-    | some true => pure ()
-    | none => ops.say s!"  Resident {resident}: no automatic reply to item {i.id}: cannot tell \
-whether its sender is a bot"
+    let kind ← match known.lookup (feedOf i, sender) with
+      | some k => pure k
+      | none =>
+        try ops.userKind resident (feedOf i) sender
+        catch e : IO.Error => do
+          ops.say s!"  Resident {resident}: could not look up who sent item {i.id}: {e}"
+          pure .unknown
+    known := ((feedOf i, sender), kind) :: known
+    match kind with
+    | .self => pure ()
+    | .person => todo := todo.push (i, place, none)
+    | .bot | .unknown =>
+      unless isAutoReply ((i.payload.getObjValAs? String "content").toOption.getD "") do
+        todo := todo.push (i, place, some sender)
   for feed in (todo.map (feedOf ·.1)).toList.eraseDups do
     try
       let sender ← ops.openSender resident feed
       try
-        for (i, place) in todo.filter (feedOf ·.1 == feed) do
-          let some day ← ops.pausedFor resident | break
-          unless ← claimAutoReplyRow resident i.id s!"zulip:{i.site}#" i.eventId do continue
-          match ← sender.send place (replyText day ops.timezone) with
+        for (i, place, limited) in todo.filter (feedOf ·.1 == feed) do
+          let some pause ← ops.pausedFor resident | break
+          let limit := limited.map fun bot => ({
+            resident, site := i.site, sender := Int.ofNat bot, conversation := place.key
+            pause := pause.id } : Store.ResidentAutoReplyRow)
+          unless ← claimAutoReplyRow resident i.id s!"zulip:{i.site}#" i.eventId limit do continue
+          match ← sender.send place (replyText pause.day ops.timezone) with
           | .sent => ops.say s!"  Resident {resident}: automatic reply to item {i.id} sent"
           | .failed why =>
             ops.say s!"  Resident {resident}: automatic reply to item {i.id} failed: {why}"
@@ -218,19 +255,22 @@ def openSenderIO (identities : Identity.Dir) (resident feed : String) : IO (Send
   return { send := sendOn { c with token := minted.token }
            close := Zulip.revokeToken c.kleis h.listener minted }
 
-/-- The budget day a resident whose session is `r` is paused for, when that is `today`: yesterday's
-    pause is about to be lifted, and the resident to read what it holds. -/
-def budgetPauseDay (r : Interactive.SessionRecord) (today : String) : Option String :=
-  if r.status == .paused && r.pausedReason == some s!"budget:{today}" then some today else none
+/-- The pause a resident whose session is `r` is in for budget day `today`: yesterday's is about to
+    be lifted, and the resident to read what it holds. One that began before pauses had ids goes by
+    its day. -/
+def budgetPause (r : Interactive.SessionRecord) (today : String) : Option Pause :=
+  if r.status == .paused && r.pausedReason == some s!"budget:{today}" then
+    some { day := today, id := r.pauseId.getD today }
+  else none
 
 def ioOps (enabled : String → IO Bool) (timezone : String) (identities : Identity.Dir := {}) :
     Ops IO where
   enabled := enabled
   pausedFor name := do
     let some r ← Interactive.loadResidentSession name | return none
-    return budgetPauseDay r (← today timezone)
+    return budgetPause r (← today timezone)
   timezone := timezone
-  isBot := Zulip.isBot
+  userKind := Zulip.userKind
   openSender := openSenderIO identities
   say line := IO.eprintln line
 

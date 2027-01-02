@@ -465,17 +465,25 @@ resident queues are not counted: they have budgets of their own (`spawn_policy.m
 
 <a id="the-automatic-reply"></a>
 **The automatic reply.** With `budget_auto_reply` on — in `residents` for all of them, in a
-`resident` block for one — orchestra itself answers people who write on Zulip to a resident paused
-for its spent budget, without the model: *Automatic reply: this agent has reached its daily limit
-and cannot answer right now. It will read your message when it continues, planned
-on 2027-01-03 at 00:00 (Europe/Berlin).* Every direct message and every mention of the resident that
-its feed admits gets one, in the same conversation (the group, or the stream and topic), each time
-and not once a day. So does what is still waiting when the pause begins, including what the turn
+`resident` block for one — orchestra itself answers those who write on Zulip to a resident paused
+for its spent budget, without the model: *Automatic reply: no answer to this message is needed.*,
+and below that *This agent has reached its daily limit and cannot answer right now. It will read
+your message when it continues, planned on 2027-01-03 at 00:00 (Europe/Berlin).* Every direct
+message and every mention of the resident that its feed admits gets one, in the same conversation
+(the group, or the stream and topic), each time and not once a day; a bot's are limited (below). So
+does what is still waiting when the pause begins, including what the turn
 that ran out of budget carried. Not answered are a watched topic's messages without a mention,
 `@**all**` and the like, other inbox items, and messages to a resident paused for another reason.
 
-* **Never a bot**: only a sender Zulip's user list says is not one (`is_bot`) is answered; when
-  that cannot be told, nobody is. An account another feed of the daemon reads as counts as a bot.
+* **A bot gets one per conversation and pause**: kept in the database (`resident_auto_reply`), so a
+  restart does not start the count again; a resident paused twice in a day has two pauses. Further
+  messages of that bot there wait in the inbox like any other. A sender counts as a bot unless
+  Zulip's user list says it is not one (`is_bot`), so also when that cannot be told, and so does an
+  account another resident's feed reads as.
+* **No automatic reply to an automatic reply**: a bot's message that begins with the line *Automatic
+  reply: no answer to this message is needed.* gets none, so two paused residents exchange one at
+  most. From a person the line means nothing: whoever quotes it is answered. The resident's own
+  messages are never answered.
 * **At most once per message**: the item is marked (`resident_inbox.auto_replied`) before the send,
   so a replay, a restart or a second pause sends no other. A send that fails, or a daemon that
   stops at that moment, loses the reply; the message stays in the inbox either way.

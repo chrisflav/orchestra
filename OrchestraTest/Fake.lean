@@ -411,6 +411,8 @@ structure World where
   sessionTokens : Array Store.SessionTokenRow := #[]
   /-- The `resident_inbox` table, in insertion order. -/
   inbox : Array Store.ResidentInboxRow := #[]
+  /-- The `resident_auto_reply` table, in insertion order. -/
+  autoReplies : Array Store.ResidentAutoReplyRow := #[]
   /-- The `resident_spend` table, in insertion order. -/
   spend : Array Store.ResidentSpendRow := #[]
   /-- The `resident_budget` table, in insertion order. -/
@@ -954,13 +956,22 @@ instance : MonadResidentStore M where
       r.resident == resident && r.sent_in == some (Int.ofNat turn) && !r.confirmed
     ((w.inbox.filter hit).size,
      { w with inbox := w.inbox.map fun r => if hit r then { r with confirmed := true } else r })
-  claimAutoReplyRow resident id sourcePrefix eventId := modifyGet fun w =>
+  claimAutoReplyRow resident id sourcePrefix eventId limit := modifyGet fun w =>
     let same := w.inbox.filter fun r =>
       r.resident == resident && r.event_id == eventId && r.source.startsWith sourcePrefix
     let hit (r : Store.ResidentInboxRow) := inboxId r == Int.ofNat id
     let free := !same.any (·.auto_replied == some true) && same.any (fun r => hit r && !r.confirmed)
-    if !free then (false, w) else (true, { w with inbox := w.inbox.map fun r =>
-      if hit r then { r with auto_replied := some true } else r })
+    if !free then (false, w) else
+      let mark (r : Store.ResidentInboxRow) :=
+        if hit r then { r with auto_replied := some true } else r
+      let w := { w with inbox := w.inbox.map mark }
+      match limit with
+      | none => (true, w)
+      | some l =>
+        let kept := w.autoReplies.filter fun r => r.resident != resident || r.pause == l.pause
+        let there := kept.any fun r => r.resident == l.resident && r.site == l.site &&
+          r.sender == l.sender && r.conversation == l.conversation && r.pause == l.pause
+        (!there, { w with autoReplies := if there then kept else kept.push l })
   deleteInboxRows resident := modifyGet fun w =>
     ((w.inbox.filter (·.resident == resident)).size,
      { w with inbox := w.inbox.filter (·.resident != resident) })

@@ -484,10 +484,12 @@ has been raised since; the items it carried are handed over again with the next 
         let _ ← append s (.notice "warning"
           s!"the day's budget is spent; the resident is paused until the next budget day ({day} \
 is over) and its inbox keeps filling meanwhile")
+        let pauseId ← TaskStore.generateId
         update s fun r => { r with
           costUsd := total
           status := if r.status.isTerminal then r.status else .paused
-          pausedReason := some s!"budget:{day}" }
+          pausedReason := some s!"budget:{day}"
+          pauseId := some pauseId }
         mgr.budgetPaused name
       else if turnSucceeded sub resultText then
         try discard <| Resident.confirm name r.turnCount
@@ -1788,9 +1790,10 @@ private def Manager.tryResidentLock (mgr : Manager) (name : String) (act : IO α
     live (a turn in flight is abandoned; its items stay ready), claimed on its record otherwise.
     Answers whether it is now paused. For a resident, called holding its lock. -/
 private def Manager.pauseSession (mgr : Manager) (id reason message : String) : IO Bool := do
+  let pauseId := some (← TaskStore.generateId)
   match ← find mgr id with
   | some s =>
-    update s fun r => { r with status := .paused, pausedReason := some reason }
+    update s fun r => { r with status := .paused, pausedReason := some reason, pauseId }
     let _ ← append s (.notice "warning" message)
     teardown mgr s .paused none
     return true
@@ -1798,7 +1801,7 @@ private def Manager.pauseSession (mgr : Manager) (id reason message : String) : 
     let some r ← loadSession id | return false
     unless r.status == .dormant || r.status == .paused do return false
     let some p ← mgr.claimRecord id r.status .paused | return false
-    let _ ← noticeOnRecord { p with pausedReason := some reason } "warning" message
+    let _ ← noticeOnRecord { p with pausedReason := some reason, pauseId } "warning" message
     return true
 
 /-- Pause resident `name` for failing `failures` times in a row: `paused: failed`, for

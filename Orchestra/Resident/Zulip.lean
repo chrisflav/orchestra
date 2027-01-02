@@ -237,23 +237,41 @@ def statusOf (listener : String) : IO (Option String) := do
   | some h => some <$> h.status.get
   | none => return none
 
-/-- Whether user `user` of `resident`'s feed `feed`'s server is a bot: what the server's user list
-    says of it (`is_bot`), read again with the feed's token when it is not known yet. An account
-    another feed of this daemon reads as counts as one whatever its kind. `none` when it cannot be
-    told. -/
-def isBot (resident feed : String) (user : Nat) : IO (Option Bool) := do
-  let some h ← handleOf resident feed | return none
+/-- What a user is to a resident. -/
+inductive UserKind where
+  | person
+  | bot
+  /-- It cannot be told which of the two. -/
+  | unknown
+  /-- The account the resident itself reads and writes as. -/
+  | self
+deriving Repr, DecidableEq, Inhabited
+
+def UserKind.ofBot? : Option Bool → UserKind
+  | some true => .bot
+  | some false => .person
+  | none => .unknown
+
+/-- What user `user` of the server of `resident`'s feed `feed` is: the resident itself, by the
+    accounts its feeds read as, and otherwise what the server's user list says (`is_bot`), read
+    again with the feed's token when it does not have the user yet. An account another resident's
+    feed in this daemon reads as counts as a bot whatever the list says. -/
+def userKind (resident feed : String) (user : Nat) : IO UserKind := do
+  let some h ← handleOf resident feed | return .unknown
+  let mut readBy : List String := []
   for (_, other) in (← registry.get).toList do
     if other.feed.site == h.feed.site && (← other.self.get).any (·.id == user) then
-      return some true
-  if let some b := (← h.kinds.get).get? user then return some b
-  let some c ← h.conn.get | return none
+      readBy := other.resident :: readBy
+  if readBy.contains resident then return .self
+  unless readBy.isEmpty do return .bot
+  if let some b := (← h.kinds.get).get? user then return .ofBot? (some b)
+  let some c ← h.conn.get | return .unknown
   let (_, j) ← request c "GET" "users"
   if let some code := errorCode j then
     throw (.userError s!"users refused ({code}): {errorMsg j}")
   let kinds := parseBotKinds j
   h.kinds.set kinds
-  return kinds.get? user
+  return .ofBot? (kinds.get? user)
 
 /-- The Zulip feeds that deliver to `resident`: its own and any listener file's, by feed name. -/
 def feedsOf (resident : String) (identities : Identity.Dir := {}) :
