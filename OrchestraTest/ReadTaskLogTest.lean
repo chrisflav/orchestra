@@ -154,6 +154,35 @@ def theArgumentsAreStrict : Test := do
   TestM.assertEqual ((parse [("entry", "q-1"), ("tail", (100000 : Nat))]).toOption.map (·.tail))
     (some Dashboard.maxTailItems)
 
+/-- With the daemon's own host: the log is a file, read as `orchestra queue log` reads it. -/
+@[test]
+def secretsAreRedactedAsInTheCommand : Test := do
+  let configured := "configured-pat-0123456789"
+  let random := "".pushn 'a' 18 ++ "".pushn '7' 18
+  -- Redacted by its shape; what kind of token it was stays readable.
+  let token := "ghp_" ++ random
+  let secrets := Redact.configSecrets { appId := 1, privateKeyPath := "", pat := configured }
+  let log := [said s!"before {configured} between {token} after",
+    ended s!"answer {configured} and {token} end"]
+  let (answers, command) ← Orchestra.withTempData "read-task-log" do
+    Queue.saveEntry mine
+    let dir ← TaskLog.logDir mine.repo
+    IO.FS.createDirAll dir
+    IO.FS.writeFile (TaskLog.attemptFile dir "t" 0) ("\n".intercalate log ++ "\n")
+    let answers ← [Dashboard.LogView.summary, .tail, .full].mapM fun view =>
+      ReadTaskLogTool.eval QueueNotify.host secrets "ada" { entry := "q-1", view }
+    let items ← TaskLog.load mine.repo "t" secrets
+    return (answers, (Dashboard.queueLogView mine #[] items .full).compress)
+  for a in answers do
+    let out ← okText a
+    TestM.assert (!has out configured) s!"the configured secret: {out}"
+    TestM.assert (!has out (random.take 12).toString && !has out (random.drop 24).toString) s!"the token: {out}"
+    TestM.assert (has out s!"answer {Redact.marker} and ghp_{Redact.marker} end") s!"the rest is there: {out}"
+  let full ← okText (answers[2]!)
+  for text in [s!"before {Redact.marker} between ghp_{Redact.marker} after",
+      s!"answer {Redact.marker} and ghp_{Redact.marker} end"] do
+    TestM.assert (has full text && has command text) s!"as the command shows it: {text}"
+
 /-! ## Where it is offered -/
 
 @[test]
@@ -177,22 +206,69 @@ def offeredToAResidentThatMayQueueTasks : Test := do
   TestM.assertEqual (← asked.get) 1 (msg := "a refused call reads nothing")
 
 @[test]
+def aFailedReadKeepsItsReasonInTheDaemonsLog : Test := do
+  let s : Server.State :=
+    { repo := none, allowedTools := [], appId := 1, privateKeyPath := "/dev/null"
+      installationId := none, pat := "", spawnPolicy := some {}
+      enqueueTask := some fun _ _ => return .error "not here"
+      readTaskLog := some fun _ => throw (.userError "no such file: /srv/private/t.jsonl") }
+  let (logged, answer) ← IO.FS.withIsolatedStreams (m := IO) <|
+    Server.evalToolCall s (Server.parseToolCall "read_task_log" (Json.mkObj [("entry", "q-1")]))
+  let answer := answer.compress
+  TestM.assert (has answer "\"isError\":true" && has answer "could not be read") s!"it says so: {answer}"
+  TestM.assert (!has answer "/srv/private") s!"but not why: {answer}"
+  TestM.assert (has logged "q-1" && has logged "/srv/private/t.jsonl") s!"the log does: {logged}"
+
+@[test]
 def theNoticeNamesTheToolToAReaderThatHasIt : Test := do
-  let notice (e : Queue.QueueEntry) (onCli : Bool) : TestM String := do
+  let notice (e : Queue.QueueEntry) (hasTool : Bool) : TestM String := do
     let client : ApiClient.ApiClient :=
       { name := "c", token := "", defaults := {}, policy := {}, resident := some "ada" }
     let act : Fake.M (Array Resident.InboxItem) := do
       Queue.saveEntry e
       discard <| QueueNotify.sweepWith completionHost 0 [] (fun _ => return some client)
-        (fun _ => pure ()) (fun _ => return onCli)
+        (fun _ => pure ()) (fun _ => return hasTool)
       Resident.ready "ada"
     match (Fake.run act {}).1 with
     | .ok items => return (items[0]?.map (·.text)).getD "no notice"
     | .error e => TestM.fail (toString e); return ""
-  TestM.assert (has (← notice mine false) "read_task_log tool, with entry orchestra#1") "queued by tool"
-  for (what, e, onCli) in [("since given a client", mine, true),
-      ("queued by its client", { mine with spawnedBy := none, apiClient := some "c" }, false)] do
-    let text ← notice e onCli
+  TestM.assert (has (← notice mine true) "read_task_log tool, with entry orchestra#1") "queued by tool"
+  for (what, e, hasTool) in [("without the tool", mine, false),
+      ("queued by its client", { mine with spawnedBy := none, apiClient := some "c" }, true)] do
+    let text ← notice e hasTool
     TestM.assert (has text "orchestra queue log orchestra#1" && !has text "read_task_log") s!"{what}: {text}"
+
+/-- The daemon's own sweep: `offered` decides, where no client file names the resident. -/
+@[test]
+def theSweepNamesTheToolOnlyToWhoIsOfferedIt : Test := do
+  let (ada, bob) ← Orchestra.withTempData "read-task-log-sweep" do
+    for name in ["ada", "bob"] do
+      Queue.saveEntry (queued s!"q-{name}" (some s!"resident-{name}@2026-12-20"))
+    discard <| QueueNotify.sweep (← IO.mkRef 0) (offered := fun name => return name != "bob")
+    let notice (name : String) : IO String :=
+      return ((← Resident.ready name)[0]?.map (·.text)).getD "no notice"
+    return (← notice "ada", ← notice "bob")
+  TestM.assert (has ada "your read_task_log tool") s!"offered: {ada}"
+  TestM.assert (has bob "orchestra queue log" && !has bob "read_task_log") s!"not offered: {bob}"
+
+@[test]
+def theToolIsNamedByTodaysPolicyAndTheSessionsOwn : Test := do
+  let withPolicy : Identity.ResidentSettings :=
+    { ({} : Identity.ResidentSpec).settings {} with spawnPolicy := some {} }
+  let without := { withPolicy with spawnPolicy := none }
+  let offered := Interactive.taskLogOffered
+  TestM.assert (offered (some withPolicy) none) "a policy, asleep: its next session has it"
+  TestM.assert (offered (some withPolicy) (some true)) "a policy, and a session started with it"
+  TestM.assert (!offered (some withPolicy) (some false)) "its session is older than the policy"
+  TestM.assert (!offered (some without) (some true)) "the policy was removed since"
+  TestM.assert (!offered (some without) none) "no policy, asleep"
+  TestM.assert (!offered none none) "no longer a resident"
+  -- And the manager asks for the settings as they are now.
+  let mgr ← Interactive.Manager.new {} (fun _ => pure (some 0)) (fun _ _ => pure ())
+  mgr.setConfigured #[("ada", withPolicy), ("bob", without)]
+  TestM.assertEqual (← ["ada", "bob", "eve"].mapM fun n => (mgr.offersTaskLog n : IO Bool))
+    [true, false, false]
+  mgr.setConfigured #[("ada", without)]
+  TestM.assert (!(← mgr.offersTaskLog "ada")) "removed while the daemon runs"
 
 end OrchestraTest.ReadTaskLog

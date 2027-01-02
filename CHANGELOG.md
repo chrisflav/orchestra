@@ -76,7 +76,8 @@
   log in pages, for the entries it queued itself, in this or an earlier session. Any other entry is
   refused as one that does not exist is. It is read-only, counts against no limit and needs no
   configuration; a resident's session has it from its next start. The notice that a task ended
-  names the tool, or `orchestra queue log` for a resident with an API client. See *A resident
+  names the tool if the resident has it, else `orchestra queue log`. When reading a log fails, the
+  reason is in the daemon's log and not in the answer. See *A resident
   reading its tasks' logs* in `docs/queue-task.md`.
 - **A resident can be let cancel any task.** `"cancel_any_task": true` in its `resident` block (off by
   default) offers it `cancel_task`, which withdraws a pending entry or stops a running one, whoever
