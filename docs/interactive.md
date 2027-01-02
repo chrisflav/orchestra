@@ -267,7 +267,7 @@ awake resident's memory directory is copied back from its pod; a copy that fails
 after a minute, doubling up to ten minutes), `memory_sync_timeout` (`"2m"`; config only: the most
 each session's copy may take when the daemon stops, on the timer, and at a sleep or cycle) and
 `volume_size` (the backend's own size when absent). The block
-may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `auth_sources` and
+may carry `tools`, `agent` (the backend), `feeds` (below), `spawn_policy`, `cancel_any_task` (below), `auth_sources` and
 `auth_mode` (below), `execution_image` and
 `timezone` (the zone its scheduled wake-ups default to; `residents.timezone` when absent);
 it may not carry `upstream` or `fork`. `execution_image` is the image its pod runs in on the
@@ -313,6 +313,15 @@ counts per budget day (`spawned_by` is `resident-<name>@<day>`): a resident neve
 allowance over its whole life would run out once and stay out. With `queue_task` comes
 `read_task_log`, which reads the logs of what the resident queued itself and nothing else ([a resident
 reading its tasks' logs](queue-task.md#a-resident-reading-its-tasks-logs)).
+
+**Cancelling any task.** With `"cancel_any_task": true` in its `resident` block a resident is offered
+`cancel_task`, which withdraws a pending entry or stops a running one, whoever queued it. It needs a
+reason, and the entry's history names `resident:<name>` and that reason. It is off by default.
+
+It is not limited by repository or by who queued the task, and a stopped task loses what it has not
+pushed, so give it only to a resident that looks after the queue for everybody. The tasks the resident
+queues do not inherit it. A resident with an API client has the tool as well, since a client reaches
+only its own entries.
 
 #### A resident on the CLI
 

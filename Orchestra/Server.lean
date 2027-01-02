@@ -8,6 +8,7 @@ import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.QueueTaskTool
 import Orchestra.ReadTaskLogTool
+import Orchestra.Resident.CancelTaskTool
 import Orchestra.Secret
 import Orchestra.Utils.Files
 
@@ -119,6 +120,9 @@ structure State where
       `orchestra` CLI instead, through that client, and `refresh_kleis_token` is all that is left
       of its own tools. -/
   residentWatchTools : Bool := true
+  /-- Whether the resident may cancel tasks, whoever queued them (`cancel_any_task`), and so is offered
+      `cancel_task`, served by `residentTools`: with an API client too, which reaches its own entries only. -/
+  residentCancelsAnyTask : Bool := false
 
 
 /-! ## Across a daemon restart
@@ -636,6 +640,7 @@ def toolsList (state : State) : Json :=
        && (state.kleis.isNone || !kleisReplacedTools.contains entry.1) then some entry.2 else none
   let io := ioToolDefs state.inputType state.outputType ++
     (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
+    (if state.residentTools.isSome && state.residentCancelsAnyTask then #[Resident.CancelTaskTool.toolDef] else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
   let queueTask := (if state.queuesTasks then #[QueueTaskTool.queueTaskToolDef] else #[]) ++
     (if state.taskLogReader?.isSome then #[ReadTaskLogTool.toolDef] else #[])
@@ -746,7 +751,7 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
   | "queue_task" => .queueTask (QueueTaskTool.parseArgs args)
   | "read_task_log" => .readTaskLog (ReadTaskLogTool.parseArgs args)
   | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token"
-  | "schedule" | "unschedule" | "list_schedules" => .resident name args
+  | "schedule" | "unschedule" | "list_schedules" | "cancel_task" => .resident name args
   | "create_pr" =>
     let title := args.getObjValAs? String "title" |>.toOption |>.getD "Agent PR"
     let body  := args.getObjValAs? String "body"  |>.toOption |>.getD ""
@@ -1239,7 +1244,11 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       return toolContent s!"{tool} is a resident's tool, and this session is not a resident's"
         (isError := true)
     | some (name, serve) =>
-      if !state.residentWatchTools && tool != "refresh_kleis_token" then
+      if tool == "cancel_task" then
+        unless state.residentCancelsAnyTask do
+          log s!"tool {tool}: denied (resident {name} has no cancel_any_task)"
+          return toolContent s!"{tool} is not granted to this resident (cancel_any_task)" (isError := true)
+      else if !state.residentWatchTools && tool != "refresh_kleis_token" then
         log s!"tool {tool}: denied (resident {name} uses the orchestra CLI)"
         return toolContent s!"{tool} is not offered to this resident: use the `orchestra` CLI \
 (`orchestra resident watch|unwatch|watches|schedule|unschedule|schedules`)" (isError := true)
