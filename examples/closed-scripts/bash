@@ -8,8 +8,11 @@
 # the sandbox below, and every other call goes to the real bash unchanged.
 
 # ---- Settings --------------------------------------------------------------------------------
-real_bash=/bin/bash   # must not be this file
-bwrap=bwrap           # a full path, if it is not on the daemon's PATH
+# The real bash and bubblewrap. Full paths without symbolic links, as `realpath` prints them, which
+# the daemon's user can write nowhere along the way: checked below on every use. They are not looked
+# up on the PATH, since the daemon's can include directories that agents write to.
+real_bash=/usr/bin/bash
+bwrap=/usr/bin/bwrap
 network=no            # yes: the scripts share this machine's network, its loopback services included
 # What a script may read besides the checkout and its own folder. Missing paths are skipped. Nothing
 # else of this machine is there: not the home directory, nor the rest of /etc, /var and /run.
@@ -22,13 +25,32 @@ readable=(
 )
 # ----------------------------------------------------------------------------------------------
 
+refuse() { echo "closed-scripts: $*" >&2; exit 126; }
+
+# Refuses a program that this user could replace: by writing the file or a directory above it, or by
+# owning one, which is enough to make it writable. A symbolic link is refused rather than followed,
+# because bash cannot list what a chain of links passes through, and a program that could is itself
+# one to check first. Uses nothing but bash's builtins for the same reason.
+trusted() { # trusted SETTING PATH
+  local path=$2
+  case "$path" in /*) ;; *) refuse "$1=$path is not a full path" ;; esac
+  while :; do
+    [ ! -L "$path" ] || refuse "$1=$2: $path is a symbolic link; give the path that realpath prints"
+    [ ! -w "$path" ] && [ ! -O "$path" ] || refuse "$1=$2: this user can write $path"
+    [ "$path" != / ] || break
+    path=${path%/*}; path=${path:-/}
+  done
+  [ -f "$2" ] && [ -x "$2" ] || refuse "$1=$2 is not a program"
+}
+
+trusted real_bash "$real_bash"
+[ ! "$real_bash" -ef "${BASH_SOURCE[0]}" ] || refuse "real_bash=$real_bash is this file"
 case "${1:-}" in
   /*/.orchestra/*.sh | /*/.agent/*.sh) ;;
   *) exec "$real_bash" "$@" ;;
 esac
 
-refuse() { echo "closed-scripts: $*" >&2; exit 126; }
-
+trusted bwrap "$bwrap"
 checkout=$(pwd -P) || refuse "no working directory"
 scripts=$(cd -P "${1%/*}" && pwd) || refuse "cannot open the folder of $1"
 home=$(cd -P "${HOME:?}" && pwd) || refuse "cannot open $HOME"

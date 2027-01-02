@@ -201,8 +201,11 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
 
 1. Copy `examples/closed-scripts/bash` to a directory of its own that the daemon's user cannot write,
    such as `/opt/orchestra/closed-scripts`, and keep it executable.
-2. Check the settings at its top. `real_bash`, and the first line, must name the real bash by its
-   full path; `readable` must cover the directories your toolchains are in.
+2. Check the settings at its top. `real_bash` and `bwrap` must be full paths without symbolic links,
+   as `realpath` prints them, and the daemon's user must not be able to write or own the program or
+   any directory above it. The wrapper checks this on every call and refuses to run otherwise, so it
+   does not work for a daemon that runs as root. The first line must name the real bash too;
+   `readable` must cover the directories your toolchains are in.
 3. Run `examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash` as the daemon's user. It
    tries, with a made-up secret, what a script must not be able to do.
 4. Put that directory first in the daemon's `PATH` and restart the daemon.
