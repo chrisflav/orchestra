@@ -11,6 +11,7 @@ import Orchestra.MemoryLayout
 import Orchestra.Queue
 import Orchestra.Interactive
 import Orchestra.Resident.Zulip
+import Orchestra.Resident.AutoReply
 import Orchestra.Resident.Schedule
 import Orchestra.Repo
 import Orchestra.RepoConfig
@@ -692,6 +693,10 @@ uncovered falls back to {if appConfig.pat.isEmpty then "an unset github.pat" els
       idleTimeoutSeconds := appConfig.interactive.idleTimeoutSeconds
       residents          := appConfig.residents }
     reserveInteractiveSlot releaseInteractiveSlot
+  let autoReply := Resident.AutoReply.request <| Resident.AutoReply.ioOps
+    (fun name => return ((← interactive.settingsOf name).map (·.budgetAutoReply)).getD false)
+    appConfig.residents.timezone
+  interactive.setOnBudgetPause fun name => autoReply name none
   -- Sessions on disk describe agent processes that died with the last daemon. Closed before
   -- anything can read them, so a client never attaches to a conversation that will not answer.
   Interactive.reconcile
@@ -1134,6 +1139,7 @@ so nobody can trigger it; write [\"*\"] to admit everyone."
             listenerFibers.modify (·.insert name)
             let _feedTask ← IO.asTask (prio := .dedicated) do
               try Resident.Zulip.runFeed kc name shutdownToken.isCancelled
+                    (onNew := fun resident item => autoReply resident (some item))
               catch e => IO.eprintln s!"  Feed '{name}' stopped: {e}"
               listenerFibers.modify (·.erase name)
           else

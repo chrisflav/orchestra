@@ -81,6 +81,7 @@ import OrchestraTest.StoreTest
 import OrchestraTest.QueryTest
 import OrchestraTest.RestartResumeTest
 import OrchestraTest.ResidentTest
+import OrchestraTest.AutoReplyTest
 import OrchestraTest.ResidentFeedTest
 import OrchestraTest.ResidentTokenTest
 import OrchestraTest.ResidentReviewTest

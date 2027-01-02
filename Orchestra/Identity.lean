@@ -85,6 +85,8 @@ structure ResidentSpec where
       (`ResidentsConfig.conversationMinTokens`). -/
   conversationMinTokens : Option Nat := none
   batchWindowSeconds : Option Nat := none
+  /-- Whether orchestra answers for it while it is paused for its spent budget. -/
+  budgetAutoReply : Option Bool := none
   model : Option String := none
   /-- Optional tools its MCP server grants; `none` is every one a repository-less session can use. -/
   tools : Option (List String) := none
@@ -144,6 +146,7 @@ structure ResidentSettings where
   conversationIdleSeconds : Nat := 0
   conversationMinTokens : Nat := 50000
   batchWindowSeconds : Nat
+  budgetAutoReply : Bool := false
   model : Option String
   tools : Option (List String)
   agent : String
@@ -171,6 +174,7 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
     -- Never shorter than the process stage: the pod outliving its process is what warm means.
     podIdleSeconds     := max (r.podIdleSeconds.getD cfg.podIdleSeconds) processIdleSeconds
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
+    budgetAutoReply    := r.budgetAutoReply.getD cfg.budgetAutoReply
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
     spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
     resources := r.resources, nodeSelector := r.nodeSelector,
@@ -203,8 +207,8 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     if (j.getObjVal? key).isOk then
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
-    "conversation_idle_seconds", "conversation_min_tokens",
-    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
+    "conversation_idle_seconds", "conversation_min_tokens", "batch_window_seconds",
+    "budget_auto_reply", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
     "resources", "node_selector", "timezone", "auth_sources", "auth_mode"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
@@ -220,6 +224,10 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
     | .ok v => match (FromJson.fromJson? v : Except String String) with
       | .ok s => pure (if s.trimAscii.isEmpty then none else some s)
       | .error _ => throw s!"{who}: resident.{k} must be a string"
+  let budgetAutoReply ← match j.getObjVal? "budget_auto_reply" with
+    | .error _ => pure none
+    | .ok (.bool b) => pure (some b)
+    | .ok _ => throw s!"{who}: resident.budget_auto_reply must be true or false"
   let budgetPerDay ← match j.getObjVal? "budget_per_day" with
     | .error _ => pure none
     | .ok v => match v.getNum? with
@@ -268,7 +276,7 @@ such as [\"work\", \"personal\"]"
     | .ok v => match (FromJson.fromJson? v : Except String AuthMode) with
       | .ok m => pure (some m)
       | .error _ => throw s!"{who}: resident.auth_mode must be \"ordered\" or \"distribute\""
-  return { budgetPerDay, tools, feeds, spawnPolicy, executionImage, resources, nodeSelector
+  return { budgetPerDay, budgetAutoReply, tools, feeds, spawnPolicy, executionImage, resources, nodeSelector
            authSources, authMode
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"

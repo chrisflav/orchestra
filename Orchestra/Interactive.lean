@@ -286,6 +286,9 @@ structure Manager where
       configure, with those accounts: so the refusal is logged when it starts or changes, not on
       every refresh. -/
   private refused : IO.Ref (List (String × List String))
+  /-- Told that a resident was just paused for its spent budget, once its record says so
+      (`Manager.setOnBudgetPause`). -/
+  private onBudgetPause : IO.Ref (String → IO Unit)
   /-- Where the identities its sessions run as are read from: the process's own unless a test
       names a directory of its own. -/
   private identities : Identity.Dir := {}
@@ -402,6 +405,11 @@ def Manager.raisedSinceStart (mgr : Manager) (s : LiveSession) (name day : Strin
     IO.eprintln s!"resident {name}: could not read its daily budget: {e}"
     return false
 
+/-- Resident `name` was paused for its spent budget: say so to whoever asked. -/
+private def Manager.budgetPaused (mgr : Manager) (name : String) : IO Unit := do
+  try (← mgr.onBudgetPause.get) name
+  catch e => IO.eprintln s!"resident {name}: after its budget pause: {e}"
+
 /-! ## The pump
 
 What the agent says, as it says it. Called from `launchStreaming`'s stdout thread, one event at a
@@ -480,10 +488,13 @@ has been raised since; the items it carried are handed over again with the next 
         let _ ← append s (.notice "warning"
           s!"the day's budget is spent; the resident is paused until the next budget day ({day} \
 is over) and its inbox keeps filling meanwhile")
+        let pauseId ← TaskStore.generateId
         update s fun r => { r with
           costUsd := total
           status := if r.status.isTerminal then r.status else .paused
-          pausedReason := some s!"budget:{day}" }
+          pausedReason := some s!"budget:{day}"
+          pauseId := some pauseId }
+        mgr.budgetPaused name
       else if turnSucceeded sub resultText then
         try discard <| Resident.confirm name r.turnCount
         catch e => IO.eprintln s!"resident {name}: could not confirm turn {r.turnCount}: {e}"
@@ -610,7 +621,12 @@ def Manager.new (cfg : Config)
   return { sessions := ← Std.Mutex.new #[], starting := ← IO.mkRef 0, cfg, reserveSlot,
            releaseSlot, residentState := ← Std.Mutex.new {}, residentWaking := ← IO.mkRef 0
            configured := ← IO.mkRef #[]
-           refused := ← IO.mkRef [], identities }
+           refused := ← IO.mkRef [], onBudgetPause := ← IO.mkRef fun _ => pure (), identities }
+
+/-- Have `act` told each time a resident is paused for its spent budget. It runs on the agent's
+    output thread or under the resident's lock, so it must not wait for anything. -/
+def Manager.setOnBudgetPause (mgr : Manager) (act : String → IO Unit) : IO Unit :=
+  mgr.onBudgetPause.set act
 
 /-- Close a live session: stop the agent, shut down its MCP server, release its slot, and stamp
     the record terminal.
@@ -1796,9 +1812,10 @@ private def Manager.tryResidentLock (mgr : Manager) (name : String) (act : IO α
     live (a turn in flight is abandoned; its items stay ready), claimed on its record otherwise.
     Answers whether it is now paused. For a resident, called holding its lock. -/
 private def Manager.pauseSession (mgr : Manager) (id reason message : String) : IO Bool := do
+  let pauseId := some (← TaskStore.generateId)
   match ← find mgr id with
   | some s =>
-    update s fun r => { r with status := .paused, pausedReason := some reason }
+    update s fun r => { r with status := .paused, pausedReason := some reason, pauseId }
     let _ ← append s (.notice "warning" message)
     teardown mgr s .paused none
     return true
@@ -1806,7 +1823,7 @@ private def Manager.pauseSession (mgr : Manager) (id reason message : String) : 
     let some r ← loadSession id | return false
     unless r.status == .dormant || r.status == .paused do return false
     let some p ← mgr.claimRecord id r.status .paused | return false
-    let _ ← noticeOnRecord { p with pausedReason := some reason } "warning" message
+    let _ ← noticeOnRecord { p with pausedReason := some reason, pauseId } "warning" message
     return true
 
 /-- Pause resident `name` for failing `failures` times in a row: `paused: failed`, for
@@ -2039,6 +2056,7 @@ residents.max_turns_per_hour"
     let _ ← mgr.pauseSession rec.id s!"budget:{day}"
       s!"the day's budget (${settings.budgetPerDay}) is spent; the resident is paused until the \
 next budget day, or until an operator raises it, and its inbox keeps filling meanwhile"
+    mgr.budgetPaused name
     return .paused s!"budget:{day}"
   -- Woken from cold: a new environment, through `wake`.
   let coldWake : IO (Except Delivery LiveSession) := do

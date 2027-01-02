@@ -173,6 +173,9 @@ structure SessionRecord where
   resident : Option String := none
   /-- Why a `paused` session is paused: `budget:<day>`, `failed` or `operator`. -/
   pausedReason : Option String := none
+  /-- Which pause that is: another for each, so that two on one day can be told apart. Only the
+      store keeps it; it means nothing once the session is no longer paused. -/
+  pauseId : Option String := none
 
 private def optStr : Option String → Json
   | some s => Json.str s
@@ -360,7 +363,8 @@ def SessionRecord.toRow (r : SessionRecord) : Store.InteractiveSessionRow :=
     title            := r.title
     error            := r.error
     resident         := r.resident
-    paused_reason    := r.pausedReason }
+    paused_reason    := r.pausedReason
+    pause_id         := r.pauseId }
 
 /-- The record a row holds, or why this build cannot read it.
 
@@ -400,7 +404,8 @@ def SessionRecord.ofRow? (row : Store.InteractiveSessionRow) : Except String Ses
            title          := row.title
            error          := row.error
            resident       := row.resident
-           pausedReason   := row.paused_reason }
+           pausedReason   := row.paused_reason
+           pauseId        := row.pause_id }
 
 /-! ## Reading and writing the record -/
 

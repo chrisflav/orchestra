@@ -131,6 +131,15 @@ def parseDeliveryEmails (j : Json) : Std.HashMap Nat String := Id.run do
     | _, _ => pure ()
   return m
 
+/-- Which users are bots, from a `GET /users` answer: only those it says `is_bot` of, either way. -/
+def parseBotKinds (j : Json) : Std.HashMap Nat Bool := Id.run do
+  let mut m : Std.HashMap Nat Bool := {}
+  for u in (j.getObjValAs? (Array Json) "members").toOption.getD #[] do
+    match u.getObjValAs? Nat "user_id", u.getObjValAs? Bool "is_bot" with
+    | .ok id, .ok b => m := m.insert id b
+    | _, _ => pure ()
+  return m
+
 /-- Whether the bot can see a stream, and its name as the server writes it: from a
     `GET /streams` answer, which lists the public streams and the private ones it is
     subscribed to. -/
@@ -199,6 +208,14 @@ structure Handle where
   status : IO.Ref String
   /-- When the last long poll was answered, epoch seconds; `0` before the first. -/
   lastPoll : IO.Ref Int
+  /-- The account the feed reads as, once known. -/
+  self : IO.Ref (Option Bot)
+  /-- Which users of the server are bots, as its user list last said. An account does not change
+      kind, so only a user that is not in it is a reason to read the list again. -/
+  kinds : IO.Ref (Std.HashMap Nat Bool)
+  /-- Told of each new inbox item, by id, once it is in. Runs on the feed's thread: it must not
+      wait for anything. -/
+  onNew : Nat → IO Unit := fun _ => pure ()
 
 initialize registry : IO.Ref (Std.HashMap String Handle) ← IO.mkRef {}
 
@@ -219,6 +236,42 @@ def statusOf (listener : String) : IO (Option String) := do
   match (← registry.get).get? listener with
   | some h => some <$> h.status.get
   | none => return none
+
+/-- What a user is to a resident. -/
+inductive UserKind where
+  | person
+  | bot
+  /-- It cannot be told which of the two. -/
+  | unknown
+  /-- The account the resident itself reads and writes as. -/
+  | self
+deriving Repr, DecidableEq, Inhabited
+
+def UserKind.ofBot? : Option Bool → UserKind
+  | some true => .bot
+  | some false => .person
+  | none => .unknown
+
+/-- What user `user` of the server of `resident`'s feed `feed` is: the resident itself, by the
+    accounts its feeds read as, and otherwise what the server's user list says (`is_bot`), read
+    again with the feed's token when it does not have the user yet. An account another resident's
+    feed in this daemon reads as counts as a bot whatever the list says. -/
+def userKind (resident feed : String) (user : Nat) : IO UserKind := do
+  let some h ← handleOf resident feed | return .unknown
+  let mut readBy : List String := []
+  for (_, other) in (← registry.get).toList do
+    if other.feed.site == h.feed.site && (← other.self.get).any (·.id == user) then
+      readBy := other.resident :: readBy
+  if readBy.contains resident then return .self
+  unless readBy.isEmpty do return .bot
+  if let some b := (← h.kinds.get).get? user then return .ofBot? (some b)
+  let some c ← h.conn.get | return .unknown
+  let (_, j) ← request c "GET" "users"
+  if let some code := errorCode j then
+    throw (.userError s!"users refused ({code}): {errorMsg j}")
+  let kinds := parseBotKinds j
+  h.kinds.set kinds
+  return .ofBot? (kinds.get? user)
 
 /-- The Zulip feeds that deliver to `resident`: its own and any listener file's, by feed name. -/
 def feedsOf (resident : String) (identities : Identity.Dir := {}) :
@@ -249,11 +302,11 @@ feed reads Zulip only with the resident's own key, never with kleis.default_spec
 started"
     else none
 
-/-- Derive a token for the feed from the resident's identity, and record its revocation id
-    before it is used. -/
-def deriveTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadIdentityStore m]
-    [MonadSecrets m] [MonadKleis m] [MonadListenerStore m] (listener resident feed : String) :
-    m Kleis.Minted := do
+/-- Derive a token from the resident's identity, narrowed by `narrowings` and living `ttl`, and
+    record its revocation id on the feed's listener before it is used. -/
+def deriveNarrowedWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadIdentityStore m]
+    [MonadSecrets m] [MonadKleis m] [MonadListenerStore m] (listener resident taskId : String)
+    (narrowings : List String) (ttl : String) (readOnly : Bool) : m Kleis.Minted := do
   let idn? ← Identity.loadIdentity resident
   if let some why := missingSource idn? resident then throwThe IO.Error (.userError why)
   let some idn := idn? | throwThe IO.Error (.userError s!"there is no identity named {resident}")
@@ -262,11 +315,17 @@ def deriveTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadI
   let some src ← Kleis.resolve choice idn.kleisToken
     | throwThe IO.Error (.userError s!"identity {resident} has no kleis source (kleis_spec or \
 kleis_token); a feed reads Zulip only through kleis with the resident's own key")
-  let facts : Kleis.TaskFacts := { taskId := feedTaskId resident feed, identity := some resident
-                                   readOnly := true }
-  let minted ← Kleis.deriveWith src facts (idn.kleisNarrow ++ feedNarrowings) (ttl := some tokenTtl)
+  let facts : Kleis.TaskFacts := { taskId, identity := some resident, readOnly }
+  let minted ← Kleis.deriveWith src facts (idn.kleisNarrow ++ narrowings) (ttl := some ttl)
   updateState listener fun s => { s with revocations := s.revocations.push minted.revocationId }
   return minted
+
+/-- Derive a token for the feed from the resident's identity (`deriveNarrowedWith`): read-only. -/
+def deriveTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadIdentityStore m]
+    [MonadSecrets m] [MonadKleis m] [MonadListenerStore m] (listener resident feed : String) :
+    m Kleis.Minted :=
+  deriveNarrowedWith listener resident (feedTaskId resident feed) feedNarrowings tokenTtl
+    (readOnly := true)
 
 /-- Revoke a feed token and forget its revocation id. -/
 def revokeTokenWith [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadKleis m]
@@ -325,12 +384,14 @@ def stopAll (kc? : Option KleisConfig) : IO Unit := do
 /-! ## Delivering -/
 
 /-- Hand one message to `resident`'s inbox if its feed `feed` (run by `listener`) admits it, trusted
-    or not as `classify` says, and say so on `say`. Answers whether it was a new item.
+    or not as `classify` says, and say so on `say`. Answers whether it was a new item. `onNew` is
+    given the id of a new one, after it is in the inbox, and of no message handed over again.
 
     Generic: `deliver` is this in `IO` for a running feed, and a test hands it messages directly. -/
 def deliverWith [Monad n] [MonadResidentStore n] (say : String → n Unit)
     (listener resident : String) (feed : ZulipFeed) (bot : Bot) (watches : List WatchKey)
-    (emails : Std.HashMap Nat String) (m : ZulipMessage) : n Bool := do
+    (emails : Std.HashMap Nat String) (m : ZulipMessage)
+    (onNew : Nat → n Unit := fun _ => pure ()) : n Bool := do
   let m := { m with sender := { m.sender with deliveryEmail := emails.get? m.sender.id } }
   let some (reason, trusted) := classify feed bot watches m | return false
   let payload := payloadOf feed.site bot reason m
@@ -339,14 +400,18 @@ def deliverWith [Monad n] [MonadResidentStore n] (say : String → n Unit)
   | some item =>
     say s!"  Feed '{listener}': message {m.id} ({reason.toString}) → resident \
 {resident}'s inbox (item {item})"
+    onNew item
     return true
   | none => return false
 
 /-- Hand one message to the inbox if the feed admits it (`deliverWith`). Answers whether it was a
-    new item. -/
+    new item. The message is in by the time `h.onNew` runs, so that failing is only logged. -/
 def deliver (h : Handle) (bot : Bot) (watches : List WatchKey)
     (emails : Std.HashMap Nat String) (m : ZulipMessage) : IO Bool :=
   deliverWith (fun line => IO.println line) h.listener h.resident h.feed bot watches emails m
+    fun item => do
+      try h.onNew item
+      catch e => IO.eprintln s!"  Feed '{h.listener}': item {item}: {e}"
 
 /-- Catch up from `checkpoint` to `upTo`, one narrow at a time. -/
 def catchUp (h : Handle) (c : Conn) (bot : Bot) (emails : Std.HashMap Nat String)
@@ -391,15 +456,18 @@ def takeEvents (evs : Array (Int × Option ZulipMessage)) (lastEvent : IO.Ref In
 /-! ## The runner -/
 
 /-- Run one feed until its listener goes away or the daemon stops: the long-poll loop. `stop`
-    says the daemon is shutting down; `enabled` whether residents are on at all. -/
+    says the daemon is shutting down. `onNew` is given the resident and the id of each new inbox
+    item, on the feed's own thread (`Handle.onNew`). -/
 partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool)
-    (identities : Identity.Dir := {}) : IO Unit := do
+    (identities : Identity.Dir := {}) (onNew : String → Nat → IO Unit := fun _ _ => pure ()) :
+    IO Unit := do
   let some cfg ← Listener.loadListenerConfig listener identities | return
   let .zulipFeed feed := cfg.source | return
   let some resident := cfg.action.deliverTo | return
   let h : Handle := { listener, resident, feed, conn := ← IO.mkRef none, minted := ← IO.mkRef none
                       queue := ← IO.mkRef none, status := ← IO.mkRef "connecting"
-                      lastPoll := ← IO.mkRef 0 }
+                      lastPoll := ← IO.mkRef 0, self := ← IO.mkRef none, kinds := ← IO.mkRef {}
+                      onNew := onNew resident }
   registry.modify (·.insert listener h)
   revokeLeftovers kc listener
   let bundle ← IO.mkRef (none : Option System.FilePath)
@@ -471,6 +539,7 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool)
             let (_, j) ← request c "GET" "users/me"
             let b ← IO.ofExcept (parseBot j)
             botRef.set (some b)
+            h.self.set (some b)
             pure b
         match ← registered.get with
         | none =>
@@ -483,6 +552,7 @@ partial def runFeed (kc : KleisConfig) (listener : String) (stop : IO Bool)
           try
             let (_, uj) ← request c "GET" "users"
             emails.set (parseDeliveryEmails uj)
+            h.kinds.set (parseBotKinds uj)
           catch _ => pure ()
           let checkpoint := (st.checkpoint.bind (·.toNat?))
           match checkpoint with

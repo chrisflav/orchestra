@@ -23,6 +23,7 @@ import Orchestra.Store.Migrations.ConcertRunStatus
 import Orchestra.Store.Migrations.ResidentScheduleTrust
 import Orchestra.Store.Migrations.ResidentBudget
 import Orchestra.Store.Migrations.QueueContinuesFromIndex
+import Orchestra.Store.Migrations.ResidentAutoReply
 
 import Orchestra.Store.Migrations.QueueEntryEvents
 import Orchestra.Store.Migrations.DropProjectFields
@@ -273,6 +274,7 @@ structure InteractiveSessionRow where
   /-- The resident this session is, by name; unique. See `Orchestra.Interactive.SessionRecord`. -/
   resident : Option String
   paused_reason : Option String
+  pause_id : Option String
   deriving Repr
 
 /-- One line of a session's transcript, keyed as the transcript addresses it.
@@ -305,6 +307,24 @@ structure ResidentInboxRow where
   sent_in : Option Int
   sent_seq : Option Int
   confirmed : Bool
+  /-- Whether the automatic reply of a paused resident was sent, or tried, for it
+      (`Orchestra.Resident.AutoReply`); `none` is no. -/
+  auto_replied : Option Bool
+  deriving Repr
+
+/-- The one automatic reply a bot gets of a paused resident in a conversation and a pause
+    (`Orchestra.Resident.AutoReply`): there is a row once it was sent, or tried. -/
+@[model (dbName := "resident_auto_reply")
+  (primaryKey := ["resident", "site", "sender", "conversation", "pause"]) orchestra]
+structure ResidentAutoReplyRow where
+  resident : String
+  site : String
+  /-- The bot's user id on `site`. -/
+  sender : Int
+  /-- `AutoReply.Place.key`. -/
+  conversation : String
+  /-- `AutoReply.Pause.id`. -/
+  pause : String
   deriving Repr
 
 /-- What a resident has spent on one budget day, in USD. See `Orchestra.Resident.Inbox`. -/
@@ -553,6 +573,7 @@ def migrations : List Db.Migration.Migration :=
    Orchestra.Store.Migrations.migration_0023_concert_run_status,
    Orchestra.Store.Migrations.migration_0024_resident_schedule_trust,
    Orchestra.Store.Migrations.migration_0025_resident_budget,
-   Orchestra.Store.Migrations.migration_0026_queue_continues_from_index]
+   Orchestra.Store.Migrations.migration_0026_queue_continues_from_index,
+   Orchestra.Store.Migrations.migration_0027_resident_auto_reply]
 
 end Orchestra.Store
