@@ -158,27 +158,29 @@ def theArgumentsAreStrict : Test := do
 @[test]
 def secretsAreRedactedAsInTheCommand : Test := do
   let configured := "configured-pat-0123456789"
-  let token := "ghp_" ++ "".pushn 'a' 18 ++ "".pushn '7' 18
+  let random := "".pushn 'a' 18 ++ "".pushn '7' 18
+  -- Redacted by its shape; what kind of token it was stays readable.
+  let token := "ghp_" ++ random
   let secrets := Redact.configSecrets { appId := 1, privateKeyPath := "", pat := configured }
   let log := [said s!"before {configured} between {token} after",
     ended s!"answer {configured} and {token} end"]
   let (answers, command) ← Orchestra.withTempData "read-task-log" do
     Queue.saveEntry mine
-    let dir ← TaskLog.logDir none
+    let dir ← TaskLog.logDir mine.repo
     IO.FS.createDirAll dir
     IO.FS.writeFile (TaskLog.attemptFile dir "t" 0) ("\n".intercalate log ++ "\n")
     let answers ← [Dashboard.LogView.summary, .tail, .full].mapM fun view =>
       ReadTaskLogTool.eval QueueNotify.host secrets "ada" { entry := "q-1", view }
-    let items ← TaskLog.load none "t" secrets
+    let items ← TaskLog.load mine.repo "t" secrets
     return (answers, (Dashboard.queueLogView mine #[] items .full).compress)
   for a in answers do
     let out ← okText a
     TestM.assert (!has out configured) s!"the configured secret: {out}"
-    TestM.assert (!has out token) s!"the token: {out}"
-    TestM.assert (has out s!"answer {Redact.marker} and {Redact.marker} end") s!"the rest is there: {out}"
+    TestM.assert (!has out (random.take 12).toString && !has out (random.drop 24).toString) s!"the token: {out}"
+    TestM.assert (has out s!"answer {Redact.marker} and ghp_{Redact.marker} end") s!"the rest is there: {out}"
   let full ← okText (answers[2]!)
-  for text in [s!"before {Redact.marker} between {Redact.marker} after",
-      s!"answer {Redact.marker} and {Redact.marker} end"] do
+  for text in [s!"before {Redact.marker} between ghp_{Redact.marker} after",
+      s!"answer {Redact.marker} and ghp_{Redact.marker} end"] do
     TestM.assert (has full text && has command text) s!"as the command shows it: {text}"
 
 /-! ## Where it is offered -/
