@@ -1259,6 +1259,10 @@ and the tool names in `tools` become facts on the task's token that kleis's gran
   queued task never carries a policy of its own → [queueing tasks from inside a
   task](docs/queue-task.md)
 
+- `read_task_log` — read the log of a task queued with `queue_task`. Offered to a resident that has
+  `queue_task`, for its own entries only → [a resident reading its tasks'
+  logs](docs/queue-task.md#a-resident-reading-its-tasks-logs)
+
 ## skills
 
 `skills/` is a Claude plugin directory loaded into every agent by default. It carries one skill:
@@ -2105,7 +2109,7 @@ something that only queues work should hold. A client is a file, `<config>/clien
 - `resident` — the [resident](docs/interactive.md#residents) this client is the credential of.
   The client also reaches that resident's state (`GET /api/v1/residents/{name}`) and watches
   (`GET`/`POST /api/v1/residents/{name}/watches`, `POST …/unwatch`), owns the entries the resident
-  queued with `queue_task` as well as its own (`GET /api/v1/queue` lists them), and the resident is offered neither `queue_task` nor its watch tools: it
+  queued with `queue_task` as well as its own (`GET /api/v1/queue` lists them), and the resident is offered neither `queue_task`, `read_task_log` nor its watch tools: it
   queues with `orchestra queue submit` and watches with `orchestra resident watch`, through this
   client — see [a resident on the CLI](docs/interactive.md#a-resident-on-the-cli).
 

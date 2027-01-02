@@ -7,6 +7,7 @@ import Orchestra.Effects.GitHubPat
 import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.QueueTaskTool
+import Orchestra.ReadTaskLogTool
 import Orchestra.Secret
 import Orchestra.Utils.Files
 
@@ -72,6 +73,10 @@ structure State where
   /-- Who a `queue_task` call is recorded as queued by, for a session that is not a task: a
       resident (`Orchestra.Interactive`). A task is its own `taskId`. -/
   spawnerId : Option String := none
+  /-- How a resident's `read_task_log` call is answered: a hook that already knows which resident
+      the session is (`ReadTaskLogTool.eval`). `none` for every task, and for every session that is
+      not a resident's. -/
+  readTaskLog : Option (ReadTaskLogTool.Request → IO (Except String String)) := none
   /-- Labels to apply automatically to every PR created via `create_pr`.
       Missing labels are created on the target repository before the PR is opened. -/
   prLabels : List String := []
@@ -606,6 +611,17 @@ expires and what it allows. Your session is restarted on a fresh token after thi
 not do anything for that."),
   ("inputSchema", Json.mkObj [("type", "object"), ("properties", Json.mkObj [])])]
 
+/-- Whether `queue_task` is offered. Gated on the policy rather than on a permission label, and on
+    the hook as well: a queue this process cannot write to is a tool that would be listed and
+    always refused. -/
+private def State.queuesTasks (state : State) : Bool :=
+  state.spawnPolicy.isSome && state.enqueueTask.isSome
+
+/-- The `read_task_log` hook, where the tool is offered: to a resident that has `queue_task`. -/
+private def State.taskLogReader? (state : State) :
+    Option (ReadTaskLogTool.Request → IO (Except String String)) :=
+  if state.queuesTasks then state.readTaskLog else none
+
 /-- The `tools/list` answer for `state`: the always-available tools, plus every optional one the
     task was granted.
 
@@ -621,11 +637,8 @@ def toolsList (state : State) : Json :=
   let io := ioToolDefs state.inputType state.outputType ++
     (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
-  -- Gated on the policy rather than on a permission label, and on the hook as well: a queue this
-  -- process cannot write to is a tool that would be listed and always refused.
-  let queueTask :=
-    if state.spawnPolicy.isSome && state.enqueueTask.isSome then #[QueueTaskTool.queueTaskToolDef]
-    else #[]
+  let queueTask := (if state.queuesTasks then #[QueueTaskTool.queueTaskToolDef] else #[]) ++
+    (if state.taskLogReader?.isSome then #[ReadTaskLogTool.toolDef] else #[])
   Json.mkObj [("tools",
     .arr (alwaysAvailableTools state ++ queueTask ++ optional.toArray ++ io))]
 
@@ -671,6 +684,8 @@ inductive ToolCall where
   | submitTaskOutput (value : Json)
   /-- A `queue_task` call, parsed (or the reason its arguments were refused). -/
   | queueTask (request : Except String SpawnRequest)
+  /-- A `read_task_log` call, parsed (or the reason its arguments were refused). -/
+  | readTaskLog (request : Except String ReadTaskLogTool.Request)
   /-- One of a resident's own tools (`residentToolNames`), with its arguments as given. -/
   | resident (tool : String) (args : Json)
   | unknown (name : String)
@@ -729,6 +744,7 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
   | "health" => .health
   | "refresh_token" => .refreshToken
   | "queue_task" => .queueTask (QueueTaskTool.parseArgs args)
+  | "read_task_log" => .readTaskLog (ReadTaskLogTool.parseArgs args)
   | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token"
   | "schedule" | "unschedule" | "list_schedules" => .resident name args
   | "create_pr" =>
@@ -1201,6 +1217,21 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       { spawnPolicy := state.spawnPolicy, spawnContext := state.spawnContext
       , enqueueTask := state.enqueueTask, taskId := state.taskId
       , spawnerId := state.spawnerId } request
+  | .readTaskLog request =>
+    let some read := state.taskLogReader?
+      | log "tool read_task_log: denied (not a resident that queues tasks)"
+        return toolContent "read_task_log is for a resident that may queue tasks with queue_task"
+          (isError := true)
+    let answer ← match request with
+      | .error e => pure (.error e)
+      | .ok req =>
+        log s!"tool read_task_log: {req.entry}"
+        try read req catch e => pure (.error (toString e))
+    match answer with
+    | .ok text => return toolContent text
+    | .error e =>
+      log s!"tool read_task_log: refused — {e}"
+      return toolContent e (isError := true)
   | .resident tool args =>
     match state.residentTools with
     | none =>

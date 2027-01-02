@@ -282,14 +282,14 @@ private def kindOf : ToolCall → Nat
   | .health => 0 | .refreshToken => 1 | .createPr .. => 2 | .mergePr .. => 3
   | .labelIssue .. => 4 | .createRepository .. => 5 | .getPrComments .. => 6 | .comment _ => 7
   | .getTaskInput => 8 | .submitTaskOutput _ => 9 | .queueTask _ => 10 | .resident .. => 11
-  | .unknown _ => 12 | .parseError _ => 13
+  | .unknown _ => 12 | .parseError _ => 13 | .readTaskLog _ => 14
 
 /-- One call of every kind. -/
 private def everyKindOfCall : List ToolCall :=
   [.health, .refreshToken, .createPr "t" "b" "h" "" .upstream, .mergePr 1 .squash false,
    .labelIssue 7 ["bug"] [], .createRepository "r" "" false false, .getPrComments 1 false false,
    .comment (.issue "hi"), .getTaskInput, .submitTaskOutput Json.null, .queueTask (.error "x"),
-   .resident "watch" Json.null, .unknown "nope", .parseError "bad"]
+   .resident "watch" Json.null, .unknown "nope", .parseError "bad", .readTaskLog (.error "x")]
 
 /-- The text and error flag of a tool answer. -/
 private def answer (j : Json) : String × Bool :=
@@ -305,7 +305,7 @@ private def bareState (kleis : Option KleisConfig) : State :=
 
 @[test]
 def gitHubTools_theGateTheDispatchAndTheToolAgree : Test := do
-  TestM.assertEqual ((everyKindOfCall.map kindOf).eraseDups.length) 14
+  TestM.assertEqual ((everyKindOfCall.map kindOf).eraseDups.length) 15
     (msg := "the sample has one call of every kind")
   let kleis : KleisConfig := { url := "http://127.0.0.1:8080/", issuerToken := "issuer" }
   for c in everyKindOfCall do

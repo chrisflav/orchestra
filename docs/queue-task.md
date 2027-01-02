@@ -335,6 +335,34 @@ user), `Bearer` values and credential headers (`Authorization:`, `X-Api-Key:`), 
 inside a JSON string, too), `curl -u user:password`, `--password x` and similar options, MySQL's
 `-psecret`, and a netrc password. Daemon errors are shown as they are.
 
+### A resident reading its tasks' logs
+
+A resident that is offered `queue_task` is offered `read_task_log` with it, and needs no API client
+to follow what it queued. There is nothing to configure.
+
+```json
+{ "entry": "orchestra#1234", "view": "tail", "tail": 20 }
+```
+
+- **`entry`** — as `queue_task` answered it and the notice of its end names it.
+- **`view`** — `summary` (the default): the status changes, a line per attempt and the whole final
+  answer; `tail`: the last `tail` events (default 5, at most 200), shortened; `full`: every event
+  whole, one JSON object per line.
+- **`since`**, **`offset`** — where to go on. An answer carries at most 32 KiB of the log; one that
+  is cut, or that has another page, says so and with which of these to ask for the rest.
+
+It only reads, and only entries this resident queued with `queue_task`, on whichever day: the
+entry's `spawned_by` is held against the name of the resident whose session it is, which is not an
+argument. Any other entry is refused in the same words as one that does not exist. Reading counts
+against neither `max_tasks` nor a budget. A run the daemon resumed after a restart, or the operator
+retried, is an entry of its own that the resident did not queue, so it is refused too; the
+interrupted entry's own log stays readable.
+
+It works while the task runs and after it ended, and says when there is no log. What it answers is
+redacted like `orchestra queue log`, and is quoted under a heading that marks it as another agent's
+text, not instructions, as in the notices below. A task with a `spawn_policy` is not offered it, nor
+is a resident with an API client, which uses `orchestra queue log`.
+
 ### Being told when a task ends
 
 When an entry reaches `done`, `failed`, `unfinished` or `cancelled`, whoever queued it is told —
@@ -343,7 +371,8 @@ in `queue_task`):
 
 - **A resident** (its client queued the entry, or it did with `queue_task`) gets an inbox item, as
   for a watch or a wake-up: the entry and its task, the repository, the status and why, the pull
-  requests the run mentions, and the end of its final answer — as short as `queue log --final`.
+  requests the run mentions, and the end of its final answer — as short as `queue log --final` —
+  and how to read more: `read_task_log`, or `orchestra queue log` if it has an API client.
   Several completions within the inbox's batch window (`residents.batch_window`) arrive as one
   turn.
 - **Any API client** reads them from `GET /api/v1/queue/completions?after=<cursor>` — its own

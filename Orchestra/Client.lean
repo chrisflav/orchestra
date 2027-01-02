@@ -362,7 +362,8 @@ def newHistoryLines (frame : Json) (from_ printed : Nat) : List String × Nat :=
       count := from_ + k + 1
   return (out.toList, count)
 
-private def headerLine (j : Json) : String :=
+/-- The entry, its task and its status: the first line of a view. -/
+def headerLine (j : Json) : String :=
   let task := match taskLabel j with | "" => " (no task yet)" | t => s!" (task {t})"
   s!"Entry {label j}{task}: {str j "status"}"
 
