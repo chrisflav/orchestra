@@ -19,6 +19,7 @@ import OrchestraTest.ScenarioTest
 import OrchestraTest.DaemonEffectsTest
 import OrchestraTest.ResidentConversationTest
 import OrchestraTest.ResidentEffectsTest
+import OrchestraTest.ResidentFoldersTest
 import OrchestraTest.ResidentTaskSpendTest
 import OrchestraTest.DashboardEffectsTest
 import OrchestraTest.DashboardWritesTest
