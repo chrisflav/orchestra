@@ -329,17 +329,24 @@ def addSchedule [Monad m] [MonadClock m] [MonadTimeZones m] [MonadResidentStore 
 
 /-- Whether `i` is a queue notice that carries status alone: one the daemon writes when a run the
     resident queued ends (`QueueNotify`, source `"queue"`), with no line of the run's prompt
-    (`prompt` empty) and none of its agent's answer (`answerTail` null). Such a notice says only
+    (`prompt` empty), none of its agent's answer (`answerTail` null), and no reason written by a
+    resident or an API client (`reason` null, or its `actor` the daemon or the operator: who
+    recorded the change, never what the reason says). Such a notice says only
     what orchestra itself knows — the entry, its task, the repository, the status and why, the
     pull requests — so it does not count against the trust of its turn (`turnTrust`). A notice
     that quotes the prompt or the answer carries text the task wrote, which anyone who can steer
-    that task can shape into an instruction, and counts as any untrusted item does. So does a
-    notice whose payload does not read this way. -/
+    that task can shape into an instruction, and counts as any untrusted item does. So does one
+    with the reason another agent gave for cancelling the task, and a notice whose payload does not
+    read this way. -/
 def InboxItem.statusOnlyNotice (i : InboxItem) : Bool :=
   i.source == "queue" &&
     (i.payload.getObjValAs? String "kind").toOption == some "queue_completion" &&
     (i.payload.getObjValAs? String "prompt").toOption == some "" &&
-    (match i.payload.getObjVal? "answerTail" with | .ok .null => true | _ => false)
+    (match i.payload.getObjVal? "answerTail" with | .ok .null => true | _ => false) &&
+    (match i.payload.getObjVal? "reason" with
+      | .error _ | .ok .null => true
+      | .ok _ => ["daemon", "operator"].contains
+          ((i.payload.getObjValAs? String "actor").toOption.getD ""))
 
 /-- The trust a schedule the resident makes in a turn carrying `items` gets: trusted exactly when
     the turn carried at least one trusted item — a message from a sender in `allow_senders`, a
@@ -348,7 +355,7 @@ def InboxItem.statusOnlyNotice (i : InboxItem) : Bool :=
     untrusted makes it untrusted: a message from a sender not in `allow_senders`, an untrusted
     listener event, an untrusted schedule's wake-up (its prompt was written in an untrusted turn),
     and a queue notice that quotes its run's prompt or the end of its agent's answer (text the
-    task wrote). A turn without a trusted item is untrusted.
+    task wrote) or the reason a resident or an API client cancelled it for. A turn without a trusted item is untrusted.
 
     Trust is meant to follow the instruction that asked for the schedule, but which item that was
     cannot be read off the turn. The items reach the agent as one text, and the `schedule` call
