@@ -217,7 +217,12 @@ validation that needs a database has to start one itself. All of a repository's 
 this way, `init.sh` included, so one that installs something into the home directory no longer does.
 
 It needs unprivileged user namespaces, which some distributions switch off or restrict. Without them
-bubblewrap fails, and so does the script: it never runs unconfined instead.
+the script fails: it never runs unconfined instead.
+
+The scripts also refuse to run where a fresh `/proc` cannot be mounted, as in some containers.
+`host_proc=yes` lets them run there with this machine's `/proc`, read-only. A script can then see
+which programs run on this machine, with their arguments, but not their environment, memory or files.
+`check.sh` tests both values of the setting, whether or not this machine allows a fresh `/proc`.
 
 ## adding a backend
 

@@ -14,6 +14,10 @@
 real_bash=/usr/bin/bash
 bwrap=/usr/bin/bwrap
 network=no            # yes: the scripts share this machine's network, its loopback services included
+# Where a container does not allow a fresh /proc, the scripts refuse to run. yes: they get this
+# machine's /proc then, read-only. It shows them which programs run, with their arguments; the user
+# namespace still keeps them from reading those programs' environment, memory and files.
+host_proc=no
 # What a script may read besides the checkout and its own folder. Missing paths are skipped. Nothing
 # else of this machine is there: not the home directory, nor the rest of /etc, /var and /run.
 readable=(
@@ -64,12 +68,17 @@ if [ "$network" = yes ]; then
 else
   args+=(--unshare-net)
 fi
-# A container may not allow a fresh /proc. This machine's own then shows which programs run, but the
-# user namespace still keeps the script from reading their environment, memory and files.
-if "$bwrap" --unshare-user --unshare-pid --ro-bind / / --proc /proc "$real_bash" -c : 2>/dev/null; then
+# CLOSED_SCRIPTS_NO_FRESH_PROC makes a fresh /proc count as not allowed, for check.sh. It only takes
+# something away: whether this machine's /proc is used instead is up to the setting.
+probe() { "$bwrap" --unshare-user --unshare-pid --ro-bind / / "$@" "$real_bash" -c : 2>&1; }
+if [ -z "${CLOSED_SCRIPTS_NO_FRESH_PROC:-}" ] && probe --proc /proc > /dev/null; then
   args+=(--proc /proc)
-else
+elif ! error=$(probe); then
+  refuse "bubblewrap cannot make a sandbox here: $error"
+elif [ "$host_proc" = yes ]; then
   args+=(--ro-bind /proc /proc)
+else
+  refuse "a fresh /proc cannot be mounted here, and host_proc=yes is not set"
 fi
 for path in "${readable[@]}"; do args+=(--ro-bind-try "$path" "$path"); done
 args+=(--bind "$checkout" "$checkout" --ro-bind "$scripts" "$scripts" --chdir "$checkout"
