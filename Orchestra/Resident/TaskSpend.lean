@@ -49,6 +49,9 @@ def spentOf (reports : Array TaskLog.CostReport) : Float × Bool := Id.run do
   let mut highest : List (Option String × Float) := []
   let mut complete := true
   for r in reports do
+    -- This rests on a resumed process keeping the `session_id` of the conversation, as `--resume`
+    -- does without `--fork-session`. Under a new id it would be taken for another conversation:
+    -- its total would be added whole, and the sum shown as complete though it may be too high.
     let some total := r.total | complete := false; continue
     match highest.lookup r.session with
     | none => highest := (r.session, total) :: highest
