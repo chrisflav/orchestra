@@ -97,17 +97,6 @@ def startCursor (name : String := residentsCursorName) : IO Nat := do
   saveCursor c name
   return c
 
-/-- The resident a `queue_task` stamp names: `resident-<name>@<day>`, where the day has no `@`
-    and the name may. -/
-def residentOfStamp (spawnedBy : String) : Option String := do
-  guard (spawnedBy.startsWith "resident-")
-  let rest := (spawnedBy.drop "resident-".length).toString
-  let parts := rest.splitOn "@"
-  guard (parts.length ≥ 2)
-  let name := "@".intercalate parts.dropLast
-  guard (!name.isEmpty)
-  return name
-
 /-- The resident to tell that `e` ended, if it was one's: queued through a client whose file
     names a resident, or by a resident itself with `queue_task`. `client` looks a client up by
     name. -/
@@ -115,7 +104,7 @@ def residentFor [Monad m] (client : String → m (Option ApiClient.ApiClient)) (
     m (Option String) := do
   if let some name := e.apiClient then
     return (← client name).bind (·.resident)
-  return e.spawnedBy.bind residentOfStamp
+  return e.spawnedBy.bind Queue.residentOfStamp
 
 /-- Whether resident `name` has a task queued or running whose end it will be told of. -/
 def awaits [Monad m] [MonadLogger m] [MonadQueueRead m]
@@ -292,15 +281,14 @@ def wantsNotice (e : QueueEntry) : Bool := e.notify != some false
 /-- One pass for the residents: every completion after `cursor` of an entry a resident queued, and
     that did not opt out, goes into that resident's inbox. Answers a line per delivery for the
     daemon's log, and the cursor past everything it read, which is also handed to `saveCursor` as it
-    goes, so a restart takes up from there. `client` looks an API client up by name; `onCli` is
-    whether a resident has one of its own, and so the CLI in place of `queue_task` and
-    `read_task_log`.
+    goes, so a restart takes up from there. `client` looks an API client up by name; `hasTool` is
+    whether a resident has `read_task_log`, which the notice then names.
 
     Generic: `sweep` is this in `IO`, and a test runs it against a fake queue and inbox. -/
 def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
     [MonadResidentStore m] (h : CompletionHost m) (cursor : Nat) (secrets : List String)
     (client : String → m (Option ApiClient.ApiClient)) (saveCursor : Nat → m Unit)
-    (onCli : String → m Bool := fun _ => pure false) :
+    (hasTool : String → m Bool := fun _ => pure false) :
     m (Array String × Nat) := do
   let mut log : Array String := #[]
   let mut clients : List (String × Option ApiClient.ApiClient) := []
@@ -322,9 +310,9 @@ def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
 
             if let some resident ← residentFor lookup e then
               let c ← completionCached h ev e secrets
-              -- Queued with `queue_task`, so it has `read_task_log` beside it, unless it has since
-              -- been given a client.
-              let byTool ← if e.apiClient.isNone then (! ·) <$> onCli resident else pure false
+              -- The tool reads only what was queued with `queue_task`, and the resident may have
+              -- lost it since.
+              let byTool ← if e.apiClient.isNone then hasTool resident else pure false
               let (eventId, payload) := inboxItem c byTool
               -- Not trusted: the notice is orchestra's, but it quotes the run's prompt and the
               -- end of its agent's answer, and either may carry text written to look like an
@@ -341,13 +329,18 @@ def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
   return (log, cursor)
 
 /-- `sweepWith` in `IO`, from and onto `cursor`: the run logs on disk, the client files, and the
-    cursor saved in the database (`saveCursor`). -/
+    cursor saved in the database (`saveCursor`). `offered` is whether a resident is offered
+    `read_task_log` as far as its session and its settings go (`Interactive.Manager.offersTaskLog`);
+    one that has since been given an API client is not, and that is read here. -/
 def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
-    (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient) :
+    (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient)
+    (offered : String → IO Bool := fun _ => pure false) :
     IO (Array String) := do
   let (log, next) ← sweepWith host (← cursor.get) secrets client (fun c => saveCursor c)
     -- A client file that cannot be read leaves the tools in place, as when its session starts.
-    (fun name => try return (← ApiClient.forResident name).isSome catch _ => return false)
+    (fun name => do
+      unless ← offered name do return false
+      try return (← ApiClient.forResident name).isNone catch _ => return true)
   cursor.set next
   return log
 

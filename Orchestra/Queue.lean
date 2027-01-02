@@ -744,19 +744,24 @@ def loadAllEntries [Monad m] [MonadLogger m] [MonadQueueRead m] : m (Array Queue
   let rows ← queueEntryRows .all
   Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
 
+/-- The resident a `queue_task` stamp names: `resident-<name>@<day>`, where the day has no `@`
+    and the name may: `resident-pm@ops@<day>` is resident `pm@ops`'s, not `pm`'s. -/
+def residentOfStamp (spawnedBy : String) : Option String := do
+  guard (spawnedBy.startsWith "resident-")
+  let rest := (spawnedBy.drop "resident-".length).toString
+  let parts := rest.splitOn "@"
+  guard (parts.length ≥ 2)
+  let name := "@".intercalate parts.dropLast
+  guard (!name.isEmpty)
+  return name
+
 /-- Whether entry `e` is API client `client`'s: queued through it, or -- for a client that is a
     resident's (`ApiClient.resident`) -- queued by that resident with `queue_task`, whose entries
     are stamped `spawned_by = "resident-<name>@<day>"`. A resident that moves from the tool to its
     client keeps following the work it queued before. -/
 def isClientEntry (client : String) (resident : Option String) (e : QueueEntry) : Bool :=
   e.apiClient == some client ||
-    match resident, e.spawnedBy with
-    | some r, some s =>
-      -- The name exactly: what follows the prefix is the day, which has no `@`. A resident
-      -- `pm@ops` stamps `resident-pm@ops@<day>`, and that is not resident `pm`'s.
-      let pre := s!"resident-{r}@"
-      s.startsWith pre && !((s.drop pre.length).toString.contains '@')
-    | _, _ => false
+    (resident.isSome && e.spawnedBy.bind residentOfStamp == resident)
 
 /-- A page of client `client`'s entries (`isClientEntry`), newest first, and how many there are.
     Filtered here rather than in the query because a resident's entries are matched by a prefix;

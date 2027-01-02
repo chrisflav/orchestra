@@ -491,6 +491,9 @@ def aResidentsClientOwnsWhatTheResidentQueuedWithItsTool : Test := do
     "nor what a task queued"
   TestM.assert (!Queue.isClientEntry "c" (some "pm") (e none (some "resident-pm@ops@2026-12-04")))
     "nor a resident named pm@ops, whose stamp starts like pm's"
+  for stamp in ["resident-pm", "resident-@2026-12-04", "pm@2026-12-04", "xresident-pm@2026-12-04"] do
+    TestM.assert (!Queue.isClientEntry "c" (some "pm") (e none (some stamp))) s!"{stamp} is not pm's"
+    TestM.assert (!Queue.isClientEntry "c" none (e none (some stamp))) s!"{stamp}, and no resident"
   TestM.assert (Queue.isClientEntry "c" (some "pm@ops") (e none (some "resident-pm@ops@2026-12-04")))
     "which is pm@ops's own"
 

@@ -360,7 +360,8 @@ interrupted entry's own log stays readable.
 
 It works while the task runs and after it ended, and says when there is no log. What it answers is
 redacted like `orchestra queue log`, and is quoted under a heading that marks it as another agent's
-text, not instructions, as in the notices below. A task with a `spawn_policy` is not offered it, nor
+text, not instructions, as in the notices below. When reading fails, the answer says only that; the
+reason is in the daemon's log. A task with a `spawn_policy` is not offered it, nor
 is a resident with an API client, which uses `orchestra queue log`.
 
 ### Being told when a task ends
@@ -372,7 +373,8 @@ in `queue_task`):
 - **A resident** (its client queued the entry, or it did with `queue_task`) gets an inbox item, as
   for a watch or a wake-up: the entry and its task, the repository, the status and why, the pull
   requests the run mentions, and the end of its final answer — as short as `queue log --final` —
-  and how to read more: `read_task_log`, or `orchestra queue log` if it has an API client.
+  and how to read more: `read_task_log` if the resident has that tool when the task ends, else
+  `orchestra queue log`.
   Several completions within the inbox's batch window (`residents.batch_window`) arrive as one
   turn.
 - **Any API client** reads them from `GET /api/v1/queue/completions?after=<cursor>` — its own

@@ -1216,7 +1216,8 @@ holds it. Marked unfinished."
           unless notifyStarted do
             notifyCursor.set (← QueueNotify.startCursor)
             notifyStarted := true
-          for line in ← QueueNotify.sweep notifyCursor notifySecrets do
+          for line in ← QueueNotify.sweep notifyCursor notifySecrets
+              (offered := interactive.offersTaskLog) do
             IO.println s!"  Completion notices: {line}"
         catch e => IO.eprintln s!"  Completion notice error: {e}"
       try interactive.tickResidents appConfig cfg.debug
