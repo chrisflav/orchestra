@@ -121,8 +121,9 @@ structure State where
       of its own tools. -/
   residentWatchTools : Bool := true
   /-- Whether the resident may cancel tasks, whoever queued them (`cancel_any_task`), and so is offered
-      `cancel_task`, served by `residentTools`: with an API client too, which reaches its own entries only. -/
-  residentCancelsAnyTask : Bool := false
+      `cancel_task`, served by `residentTools`: with an API client too, which reaches its own entries only.
+      An action, run at each call and each `tools/list`, so that a right taken away is gone at once. -/
+  residentCancelsAnyTask : IO Bool := pure false
 
 
 /-! ## Across a daemon restart
@@ -637,20 +638,26 @@ def readTaskLogFailed : String :=
     Not private, for the same reason `evalToolCall` is not: a tool is offered under one name and
     gated under another, in two lists written out separately, and a disagreement between them
     leaves a tool that is listed and always refused — or granted and never offered. That is worth
-    a test, and the test needs no network. -/
-def toolsList (state : State) : Json :=
+    a test, and the test needs no network.
+
+    `cancelsAnyTask` is the answer of `state.residentCancelsAnyTask`; `toolsListNow` asks it. -/
+def toolsList (state : State) (cancelsAnyTask : Bool := false) : Json :=
   let optional := optionalToolDefs.filterMap fun entry =>
     if state.allowedTools.contains entry.1
        && (state.repo.isSome || !repoScopedTools.contains entry.1)
        && (state.kleis.isNone || !kleisReplacedTools.contains entry.1) then some entry.2 else none
   let io := ioToolDefs state.inputType state.outputType ++
     (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
-    (if state.residentTools.isSome && state.residentCancelsAnyTask then #[Resident.CancelTaskTool.toolDef] else #[]) ++
+    (if state.residentTools.isSome && cancelsAnyTask then #[Resident.CancelTaskTool.toolDef] else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
   let queueTask := (if state.queuesTasks then #[QueueTaskTool.queueTaskToolDef] else #[]) ++
     (if state.taskLogReader?.isSome then #[ReadTaskLogTool.toolDef] else #[])
   Json.mkObj [("tools",
     .arr (alwaysAvailableTools state ++ queueTask ++ optional.toArray ++ io))]
+
+/-- `toolsList` with the rights the resident has now. -/
+def toolsListNow (state : State) : IO Json :=
+  return toolsList state (cancelsAnyTask := ← state.residentCancelsAnyTask)
 
 -- Types
 
@@ -1253,15 +1260,19 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       return toolContent s!"{tool} is a resident's tool, and this session is not a resident's"
         (isError := true)
     | some (name, serve) =>
+      -- Which entry, for the log: as the agent wrote it, so quoted and cut.
+      let entry := if tool == "cancel_task" then
+          s!" {((args.getObjValAs? String "id").toOption.getD "").take 80 |>.toString.quote}"
+        else ""
       if tool == "cancel_task" then
-        unless state.residentCancelsAnyTask do
-          log s!"tool {tool}: denied (resident {name} has no cancel_any_task)"
+        unless ← state.residentCancelsAnyTask do
+          log s!"tool {tool}{entry}: denied (resident {name} has no cancel_any_task)"
           return toolContent s!"{tool} is not granted to this resident (cancel_any_task)" (isError := true)
       else if !state.residentWatchTools && tool != "refresh_kleis_token" then
         log s!"tool {tool}: denied (resident {name} uses the orchestra CLI)"
         return toolContent s!"{tool} is not offered to this resident: use the `orchestra` CLI \
 (`orchestra resident watch|unwatch|watches|schedule|unschedule|schedules`)" (isError := true)
-      log s!"tool {tool} (resident {name})"
+      log s!"tool {tool}{entry} (resident {name})"
       match ← (try serve tool args catch e => pure (.error (toString e))) with
       | .ok text => return toolContent text
       | .error e => return toolContent e (isError := true)
@@ -1285,7 +1296,7 @@ private def evalRequest (state : State) (req : Request) : IO (Option Json) := do
     return none
   | .toolsList id =>
     log "tools/list"
-    return some (jsonrpcResult id (toolsList state))
+    return some (jsonrpcResult id (← toolsListNow state))
   | .toolsCall id call =>
     let result ← evalToolCall state call
     return some (jsonrpcResult id result)

@@ -81,8 +81,11 @@
   reading its tasks' logs* in `docs/queue-task.md`.
 - **A resident can be let cancel any task.** `"cancel_any_task": true` in its `resident` block (off by
   default) offers it `cancel_task`, which withdraws a pending entry or stops a running one, whoever
-  queued it, and records the resident and its reason on it. See *Cancelling any task* in
-  `docs/interactive.md`.
+  queued it, and records `cancelled by resident <name>: <reason>` on it. Taken out of the identity
+  file, it is refused from the next call on. See *Cancelling any task* in `docs/interactive.md`.
+- **A queue notice with a resident's or an API client's reason is not orchestra's own.** A notice that
+  a task was cancelled carries the reason given; written by a resident or an API client, it now makes
+  a schedule set in the same turn untrusted, as a quoted prompt or answer does.
 - **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
   `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
   say for today's budget day how many tasks it queued, what they spent of the budgets they were

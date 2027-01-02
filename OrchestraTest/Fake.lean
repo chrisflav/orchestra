@@ -437,6 +437,8 @@ structure World where
       claim that took the daemon's lock first. Each is `running` in the queue store by the time the
       answer comes. -/
   daemonClaims : List String := []
+  /-- Entries that end (`done`) while the daemon handles the next request, before it answers. -/
+  daemonEnds : List String := []
   /-- Which spawns get which script; the first rule that matches. A spawn none matches throws, as
       a program that is not installed does. -/
   processRules : List ProcessRule := []
@@ -1105,9 +1107,10 @@ instance : MonadDaemonClient M where
   daemonRoundTrip request := do
     modify fun w => { w with daemonRequests := w.daemonRequests.push request }
     modify fun w => { w with
-      daemonClaims := []
+      daemonClaims := [], daemonEnds := []
       queueEntries := w.queueEntries.map fun r =>
-        if w.daemonClaims.contains r.id then { r with status := "running" } else r }
+        if w.daemonEnds.contains r.id then { r with status := "done" }
+        else if w.daemonClaims.contains r.id then { r with status := "running" } else r }
     match (← get).daemonAnswers with
     | [] => return .error "fake daemon: connection refused"
     | a :: rest =>

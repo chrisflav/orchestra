@@ -315,8 +315,19 @@ allowance over its whole life would run out once and stay out. With `queue_task`
 reading its tasks' logs](queue-task.md#a-resident-reading-its-tasks-logs)).
 
 **Cancelling any task.** With `"cancel_any_task": true` in its `resident` block a resident is offered
-`cancel_task`, which withdraws a pending entry or stops a running one, whoever queued it. It needs a
-reason, and the entry's history names `resident:<name>` and that reason. It is off by default.
+`cancel_task`, which withdraws a pending entry or stops a running one, whoever queued it: anyone's
+pending entries too, the operator's included, before they ever run. It is off by default.
+
+It needs a reason. The entry's history names `resident:<name>` and records
+`cancelled by resident <name>: <reason>` (`withdrawn by resident …` for a pending entry), on one line.
+Whoever queued the task reads that in the notice of its end. The reason is the resident's text and
+not orchestra's, so such a notice does not count as one that carries status alone when the trust of a
+schedule is worked out (below).
+
+The right is read from the identity file at each call and each listing of the tools. Taken away, it is
+refused from the next call on, with no reset; the same goes for a resident that is no longer
+configured or whose file cannot be read. Granted, a call is accepted at once too, but an agent that is
+already running may not list its tools again, and then sees `cancel_task` from its next start.
 
 It is not limited by repository or by who queued the task, and a stopped task loses what it has not
 pushed, so give it only to a resident that looks after the queue for everybody. The tasks the resident
@@ -605,8 +616,9 @@ schedule is: one the operator made, or one the resident made in a turn that carr
 trusted item and in which every other item is trusted too or is a queue notice that carries status
 alone. So a message from a sender outside `allow_senders`, an untrusted listener event, an
 untrusted schedule's wake-up, or a queue notice (an entry the resident queued has ended) that
-quotes the run's prompt or the end of its answer — text the task wrote — makes it untrusted; a
-queue notice with neither is orchestra's own and does not. Any other schedule — one made in such
+quotes the run's prompt or the end of its answer — text the task wrote — or the reason a resident or
+an API client cancelled it for makes it untrusted; a
+queue notice with none of these is orchestra's own and does not. Any other schedule — one made in such
 a turn, in a turn of untrusted items alone, or by the resident's own API client — is delivered
 untrusted. Which item asked for a schedule cannot be told from the turn, so the rule looks at
 everything the turn carried, and a schedule a trusted sender asked for in a turn that also
