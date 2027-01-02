@@ -622,6 +622,11 @@ private def State.taskLogReader? (state : State) :
     Option (ReadTaskLogTool.Request → IO (Except String String)) :=
   if state.queuesTasks then state.readTaskLog else none
 
+/-- What a `read_task_log` call answers when reading the log threw. The reason is in the daemon's
+    log only. -/
+def readTaskLogFailed : String :=
+  "the log could not be read, because of an error in orchestra; the details are in the daemon's log"
+
 /-- The `tools/list` answer for `state`: the always-available tools, plus every optional one the
     task was granted.
 
@@ -1226,7 +1231,11 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       | .error e => pure (.error e)
       | .ok req =>
         log s!"tool read_task_log: {req.entry}"
-        try read req catch e => pure (.error (toString e))
+        try read req
+        catch e =>
+          -- What went wrong is the operator's to read: it may name paths or the database.
+          log s!"tool read_task_log: could not read {req.entry}: {e}"
+          pure (.error readTaskLogFailed)
     match answer with
     | .ok text => return toolContent text
     | .error e =>

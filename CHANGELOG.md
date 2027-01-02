@@ -76,7 +76,8 @@
   log in pages, for the entries it queued itself, in this or an earlier session. Any other entry is
   refused as one that does not exist is. It is read-only, counts against no limit and needs no
   configuration; a resident's session has it from its next start. The notice that a task ended
-  names the tool, or `orchestra queue log` for a resident with an API client. See *A resident
+  names the tool if the resident has it, else `orchestra queue log`. When reading a log fails, the
+  reason is in the daemon's log and not in the answer. See *A resident
   reading its tasks' logs* in `docs/queue-task.md`.
 - **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
   `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
