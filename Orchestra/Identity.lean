@@ -97,7 +97,8 @@ structure ResidentSpec where
       whatever a task's would be (`kleis.default_spec`), and `max_tasks` is per budget day. -/
   spawnPolicy : Option SpawnPolicy := none
   /-- Whether it may list the whole queue and read any entry's log (`read_any_task`), not only what it
-      queued itself. Its tasks do not inherit this. -/
+      queued itself. Its tasks do not inherit this. Not in `ResidentSettings`, which a session keeps
+      from its start: it is read from the file at each use (`Interactive.Manager.residentMay`). -/
   readAnyTask : Bool := false
   /-- The image its pod runs in, on a backend that runs sessions in one (`execution_image`): for a
       resident whose work needs tools the default agent image does not carry. A resident has no
@@ -151,7 +152,6 @@ structure ResidentSettings where
   tools : Option (List String)
   agent : String
   spawnPolicy : Option SpawnPolicy := none
-  readAnyTask : Bool := false
   executionImage : Option String := none
   resources : Option Json := none
   nodeSelector : Option Json := none
@@ -176,7 +176,7 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
     podIdleSeconds     := max (r.podIdleSeconds.getD cfg.podIdleSeconds) processIdleSeconds
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
-    spawnPolicy := r.spawnPolicy, readAnyTask := r.readAnyTask, executionImage := r.executionImage
+    spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
     resources := r.resources, nodeSelector := r.nodeSelector,
     timezone := r.timezone.getD cfg.timezone
     authSources := r.authSources, authMode := r.authMode }

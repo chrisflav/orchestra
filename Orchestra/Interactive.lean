@@ -613,6 +613,23 @@ def Manager.new (cfg : Config)
            configured := ← IO.mkRef #[]
            refused := ← IO.mkRef [], identities }
 
+/-- Whether resident `name` has the right `right` reads off its `resident` block *now*: for a right
+    that must be gone as soon as it is taken out of the identity file. Ask at each use, and do not
+    keep the answer.
+
+    The file itself is read, since `settingsOf` is behind it by up to half a minute, and by more
+    while the delivery loop that refreshes it waits for a resident to wake. A resident that is no
+    longer configured has no right, and neither has one whose file cannot be read. -/
+def Manager.residentMay (mgr : Manager) (name : String) (right : Identity.ResidentSpec → Bool) :
+    IO Bool := do
+  unless (← mgr.configured.get).any (·.1 == name) do return false
+  try
+    let identity ← withIdentityDir mgr.identities (Identity.loadIdentity name)
+    return ((identity.bind (·.resident)).map right).getD false
+  catch e =>
+    IO.eprintln s!"resident {name}: could not read its identity, so it is refused: {e}"
+    return false
+
 /-- Close a live session: stop the agent, shut down its MCP server, release its slot, and stamp
     the record terminal.
 
@@ -1135,7 +1152,8 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- kleis token for its commands (§7), and its scheduled wake-ups (§16).
       residentTools := resident.map fun (name, settings) => (name, fun tool args =>
         if tool == "refresh_kleis_token" then refreshKleisToken
-        else if tool == "list_queue" then Resident.ListQueueTool.eval args
+        else if tool == "list_queue" then
+          Resident.ListQueueTool.eval (Redact.configSecrets appConfig) args
         else if Server.scheduleToolNames.contains tool then
           turnTrusted.get >>= fun trusted => Resident.scheduleTool name
             (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" trusted tool args
@@ -1147,17 +1165,19 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- resident never ends, and a lifetime allowance would run out once and stay out.
       spawnPolicy
       residentWatchTools := apiClient.isNone
-      residentReadsAnyTask := (resident.map (·.2.readAnyTask)).getD false
+      residentReadsAnyTask := match resident with
+        | some (name, _) => mgr.residentMay name (·.readAnyTask)
+        | none => pure false
       spawnContext := { backend := some backendName, model := record.model }
       enqueueTask := resident.map fun _ => fun resolved _ => do
         let day ← Resident.today mgr.cfg.residents.timezone
         TaskRunner.enqueueTaskImpl appConfig resolved s!"{record.id}@{day}"
       spawnerId := resident.map fun _ => record.id
       -- What it queued, in any of its sessions, it may also read the log of, and with
-      -- `read_any_task` what anybody queued.
-      readTaskLog := resident.map fun (name, settings) req =>
+      -- `read_any_task`, asked for at each call, what anybody queued.
+      readTaskLog := resident.map fun (name, _) req => do
         ReadTaskLogTool.eval QueueNotify.host (Redact.configSecrets appConfig) name req
-          (any := settings.readAnyTask)
+          (any := ← mgr.residentMay name (·.readAnyTask))
     } (bindHost := mcpBind) (portRange := mcpPorts)
     -- Every token the session holds is revoked with the MCP server: the one closure every way out
     -- of a session runs, so no token can outlive the session that held it.

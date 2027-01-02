@@ -317,10 +317,18 @@ reading its tasks' logs](queue-task.md#a-resident-reading-its-tasks-logs)).
 **Reading the whole queue.** A resident sees the tasks it queued itself. With `"read_any_task": true`
 in its `resident` block it also sees everybody else's: `list_queue` lists every entry, whoever queued
 it, and `read_task_log` is offered without a `spawn_policy` too and reads any entry's log, in the views
-and with the redaction it has for the resident's own (`docs/queue-task.md`). It is off by default.
+and with the redaction it has for the resident's own (`docs/queue-task.md`). `list_queue` shows the
+first line of each prompt, redacted the same way. It is off by default.
+
+The right is read from the identity file at each call and each listing of the tools. Taken away, it is
+gone from the next call on, with no reset: `list_queue` is refused, and `read_task_log` reads only what
+the resident queued itself, or is refused if it has no `queue_task`. The same goes for a resident that
+is no longer configured or whose file cannot be read. Granted, a call is accepted at once too, but an
+agent that is already running may not list its tools again, and then sees `list_queue` from its next
+start.
 
 It is not limited by repository or by who queued a task, so give it only to a resident that may know
-what every task on this instance says and does. A log holds text from outside, such as issues and web
+what every task on this instance says and does. A prompt or a log holds text from outside, such as issues and web
 pages, which may be written to look like an instruction. Residents' conversations are not tasks and
 are not shown. The tasks the resident queues do not inherit it. A resident with an API client has
 these tools as well, since a client reaches only its own entries.
