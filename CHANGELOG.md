@@ -78,6 +78,9 @@
   configuration; a resident's session has it from its next start. The notice that a task ended
   names the tool, or `orchestra queue log` for a resident with an API client. See *A resident
   reading its tasks' logs* in `docs/queue-task.md`.
+- **A resident can be let read every task, not only its own.** `"read_any_task": true` in its `resident`
+  block (off by default) offers it `list_queue`, and lets `read_task_log` read every entry's log,
+  whoever queued it. See *Reading the whole queue* in `docs/interactive.md`.
 - **What a resident's tasks spent is shown next to what it spent itself.** The resident's page,
   `orchestra resident show` and `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`)
   say for today's budget day how many tasks it queued, what they spent of the budgets they were

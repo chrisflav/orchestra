@@ -351,7 +351,8 @@ to follow what it queued. There is nothing to configure.
 - **`since`**, **`offset`** — where to go on. An answer carries at most 32 KiB of the log; one that
   is cut, or that has another page, says so and with which of these to ask for the rest.
 
-It only reads, and only entries this resident queued with `queue_task`, on whichever day: the
+A resident with `read_any_task` reads every entry's log this way (*Reading the whole queue* in
+`docs/interactive.md`). Any other only reads entries it queued with `queue_task`, on whichever day: the
 entry's `spawned_by` is held against the name of the resident whose session it is, which is not an
 argument. Any other entry is refused in the same words as one that does not exist. Reading counts
 against neither `max_tasks` nor a budget. A run the daemon resumed after a restart, or the operator

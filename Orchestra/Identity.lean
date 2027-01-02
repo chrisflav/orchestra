@@ -96,6 +96,9 @@ structure ResidentSpec where
       Its tasks are not the resident: they run under no identity, so their kleis source is
       whatever a task's would be (`kleis.default_spec`), and `max_tasks` is per budget day. -/
   spawnPolicy : Option SpawnPolicy := none
+  /-- Whether it may list the whole queue and read any entry's log (`read_any_task`), not only what it
+      queued itself. Its tasks do not inherit this. -/
+  readAnyTask : Bool := false
   /-- The image its pod runs in, on a backend that runs sessions in one (`execution_image`): for a
       resident whose work needs tools the default agent image does not carry. A resident has no
       repository to ask for an image, so without this it always runs in `execution.options.image`.
@@ -148,6 +151,7 @@ structure ResidentSettings where
   tools : Option (List String)
   agent : String
   spawnPolicy : Option SpawnPolicy := none
+  readAnyTask : Bool := false
   executionImage : Option String := none
   resources : Option Json := none
   nodeSelector : Option Json := none
@@ -172,7 +176,7 @@ def ResidentSpec.settings (r : ResidentSpec) (cfg : ResidentsConfig) : ResidentS
     podIdleSeconds     := max (r.podIdleSeconds.getD cfg.podIdleSeconds) processIdleSeconds
     batchWindowSeconds := r.batchWindowSeconds.getD cfg.batchWindowSeconds
     model := r.model, tools := r.tools, agent := r.agent.getD "claude"
-    spawnPolicy := r.spawnPolicy, executionImage := r.executionImage
+    spawnPolicy := r.spawnPolicy, readAnyTask := r.readAnyTask, executionImage := r.executionImage
     resources := r.resources, nodeSelector := r.nodeSelector,
     timezone := r.timezone.getD cfg.timezone
     authSources := r.authSources, authMode := r.authMode }
@@ -204,7 +208,7 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       throw s!"{who}: a resident has no repository, so its block may not set '{key}'"
   let known := ["budget_per_day", "process_idle_seconds", "pod_idle_seconds",
     "conversation_idle_seconds", "conversation_min_tokens",
-    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "execution_image",
+    "batch_window_seconds", "model", "tools", "agent", "feeds", "spawn_policy", "read_any_task", "execution_image",
     "resources", "node_selector", "timezone", "auth_sources", "auth_mode"]
   for (k, _) in kvs.toArray do
     unless known.contains k do
@@ -244,6 +248,10 @@ def parseResidentSpec (who : String) (j : Json) : Except String ResidentSpec := 
       match p.validate knownTools with
       | .error e => throw s!"{who}: resident.{e}"
       | .ok () => pure (some p)
+  let readAnyTask ← match j.getObjVal? "read_any_task" with
+    | .error _ => pure false
+    | .ok (.bool b) => pure b
+    | .ok _ => throw s!"{who}: resident.read_any_task must be true or false"
   let executionImage ← parseExecutionImage? j s!"{who}: resident.execution_image"
   -- Read by the rules a task file's are read by, so the two cannot come to mean different things.
   let resources ← parseTaskResources? j s!"{who}: resident.resources"
@@ -268,7 +276,7 @@ such as [\"work\", \"personal\"]"
     | .ok v => match (FromJson.fromJson? v : Except String AuthMode) with
       | .ok m => pure (some m)
       | .error _ => throw s!"{who}: resident.auth_mode must be \"ordered\" or \"distribute\""
-  return { budgetPerDay, tools, feeds, spawnPolicy, executionImage, resources, nodeSelector
+  return { budgetPerDay, tools, feeds, spawnPolicy, readAnyTask, executionImage, resources, nodeSelector
            authSources, authMode
            processIdleSeconds := ← optNat "process_idle_seconds"
            podIdleSeconds     := ← optNat "pod_idle_seconds"

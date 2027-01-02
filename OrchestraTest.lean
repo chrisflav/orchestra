@@ -64,6 +64,7 @@ import OrchestraTest.ApiClientTest
 import OrchestraTest.QueueInspectTest
 import OrchestraTest.QueueLogTest
 import OrchestraTest.ReadTaskLogTest
+import OrchestraTest.ReadAnyTaskTest
 import OrchestraTest.RecordNumberTest
 import OrchestraTest.ExecutionImageTest
 import OrchestraTest.CheckoutTest

@@ -11,6 +11,7 @@ import Orchestra.Usage
 import Orchestra.Resident.Inbox
 import Orchestra.Resident.Zulip
 import Orchestra.Resident.Schedule
+import Orchestra.Resident.ListQueueTool
 import Orchestra.Resident.EnvFile
 import Orchestra.ApiClient
 import Orchestra.QueueNotify
@@ -1129,6 +1130,7 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- kleis token for its commands (§7), and its scheduled wake-ups (§16).
       residentTools := resident.map fun (name, settings) => (name, fun tool args =>
         if tool == "refresh_kleis_token" then refreshKleisToken
+        else if tool == "list_queue" then Resident.ListQueueTool.eval args
         else if Server.scheduleToolNames.contains tool then
           turnTrusted.get >>= fun trusted => Resident.scheduleTool name
             (Resident.scheduleLimits mgr.cfg.residents settings.timezone) "resident" trusted tool args
@@ -1140,14 +1142,17 @@ spawn_policy is not used: it queues through the client, under the client's queue
       -- resident never ends, and a lifetime allowance would run out once and stay out.
       spawnPolicy := if apiClient.isSome then none else resident.bind (·.2.spawnPolicy)
       residentWatchTools := apiClient.isNone
+      residentReadsAnyTask := (resident.map (·.2.readAnyTask)).getD false
       spawnContext := { backend := some backendName, model := record.model }
       enqueueTask := resident.map fun _ => fun resolved _ => do
         let day ← Resident.today mgr.cfg.residents.timezone
         TaskRunner.enqueueTaskImpl appConfig resolved s!"{record.id}@{day}"
       spawnerId := resident.map fun _ => record.id
-      -- What it queued, in any of its sessions, it may also read the log of.
-      readTaskLog := resident.map fun (name, _) =>
-        ReadTaskLogTool.eval QueueNotify.host (Redact.configSecrets appConfig) name
+      -- What it queued, in any of its sessions, it may also read the log of, and with
+      -- `read_any_task` what anybody queued.
+      readTaskLog := resident.map fun (name, settings) req =>
+        ReadTaskLogTool.eval QueueNotify.host (Redact.configSecrets appConfig) name req
+          (any := settings.readAnyTask)
     } (bindHost := mcpBind) (portRange := mcpPorts)
     -- Every token the session holds is revoked with the MCP server: the one closure every way out
     -- of a session runs, so no token can outlive the session that held it.
