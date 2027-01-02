@@ -90,7 +90,7 @@ def endsTurn : Event → Bool
     for, and both would otherwise land in the transcript as an unknown event with no content. -/
 def isNoise : Event → Bool
   | .unknown t => t == "keep_alive" || t == "control_response" || t == "control_cancel_request"
-  | .sessionCost .. => true
+  | .sessionCost .. | .contextSize _ => true
   | _          => false
 
 end Orchestra.Interactive.Wire

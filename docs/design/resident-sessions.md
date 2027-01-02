@@ -96,6 +96,8 @@ What a resident needs and sessions do not have:
 * `budget_per_day` — USD; default from `config.json` `residents.budget_per_day`, itself default
   **100** (§8).
 * `process_idle_seconds`, `pod_idle_seconds` — when it falls asleep, warm then cold (§9).
+* `conversation_idle_seconds`, `conversation_min_tokens` — when an idle conversation is closed, and
+  the smallest that is (§9).
 * `batch_window_seconds` — §4.
 * `feeds` — §5. A resident with no feed is still useful: people and `deliver_to` listener actions
   (§5.5) wake it.
@@ -403,6 +405,10 @@ it is lost anyway, the next wake starts a fresh conversation in the same session
 first turn ("your previous conversation was lost; your memory directory is intact"), and records it
 in the transcript. Its size is `residents.volume_size`. Conversation growth is handled by the
 agent's own compaction; the memory directory is the durable part.
+
+With `conversation_idle_seconds` set, growth is also bounded by pauses: an idle conversation is asked
+to write its notes while the prompt cache is still warm, and the next turn starts a new one in the
+same session ([interactive.md](../interactive.md#residents)). Off by default.
 
 ## 10. Restarts, failures and limits
 

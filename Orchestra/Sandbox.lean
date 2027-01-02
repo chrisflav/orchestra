@@ -944,7 +944,8 @@ def pumpEvents [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [MonadSandbo
     | .stdout =>
       if debug then
         logLine s!"[raw] {line.trimAscii}"
-      for event in agentDef.parseOutputLine line do
+      let size := (agentDef.contextTokens line).toArray.map StreamFormat.Event.contextSize
+      for event in agentDef.parseOutputLine line ++ size do
         try onEvent event
         catch e : IO.Error => logLine s!"  [sandbox] dropped an event: {e}"
 

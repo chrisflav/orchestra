@@ -17,6 +17,7 @@ import OrchestraTest.SandboxEffectsTest
 import OrchestraTest.RunLoopTest
 import OrchestraTest.ScenarioTest
 import OrchestraTest.DaemonEffectsTest
+import OrchestraTest.ResidentConversationTest
 import OrchestraTest.ResidentEffectsTest
 import OrchestraTest.ResidentTaskSpendTest
 import OrchestraTest.DashboardEffectsTest

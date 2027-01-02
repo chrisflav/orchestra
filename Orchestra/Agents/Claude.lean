@@ -146,6 +146,7 @@ def claude : AgentDef where
   -- the CLI reads it only for an interactive session, never under `--print`.
   thinkingDisplayArgs display := some #["--thinking-display", display]
   parseOutputLine := StreamFormat.parseEvents
+  contextTokens := StreamFormat.contextTokens
   extractSessionId _ := pure none
   cleanup path := try IO.FS.removeFile (System.FilePath.mk path) catch _ => pure ()
   isUsageLimitError := stdUsageLimitError

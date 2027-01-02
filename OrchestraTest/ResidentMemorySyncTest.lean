@@ -92,6 +92,7 @@ private def liveSession (id : String) (onSync : IO Unit) (onRelease : IO Unit :=
     releaseCreds := onRelease
     torn := ← IO.mkRef false, turnStartedAt := ← IO.mkRef 0, abandoned := ← IO.mkRef false
     turnTrusted := ← IO.mkRef true
+    contextTokens := ← IO.mkRef 0, wrapUp := ← IO.mkRef .none
     memorySyncedAt := ← IO.mkRef syncedAt, memorySyncFailures := ← IO.mkRef 0
     memorySyncTriedAt := ← IO.mkRef 0 }
 

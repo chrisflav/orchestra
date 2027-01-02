@@ -256,7 +256,8 @@ An identity becomes one with a `resident` block in its `identity.json`:
 
 Every field is optional and falls back to the `residents` block of `config.json`: `enabled`
 (`true`), `budget_per_day` (`100`, USD), `process_idle_seconds` (`1800`), `pod_idle_seconds`
-(`21600`), `batch_window_seconds` (`3`), `timezone` (`"UTC"`, for the budget day), `max_awake`
+(`21600`), `conversation_idle_seconds` (`0`, never; below), `conversation_min_tokens` (`50000`;
+below), `batch_window_seconds` (`3`), `timezone` (`"UTC"`, for the budget day), `max_awake`
 (`4`, residents with a process at once, counted apart from `interactive.max_sessions`),
 `max_turns_per_hour` (`60`), `token_refresh_margin` (`"2h"`, or seconds; config only, below),
 `turn_timeout_seconds` (`1800`, or a span; config only, below),
@@ -495,6 +496,27 @@ Kubernetes a resident's pod has no `deadline_seconds`, and its task volume — k
 — is labelled `orchestra.dev/resident` and exempt from `retention_days`. A volume lost anyway (or
 a backend that keeps none) starts a fresh conversation in the same session, said in the
 transcript and at the head of the next turn. A daemon stop puts residents to sleep cold.
+
+**A fresh start after a quiet spell.** By default a resident has one conversation until an operator
+resets it, kept to size by the agent's own compaction. Once the provider's prompt cache has expired,
+the first turn after a pause pays for all of it again. With `conversation_idle_seconds` (in
+`config.json` also a span, `"50m"`) a conversation that has been idle that long is closed instead.
+The resident is given one more turn, in which it is asked to write what is still open to its memory
+directory and to do nothing else. When that turn ends well, its process is stopped (warm), and the
+next turn starts a new conversation and says so. The session, its transcript, the memory directory,
+the watches and the inbox all stay. Set it a little below the lifetime of the agent's prompt cache,
+so that the notes are written from the cache: below an hour where that is an hour.
+`process_idle_seconds` counts as at least as long, since the notes need the process.
+
+The conversation is kept, and the resident goes to sleep as usual, when its context is smaller than
+`conversation_min_tokens`, when it waits for a task it queued, when the turn for the notes fails, or
+when the day's budget or the hour's turns are used up. So does an item that arrives after the notes
+and before the conversation is closed, handed over already or still waiting in the inbox, and a task
+the resident queued meanwhile. A turn for the notes that fails does not count as a failure of the
+resident. The request for them is always a turn of its own, never part of a message, and tells the
+agent so. Only a backend that reports the size of its context
+(`claude`) has its conversations closed. A daemon stop puts residents to sleep without this. The
+turn's cost counts against the day, and a schedule the resident makes in it is untrusted.
 
 **`deliver_to`.** A listener action may name `"deliver_to": "<resident>"` instead of queueing a
 task: each event's rendered `prompt_template` becomes an inbox item from `listener:<name>`, keyed
