@@ -14,6 +14,7 @@ import Orchestra.Interactive.Store
 import Orchestra.Resident.Inbox
 import Orchestra.Resident.Zulip
 import Orchestra.Resident.Schedule
+import Orchestra.Resident.TaskSpend
 import Orchestra.Identity
 import Orchestra.Utils.UnixSocket
 import Orchestra.Utils.Files
@@ -1701,10 +1702,19 @@ private def residentsApi [Monad m] [MonadExceptOf IO.Error m] [MonadLogger m] [M
 
 private def residentDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m] [MonadLogger m]
     [MonadConfig m] [MonadIdentityStore m] [MonadInteractiveStore m] [MonadResidentStore m]
-    [MonadListenerStore m] (h : HostReads m) (configPath : Option System.FilePath) (name : String) :
-    m (Option Json) := do
+    [MonadListenerStore m] [MonadQueueRead m] (h : HostReads m)
+    (configPath : Option System.FilePath) (name : String) : m (Option Json) := do
   let some r ← Interactive.loadResidentSession name | return none
   let base ← residentJson h configPath r
+  -- What the tasks it queued today spent, beside what it spent itself. Here and not in the list,
+  -- which is polled and would read the logs of every resident's tasks.
+  -- The day and its spend are the ones `base` says, not read again: the answer must not be of two
+  -- days when midnight falls between.
+  let day := (base.getObjValAs? String "budgetDay").toOption.getD ""
+  let own := (base.getObjValAs? Float "spentToday").toOption.getD 0.0
+  let (_, settings) ← residentSettingsFor configPath name
+  let tasks := Resident.TaskSpend.summarize name day (settings.bind (·.spawnPolicy))
+    (← Resident.TaskSpend.tasksOn h.taskLogSummary name day)
   let (recent, total) ← Resident.recent name 20
   let watches ← Resident.listWatches name
   let schedules ← Resident.listSchedules name
@@ -1720,6 +1730,8 @@ private def residentDetailApi [Monad m] [MonadExceptOf IO.Error m] [MonadClock m
       ("lastEventAt", optNormIso (if st.lastChecked.isEmpty then none else some st.lastChecked))])
   return some (base.setObjVal! "inbox" (Json.mkObj [
     ("items", Json.arr (recent.map ToJson.toJson)), ("total", ToJson.toJson total)])
+    |>.setObjVal! "tasksToday" tasks.toJson
+    |>.setObjVal! "totalSpentToday" (ToJson.toJson (own + tasks.spent))
     |>.setObjVal! "watches" (Json.arr (watches.map ToJson.toJson))
     |>.setObjVal! "schedules" (Json.arr (schedules.map ToJson.toJson))
     |>.setObjVal! "feeds" (Json.arr feeds.toArray))

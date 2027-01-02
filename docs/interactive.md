@@ -462,6 +462,30 @@ already running keeps the cap it was started with. Raising it above what today h
 at its next delivery. A resident's own API client may read its budget and not set it. The tasks a
 resident queues are not counted: they have budgets of their own (`spawn_policy.max_budget`).
 
+**What its tasks spent** is shown next to it, on the resident's page of the dashboard, by
+`orchestra resident show` and in `GET /api/v1/residents/{name}` (`tasksToday`, `totalSpentToday`;
+not in the list, which is polled): "own $2.10 of $20.00, tasks $5.40 of $9.00 (3 tasks), total
+$7.50". It limits nothing. A task belongs to the budget day it was queued on, even if it ends later.
+What it was given is its own budget, or the default a run uses ($4) when it names none; if the
+spawn policy sets `max_budget`, `max_tasks * max_budget` is shown as what the policy allows a day.
+What the tasks were given can go above that: the policy bounds the tasks as queued, and every retry
+and resume has the task's budget again. A task is shown with the status of its latest run.
+The figures come from the runs' logs:
+
+- A process reports its cost when it ends. A task that is running, was killed, or whose log is gone
+  has a cost that is not fully known; it is counted as such, and the sums then say "at least".
+- Restart resumes, and retries that continue the run, count with the task, spend and budget both;
+  they are found by `continues_from`, since they have no `spawned_by`. A retry that starts afresh
+  (the run was not left `unfinished`, or has no conversation to continue) has no link to the task
+  and is not counted.
+- A process started with `--resume` starts from a total Claude Code saved for the conversation,
+  which can be all, some or none of what it had cost. So when one conversation has more than one
+  report, its cost is only known to be at least the highest of them: that is what is counted, and
+  the task's cost is not fully known (`costComplete: false`, "at least"). The cost on a task's own
+  page adds the reports up, and can be higher than what was spent.
+- What the resident queues through an API client of its own, rather than with `queue_task`, has no
+  such stamp and is not counted.
+
 **Asleep: warm, then cold.** After `process_idle_seconds` idle the agent process is stopped and
 everything else kept — the environment (on Kubernetes, the pod), the MCP server — but its kleis
 tokens are revoked and, on Kubernetes, its memory directory is copied back from the pod then

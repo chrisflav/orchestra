@@ -48,6 +48,7 @@ import Orchestra.Resident.Feed
 import Orchestra.Resident.Watch
 import Orchestra.Resident.Cron
 import Orchestra.Resident.Schedule
+import Orchestra.Resident.TaskSpend
 import Orchestra.Resident.Zulip
 import Orchestra.TaskRunner
 import Orchestra.Store

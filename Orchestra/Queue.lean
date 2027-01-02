@@ -988,6 +988,18 @@ def findEntry [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m] (id
 def countSpawnedBy [Monad m] [MonadQueueRead m] (taskId : String) : m Nat := do
   return (← countQueueEntries #[.spawnedBy taskId])[0]?.getD 0
 
+/-- The entries stamped `spawned_by = stamp`, in no particular order. -/
+def entriesSpawnedBy [Monad m] [MonadLogger m] [MonadQueueRead m] (stamp : String) :
+    m (Array QueueEntry) := do
+  let rows ← queueEntryRows (.spawnedBy stamp)
+  Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
+
+/-- The entries that continue the run `taskId`, newest first. -/
+def entriesContinuing [Monad m] [MonadLogger m] [MonadQueueRead m] (taskId : String) :
+    m (Array QueueEntry) := do
+  let rows ← queueEntryRows (.continuing taskId)
+  Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
+
 /-- The entry `client` queued under `externalId`, if it has queued one. At most one exists: the
     pair is unique (`idx_queue_entry_client_external_id`). -/
 def findByExternalId [Monad m] [MonadLogger m] [MonadQueueRead m] (client externalId : String) :
@@ -1001,8 +1013,7 @@ def findByExternalId [Monad m] [MonadLogger m] [MonadQueueRead m] (client extern
     not the client's, and would point it at an entry it cannot read. -/
 def continuationOf [Monad m] [MonadLogger m] [MonadQueueRead m] (taskId : String)
     (client : Option String := none) : m (Option QueueEntry) := do
-  let rows ← queueEntryRows (.continuing taskId)
-  let entries ← Store.keepConvertible "queue entry" (·.id) QueueEntry.ofRow? rows
+  let entries ← entriesContinuing taskId
   return match client with
     | some c => entries.find? (·.apiClient == some c)
     | none   => entries[0]?
