@@ -8,6 +8,7 @@ import Orchestra.Effects.Logger
 import Orchestra.GitHub
 import Orchestra.QueueTaskTool
 import Orchestra.ReadTaskLogTool
+import Orchestra.Resident.ListQueueTool
 import Orchestra.Secret
 import Orchestra.Utils.Files
 
@@ -119,6 +120,10 @@ structure State where
       `orchestra` CLI instead, through that client, and `refresh_kleis_token` is all that is left
       of its own tools. -/
   residentWatchTools : Bool := true
+  /-- Whether the resident may see tasks it did not queue (`read_any_task`), and so is offered
+      `list_queue`, served by `residentTools`: with an API client too, which reaches its own entries only.
+      An action, run at each call and each `tools/list`, so that a right taken away is gone at once. -/
+  residentReadsAnyTask : IO Bool := pure false
 
 
 /-! ## Across a daemon restart
@@ -617,10 +622,11 @@ not do anything for that."),
 private def State.queuesTasks (state : State) : Bool :=
   state.spawnPolicy.isSome && state.enqueueTask.isSome
 
-/-- The `read_task_log` hook, where the tool is offered: to a resident that has `queue_task`. -/
-private def State.taskLogReader? (state : State) :
+/-- The `read_task_log` hook, where the tool is offered: to a resident that has `queue_task`, or
+    `read_any_task` (`readsAnyTask`). Which entries it reads is the hook's to say. -/
+private def State.taskLogReader? (state : State) (readsAnyTask : Bool) :
     Option (ReadTaskLogTool.Request → IO (Except String String)) :=
-  if state.queuesTasks then state.readTaskLog else none
+  if state.queuesTasks || readsAnyTask then state.readTaskLog else none
 
 /-- What a `read_task_log` call answers when reading the log threw. The reason is in the daemon's
     log only. -/
@@ -633,19 +639,27 @@ def readTaskLogFailed : String :=
     Not private, for the same reason `evalToolCall` is not: a tool is offered under one name and
     gated under another, in two lists written out separately, and a disagreement between them
     leaves a tool that is listed and always refused — or granted and never offered. That is worth
-    a test, and the test needs no network. -/
-def toolsList (state : State) : Json :=
+    a test, and the test needs no network.
+
+    `readsAnyTask` is the answer of `state.residentReadsAnyTask`; `toolsListNow` asks it. -/
+def toolsList (state : State) (readsAnyTask : Bool := false) : Json :=
   let optional := optionalToolDefs.filterMap fun entry =>
     if state.allowedTools.contains entry.1
        && (state.repo.isSome || !repoScopedTools.contains entry.1)
        && (state.kleis.isNone || !kleisReplacedTools.contains entry.1) then some entry.2 else none
   let io := ioToolDefs state.inputType state.outputType ++
     (if state.residentTools.isSome && state.residentWatchTools then residentToolDefs else #[]) ++
+    (if state.residentTools.isSome && readsAnyTask then #[Resident.ListQueueTool.toolDef] else #[]) ++
     (if state.residentTools.isSome && state.kleis.isSome then #[refreshKleisTokenToolDef] else #[])
   let queueTask := (if state.queuesTasks then #[QueueTaskTool.queueTaskToolDef] else #[]) ++
-    (if state.taskLogReader?.isSome then #[ReadTaskLogTool.toolDef] else #[])
+    (if (state.taskLogReader? readsAnyTask).isSome then
+      #[ReadTaskLogTool.toolDef (any := readsAnyTask)] else #[])
   Json.mkObj [("tools",
     .arr (alwaysAvailableTools state ++ queueTask ++ optional.toArray ++ io))]
+
+/-- `toolsList` with the rights the resident has now. -/
+def toolsListNow (state : State) : IO Json :=
+  return toolsList state (readsAnyTask := ← state.residentReadsAnyTask)
 
 -- Types
 
@@ -751,7 +765,7 @@ def parseToolCall (name : String) (args : Json) : ToolCall :=
   | "queue_task" => .queueTask (QueueTaskTool.parseArgs args)
   | "read_task_log" => .readTaskLog (ReadTaskLogTool.parseArgs args)
   | "watch" | "unwatch" | "list_watches" | "refresh_kleis_token"
-  | "schedule" | "unschedule" | "list_schedules" => .resident name args
+  | "schedule" | "unschedule" | "list_schedules" | "list_queue" => .resident name args
   | "create_pr" =>
     let title := args.getObjValAs? String "title" |>.toOption |>.getD "Agent PR"
     let body  := args.getObjValAs? String "body"  |>.toOption |>.getD ""
@@ -1223,9 +1237,10 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       , enqueueTask := state.enqueueTask, taskId := state.taskId
       , spawnerId := state.spawnerId } request
   | .readTaskLog request =>
-    let some read := state.taskLogReader?
-      | log "tool read_task_log: denied (not a resident that queues tasks)"
-        return toolContent "read_task_log is for a resident that may queue tasks with queue_task"
+    let some read := state.taskLogReader? (← state.residentReadsAnyTask)
+      | log "tool read_task_log: denied (not a resident that queues tasks or has read_any_task)"
+        return toolContent "read_task_log is for a resident that may queue tasks with queue_task, \
+or has read_any_task"
           (isError := true)
     let answer ← match request with
       | .error e => pure (.error e)
@@ -1248,7 +1263,11 @@ def evalToolCall (state : State) (call : ToolCall) : IO Json := do
       return toolContent s!"{tool} is a resident's tool, and this session is not a resident's"
         (isError := true)
     | some (name, serve) =>
-      if !state.residentWatchTools && tool != "refresh_kleis_token" then
+      if tool == "list_queue" then
+        unless ← state.residentReadsAnyTask do
+          log s!"tool {tool}: denied (resident {name} has no read_any_task)"
+          return toolContent s!"{tool} is not granted to this resident (read_any_task)" (isError := true)
+      else if !state.residentWatchTools && tool != "refresh_kleis_token" then
         log s!"tool {tool}: denied (resident {name} uses the orchestra CLI)"
         return toolContent s!"{tool} is not offered to this resident: use the `orchestra` CLI \
 (`orchestra resident watch|unwatch|watches|schedule|unschedule|schedules`)" (isError := true)
@@ -1276,7 +1295,7 @@ private def evalRequest (state : State) (req : Request) : IO (Option Json) := do
     return none
   | .toolsList id =>
     log "tools/list"
-    return some (jsonrpcResult id (toolsList state))
+    return some (jsonrpcResult id (← toolsListNow state))
   | .toolsCall id call =>
     let result ← evalToolCall state call
     return some (jsonrpcResult id result)
