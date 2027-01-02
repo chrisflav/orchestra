@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# check.sh WRAPPER: tries the installed wrapper on this machine, as the daemon's user. It makes a
-# home directory with a made-up secret and a checkout in a temporary folder, and lets a script try
-# what it must not be able to do. Needs python3, for the network.
+# check.sh WRAPPER [PATH]: tries the installed wrapper on this machine, as the daemon's user. It makes
+# a home directory with a made-up secret and a checkout in a temporary folder, and lets a script try
+# what it must not be able to do. Needs python3, for the network, and a TMPDIR that allows programs.
+#
+# PATH is the one the daemon was started with. With it, this also checks that the daemon's `bash` is
+# the wrapper; without it, the wrapper's directory is put in front of this shell's PATH.
 set -u
 wrapper=$(realpath "${1:?usage: check.sh WRAPPER}")
+daemon_path=${2:-}
 dir=$(mktemp -d); failed=0
 secret=made-up-secret
 SECRET=$secret sleep 300 & other=$!
@@ -21,10 +25,17 @@ while [ ! -s "$dir/port" ] && kill -0 $server 2>/dev/null; do sleep 0.1; done
 port=$(cat "$dir/port")
 [ -n "$port" ] || { echo "cannot listen on 127.0.0.1, which the check of the network needs" >&2; no_port=1; }
 
+# The call orchestra makes, `hostRunScript` in Orchestra/Exec/Backend.lean: `env` with nothing of the
+# daemon's environment but a few variables, and `bash` looked up on the PATH among them.
+orchestra() { # orchestra [ARGS]: the repository's validation.sh, in place of this process
+  # group=setsid gives it a process group of its own, as for a run that can be cancelled.
+  exec ${group:-} env -i PATH="$path" HOME="$HOME" TMPDIR="$dir" ${force:+"$force"} bash "$config/validation.sh" "$@"
+}
 run() { # run BODY [ARGS]: BODY as the repository's validation.sh
   printf '%s\n' "$1" > "$config/validation.sh"; shift
-  (cd "$checkout" && env ${force:+"$force"} "$wrapper" "$config/validation.sh" "$@" 2>&1)
+  (cd "$checkout" && orchestra "$@" 2>&1)
 }
+use() { wrapper=$1; path=${1%/*}:$PATH; } # the wrapper that orchestra's call is to reach
 ok() { if [ "$2" = "$3" ]; then echo "ok      $1"; else echo "FAILED  $1: $2"; failed=1; fi; }
 
 variant() { # variant NAME SETTING=VALUE...: a copy of the wrapper with other settings
@@ -38,13 +49,24 @@ variant() { # variant NAME SETTING=VALUE...: a copy of the wrapper with other se
 }
 refuses() { # refuses WHAT WRAPPER REASON: it exits with 126 and names the REASON
   local out code
-  out=$(cd "$checkout" && "$2" "$config/validation.sh" 2>&1); code=$?
+  out=$(use "$2"; run 'echo ran'); code=$?
   case "$code $out" in "126 closed-scripts: "*"$3"*) out=refused ;; esac
   ok "it refuses $1" "$out" refused
 }
 
+# The PATH. An `env` that is given one looks `bash` up on it.
+use "$wrapper"
+if [ -n "$daemon_path" ]; then
+  found=$(PATH=$daemon_path; type -P bash)
+  [ "$found" -ef "$wrapper" ] && found=$wrapper
+  ok "the daemon's bash is the wrapper" "$found" "$wrapper"
+  [ "$found" = "$wrapper" ] && path=$daemon_path
+else
+  echo "NOT RUN the daemon's bash is the wrapper: no PATH given"
+fi
+[ "${wrapper##*/}" = bash ] || { echo "$wrapper must be called bash for orchestra to reach it" >&2; exit 2; }
+
 # Programs the daemon's user could replace.
-echo 'echo ran' > "$config/validation.sh"
 mkdir "$dir/programs"; cp "$(type -P true)" "$dir/programs/mine"; ln -s /usr/bin/env "$dir/programs/link"
 for setting in real_bash bwrap; do
   refuses "a $setting looked up on the PATH" "$(variant "$setting-name" $setting=mine)" "not a full path"
@@ -75,10 +97,10 @@ attempts() { # what a script can and cannot do; not run if none runs, since many
   ok "it cannot stop other programs" "$(kill -0 $other 2>&1)" ""
   [ -n "${no_port:-}" ] && { echo "NOT RUN it cannot reach this machine's services"; failed=1; } ||
     ok "it cannot reach this machine's services" "$(run "(exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && echo reached")" ""
-  (cd "$HOME" && "$wrapper" "$config/validation.sh" > /dev/null 2>&1)
+  (cd "$HOME" && orchestra > /dev/null 2>&1)
   ok "it refuses a checkout that holds the home directory" $? 126
   echo 'sleep 4; touch survived' > "$config/validation.sh"
-  (cd "$checkout" && exec setsid env ${force:+"$force"} "$wrapper" "$config/validation.sh") & script=$!
+  (cd "$checkout" && group=setsid && orchestra) & script=$!
   sleep 1; kill -9 -- -$script; wait $script 2>/dev/null; sleep 4
   ok "it ends with the process that started it" "$(ls "$checkout/survived" 2>/dev/null)" ""
 }
@@ -89,11 +111,10 @@ attempts
 echo "-- where a fresh /proc is not allowed"
 # The wrapper is told that it is not, with either value of the setting.
 force=CLOSED_SCRIPTS_NO_FRESH_PROC=1; installed=$wrapper
-wrapper=$(variant no-host-proc host_proc=no)
+use "$(variant no-host-proc host_proc=no)"
 ok "a script does not run without host_proc=yes" "$(run 'echo ran')" \
   "closed-scripts: a fresh /proc cannot be mounted here, and host_proc=yes is not set"
-wrapper=$(variant host-proc host_proc=yes)
+wrapper=$installed; use "$(variant host-proc host_proc=yes)"
 ok "with host_proc=yes it gets this machine's /proc" "$(run "[ -e /proc/$other/stat ] && echo seen")" seen
 attempts
-wrapper=$installed
 exit $failed

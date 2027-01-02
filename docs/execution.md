@@ -207,8 +207,16 @@ confines these scripts, `examples/closed-scripts` does it from outside, with
    does not work for a daemon that runs as root. The first line must name the real bash too;
    `readable` must cover the directories your toolchains are in.
 3. Run `examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash` as the daemon's user. It
-   tries, with a made-up secret, what a script must not be able to do.
+   starts scripts the way orchestra does and tries, with a made-up secret, what a script must not be
+   able to do.
 4. Put that directory first in the daemon's `PATH` and restart the daemon.
+5. Run `check.sh` again with the `PATH` the daemon now has, which checks that its `bash` is the
+   wrapper (`PID` is the daemon's process):
+
+   ```sh
+   examples/closed-scripts/check.sh /opt/orchestra/closed-scripts/bash \
+     "$(tr '\0' '\n' < /proc/PID/environ | sed -n 's/^PATH=//p')"
+   ```
 
 A script then sees its checkout, its own directory, the system's programs and `~/.elan`, and can write
 only to the checkout and a `/tmp` of its own. It has no network: one that downloads dependencies
