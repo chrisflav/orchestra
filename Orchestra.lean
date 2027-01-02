@@ -17,6 +17,7 @@ import Orchestra.Kleis
 import Orchestra.Listener
 import Orchestra.MemoryLayout
 import Orchestra.Queue
+import Orchestra.ReadTaskLogTool
 import Orchestra.DaemonRequest
 import Orchestra.Utils.FileRange
 import Orchestra.Utils.Format

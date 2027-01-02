@@ -31,7 +31,7 @@ An entry queued with `notify: false` (`QueueEntry.notify`) is left out of both.
 
 What a completion says is kept short, like `orchestra queue log --final`: the entry and its task,
 the repository, the status and why, the pull requests the run mentions, and the end of its final
-answer. The rest is the log's (`orchestra queue log`).
+answer. The rest is the log's (`orchestra queue log`, or a resident's `read_task_log` tool).
 -/
 
 namespace Orchestra.QueueNotify
@@ -211,8 +211,9 @@ def Completion.toJson (c : Completion) : Json :=
     ("continuedBy", optStr c.continuedBy),
     ("continuedByLabel", optStr (c.continuedBy.map (RecordNumber.label · c.continuedByNumber)))]
 
-/-- A completion as the resident reads it: a few lines, like `orchestra queue log --final`. -/
-def Completion.text (c : Completion) : String := Id.run do
+/-- A completion as the resident reads it: a few lines, like `orchestra queue log --final`.
+    `byTool`: whether it reads the rest with `read_task_log` rather than with the CLI. -/
+def Completion.text (c : Completion) (byTool : Bool := false) : String := Id.run do
   let e := c.entry
   let task := match e.taskId with
     | some t => s!" (task {RecordNumber.label t c.taskNumber})"
@@ -234,7 +235,9 @@ def Completion.text (c : Completion) : String := Id.run do
     lines := lines.push s!"The end of its final answer{how}:"
     lines := lines.push (TaskLog.textTail a.text.trimAscii.toString answerTailChars)
   | none => pure ()
-  lines := lines.push s!"More: orchestra queue log {e.label} --summary | --tail N | --full"
+  lines := lines.push <| if byTool then
+      s!"More: your read_task_log tool, with entry {e.label} and view summary, tail or full"
+    else s!"More: orchestra queue log {e.label} --summary | --tail N | --full"
   return "\n".intercalate lines.toList
 
 /-! ### Building a completion once
@@ -278,10 +281,10 @@ def completionCached [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead
   h.keep ev c
   return c
 
-/-- The inbox item for `c`: `(eventId, payload)`. -/
-def inboxItem (c : Completion) : String × Json :=
+/-- The inbox item for `c`: `(eventId, payload)`; `byTool` as for `Completion.text`. -/
+def inboxItem (c : Completion) (byTool : Bool := false) : String × Json :=
   (s!"{c.entry.id}@{c.ended.cursor}",
-   (c.toJson).setObjVal! "kind" (.str "queue_completion") |>.setObjVal! "text" (.str c.text))
+   (c.toJson).setObjVal! "kind" (.str "queue_completion") |>.setObjVal! "text" (.str (c.text byTool)))
 
 /-- Whether `e` asked to be told. -/
 def wantsNotice (e : QueueEntry) : Bool := e.notify != some false
@@ -289,12 +292,15 @@ def wantsNotice (e : QueueEntry) : Bool := e.notify != some false
 /-- One pass for the residents: every completion after `cursor` of an entry a resident queued, and
     that did not opt out, goes into that resident's inbox. Answers a line per delivery for the
     daemon's log, and the cursor past everything it read, which is also handed to `saveCursor` as it
-    goes, so a restart takes up from there. `client` looks an API client up by name.
+    goes, so a restart takes up from there. `client` looks an API client up by name; `onCli` is
+    whether a resident has one of its own, and so the CLI in place of `queue_task` and
+    `read_task_log`.
 
     Generic: `sweep` is this in `IO`, and a test runs it against a fake queue and inbox. -/
 def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
     [MonadResidentStore m] (h : CompletionHost m) (cursor : Nat) (secrets : List String)
-    (client : String → m (Option ApiClient.ApiClient)) (saveCursor : Nat → m Unit) :
+    (client : String → m (Option ApiClient.ApiClient)) (saveCursor : Nat → m Unit)
+    (onCli : String → m Bool := fun _ => pure false) :
     m (Array String × Nat) := do
   let mut log : Array String := #[]
   let mut clients : List (String × Option ApiClient.ApiClient) := []
@@ -316,7 +322,10 @@ def sweepWith [Monad m] [MonadLogger m] [MonadQueueRead m] [MonadTaskRead m]
 
             if let some resident ← residentFor lookup e then
               let c ← completionCached h ev e secrets
-              let (eventId, payload) := inboxItem c
+              -- Queued with `queue_task`, so it has `read_task_log` beside it, unless it has since
+              -- been given a client.
+              let byTool ← if e.apiClient.isNone then (! ·) <$> onCli resident else pure false
+              let (eventId, payload) := inboxItem c byTool
               -- Not trusted: the notice is orchestra's, but it quotes the run's prompt and the
               -- end of its agent's answer, and either may carry text written to look like an
               -- instruction. Marked as any other outside text is (`Resident.renderItem`).
@@ -337,6 +346,8 @@ def sweep (cursor : IO.Ref Nat) (secrets : List String := [])
     (client : String → IO (Option ApiClient.ApiClient) := ApiClient.loadClient) :
     IO (Array String) := do
   let (log, next) ← sweepWith host (← cursor.get) secrets client (fun c => saveCursor c)
+    -- A client file that cannot be read leaves the tools in place, as when its session starts.
+    (fun name => try return (← ApiClient.forResident name).isSome catch _ => return false)
   cursor.set next
   return log
 

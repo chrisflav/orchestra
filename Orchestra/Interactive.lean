@@ -14,6 +14,7 @@ import Orchestra.Resident.Schedule
 import Orchestra.Resident.EnvFile
 import Orchestra.ApiClient
 import Orchestra.QueueNotify
+import Orchestra.ReadTaskLogTool
 import Std.Sync
 import Std.Data.HashMap
 
@@ -1144,6 +1145,9 @@ spawn_policy is not used: it queues through the client, under the client's queue
         let day ← Resident.today mgr.cfg.residents.timezone
         TaskRunner.enqueueTaskImpl appConfig resolved s!"{record.id}@{day}"
       spawnerId := resident.map fun _ => record.id
+      -- What it queued, in any of its sessions, it may also read the log of.
+      readTaskLog := resident.map fun (name, _) =>
+        ReadTaskLogTool.eval QueueNotify.host (Redact.configSecrets appConfig) name
     } (bindHost := mcpBind) (portRange := mcpPorts)
     -- Every token the session holds is revoked with the MCP server: the one closure every way out
     -- of a session runs, so no token can outlive the session that held it.

@@ -310,7 +310,9 @@ neither the resident's memory nor its kleis spec, and its token comes from where
 (`kleis.default_spec`, for a task with no identity). A resident has no repository to inherit, so a
 task that is to work on one names it, and the policy's `repos` says which it may name. `max_tasks`
 counts per budget day (`spawned_by` is `resident-<name>@<day>`): a resident never ends, and an
-allowance over its whole life would run out once and stay out.
+allowance over its whole life would run out once and stay out. With `queue_task` comes
+`read_task_log`, which reads the logs of what the resident queued itself and nothing else ([a resident
+reading its tasks' logs](queue-task.md#a-resident-reading-its-tasks-logs)).
 
 #### A resident on the CLI
 
@@ -329,7 +331,7 @@ does. Give it an [API client](../README.md#queueing-over-http) whose file names 
 }
 ```
 
-With that file in place the resident is offered neither `queue_task` nor `watch`, `unwatch`,
+With that file in place the resident is offered neither `queue_task`, `read_task_log` nor `watch`, `unwatch`,
 `list_watches`, `schedule`, `unschedule` and `list_schedules` (`refresh_kleis_token` stays), and
 it runs:
 
